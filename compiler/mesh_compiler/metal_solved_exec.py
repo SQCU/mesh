@@ -796,6 +796,7 @@ class _DispatchContext:
             "W_gscale": _ws("gscale"), "W_lut": _ws("lut"), "sW": _ws("rscale"), "SW": _ws("rscale"),
             "C": _ws("lut"), "P": _ws("data"),
         }
+        partial_edge_set = set(dict(op_ad.get("split_partial_edge_map") or ()).values())
         for ak, aty, anm in arg_schema:
             if ak not in ("buf_r", "buf_w", "buf_rw", "const_f32"):
                 continue
@@ -836,13 +837,18 @@ class _DispatchContext:
             elif ak == "buf_r" and (sb_m := dict(op_ad.get("act_sideband_edges") or ())) and (sb_e := next((sb_m[k] for k in (anm, anm.removeprefix("act_"), anm.removeprefix("A_"), anm.removeprefix("a_")) if k in sb_m), None)) is not None:
                 b = self.edge_binding(sb_e)
             elif ak == "buf_r":
+                while in_c < len(op.in_edges) and op.in_edges[in_c] in partial_edge_set:
+                    in_c += 1
                 if in_c >= len(op.in_edges):
                     raise ValueError(f"Op {op.op_id!r} arg {anm!r} needs input #{in_c}, only {len(op.in_edges)} present")
                 b, in_c = self.edge_binding_for_air_ty(op.in_edges[in_c], aty), in_c + 1
-            elif out_c < len(op.out_edges):
-                b, out_c = self.edge_binding(op.out_edges[out_c]), out_c + 1
             else:
-                raise ValueError(f"Op {op.op_id!r} arg {anm!r} needs output #{out_c}, only {len(op.out_edges)} declared in SolvedTileGraph (private output allocation forbidden)")
+                while out_c < len(op.out_edges) and op.out_edges[out_c] in partial_edge_set:
+                    out_c += 1
+                if out_c < len(op.out_edges):
+                    b, out_c = self.edge_binding(op.out_edges[out_c]), out_c + 1
+                else:
+                    raise ValueError(f"Op {op.op_id!r} arg {anm!r} needs output #{out_c}, only {len(op.out_edges)} declared in SolvedTileGraph (private output allocation forbidden)")
             bound.append((idx, b.buf, b.offset))
         return tuple(bound)
 
@@ -882,8 +888,12 @@ def _build_contract_dispatches(op: SolvedTileOp, art: LoweredDispatchArtifact, p
             raise RuntimeError(f"Op {op.op_id!r} kernel {kname!r} missing emitter-owned launch_grid in KernelLaunchContract")
         tg = lc.required_block_dim or (32, 1, 1)
         ov: dict[str, _BufBinding] = dict(ind_ov)
+        pmap_op = dict(dict(getattr(op, "attrs", ()) or ()).get("split_partial_edge_map") or ())
         for arg_nm, sc_purpose, sc_bytes in lc.scratch_overrides:
-            ov[arg_nm] = ctx.scratch_binding(op, sc_purpose, sc_bytes)
+            if sc_purpose in pmap_op and pmap_op[sc_purpose] in ctx.edge_bindings:
+                ov[arg_nm] = ctx.edge_binding(pmap_op[sc_purpose])
+            else:
+                ov[arg_nm] = ctx.scratch_binding(op, sc_purpose, sc_bytes)
         if lc.arg_schema:
             bindings = ctx.bind_from_arg_schema(op, lc.arg_schema, named_overrides=_with_pub_ov(lc.arg_schema, op, ctx, ov or None))
         else:
@@ -1896,11 +1906,21 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
         res_in_buf: MetalBuffer | None = None, res_in_off: int = 0,
         norm_gamma_buf: MetalBuffer | None = None, norm_gamma_off: int = 0,
         res_out_buf: MetalBuffer | None = None, res_out_off: int = 0,
+        combine_ir: Any = None, carrier_vec_len: int = 0,
     ) -> list[_MetalKernelDispatch]:
         from .abi_schema import is_compressed_wire_codec
+        from .algebra import (
+            MAX_COMBINE_IR, MIN_COMBINE_IR, OVERWRITE_COMBINE_IR, SUM_COMBINE_IR,
+            MonoidCombineIR,
+        )
         from .metal_direct_ring import build_transfer_bindings, compile_mesh0_aot_collective_metallib
         cs_rows = int(crossing.rows) if (getattr(crossing, "strip_axis", "row") == "col" and int(getattr(crossing, "rows", 1)) > 1 and int(getattr(crossing, "strip_count", 1)) > 1) else 1
         cs_n = int(crossing.cols) if cs_rows > 1 else 0
+        eff_vec_len = int(carrier_vec_len) if int(carrier_vec_len) > 0 else int(getattr(crossing, "cols", 0) or 0)
+        is_gen_monoid = (
+            (isinstance(combine_ir, MonoidCombineIR) and combine_ir not in (SUM_COMBINE_IR, MAX_COMBINE_IR, MIN_COMBINE_IR, OVERWRITE_COMBINE_IR))
+            or str(monoid_kind).strip().lower() not in ("c0_sum", "c0_max", "c0_min", "overwrite")
+        )
         blob, (kick_nm, fold_nm) = compile_mesh0_aot_collective_metallib(
             air_capability_for_node(self.node_arch), dtype=dtype_str, monoid_kind=monoid_kind,
             await_mode=crossing.await_mode, n_peers=crossing.n_peers, local_cached=local_cached,
@@ -1909,6 +1929,7 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
             wait_local_done=wait_local_done, fuse_residual=fuse_residual, fuse_rmsnorm=fuse_rmsnorm,
             rmsnorm_cols=rmsnorm_cols, rmsnorm_eps=rmsnorm_eps, has_res_out=has_res_out,
             col_strip_rows=cs_rows, col_strip_n=cs_n,
+            combine_ir=combine_ir, carrier_vec_len=eff_vec_len,
         )
         pmap = self._load_pipelines(blob, (kick_nm, fold_nm), "mesh0_aot_v3")
         kick_gen, fold_gen = build_transfer_bindings(
@@ -1920,7 +1941,7 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
         )
         kick_tg_x = 256 if is_compressed_wire_codec(wire_codec) else 32
         fold_tg_x = 256 if (is_compressed_wire_codec(wire_codec) or fuse_rmsnorm) else 32
-        eff_aw_gx = max(1, int(crossing.rows)) if fuse_rmsnorm else await_grid_x
+        eff_aw_gx = max(1, int(crossing.rows)) if (fuse_rmsnorm or is_gen_monoid) else await_grid_x
         return [
             *([_MetalKernelDispatch(f"{op_id}__stage_kick", isa, pmap[kick_nm], (crossing.tx_pages, 1, 1), (kick_tg_x, 1, 1), kick_gen[0], label=f"aot_stage_kick_{role_tag}", gen_buffer_bindings=kick_gen)] if emit_kick else ()),
             *([_MetalKernelDispatch(f"{op_id}__await_fold", isa, pmap[fold_nm], (eff_aw_gx, 1, 1), (fold_tg_x, 1, 1), fold_gen[0], label=f"aot_await_{role_tag}{'_norm' if fuse_rmsnorm else ('_res' if fuse_residual else '')}", gen_buffer_bindings=fold_gen, self_sync_prev=bool(wait_local_done and not emit_kick))] if emit_await else ()),
@@ -1959,8 +1980,14 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
             if in_b.buf is out_b.buf and in_b.offset == out_b.offset:
                 return ([], edge)
             return ([_MetalKernelDispatch(op.op_id, op.lowering_isa, None, (1, 1, 1), (1, 1, 1), ((0, in_b.buf, in_b.offset), (1, out_b.buf, out_b.offset)), blit_step=_MetalBlitStep(in_b.buf, in_b.offset, out_b.buf, out_b.offset, min(in_b.nbytes, out_b.nbytes)), label=f"transfer_{ck}_blit")], edge)
-        if mk not in ("c0_sum", "c0_max", "c0_min", "overwrite"):
-            raise RuntimeError(f"Unsupported multi-rank AOT collective monoid={mk!r} for {op.op_id!r}")
+        op_attrs = dict(getattr(op, "attrs", ()) or ())
+        tp_mon = getattr(getattr(op, "tile_program", None), "monoid", None)
+        tx_combine_ir = (
+            getattr(edge, "combine_ir", None)
+            or op_attrs.get("combine_ir")
+            or (getattr(tp_mon, "resolved_combine_ir", None) if tp_mon is not None else None)
+        )
+        tx_vec_len = int(op_attrs.get("carrier_vec_len", 0) or 0)
         cexec, raw_wc = discharge_transfer_receipt(receipt, op.op_id, world_size=self.world_size)
         wire_codec = str(raw_wc or "bf16").strip().lower()
         if not getattr(cexec, "stages", ()):
@@ -2053,6 +2080,8 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
                     norm_gamma_off=(ef_norm_g.offset if use_ef and ef_norm_g is not None else 0),
                     res_out_buf=(ef_res_out.buf if use_ef and ef_res_out is not None else None),
                     res_out_off=(ef_res_out.offset if use_ef and ef_res_out is not None else 0),
+                    combine_ir=tx_combine_ir,
+                    carrier_vec_len=tx_vec_len,
                 )
                 if do_chain and st_disps:
                     nxt_cr = st_crossings[chain_next[st_i]]
@@ -2119,6 +2148,8 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
             norm_gamma_off=(ef_norm_g.offset if use_ef0 and ef_norm_g is not None else 0),
             res_out_buf=(ef_res_out.buf if use_ef0 and ef_res_out is not None else None),
             res_out_off=(ef_res_out.offset if use_ef0 and ef_res_out is not None else 0),
+            combine_ir=tx_combine_ir,
+            carrier_vec_len=tx_vec_len,
         ), edge
 
     @property

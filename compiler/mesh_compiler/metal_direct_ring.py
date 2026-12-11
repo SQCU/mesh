@@ -764,6 +764,322 @@ def _emit_comb_ir(a: str, b: str, dst: str, mk: str) -> str:
     return f"  {dst} = fadd fast float {b}, 0.000000e+00"
 
 
+def emit_scalar_expr_air(expr: Any, env: dict[str, str], pfx: str, counter: list[int] | None = None) -> tuple[str, str]:
+    """Lower an arbitrary ``ScalarExpr`` AST directly to Apple AIR64 LLVM IR SSA instructions."""
+    from .algebra import ScalarBinary, ScalarConst, ScalarSelect, ScalarUnary, ScalarVar
+
+    ctr = counter if counter is not None else [0]
+
+    def _tmp() -> str:
+        ctr[0] += 1
+        return f"%{pfx}_t{ctr[0]}"
+
+    if isinstance(expr, ScalarConst):
+        return "", _f32_llvm_hex(float(expr.value))
+    if isinstance(expr, ScalarVar):
+        if expr.name not in env:
+            raise KeyError(f"emit_scalar_expr_air: unbound variable {expr.name!r} (available={sorted(env)})")
+        return "", env[expr.name]
+    if isinstance(expr, ScalarUnary):
+        ir_x, vx = emit_scalar_expr_air(expr.x, env, pfx, ctr)
+        dst = _tmp()
+        op = expr.op
+        if op == "neg":
+            return f"{ir_x}  {dst} = fneg fast float {vx}\n", dst
+        if op == "abs":
+            return f"{ir_x}  {dst} = call fast float @air.fast_fabs.f32(float {vx}) #4\n", dst
+        if op == "exp":
+            return f"{ir_x}  {dst} = call fast float @air.fast_exp.f32(float {vx}) #4\n", dst
+        if op == "log":
+            return f"{ir_x}  {dst} = call fast float @air.fast_log.f32(float {vx}) #4\n", dst
+        if op == "rsqrt":
+            return f"{ir_x}  {dst} = call fast float @air.fast_rsqrt.f32(float {vx}) #4\n", dst
+        if op == "sqrt":
+            cpos, rsq, mul = _tmp(), _tmp(), _tmp()
+            return (
+                f"{ir_x}  {cpos} = fcmp fast ogt float {vx}, 0.000000e+00\n"
+                f"  {rsq} = call fast float @air.fast_rsqrt.f32(float {vx}) #4\n"
+                f"  {mul} = fmul fast float {vx}, {rsq}\n"
+                f"  {dst} = select i1 {cpos}, float {mul}, float 0.000000e+00\n"
+            ), dst
+        if op == "tanh":
+            return f"{ir_x}  {dst} = call fast float @air.fast_tanh.f32(float {vx}) #4\n", dst
+        if op == "relu":
+            return f"{ir_x}  {dst} = call fast float @air.fast_fmax.f32(float {vx}, float 0.000000e+00) #4\n", dst
+        if op == "sigmoid":
+            nx, ex, dn = _tmp(), _tmp(), _tmp()
+            return (
+                f"{ir_x}  {nx} = fneg fast float {vx}\n"
+                f"  {ex} = call fast float @air.fast_exp.f32(float {nx}) #4\n"
+                f"  {dn} = fadd fast float 1.000000e+00, {ex}\n"
+                f"  {dst} = fdiv fast float 1.000000e+00, {dn}\n"
+            ), dst
+        if op == "silu":
+            nx, ex, dn, sg = _tmp(), _tmp(), _tmp(), _tmp()
+            return (
+                f"{ir_x}  {nx} = fneg fast float {vx}\n"
+                f"  {ex} = call fast float @air.fast_exp.f32(float {nx}) #4\n"
+                f"  {dn} = fadd fast float 1.000000e+00, {ex}\n"
+                f"  {sg} = fdiv fast float 1.000000e+00, {dn}\n"
+                f"  {dst} = fmul fast float {vx}, {sg}\n"
+            ), dst
+        raise ValueError(f"emit_scalar_expr_air: unsupported ScalarUnary op {op!r}")
+    if isinstance(expr, ScalarBinary):
+        ir_a, va = emit_scalar_expr_air(expr.a, env, pfx, ctr)
+        ir_b, vb = emit_scalar_expr_air(expr.b, env, pfx, ctr)
+        dst = _tmp()
+        bop = expr.op
+        if bop == "add":
+            return f"{ir_a}{ir_b}  {dst} = fadd fast float {va}, {vb}\n", dst
+        if bop == "sub":
+            return f"{ir_a}{ir_b}  {dst} = fsub fast float {va}, {vb}\n", dst
+        if bop == "mul":
+            return f"{ir_a}{ir_b}  {dst} = fmul fast float {va}, {vb}\n", dst
+        if bop == "div":
+            return f"{ir_a}{ir_b}  {dst} = fdiv fast float {va}, {vb}\n", dst
+        if bop == "max":
+            return f"{ir_a}{ir_b}  {dst} = call fast float @air.fast_fmax.f32(float {va}, float {vb}) #4\n", dst
+        if bop == "min":
+            return f"{ir_a}{ir_b}  {dst} = call fast float @air.fast_fmin.f32(float {va}, float {vb}) #4\n", dst
+        raise ValueError(f"emit_scalar_expr_air: unsupported ScalarBinary op {bop!r}")
+    if isinstance(expr, ScalarSelect):
+        ir_l, vl = emit_scalar_expr_air(expr.lhs, env, pfx, ctr)
+        ir_r, vr = emit_scalar_expr_air(expr.rhs, env, pfx, ctr)
+        ir_t, vt = emit_scalar_expr_air(expr.t_val, env, pfx, ctr)
+        ir_f, vf = emit_scalar_expr_air(expr.f_val, env, pfx, ctr)
+        pred_map = {"lt": "olt", "le": "ole", "gt": "ogt", "ge": "oge", "eq": "oeq", "ne": "one"}
+        if expr.cmp_op not in pred_map:
+            raise ValueError(f"emit_scalar_expr_air: unsupported ScalarSelect cmp_op {expr.cmp_op!r}")
+        cc, dst = _tmp(), _tmp()
+        return (
+            f"{ir_l}{ir_r}{ir_t}{ir_f}"
+            f"  {cc} = fcmp fast {pred_map[expr.cmp_op]} float {vl}, {vr}\n"
+            f"  {dst} = select i1 {cc}, float {vt}, float {vf}\n"
+        ), dst
+    raise TypeError(f"emit_scalar_expr_air: unsupported node {type(expr).__name__}")
+
+
+def _emit_monoid_combine_aot_ir(
+    fold_name: str,
+    f_params: Sequence[str],
+    combine_ir: Any,
+    *,
+    carrier_vec_len: int,
+    multi_peer: bool,
+    local_cached: bool,
+    chain_pub: bool,
+    wait_local_done: bool,
+    sync_contract: Any = None,
+) -> str:
+    """Emit a universal 1-TG-per-row AIR64 multi-rank fold directly from any ``MonoidCombineIR`` (C0/C1/C2/custom).
+
+    Packed row wire layout (contiguous FP32 floats per row, zero intermediate DRAM materialization):
+        [s_0, ..., s_{ns-1}, v_0, ..., v_{D-1}]
+    where ``ns = len(combine_ir.scalar_carriers)`` and ``D = carrier_vec_len`` when
+    ``combine_ir.has_vector_carrier`` else ``0``.
+    """
+    sc_names = tuple(combine_ir.scalar_carriers)
+    ns = len(sc_names)
+    has_vec = bool(combine_ir.has_vector_carrier)
+    vec_d = max(1, int(carrier_vec_len)) if has_vec else 0
+    row_f32 = max(1, ns + vec_d)
+    row_bytes = row_f32 * 4
+    vec_nm = str(combine_ir.vector_carrier_name or "o")
+    chain_ir = _emit_air_pub_epilogue_ir("%group", pfx="mc_pub", sync_contract=sync_contract) if chain_pub else ""
+    to_sym = f"@{fold_name}_aw_to"
+    spin_ir = _emit_trailer_spin_ir(mode="row_range", bounded=True, barrier_order="fence_then_wg", wait_local_done=wait_local_done, timeout_flag_sym=to_sym)
+
+    # Load local row's scalar carriers into SSA
+    loc_sc_lines: list[str] = []
+    for si in range(ns):
+        loc_sc_lines.append(
+            f"  %lsc_p{si} = getelementptr inbounds float, float addrspace(1)* %loc_f, i64 %row_off{si}\n"
+            f"  %lsc_i{si} = bitcast float addrspace(1)* %lsc_p{si} to i32 addrspace(1)*\n"
+            f"  %lsc_r{si} = {_air_ld(32, f'%lsc_i{si}', not local_cached)}\n"
+            f"  %lsc_{si} = bitcast i32 %lsc_r{si} to float\n"
+        )
+    row_off_lines = [f"  %row_off{si} = add nuw i64 %row_base, {si}\n" for si in range(ns)]
+
+    # Build peer scalar load + combine step
+    ctr = [0]
+    peer_sc_loads: list[str] = []
+    env_sc: dict[str, str] = {}
+    for si, snm in enumerate(sc_names):
+        env_sc[f"a_{snm}"] = f"%acc_s{si}" if multi_peer else f"%lsc_{si}"
+        env_sc[f"b_{snm}"] = f"%rsc_{si}"
+        if multi_peer:
+            va_ir, ptr_i32 = _emit_peer_va_ptr("%fp", f"%row_boff{si}", "i32", f"mpsc{si}")
+            peer_sc_loads.append(
+                f"  %row_boff{si} = shl nuw i64 %row_off{si}, 2\n{va_ir}"
+                f"  %rsc_r{si} = {_air_ld(32, ptr_i32, True)}\n"
+                f"  %rsc_{si} = bitcast i32 %rsc_r{si} to float\n"
+            )
+        else:
+            peer_sc_loads.append(
+                f"  %rsc_p{si} = getelementptr inbounds float, float addrspace(1)* %rx0_f, i64 %row_off{si}\n"
+                f"  %rsc_i{si} = bitcast float addrspace(1)* %rsc_p{si} to i32 addrspace(1)*\n"
+                f"  %rsc_r{si} = {_air_ld(32, f'%rsc_i{si}', True)}\n"
+                f"  %rsc_{si} = bitcast i32 %rsc_r{si} to float\n"
+            )
+    sc_comb_lines: list[str] = []
+    next_sc_vars: list[str] = []
+    for si, (snm, upd_expr) in enumerate(zip(sc_names, combine_ir.combine_exprs)):
+        c_ir, c_var = emit_scalar_expr_air(upd_expr, env_sc, f"sc{si}", ctr)
+        sc_comb_lines.append(c_ir)
+        next_sc_vars.append(c_var)
+        env_sc[f"new_{snm}"] = c_var
+
+    # Vector carrier combine (each thread handles stride-32 columns d = tid, tid+32, ...)
+    def _emit_vec_combine_step(lv_var: str, rv_var: str, env_base: dict[str, str], pfx: str) -> tuple[str, str]:
+        vu = combine_ir.vector_update
+        assert vu is not None
+        alpha_ir, alpha_v = emit_scalar_expr_air(vu[0], env_base, f"{pfx}_al", ctr)
+        if bool(getattr(combine_ir, "is_commutative", True)):
+            swapped_env: dict[str, str] = {}
+            for si, snm in enumerate(sc_names):
+                swapped_env[f"a_{snm}"] = env_base[f"b_{snm}"]
+                swapped_env[f"b_{snm}"] = env_base[f"a_{snm}"]
+                swapped_env[f"new_{snm}"] = env_base[f"new_{snm}"]
+            beta_ir, beta_v = emit_scalar_expr_air(vu[0], swapped_env, f"{pfx}_bt", ctr)
+        else:
+            beta_ir, beta_v = emit_scalar_expr_air(vu[1], env_base, f"{pfx}_bt", ctr)
+        t0 = f"%{pfx}_ma_{ctr[0]}"
+        t1 = f"%{pfx}_mb_{ctr[0]}"
+        t2 = f"%{pfx}_sum_{ctr[0]}"
+        ctr[0] += 1
+        comb_ir = (
+            f"{alpha_ir}{beta_ir}"
+            f"  {t0} = fmul fast float {alpha_v}, {lv_var}\n"
+            f"  {t1} = fmul fast float {beta_v}, {rv_var}\n"
+            f"  {t2} = fadd fast float {t0}, {t1}\n"
+        )
+        return comb_ir, t2
+
+    vec_ir = ""
+    if has_vec and combine_ir.vector_update is not None:
+        if not multi_peer:
+            vc_ir, vc_var = _emit_vec_combine_step("%lv_d", "%rv_d", env_sc, "vc")
+            vec_ir = (
+                f"  br label %vl_h\nvl_h:\n"
+                f"  %vd = phi i32 [ %tid, %sc_done ], [ %vd_n, %vl_l ]\n"
+                f"  %vd_ok = icmp ult i32 %vd, {vec_d}\n"
+                f"  br i1 %vd_ok, label %vl_b, label %vl_x\nvl_b:\n"
+                f"  %vd64 = zext i32 %vd to i64\n"
+                f"  %v_idx = add nuw i64 %row_vec_base, %vd64\n"
+                f"  %lv_p = getelementptr inbounds float, float addrspace(1)* %loc_f, i64 %v_idx\n"
+                f"  %lv_i = bitcast float addrspace(1)* %lv_p to i32 addrspace(1)*\n"
+                f"  %lv_r = {_air_ld(32, '%lv_i', not local_cached)}\n"
+                f"  %lv_d = bitcast i32 %lv_r to float\n"
+                f"  %rv_p = getelementptr inbounds float, float addrspace(1)* %rx0_f, i64 %v_idx\n"
+                f"  %rv_i = bitcast float addrspace(1)* %rv_p to i32 addrspace(1)*\n"
+                f"  %rv_r = {_air_ld(32, '%rv_i', True)}\n"
+                f"  %rv_d = bitcast i32 %rv_r to float\n"
+                f"{vc_ir}"
+                f"  %ov_p = getelementptr inbounds float, float addrspace(1)* %OUT, i64 %v_idx\n"
+                f"  %ov_i = bitcast float addrspace(1)* %ov_p to i32 addrspace(1)*\n"
+                f"  %ov_b = bitcast float {vc_var} to i32\n"
+                f"  {_air_st(32, '%ov_b', '%ov_i', chain_pub)}\n"
+                f"  br label %vl_l\nvl_l:\n"
+                f"  %vd_n = add nuw i32 %vd, 32\n"
+                f"  br label %vl_h\nvl_x:\n"
+            )
+        else:
+            # Multi-peer vector fold: for each element d, fold across peers in rank order using running scalar state
+            mp_sc_phis = "".join(f"  %acc_s{si} = phi float [ %lsc_{si}, %vl_b ], [ {next_sc_vars[si]}, %vpf_l ]\n" for si in range(ns))
+            va_v_ir, v_ptr_i32 = _emit_peer_va_ptr("%fp", "%v_boff", "i32", "mpv")
+            vc_ir, vc_var = _emit_vec_combine_step("%acc_v", "%rv_d", env_sc, "vcmp")
+            vec_ir = (
+                f"  br label %vl_h\nvl_h:\n"
+                f"  %vd = phi i32 [ %tid, %aw_ok ], [ %vd_n, %vl_l ]\n"
+                f"  %vd_ok = icmp ult i32 %vd, {vec_d}\n"
+                f"  br i1 %vd_ok, label %vl_b, label %vl_x\nvl_b:\n"
+                f"  %vd64 = zext i32 %vd to i64\n"
+                f"  %v_idx = add nuw i64 %row_vec_base, %vd64\n"
+                f"  %v_boff = shl nuw i64 %v_idx, 2\n"
+                f"  %lv_p = getelementptr inbounds float, float addrspace(1)* %loc_f, i64 %v_idx\n"
+                f"  %lv_i = bitcast float addrspace(1)* %lv_p to i32 addrspace(1)*\n"
+                f"  %lv_r = {_air_ld(32, '%lv_i', not local_cached)}\n"
+                f"  %lv_d = bitcast i32 %lv_r to float\n"
+                f"  br label %vpf_h\nvpf_h:\n"
+                f"  %fp = phi i32 [ 0, %vl_b ], [ %fp_n, %vpf_l ]\n"
+                f"{mp_sc_phis}"
+                f"  %acc_v = phi float [ %lv_d, %vl_b ], [ {vc_var}, %vpf_l ]\n"
+                f"  %fp_ok = icmp ult i32 %fp, %n_peers\n"
+                f"  br i1 %fp_ok, label %vpf_b, label %vpf_x\nvpf_b:\n"
+                f"{''.join(peer_sc_loads)}{''.join(sc_comb_lines)}{va_v_ir}"
+                f"  %rv_r = {_air_ld(32, v_ptr_i32, True)}\n"
+                f"  %rv_d = bitcast i32 %rv_r to float\n"
+                f"{vc_ir}"
+                f"  br label %vpf_l\nvpf_l:\n"
+                f"  %fp_n = add nuw i32 %fp, 1\n"
+                f"  br label %vpf_h\nvpf_x:\n"
+                f"  %ov_p = getelementptr inbounds float, float addrspace(1)* %OUT, i64 %v_idx\n"
+                f"  %ov_i = bitcast float addrspace(1)* %ov_p to i32 addrspace(1)*\n"
+                f"  %ov_b = bitcast float %acc_v to i32\n"
+                f"  {_air_st(32, '%ov_b', '%ov_i', chain_pub)}\n"
+                f"  %wr_sc = icmp eq i32 %vd, 0\n"
+                f"  br i1 %wr_sc, label %wr_sc_t, label %vl_l\nwr_sc_t:\n"
+                + "".join(
+                    f"  %osc_p{si} = getelementptr inbounds float, float addrspace(1)* %OUT, i64 %row_off{si}\n"
+                    f"  %osc_i{si} = bitcast float addrspace(1)* %osc_p{si} to i32 addrspace(1)*\n"
+                    f"  %osc_b{si} = bitcast float %acc_s{si} to i32\n"
+                    f"  {_air_st(32, f'%osc_b{si}', f'%osc_i{si}', chain_pub)}\n"
+                    for si in range(ns)
+                )
+                + "  br label %vl_l\nvl_l:\n  %vd_n = add nuw i32 %vd, 32\n  br label %vl_h\nvl_x:\n"
+            )
+
+    if not multi_peer:
+        sc_store_ir = (
+            "  %is_t0 = icmp eq i32 %tid, 0\n  br i1 %is_t0, label %wr_sc, label %sc_done\nwr_sc:\n"
+            + "".join(
+                f"  %osc_p{si} = getelementptr inbounds float, float addrspace(1)* %OUT, i64 %row_off{si}\n"
+                f"  %osc_i{si} = bitcast float addrspace(1)* %osc_p{si} to i32 addrspace(1)*\n"
+                f"  %osc_b{si} = bitcast float {next_sc_vars[si]} to i32\n"
+                f"  {_air_st(32, f'%osc_b{si}', f'%osc_i{si}', chain_pub)}\n"
+                for si in range(ns)
+            )
+            + "  br label %sc_done\nsc_done:\n"
+        )
+        fold_body = f"{''.join(peer_sc_loads)}{''.join(sc_comb_lines)}{sc_store_ir}{vec_ir}"
+    elif has_vec:
+        fold_body = vec_ir
+    else:
+        # Scalar-only multi-peer fold (e.g. online_lse, welford, gumbel_max, custom C0/C1)
+        mp_sc_phis = "".join(f"  %acc_s{si} = phi float [ %lsc_{si}, %do_sc ], [ {next_sc_vars[si]}, %spf_l ]\n" for si in range(ns))
+        fold_body = (
+            "  %is_t0 = icmp eq i32 %tid, 0\n  br i1 %is_t0, label %do_sc, label %sc_exit\ndo_sc:\n"
+            "  br label %spf_h\nspf_h:\n"
+            f"  %fp = phi i32 [ 0, %do_sc ], [ %fp_n, %spf_l ]\n{mp_sc_phis}"
+            "  %fp_ok = icmp ult i32 %fp, %n_peers\n  br i1 %fp_ok, label %spf_b, label %spf_x\nspf_b:\n"
+            f"{''.join(peer_sc_loads)}{''.join(sc_comb_lines)}  br label %spf_l\nspf_l:\n"
+            "  %fp_n = add nuw i32 %fp, 1\n  br label %spf_h\nspf_x:\n"
+            + "".join(
+                f"  %osc_p{si} = getelementptr inbounds float, float addrspace(1)* %OUT, i64 %row_off{si}\n"
+                f"  %osc_i{si} = bitcast float addrspace(1)* %osc_p{si} to i32 addrspace(1)*\n"
+                f"  %osc_b{si} = bitcast float %acc_s{si} to i32\n"
+                f"  {_air_st(32, f'%osc_b{si}', f'%osc_i{si}', chain_pub)}\n"
+                for si in range(ns)
+            )
+            + "  br label %sc_exit\nsc_exit:\n"
+        )
+
+    return (
+        f"\n{to_sym} = internal addrspace(3) global i32 undef, align 4\n"
+        f"define void @{fold_name}({', '.join(f_params)}) local_unnamed_addr #0 {{\nentry:\n"
+        f"{_emit_cfg_epoch_ir(((2, 'tot_el'), (3, 'n_peers'), (4, 'spp'), (5, 'sh_pg'), (10, 'loc_gen'), (11, 'n_st')))}"
+        f"  %rb0 = mul nuw i32 %group, {row_bytes}\n  %rb1 = add nuw i32 %rb0, {max(0, row_bytes - 1)}\n"
+        "  %pg_start = lshr i32 %rb0, 12\n  %pg_last = lshr i32 %rb1, 12\n  %pg_end_r = add nuw i32 %pg_last, 1\n"
+        "  %pg_c = icmp ult i32 %pg_end_r, %sh_pg\n  %pg_end = select i1 %pg_c, i32 %pg_end_r, i32 %sh_pg\n"
+        f"{spin_ir}"
+        "  %loc_f = bitcast i64 addrspace(1)* %LOCAL_IN to float addrspace(1)*\n"
+        + ("" if multi_peer else "  %rx0_f = bitcast i64 addrspace(1)* %RX_DATA_0 to float addrspace(1)*\n")
+        + f"  %row64 = zext i32 %group to i64\n  %row_base = mul nuw i64 %row64, {row_f32}\n"
+        f"  %row_vec_base = add nuw i64 %row_base, {ns}\n"
+        f"{''.join(row_off_lines)}{''.join(loc_sc_lines)}{fold_body}{chain_ir}  ret void\n}}\n"
+    )
+
+
 def _emit_pack_store_ir(is_f32: bool, out_ty: str, *, coherent_out: bool = False, fuse_residual: bool = False, col_strip_rows: int = 1, col_strip_n: int = 0) -> str:
     n_el, bits, ity, al = (2, 32, "i32", 4) if is_f32 else (4, 16, "i16", 2)
     is_col_scatter = (col_strip_rows > 1) and (col_strip_n > 0)
@@ -1337,31 +1653,54 @@ def compile_mesh0_aot_collective_metallib(
     wait_local_done: bool = False, fuse_residual: bool = False, fuse_rmsnorm: bool = False,
     rmsnorm_cols: int = 0, rmsnorm_eps: float = 1e-6, has_res_out: bool = False,
     col_strip_rows: int = 1, col_strip_n: int = 0,
+    combine_ir: Any = None, carrier_vec_len: int = 0,
 ) -> tuple[bytes, tuple[str, str]]:
-    """Compile the singular SPEC-09 AOT stage-kick + await kernel for ALL collectives, codecs & world sizes (2..32)."""
+    """Compile the singular SPEC-09 AOT stage-kick + await kernel for ALL collectives, monoids (C0/C1/C2/custom), codecs & world sizes (2..32)."""
+    from .algebra import (
+        BUILTIN_COMBINE_IRS, MAX_COMBINE_IR, MIN_COMBINE_IR, OVERWRITE_COMBINE_IR,
+        SUM_COMBINE_IR, MonoidCombineIR,
+    )
+
     if not isinstance(cap, AirCapability):
         raise TypeError(f"compile_mesh0_aot_collective_metallib requires an explicit AirCapability operand; got {type(cap).__name__}")
     is_f32, mk, wc, ob = str(dtype).strip().lower() in ("f32", "fp32", "float32"), str(monoid_kind).strip().lower(), str(wire_codec or "bf16").strip().lower(), str(out_basis or "id").strip().lower()
-    if mk not in ("c0_sum", "c0_max", "c0_min", "overwrite"): raise ValueError(f"Unsupported AOT monoid_kind={monoid_kind!r}")
+    resolved_cir: MonoidCombineIR | None = combine_ir if isinstance(combine_ir, MonoidCombineIR) else None
+    is_native_c0 = mk in ("c0_sum", "c0_max", "c0_min", "overwrite")
+    is_custom_or_higher_cir = (
+        resolved_cir is not None
+        and resolved_cir not in (SUM_COMBINE_IR, MAX_COMBINE_IR, MIN_COMBINE_IR, OVERWRITE_COMBINE_IR)
+    )
+    is_general_monoid = is_custom_or_higher_cir or (not is_native_c0)
+    if is_general_monoid and resolved_cir is None:
+        mk_norm = mk.removeprefix("c1_").removeprefix("c2_").removeprefix("c0_")
+        resolved_cir = BUILTIN_COMBINE_IRS.get(mk_norm) or BUILTIN_COMBINE_IRS.get(mk)
+        if resolved_cir is None:
+            raise ValueError(f"Unsupported AOT monoid_kind={monoid_kind!r}")
     if await_mode not in ("reduce", "reduce_rx_only", "gather", "copy_rx", "copy_local"): raise ValueError(f"Unsupported AOT await_mode={await_mode!r}")
     if wc not in ("bf16", "fp32") and not is_compressed_wire_codec(wc): raise ValueError(f"Unsupported AOT wire_codec={wire_codec!r}")
     if ob not in ("id", "fwht64_i8", "fwht64_bf16"): raise ValueError(f"Unsupported AOT out_basis={out_basis!r}; expected 'id', 'fwht64_i8', or 'fwht64_bf16'")
-    if is_compressed_wire_codec(wc) and (is_f32 or (await_mode in ("reduce", "reduce_rx_only") and mk != "c0_sum") or await_mode in ("gather", "copy_local")):
+    if is_compressed_wire_codec(wc) and (is_f32 or is_general_monoid or (await_mode in ("reduce", "reduce_rx_only") and mk != "c0_sum") or await_mode in ("gather", "copy_local")):
         raise ValueError(f"Illegal compressed wire_codec={wc!r} for dtype={dtype!r}, await_mode={await_mode!r}, monoid_kind={mk!r} (silent bf16 downgrade forbidden)")
     is_comp = is_compressed_wire_codec(wc)
     has_fwht = _wire_codec_has_fwht(wc) if is_comp else False
     is_fwht64_i8, is_fwht64_bf16 = ob == "fwht64_i8", ob == "fwht64_bf16"
     if (is_fwht64_i8 or is_fwht64_bf16) and (not is_comp or not has_fwht or chain_pub):
         raise ValueError(f"AOT out_basis={ob!r} requires Hadamard compressed wire_codec and chain_pub=False; got wire_codec={wc!r}, chain_pub={chain_pub}")
-    eff_fuse_norm = bool(fuse_rmsnorm and (not is_comp) and (not chain_pub) and await_mode == "reduce" and int(rmsnorm_cols) > 0 and int(rmsnorm_cols) <= (8192 if is_f32 else 16384))
-    eff_fuse_res = bool(fuse_residual and (not is_comp) and (not chain_pub) and await_mode == "reduce")
+    eff_fuse_norm = bool(fuse_rmsnorm and (not is_comp) and (not is_general_monoid) and (not chain_pub) and await_mode == "reduce" and int(rmsnorm_cols) > 0 and int(rmsnorm_cols) <= (8192 if is_f32 else 16384))
+    eff_fuse_res = bool(fuse_residual and (not is_comp) and (not is_general_monoid) and (not chain_pub) and await_mode == "reduce")
     eff_res_out = bool(eff_fuse_norm and has_res_out)
     eff_cs_rows = int(col_strip_rows) if (int(col_strip_rows) > 1 and int(col_strip_n) > 0 and not chain_pub) else 1
     eff_rad_mask, np_int = (_RAD_SIGN_MASK if rad_sign_mask is None else (int(rad_sign_mask) & ((1 << 64) - 1))), max(0, int(n_peers))
-    multi_peer, out_ty = np_int >= 2, ("float" if is_f32 else "bfloat")
+    multi_peer, out_ty = np_int >= 2, ("float" if (is_f32 or is_general_monoid) else "bfloat")
     ob_tag = "_fwht64i8" if is_fwht64_i8 else ("_fwht64bf16" if is_fwht64_bf16 else "")
     fu_tag = f"{'_wld' if wait_local_done else ''}{'_res' if eff_fuse_res else ''}{f'_rms{int(rmsnorm_cols)}' if eff_fuse_norm else ''}{'_ro' if eff_res_out else ''}{f'_cs{eff_cs_rows}x{int(col_strip_n)}' if eff_cs_rows > 1 else ''}"
-    tag = f"aot_{await_mode}_{'f32' if is_f32 else 'bf16'}_{mk}_{wc}_{'mp' if multi_peer else f'p{np_int}'}{'_lc' if local_cached else ''}{'_stx' if sharded_tx else ''}{'_cp' if chain_pub else ''}{ob_tag}{fu_tag}"
+    cir_sig = (
+        f"{'_'.join(resolved_cir.scalar_carriers)}_{hashlib.sha256(repr(resolved_cir).encode('utf-8')).hexdigest()[:8]}"
+        if resolved_cir is not None
+        else ""
+    )
+    mc_tag = f"_cir_{cir_sig}_d{int(carrier_vec_len)}" if (is_general_monoid and resolved_cir is not None) else ""
+    tag = f"aot_{await_mode}_{'f32' if (is_f32 or is_general_monoid) else 'bf16'}_{mk}_{wc}_{'mp' if multi_peer else f'p{np_int}'}{'_lc' if local_cached else ''}{'_stx' if sharded_tx else ''}{'_cp' if chain_pub else ''}{ob_tag}{fu_tag}{mc_tag}"
     kick_name, fold_name = f"air_mesh0_aot_stage_kick_{tag}", f"air_mesh0_aot_await_{tag}"
     chain_ir = _emit_air_pub_epilogue_ir("%group", pfx="afpub", sync_contract=sync_contract) if chain_pub else ""
 
@@ -1436,6 +1775,15 @@ def compile_mesh0_aot_collective_metallib(
         )
         pre_ir = f"{rad_hoist_ir}{cfg_ir}{spin_ir}  %pg64 = zext i32 %group to i64\n{strip_map_ir}{ptr_setup}"
         ir_fold, fold_threads = f"\n{to_sym_c} = internal addrspace(3) global i32 undef, align 4\n" + _emit_compressed_blk_kernel(fold_name, ", ".join(f_params), pre_ir, blk_body, bpp, "aw_ok", chain_ir), 256
+    elif is_general_monoid and resolved_cir is not None and await_mode in ("reduce", "reduce_rx_only"):
+        sp_kick, ir_kick = _emit_stage_kick_ir(kick_name, sharded_tx=sharded_tx, sync_contract=sync_contract)
+        f_args, f_params = _emit_fold_abi_signature("float", local_cached=local_cached, multi_peer=multi_peer, chain_pub=chain_pub, wait_local_done=wait_local_done)
+        ir_fold = _emit_monoid_combine_aot_ir(
+            fold_name, f_params, resolved_cir,
+            carrier_vec_len=int(carrier_vec_len), multi_peer=multi_peer, local_cached=local_cached,
+            chain_pub=chain_pub, wait_local_done=wait_local_done, sync_contract=sync_contract,
+        )
+        fold_threads = 32
     else:
         sp_kick, ir_kick = _emit_stage_kick_ir(kick_name, sharded_tx=sharded_tx, sync_contract=sync_contract)
         f_args, f_params = _emit_fold_abi_signature(out_ty, local_cached=local_cached, multi_peer=multi_peer, chain_pub=chain_pub, wait_local_done=wait_local_done, fuse_residual=eff_fuse_res, fuse_rmsnorm=eff_fuse_norm, has_res_out=eff_res_out)
@@ -1580,5 +1928,5 @@ def build_transfer_bindings(
 __all__ = [
     "DirectRingCrossing", "LiveMeshDmaCaps", "Mesh0AotSession",
     "WIRE_CODEC_PAGE_SPEC", "_emit_pub_had_flush_ir", "build_transfer_bindings",
-    "compile_mesh0_aot_collective_metallib", "wire_codec_pages_for_elems",
+    "compile_mesh0_aot_collective_metallib", "emit_scalar_expr_air", "wire_codec_pages_for_elems",
 ]

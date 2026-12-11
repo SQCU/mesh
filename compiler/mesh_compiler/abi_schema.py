@@ -361,7 +361,7 @@ MG_TILE_FLAG_AUX_WELFORD3 = int(TileFlags.AUX_WELFORD3)
 MG_TILE_FLAG_SPIN_WAIT = int(TileFlags.SPIN_WAIT)
 
 _WIRE_CODEC_STR_MAP: dict[str, TileWireCodec] = {
-    "raw_u8": TileWireCodec.RAW_U8, "bf16": TileWireCodec.BF16,
+    "raw_u8": TileWireCodec.RAW_U8, "fp32": TileWireCodec.RAW_U8, "f32": TileWireCodec.RAW_U8, "bf16": TileWireCodec.BF16,
     "had8": TileWireCodec.HAD8, "had8_gather": TileWireCodec.HAD8, "had_int8": TileWireCodec.HAD8, "had_int8_wire_v1": TileWireCodec.HAD8,
     "had6_pk": TileWireCodec.HAD6_PK, "had_int6_pk": TileWireCodec.HAD6_PK, "had_int6_wire_v1": TileWireCodec.HAD6_PK,
 }

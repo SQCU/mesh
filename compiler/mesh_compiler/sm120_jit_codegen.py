@@ -633,9 +633,10 @@ def _emit_c2_affine_scan_family(
     ]
     base_f = [f"c2_affine_scan:{direction}:{gain_tag}", f"splits={splits}", "zero_scratch_chunked"]
     tcfg = (("splits", splits), ("num_warps", n_warps))
+    ep_pbinds_c2 = tuple((pn, "ep_in", str(i)) for i, (_, pn, ct) in enumerate(ep_params) if ct == "ptr")
     return (
-        _emit_kernel(kernel_name=_sanitize_ident(f"{base_kname}_z1_summary"), params=z_params, body_stmts=s1_body, program_kind=f"{prog.kind}_chunked_s1", monoid_kind="affine_scan", epilogue_ops=ep_ops, default_block=(threads, 1, 1), smem_bytes=0, features=[*base_f, "stage1:zero_scratch_summary", *ep_feats], stage_role="c2_chunked_s1", output_param_names=("chunk_a", "chunk_b", "Y_out"), bf16=(b_bf16 or o_bf16), tile_config=tcfg),
-        _emit_kernel(kernel_name=_sanitize_ident(f"{base_kname}_z2_apply"), params=z_params, body_stmts=s2_body, program_kind=f"{prog.kind}_chunked_s2", monoid_kind="affine_scan", epilogue_ops=ep_ops, default_block=(threads, 1, 1), smem_bytes=0, features=[*base_f, "stage2:zero_scratch_prefix_apply", *ep_feats], stage_role="c2_chunked_s2", output_param_names=("Y_out",), bf16=(b_bf16 or o_bf16), tile_config=tcfg),
+        _emit_kernel(kernel_name=_sanitize_ident(f"{base_kname}_z1_summary"), params=z_params, body_stmts=s1_body, program_kind=f"{prog.kind}_chunked_s1", monoid_kind="affine_scan", epilogue_ops=ep_ops, default_block=(threads, 1, 1), smem_bytes=0, features=[*base_f, "stage1:zero_scratch_summary", *ep_feats], stage_role="c2_chunked_s1", output_param_names=("chunk_a", "chunk_b", "Y_out"), bf16=(b_bf16 or o_bf16), tile_config=tcfg, ptr_bindings=(("A_decay", "in_edge", "0"), ("B_input", "in_edge", "1"), ("chunk_a", "scratch_out", "c2_chunk_a"), ("chunk_b", "scratch_out", "c2_chunk_b"), ("Y_out", "out_edge", "0"), *ep_pbinds_c2)),
+        _emit_kernel(kernel_name=_sanitize_ident(f"{base_kname}_z2_apply"), params=z_params, body_stmts=s2_body, program_kind=f"{prog.kind}_chunked_s2", monoid_kind="affine_scan", epilogue_ops=ep_ops, default_block=(threads, 1, 1), smem_bytes=0, features=[*base_f, "stage2:zero_scratch_prefix_apply", *ep_feats], stage_role="c2_chunked_s2", output_param_names=("Y_out",), bf16=(b_bf16 or o_bf16), tile_config=tcfg, ptr_bindings=(("A_decay", "in_edge", "0"), ("B_input", "in_edge", "1"), ("chunk_a", "scratch_in", "c2_chunk_a"), ("chunk_b", "scratch_in", "c2_chunk_b"), ("Y_out", "out_edge", "0"), *ep_pbinds_c2)),
     )
 
 
@@ -1949,8 +1950,107 @@ def emit_sm120_wire_codec_kernels(wire_codec: str | CodecExpr, *, page_bytes: in
     return pk, up
 
 
+def emit_sm120_monoid_fold_cuda(
+    combine_ir: MonoidCombineIR,
+    *,
+    carrier_vec_len: int = 0,
+    kernel_name: str | None = None,
+) -> Sm120JitKernelSource:
+    """Emit an SM120 CUDA multi-partition / multi-rank partial-carrier fold for ANY ``MonoidCombineIR``."""
+    import hashlib as _hl
+
+    sc_names = tuple(combine_ir.scalar_carriers)
+    ns = len(sc_names)
+    has_vec = bool(combine_ir.has_vector_carrier and combine_ir.vector_update is not None)
+    vec_d = max(1, int(carrier_vec_len)) if has_vec else 0
+    row_f32 = max(1, ns + vec_d)
+    sig = _hl.sha256(repr(combine_ir).encode("utf-8")).hexdigest()[:8]
+    kname = _sanitize_ident(kernel_name or f"sm120_monoid_fold_{'_'.join(sc_names)}_{sig}_d{vec_d}")
+    body: list[str] = [
+        "    const int32_t row = static_cast<int32_t>(blockIdx.x);",
+        "    const int32_t lane = static_cast<int32_t>(threadIdx.x);",
+        "    if (row >= rows || n_parts <= 0) return;",
+        f"    constexpr int32_t ROW_F32 = {row_f32};",
+        f"    constexpr int32_t NS = {ns};",
+        "    const int64_t row_stride = static_cast<int64_t>(rows) * ROW_F32;",
+        "    const int64_t r_off = static_cast<int64_t>(row) * ROW_F32;",
+        *[f"    float s_{i} = PARTIALS[r_off + {i}];" for i in range(ns)],
+    ]
+    env_sc: dict[str, str] = {}
+    for ci, cn in enumerate(sc_names):
+        env_sc[f"a_{cn}"] = f"s_{ci}"
+        env_sc[f"b_{cn}"] = f"p_{ci}"
+    comb_sc = [f"        const float ns_{i} = {_emit_scalar_expr_cuda(ce, env_sc)};" for i, ce in enumerate(combine_ir.combine_exprs)]
+    for ci, cn in enumerate(sc_names):
+        env_sc[f"new_{cn}"] = f"ns_{ci}"
+    if has_vec:
+        vu = combine_ir.vector_update
+        assert vu is not None
+        vec_env_sc: dict[str, str] = {}
+        for ci, cn in enumerate(sc_names):
+            vec_env_sc[f"a_{cn}"] = f"vs_{ci}"
+            vec_env_sc[f"b_{cn}"] = f"p_{ci}"
+        vec_comb_sc = [f"            const float ns_{i} = {_emit_scalar_expr_cuda(ce, vec_env_sc)};" for i, ce in enumerate(combine_ir.combine_exprs)]
+        for ci, cn in enumerate(sc_names):
+            vec_env_sc[f"new_{cn}"] = f"ns_{ci}"
+        alpha_c = _emit_scalar_expr_cuda(vu[0], vec_env_sc)
+        if bool(combine_ir.is_commutative):
+            swapped_env: dict[str, str] = {}
+            for ci, cn in enumerate(sc_names):
+                swapped_env[f"a_{cn}"] = f"p_{ci}"
+                swapped_env[f"b_{cn}"] = f"vs_{ci}"
+                swapped_env[f"new_{cn}"] = f"ns_{ci}"
+            beta_c = _emit_scalar_expr_cuda(vu[0], swapped_env)
+        else:
+            beta_c = _emit_scalar_expr_cuda(vu[1], vec_env_sc)
+        body.extend([
+            f"    for (int32_t d = lane; d < {vec_d}; d += 32) {{",
+            *[f"        float vs_{i} = s_{i};" for i in range(ns)],
+            "        float acc_v = PARTIALS[r_off + NS + d];",
+            "        for (int32_t p = 1; p < n_parts; ++p) {",
+            "            const int64_t p_off = static_cast<int64_t>(p) * row_stride + r_off;",
+            *[f"            const float p_{i} = PARTIALS[p_off + {i}];" for i in range(ns)],
+            *vec_comb_sc,
+            f"            const float alpha = {alpha_c};",
+            f"            const float beta = {beta_c};",
+            "            const float pv = PARTIALS[p_off + NS + d];",
+            "            acc_v = alpha * acc_v + beta * pv;",
+            *[f"            vs_{i} = ns_{i};" for i in range(ns)],
+            "        }",
+            "        OUT[r_off + NS + d] = acc_v;",
+            "        if (d == 0) {",
+            *[f"            OUT[r_off + {i}] = vs_{i};" for i in range(ns)],
+            "        }",
+            "    }",
+        ])
+    else:
+        body.extend([
+            "    if (lane == 0) {",
+            "        for (int32_t p = 1; p < n_parts; ++p) {",
+            "            const int64_t p_off = static_cast<int64_t>(p) * row_stride + r_off;",
+            *[f"            const float p_{i} = PARTIALS[p_off + {i}];" for i in range(ns)],
+            *comb_sc,
+            *[f"            s_{i} = ns_{i};" for i in range(ns)],
+            "        }",
+            *[f"        OUT[r_off + {i}] = s_{i};" for i in range(ns)],
+            "    }",
+        ])
+    params = [
+        ("const float* __restrict__ PARTIALS", "PARTIALS", "ptr"),
+        ("float* __restrict__ OUT", "OUT", "ptr"),
+        ("int32_t rows", "rows", "i32"),
+        ("int32_t n_parts", "n_parts", "i32"),
+    ]
+    return _emit_kernel(
+        kernel_name=kname, params=params, body_stmts=body, program_kind="monoid_combine_fold",
+        monoid_kind="_".join(sc_names), epilogue_ops=(), default_block=(32, 1, 1), smem_bytes=0,
+        features=("generic_monoid_combine_ir", f"row_f32:{row_f32}"), stage_role="monoid_fold",
+        output_param_names=("OUT",), bf16=False,
+    )
+
+
 __all__ = [
     "EpilogueOp", "Sm120CompiledKernel", "Sm120JitCache", "Sm120JitKernelSource",
-    "emit_sm120_wire_codec_kernels", "get_default_sm120_jit_cache",
+    "emit_sm120_monoid_fold_cuda", "emit_sm120_wire_codec_kernels", "get_default_sm120_jit_cache",
     "lower_chunked_c2_affine_scan_to_sm120_cuda", "lower_tile_monoid_to_sm120_cuda", "normalize_epilogue_ops",
 ]

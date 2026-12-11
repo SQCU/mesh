@@ -573,16 +573,47 @@ def _op_epilogue_fusible(op: TileOp) -> bool:
 
 def check_op_state_legality(
     op: TileOp, state: PhysicalEdgeRepr, *, gain_mode: ScanGainMode = ScanGainMode.SCALAR,
-    monoid_kind: MonoidKind | None = None, scalar_norm_weight: bool = False, wire_hadamard_legal: bool = True,
+    monoid_kind: MonoidKind | None = None, combine_ir: Any = None, scalar_norm_weight: bool = False, wire_hadamard_legal: bool = True,
 ) -> AlgebraicFrame:
-    """Fail-closed Phase-1 ``Basis x Gauge`` legality check driven structurally by ``TileOp``."""
+    """Fail-closed Phase-1 ``Basis x Gauge`` legality check driven structurally by ``TileOp`` & ``MonoidCombineIR``."""
+    from .algebra import (
+        ALG_C1_LIFTED, GUMBEL_MAX_COMBINE_IR, MIN_COMBINE_IR,
+        MonoidCombineIR, classify_monoid_algebra,
+    )
+    from .basis_gauge_types import check_monoid_fold
+
     top = op
     kind, frame = tile_op_label(top), state.frame
+    eff_cir = combine_ir if isinstance(combine_ir, MonoidCombineIR) else (top.combine if isinstance(top, TransferOp) and isinstance(top.combine, MonoidCombineIR) else None)
+    if eff_cir is not None:
+        mp = classify_monoid_algebra(eff_cir)
+        if mp.is_matrix_scan:
+            return check_c2_matrix_scan(frame)
+        if mp.is_affine_scan:
+            return check_c2_affine_scan(frame, gain_mode=gain_mode)
+        if mp.alg_class == ALG_C1_LIFTED:
+            if mp.is_online_softmax:
+                return check_c1_monoid(frame, MonoidKind.C1_ONLINE_SOFTMAX)
+            if mp.is_welford:
+                return check_c1_monoid(frame, MonoidKind.C1_WELFORD)
+            if eff_cir == GUMBEL_MAX_COMBINE_IR:
+                return check_c1_monoid(frame, MonoidKind.C1_GUMBEL_MAX)
+            return check_c1_monoid(frame, MonoidKind.C1_ONLINE_LSE)
+        if mp.canonical_name == "c0_order":
+            mk_ord = MonoidKind.C0_MIN if eff_cir == MIN_COMBINE_IR else MonoidKind.C0_MAX
+            return check_c0_order_monoid(frame, mk_ord)
+        if mp.is_nonlinear_coord and mp.is_product:
+            if not frame.is_identity_basis or not frame.is_unit_gauge:
+                raise BasisGaugeTypeError(f"Non-linear custom C0 monoid {eff_cir.scalar_carriers!r} requires (Identity, Unit), got {frame.pretty()}", op=kind, expected="(Identity, Unit)", actual=frame.pretty())
+            return frame
+        if isinstance(top, TransferOp) and (isinstance(frame.basis, RopeBasis) or (not wire_hadamard_legal and not frame.is_identity_basis)):
+            raise BasisGaugeTypeError(f"transfer illegal frame {frame.pretty()}", op=kind, expected="(Identity, Unit)", actual=frame.pretty())
+        return check_monoid_fold(frame, MonoidKind.C0_ADD, gain_mode=gain_mode)
     if monoid_kind is not None:
         if monoid_kind in (MonoidKind.C0_MAX, MonoidKind.C0_MIN): return check_c0_order_monoid(frame, monoid_kind)
         if monoid_kind is MonoidKind.C2_AFFINE_SCAN: return check_c2_affine_scan(frame, gain_mode=gain_mode)
         if monoid_kind is MonoidKind.C2_MATRIX_SCAN: return check_c2_matrix_scan(frame)
-        if monoid_kind in (MonoidKind.C1_ONLINE_SOFTMAX, MonoidKind.C1_ONLINE_LSE, MonoidKind.C1_WELFORD): return check_c1_monoid(frame, monoid_kind)
+        if monoid_kind in (MonoidKind.C1_ONLINE_SOFTMAX, MonoidKind.C1_ONLINE_LSE, MonoidKind.C1_WELFORD, MonoidKind.C1_GUMBEL_MAX): return check_c1_monoid(frame, monoid_kind)
     if isinstance(top, ScanOp):
         if top.is_single_step: return check_add(frame, frame, op_name=kind)
         if top.is_matrix_scan: return check_c2_matrix_scan(frame)
@@ -611,7 +642,20 @@ def check_op_state_legality(
         if isinstance(frame.basis, RopeBasis): raise BasisGaugeTypeError(f"{kind} cannot absorb position-dependent {frame.basis.pretty()}", op=kind, expected="Identity|FWHT64", actual=frame.pretty())
         return frame
     if isinstance(top, TransferOp):
+        ck_t = str(top.collective_kind or "").strip().lower()
         if isinstance(frame.basis, RopeBasis) or (not wire_hadamard_legal and not frame.is_identity_basis): raise BasisGaugeTypeError(f"transfer illegal frame {frame.pretty()}", op=kind, expected="(Identity, Unit)", actual=frame.pretty())
+        if ck_t in ("online_softmax", "c1_online_softmax", "online_softmax_cp", "hier_softmax_reduce"):
+            return check_c1_monoid(frame, MonoidKind.C1_ONLINE_SOFTMAX)
+        if ck_t in ("online_lse", "c1_online_lse"):
+            return check_c1_monoid(frame, MonoidKind.C1_ONLINE_LSE)
+        if ck_t in ("welford", "c1_welford"):
+            return check_c1_monoid(frame, MonoidKind.C1_WELFORD)
+        if ck_t in ("gumbel_max", "c1_gumbel_max"):
+            return check_c1_monoid(frame, MonoidKind.C1_GUMBEL_MAX)
+        if ck_t in ("affine_scan", "c2_affine_scan", "affine_scan_fwd", "affine_scan_rev", "prefix_scan", "suffix_scan"):
+            return check_c2_affine_scan(frame, gain_mode=gain_mode)
+        if ck_t in ("matrix_scan", "c2_matrix_scan"):
+            return check_c2_matrix_scan(frame)
         return check_add(frame, frame, op_name=kind)
     return frame
 
@@ -1059,7 +1103,8 @@ def _infer_node_spec(idx: int, ir_node: IRNode, values: Mapping[str, IRValue], *
     raw_sg = ad.get("egraph_shared_gauge_group")
     w_sg = tuple(str(x) for x in raw_sg if str(x)) if isinstance(raw_sg, (tuple, list)) else ()
     im_pres_last = _index_map_preserves_last_axis(op, ir_node, fin, fout)
-    return _NodeSpec(idx, nid, op_kind, op, batch, m_dim, n_dim, k_dim, out_elems, sup_ep, _infer_scan_gain_mode(ir_node, op), mk, bool(ad.get("scalar_norm_weight", False)), causal, d_k, d_v, kv_len, tp, ec, sc, w_had, w_f32, w_zero, wc, eff_wc, w_bdom, kvc, in_f32, out_f32, wire_had, lidx, w_osplit, w_rp, w_qa, w_sg, im_pres_last, ir_node)
+    eff_scalar_norm = bool(ad.get("scalar_norm_weight", False) or ad.get("egraph_uniform_factor_commutable"))
+    return _NodeSpec(idx, nid, op_kind, op, batch, m_dim, n_dim, k_dim, out_elems, sup_ep, _infer_scan_gain_mode(ir_node, op), mk, eff_scalar_norm, causal, d_k, d_v, kv_len, tp, ec, sc, w_had, w_f32, w_zero, wc, eff_wc, w_bdom, kvc, in_f32, out_f32, wire_had, lidx, w_osplit, w_rp, w_qa, w_sg, im_pres_last, ir_node)
 
 
 def _infer_specs_for_graph(ir_graph: MeshIRGraph) -> list[_NodeSpec]:
@@ -2463,6 +2508,9 @@ def _solved_op_tile_op(sop: SolvedTileOp) -> TileOp:
 
 
 def _infer_solved_op_scratch_specs(op_step: int, sop: SolvedTileOp, edge_shape: Mapping[str, tuple[int, ...]]) -> tuple[OpScratchSpec, ...]:
+    if int(dict(getattr(sop, "attrs", ()) or ()).get("split_stage", 0) or 0) in (1, 2):
+        # Explicit split-reduction stage ops materialize partial carriers as first-class SolvedTileGraph edges.
+        return ()
     tp, batch, m_dim, n_dim, d_state, head_dim, q_len = sop.tile_program, 1, 0, 0, 0, 0, 0
     sop_op = _solved_op_tile_op(sop)
     is_s2c = isinstance(sop_op, Stream2COp)
@@ -2499,6 +2547,278 @@ def _infer_solved_op_scratch_specs(op_step: int, sop: SolvedTileOp, edge_shape: 
         is_attention=is_s2c,
         sparse_max_tasks=sp_max, sparse_x_perm_bytes=sp_xp_b, sparse_sa_perm_bytes=sp_sap_b,
     )
+
+
+def lower_split_reduction_to_solved_ops(
+    sop: SolvedTileOp,
+    *,
+    edge_shapes: Mapping[str, tuple[int, ...]] | None = None,
+) -> tuple[SolvedTileOp, SolvedTileOp, dict[str, tuple[tuple[int, ...], int, PhysicalEdgeRepr, int]]]:
+    """Lower a split-reduction ``SolvedTileOp`` (``plan.split_factor > 1``) into explicit stage-1 & stage-2 ops.
+
+    Synthesizes real FP32 partial-carrier ``SolvedTileEdge`` specs structurally from
+    ``pass_split_reduction_axis(sop.tile_program, splits)`` so stage-1 and stage-2 participate
+    in ``CooperativePageTablePlan`` scratch reuse, epilogue fusion, and ``direct_ring_publish``.
+    """
+    from .tile_monoid_ir import pass_split_reduction_axis
+
+    if sop.tile_program is None or sop.plan is None or int(sop.plan.split_factor) <= 1:
+        raise ValueError(f"Op {sop.op_id!r} is not a split-reduction op (split_factor={getattr(sop.plan, 'split_factor', 1)})")
+    orig_prog = sop.tile_program
+    ns = int(sop.plan.split_factor)
+    sp_plan = pass_split_reduction_axis(orig_prog, splits=ns)
+    sop_op = _solved_op_tile_op(sop)
+    is_c2_scan = isinstance(sop_op, ScanOp) and not sop_op.is_single_step and not sop_op.is_matrix_scan
+    is_s2c = isinstance(sop_op, Stream2COp)
+    base_in_cnt = 3 if is_s2c else (2 if isinstance(sop_op, (ContractOp, ScanOp)) else 1)
+    base_in_edges = tuple(sop.in_edges[:base_in_cnt])
+    ep_in_edges = tuple(sop.in_edges[base_in_cnt:])
+
+    partial_specs: dict[str, tuple[tuple[int, ...], int, PhysicalEdgeRepr, int]] = {}
+    partial_names: list[str] = []
+    purpose_map: dict[str, str] = {}
+    s1_out_types = tuple(sp_plan.stage1_partial_prog.epilogue.out_types) or (
+        (sp_plan.stage1_partial_prog.epilogue.out_type,) if sp_plan.stage1_partial_prog.epilogue.out_type is not None else ()
+    )
+    for pi, pt in enumerate(s1_out_types):
+        p_nm = f"{sop.op_id}__split_p{pi}_{str(pt.name).lower()}"
+        p_sh = tuple(max(1, int(d)) for d in pt.shape)
+        p_el = int(math.prod(p_sh)) if p_sh else 1
+        p_nb = max(16, p_el * 4)
+        partial_specs[p_nm] = (p_sh, p_el, STD_F32_STATE, p_nb)
+        partial_names.append(p_nm)
+        purpose_map[f"partial_{pi}"] = p_nm
+    if is_c2_scan and len(partial_names) >= 2:
+        purpose_map["c2_chunk_a"] = partial_names[0]
+        purpose_map["c2_chunk_b"] = partial_names[1]
+    elif is_s2c and len(partial_names) >= 2:
+        purpose_map["splitkv_partial"] = partial_names[0]
+        purpose_map["splitkv_lse"] = partial_names[1]
+    elif partial_names:
+        purpose_map["splitk_partial"] = partial_names[0]
+
+    orig_attrs = dict(sop.attrs)
+    _ep_keys = ("has_bias", "has_accum", "act", "activation", "act_kind", "epilogue", "epilogue_ops", "epilogue_op_kinds", "direct_ring_publish", "publish_mode", "publish")
+    s1_attrs = {k: v for k, v in orig_attrs.items() if k not in _ep_keys}
+    s1_attrs.update({
+        "split_stage": 1,
+        "split_factor": ns,
+        "split_parent_op_id": sop.op_id,
+        "split_partial_edge_map": tuple(purpose_map.items()),
+        "split_plan": sp_plan,
+        "epilogue_in_edges": ep_in_edges if is_c2_scan else (),
+    })
+    s2_attrs = dict(orig_attrs)
+    s2_attrs.update({
+        "split_stage": 2,
+        "split_factor": ns,
+        "split_parent_op_id": sop.op_id,
+        "split_partial_edge_map": tuple(purpose_map.items()),
+        "split_plan": sp_plan,
+        "epilogue_in_edges": ep_in_edges,
+    })
+
+    s1_prog = dc_replace(
+        sp_plan.stage1_partial_prog,
+        selected_plan=sop.plan,
+        pareto_frontier=orig_prog.pareto_frontier,
+        metadata=tuple(sp_plan.stage1_partial_prog.metadata) + (("split_original_prog", orig_prog),),
+    )
+    s2_prog = dc_replace(
+        sp_plan.stage2_combine_prog,
+        selected_plan=sop.plan,
+        pareto_frontier=orig_prog.pareto_frontier,
+        metadata=tuple(sp_plan.stage2_combine_prog.metadata) + (("split_original_prog", orig_prog),),
+    )
+    est_s1 = round(float(sop.est_us) * 0.85, 4)
+    est_s2 = round(float(sop.est_us) - est_s1, 4)
+    s1_out_edges = (*partial_names, *sop.out_edges) if is_c2_scan else tuple(partial_names)
+    s2_in_edges = (*base_in_edges, *partial_names, *ep_in_edges) if is_c2_scan else (*partial_names, *ep_in_edges)
+    s1_op = SolvedTileOp(
+        op_id=f"{sop.op_id}__split_s1",
+        op_kind=f"{sop.op_kind}_split_s1",
+        in_edges=sop.in_edges if is_c2_scan else base_in_edges,
+        out_edges=s1_out_edges,
+        in_state=sop.in_state,
+        out_state=STD_F32_STATE,
+        lowering_isa=sop.lowering_isa,
+        est_us=est_s1,
+        tile_program=s1_prog,
+        plan=sop.plan,
+        is_inserted_seam=False,
+        fused_epilogue_ops=sop.fused_epilogue_ops if is_c2_scan else (),
+        attrs=tuple(s1_attrs.items()),
+        orig_ir_node=None,
+        scratch_ids=(),
+    )
+    s2_op = SolvedTileOp(
+        op_id=f"{sop.op_id}__split_s2",
+        op_kind=f"{sop.op_kind}_split_s2",
+        in_edges=s2_in_edges,
+        out_edges=sop.out_edges,
+        in_state=STD_F32_STATE,
+        out_state=sop.out_state,
+        lowering_isa=sop.lowering_isa,
+        est_us=est_s2,
+        tile_program=s2_prog,
+        plan=sop.plan,
+        is_inserted_seam=False,
+        fused_epilogue_ops=sop.fused_epilogue_ops,
+        attrs=tuple(s2_attrs.items()),
+        orig_ir_node=sop.orig_ir_node,
+        scratch_ids=(),
+    )
+    return s1_op, s2_op, partial_specs
+
+
+def expand_split_reductions_in_solved_graph(solved: SolvedTileGraph) -> SolvedTileGraph:
+    """Rewrite every ``split_factor > 1`` op in a ``SolvedTileGraph`` into explicit stage-1 & stage-2 ops."""
+    if not any(
+        op.plan is not None
+        and int(op.plan.split_factor) > 1
+        and op.tile_program is not None
+        and int(dict(op.attrs).get("split_stage", 0) or 0) == 0
+        and not isinstance(_solved_op_tile_op(op), TransferOp)
+        for op in solved.ops
+    ):
+        return solved
+    new_ops: list[SolvedTileOp] = []
+    new_edges: dict[str, SolvedTileEdge] = dict(solved.edges)
+    eshapes = {k: v.shape for k, v in solved.edges.items()}
+    for op in solved.ops:
+        if (
+            op.plan is not None
+            and int(op.plan.split_factor) > 1
+            and op.tile_program is not None
+            and int(dict(op.attrs).get("split_stage", 0) or 0) == 0
+            and not isinstance(_solved_op_tile_op(op), TransferOp)
+        ):
+            s1_op, s2_op, pspecs = lower_split_reduction_to_solved_ops(op, edge_shapes=eshapes)
+            for p_nm, (p_sh, p_el, p_st, p_nb) in pspecs.items():
+                new_edges[p_nm] = SolvedTileEdge(p_nm, p_sh, p_el, p_st, p_nb, -1, False, False, False, s1_op.op_id)
+            for oe in op.out_edges:
+                if oe in new_edges:
+                    new_edges[oe] = dc_replace(new_edges[oe], producer_op_id=s2_op.op_id)
+            new_ops.extend((s1_op, s2_op))
+        else:
+            new_ops.append(op)
+    fw_step: dict[str, int] = {}
+    lr_step: dict[str, int] = {}
+    use_steps_m: dict[str, set[int]] = {}
+    for step_i, op in enumerate(new_ops):
+        for oe in op.out_edges:
+            fw_step.setdefault(oe, step_i)
+            lr_step[oe] = max(lr_step.get(oe, step_i), step_i)
+        for ie in op.in_edges:
+            lr_step[ie] = max(lr_step.get(ie, step_i), step_i)
+            use_steps_m.setdefault(ie, set()).add(step_i)
+    in_set, out_set, w_set = set(solved.input_edges), set(solved.output_edges), set(solved.weight_edges)
+    pers_set = {e for p in solved.persistent_state_ports for e in (p.in_edge, p.out_edge, p.step_cursor_edge) if e is not None}
+    new_sc: list[OpScratchSpec] = []
+    cur_esh = {k: v.shape for k, v in new_edges.items()}
+    for si, op in enumerate(new_ops):
+        osp = _infer_solved_op_scratch_specs(si, op, cur_esh)
+        if osp:
+            new_sc.extend(osp)
+        new_ops[si] = dc_replace(op, scratch_ids=tuple(s.scratch_id for s in osp))
+    new_lt: list[BufferLifetime] = []
+    for nm, ed in new_edges.items():
+        if nm not in in_set and nm not in out_set and nm not in w_set and nm not in pers_set:
+            ds = fw_step.get(nm, 0)
+            new_lt.append(BufferLifetime(nm, ed.nbytes, ds, max(ds, lr_step.get(nm, ds)), 256, False, use_steps=tuple(sorted(use_steps_m.get(nm, {ds})))))
+    lt_all = tuple(new_lt) + scratch_specs_to_lifetimes(new_sc)
+    pt_plan = pack_cooperative_page_table(
+        (ProgramPageTableEntry("main", 0, lt_all, solved.slab_lifetimes, solved.persistent_state_ports),),
+        strict_budget=False,
+    )
+    main_offs = pt_plan.program_buffer_offsets.get("main", {})
+    for nm, ed in list(new_edges.items()):
+        if nm not in in_set and nm not in out_set and nm not in w_set and nm not in pers_set and nm in main_offs:
+            new_edges[nm] = dc_replace(ed, arena_offset_bytes=int(main_offs[nm]))
+    sc_off = {sp.scratch_id: int(main_offs[sp.scratch_id]) for sp in new_sc if sp.scratch_id in main_offs}
+    sync_edges = derive_sync_edges_from_ops(new_ops, unified_memory_fabric=False)
+    return dc_replace(
+        solved,
+        ops=tuple(new_ops),
+        edges=new_edges,
+        page_table_plan=pt_plan,
+        total_arena_bytes=int(pt_plan.transient_peak_bytes),
+        scratch_specs=tuple(new_sc),
+        scratch_offsets=sc_off,
+        buffer_lifetimes=lt_all,
+        sync_edges=sync_edges,
+    )
+
+
+def _expand_split_ops_before_packing(
+    final_ops: list[SolvedTileOp],
+    ref_order: list[str],
+    seen_ref: set[str],
+    eshape: dict[str, tuple[int, ...]],
+    eelems: dict[str, int],
+    estate: dict[str, PhysicalEdgeRepr],
+    enbytes: dict[str, int],
+    eprod: dict[str, str | None],
+    eprod_us: dict[str, float],
+    fw_step: dict[str, int],
+    lr_step: dict[str, int],
+    use_steps_map: dict[str, set[int]],
+    in_set: set[str],
+    out_set: set[str],
+    w_set: set[str],
+    pers_set: set[str],
+    lifetimes: list[BufferLifetime],
+) -> bool:
+    """Expand ``split_factor > 1`` ops in ``final_ops`` into explicit stage-1 & stage-2 ops before page-table packing."""
+    if not any(
+        op.plan is not None
+        and int(op.plan.split_factor) > 1
+        and op.tile_program is not None
+        and int(dict(op.attrs).get("split_stage", 0) or 0) == 0
+        and not isinstance(_solved_op_tile_op(op), TransferOp)
+        for op in final_ops
+    ):
+        return False
+    expanded: list[SolvedTileOp] = []
+    for op in final_ops:
+        if (
+            op.plan is not None
+            and int(op.plan.split_factor) > 1
+            and op.tile_program is not None
+            and int(dict(op.attrs).get("split_stage", 0) or 0) == 0
+            and not isinstance(_solved_op_tile_op(op), TransferOp)
+        ):
+            s1_op, s2_op, pspecs = lower_split_reduction_to_solved_ops(op, edge_shapes=eshape)
+            for p_nm, (p_sh, p_el, p_st, p_nb) in pspecs.items():
+                if p_nm not in seen_ref:
+                    seen_ref.add(p_nm)
+                    ref_order.append(p_nm)
+                eshape[p_nm] = p_sh
+                eelems[p_nm] = p_el
+                estate[p_nm] = p_st
+                enbytes[p_nm] = p_nb
+                eprod[p_nm] = s1_op.op_id
+                eprod_us[p_nm] = float(s1_op.est_us)
+            for oe in op.out_edges:
+                eprod[oe] = s2_op.op_id
+            expanded.extend((s1_op, s2_op))
+        else:
+            expanded.append(op)
+    final_ops[:] = expanded
+    fw_step.clear(); lr_step.clear(); use_steps_map.clear(); lifetimes.clear()
+    for si, op in enumerate(final_ops):
+        for oe in op.out_edges:
+            fw_step.setdefault(oe, si)
+            lr_step[oe] = max(lr_step.get(oe, si), si)
+        for ie in op.in_edges:
+            lr_step[ie] = max(lr_step.get(ie, si), si)
+            use_steps_map.setdefault(ie, set()).add(si)
+    for nm in ref_order:
+        if nm not in in_set and nm not in out_set and nm not in w_set and nm not in pers_set:
+            ds = fw_step.get(nm, 0)
+            u_steps = tuple(sorted(use_steps_map.get(nm, {ds})))
+            lifetimes.append(BufferLifetime(nm, enbytes[nm], ds, max(ds, lr_step.get(nm, ds)), 256, False, remat_cost_us=eprod_us.get(nm, 0.0), use_steps=u_steps))
+    return True
 
 
 def _cluster_to_interconnect_fabric(cluster: ClusterGraph, caps: DmaDriverCaps | None) -> Any:
@@ -4681,6 +5001,12 @@ def compile_to_solved_tile_graph(
                 f"SolvedTileGraph page table exceeded memory_budget_bytes "
                 f"({pt_plan.total_page_table_bytes} > {int(memory_budget_bytes)}) after rematerialization & split-K downgrade"
             )
+    if _expand_split_ops_before_packing(
+        final_ops, ref_order, seen_ref, eshape, eelems, estate, enbytes, eprod, eprod_us,
+        fw_step, lr_step, use_steps_map, in_set, out_set, w_set, pers_set, lifetimes,
+    ):
+        dag_hb = None
+        all_sc, all_lt, all_slabs, pt_plan = _pack_page_table_with_workspaces(strict_budget=False)
     main_offs, ckpt_set, final_edges = pt_plan.program_buffer_offsets.get("main", {}), set(pt_plan.remat_checkpoints), {}
     sc_off = {sp.scratch_id: int(main_offs[sp.scratch_id]) for sp in all_sc if sp.scratch_id in main_offs}
     for nm in ref_order:
@@ -4692,10 +5018,14 @@ def compile_to_solved_tile_graph(
         final_edges[nm] = SolvedTileEdge(nm, eshape.get(nm, ()), eelems.get(nm, 0), estate[nm], enbytes[nm], off, ii, io, iw, eprod.get(nm))
     for op in final_ops:
         op_t = _solved_op_tile_op(op)
+        op_ad = dict(op.attrs)
+        is_split_s2 = int(op_ad.get("split_stage", 0) or 0) == 2
+        s2_partials = set(dict(op_ad.get("split_partial_edge_map") or ()).values()) if is_split_s2 else set()
         for ei, enm in enumerate(op.in_edges):
             if enm not in final_edges: raise RuntimeError(f"Op {op.op_id!r} references unknown input edge {enm!r}")
             ed = final_edges[enm]
             if ed.is_weight or _skip_edge_state_check(op_t, ei, len(op.in_edges), ed.state): continue
+            if is_split_s2 and enm not in s2_partials: continue
             if ed.state != op.in_state: raise RuntimeError(f"Representation mismatch at {op.op_id!r} ({op.op_kind}): {enm!r} {ed.state.pretty()} != {op.in_state.pretty()}")
     raw_reps = mg.metadata.get("coded_edge_reps")
     raw_reps_m = raw_reps if isinstance(raw_reps, Mapping) else None
@@ -4821,7 +5151,8 @@ __all__ = [
     "STD_I6_STATE", "STD_I8_STATE", "STD_ZERO_STATE", "SeamTransition",
     "SolvedTileEdge", "SolvedTileGraph", "SolvedTileOp",
     "check_op_state_legality", "compile_to_solved_tile_graph", "default_candidate_states_for_node",
-    "estimate_seam_transition_us", "solve_cache_bounded_outer_fission",
+    "estimate_seam_transition_us", "expand_split_reductions_in_solved_graph",
+    "lower_split_reduction_to_solved_ops", "solve_cache_bounded_outer_fission",
     "solve_dag_execution_schedule", "solve_execution_lowering_plan",
     "solve_graph_lowering_plan", "solve_persistent_kernel_plan",
 ]

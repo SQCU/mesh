@@ -57,7 +57,8 @@ class TileOpExpr:
     def depth(self) -> int: return 1 + (self.child.depth() if self.child is not None else 0)
     def param_dict(self) -> dict[str, Any]: return dict(self.params)
     def stages(self) -> tuple["TileOpExpr", ...]:
-        out, cur = [], self
+        out: list[TileOpExpr] = []
+        cur: TileOpExpr | None = self
         while cur is not None: out.append(cur); cur = cur.child
         return tuple(reversed(out))
     def canonical_signature(self) -> str:
@@ -338,7 +339,8 @@ class InterconnectFabric:
                     arches[nid] = resolve_node_arch_from_model(ms)
                 elif fallback_node_arch is not None and nid not in arches:
                     arches[nid] = fallback_node_arch
-        profs, links = [], []
+        profs: list[Any] = []
+        links: list[InterconnectLink] = []
         link_idx = 0
         for (u, v) in sorted(map_links_seen):
             meas_list = list(peer_meas.get((u, v), ()))
@@ -430,7 +432,8 @@ class InterconnectFabric:
             return used, bn
         while (aug := _bfs(adj, rcap, to_ep.__getitem__, lambda k: (-rcap[k], cand[k >> 1].latency_us), forb_set)) is not None:
             for ei in aug[0]: rcap[ei] -= aug[1]; rcap[ei ^ 1] += aug[1]
-        f_rem, f_adj = [rcap[2 * i + 1] for i in range(m)], {}
+        f_rem = [rcap[2 * i + 1] for i in range(m)]
+        f_adj: dict[Any, list[int]] = {}
         for i, lk in enumerate(cand):
             if f_rem[i] > 1e-6: f_adj.setdefault(_ep(lk, include_intra_node, False, use_dom), []).append(i)
         res: list[tuple[tuple[InterconnectLink, ...], float]] = []
@@ -466,7 +469,9 @@ class CollectiveStageToken:
 class CollectiveOp: kind: str; token: CollectiveStageToken; overlapped_with_compute: bool = True
 
 def _verify_linear_ops(ops: Sequence[Any], prod_k: str, cons_k: str, *, check_c2: bool = False) -> None:
-    live, done, c2_by_grp = set(), set(), {}
+    live: set[str] = set()
+    done: set[str] = set()
+    c2_by_grp: dict[str, list[tuple[int, int]]] = {}
     for op in ops:
         tid = op.token.token_id
         if op.kind == prod_k:
@@ -909,7 +914,9 @@ def _build_stage_flow_slices(
     """Lower exact Edmonds-Karp ``fabric.max_flow_paths`` decomposition into deterministic ``StageFlowSlice``s."""
     if not flow_pairs or shard_pages <= 0: return ()
     use_dom = bool(use_dev and p_eps and isinstance(p_eps[0], (tuple, list)) and len(p_eps[0]) >= 3)
-    ep_to_rank, dir_links, all_eps = {ep: r for r, ep in enumerate(p_eps)}, {}, set()
+    ep_to_rank = {ep: r for r, ep in enumerate(p_eps)}
+    dir_links: dict[tuple[Any, Any], list[InterconnectLink]] = {}
+    all_eps: set[Any] = set()
     for lk in fabric.links:
         if use_dev or not lk.is_intra_node:
             u, v = _ep(lk, use_dev, False, use_dom), _ep(lk, use_dev, True, use_dom)
@@ -1275,10 +1282,11 @@ def solve_collective_execution_plan(
             if best is None or cand.est_us < best.est_us - 1e-9: best = cand
             continue
         pg = math.prod(chain)
-        if rows % pg != 0 or (lh := rows // pg) < 1 or (lh * cols) % min_fq != 0 or (not is_comp_wc and (lh * cols * eb) % pbytes != 0): continue
+        if rows % pg != 0 or (lh := rows // pg) < 1 or (lh * cols) % min_fq != 0: continue
         cohs, lvls, valid = [all_r], [], True
         for gl in chain:
-            lgr, nc = [], []
+            lgr: list[tuple[int, ...]] = []
+            nc: list[tuple[int, ...]] = []
             for coh in cohs:
                 grps = _partition_ranks_balanced(coh, gl, p_eps, dir_bw, _flow)
                 if any(all(_flow(p_eps[gr[i]], p_eps[gr[j]]) <= 0.0 for i in range(len(gr)) for j in range(i + 1, len(gr))) for gr in grps): valid = False; break
@@ -1289,7 +1297,8 @@ def solve_collective_execution_plan(
         rg, rb, srl = [{r: (gr, p) for gr in lgr for p, r in enumerate(gr)} for lgr in lvls], [{r: 0 for r in range(ws)}], [int(rows)]
         for li, gl in enumerate(chain): sh = srl[-1] // gl; rb.append({r: rb[-1][r] + rg[li][r][1] * sh for r in range(ws)}); srl.append(sh)
         _rms = lambda li, gl, ri: [(1 << u) if (pp := _round_robin_partner(gl, ri, rg[li][u][1])) is None else ((1 << u) | (1 << rg[li][u][0][pp])) for u in range(ws)]
-        stages, rsl, cus, pout = [], rem_sl0, 0.0, -1
+        stages: list[CollectiveStagePlan] = []
+        rsl, cus, pout = rem_sl0, 0.0, -1
         def _run_stage(role: str, pm: Sequence[int], rx: Sequence[int], tx: Sequence[int], sh_r: int, skip: int, ss: int, os_i: int, dfin: bool) -> None:
             nonlocal rsl, cus
             sh_b = max(1, int(sh_r) * int(cols) * eb); ep, wfb = _sh_spec(sh_b, int(rows) // max(1, sh_r))
@@ -1384,13 +1393,81 @@ def solve_collective_execution_plan(
                 ev_r = (max(comp_us + t_ring_comm / s, comp_us / s + t_ring_comm) if (comp_us > 0.0 and s > 1) else (comp_us + t_ring_comm)) + s * float(caps.doorbell_alpha_us) + 0.05 * (s - 1)
                 if ev_r < best_r_us - 1e-9:
                     best_r_us, best_r_s = ev_r, int(s)
-            pm_ring = [1 << u for u in range(ws)]
-            fp_rs: list[tuple[int, int, int]] = []
-            for u, v in ring_pairs:
-                pm_ring[u] |= 1 << v; pm_ring[v] |= 1 << u
-                fp_rs.extend(((u, v, 0), (v, u, 0)))
-            res_rs = (TRANSPORT_DIRECT_RING, best_r_s, 0, round(best_r_us, 4), gslots * best_r_s if rem_sl0 >= gslots * best_r_s else 0, "row")
-            cand_ring = _plan((_mk(0, "ring_allreduce", pm_ring, [0] * ws, [0] * ws, int(rows), 0, res_rs, -1, -1, True, eppf=ep_r, st_ck="allreduce", shard_b_ov=sh_b_r, flow_pairs_ov=fp_rs),), round(best_r_us, 4), int(bn_nid), best_r_s, "allreduce")
+            if ws == 2:
+                pm_ring = [1 << u for u in range(ws)]
+                fp_rs: list[tuple[int, int, int]] = []
+                for u, v in ring_pairs:
+                    pm_ring[u] |= 1 << v; pm_ring[v] |= 1 << u
+                    fp_rs.extend(((u, v, 0), (v, u, 0)))
+                res_rs = (TRANSPORT_DIRECT_RING, best_r_s, 0, round(best_r_us, 4), gslots * best_r_s if rem_sl0 >= gslots * best_r_s else 0, "row")
+                cand_ring = _plan((_mk(0, "ring_allreduce", pm_ring, [0] * ws, [0] * ws, int(rows), 0, res_rs, -1, -1, True, eppf=ep_r, st_ck="allreduce", shard_b_ov=sh_b_r, flow_pairs_ov=fp_rs),), round(best_r_us, 4), int(bn_nid), best_r_s, "allreduce")
+            else:
+                # True multi-stage ring allreduce for W >= 3: (W-1) reduce_scatter stages + (W-1) all_gather stages,
+                # so every rank propagates & receives all W shards around the ring (never a 1-stage 2-neighbor stub!).
+                base_sh = int(rows) // ws
+                rem_sh = int(rows) % ws
+                r_cnts_ring = [base_sh + (1 if k < rem_sh else 0) for k in range(ws)]
+                r_offs_ring: list[int] = []
+                acc_ro = 0
+                for rc_k in r_cnts_ring:
+                    r_offs_ring.append(acc_ro); acc_ro += rc_k
+                max_sh_r = max(1, max(r_cnts_ring))
+                sh_b_step = max(1, max_sh_r * int(cols) * eb)
+                ep_step, _wfb_step = _sh_spec(sh_b_step, max(1, int(rows) // max_sh_r))
+                n_ring_steps = 2 * (ws - 1)
+                step_us = round(best_r_us / float(max(1, n_ring_steps)), 4)
+                ring_stages: list[CollectiveStagePlan] = []
+                inv_pos = {ring_order[i]: i for i in range(ws)}
+                # Phase 1: W - 1 reduce_scatter stages
+                for step in range(ws - 1):
+                    pm_s = [1 << u for u in range(ws)]
+                    tx_s = [0] * ws
+                    rx_s = [0] * ws
+                    fp_s: list[tuple[int, int, int]] = []
+                    for pos, u in enumerate(ring_order):
+                        v = ring_order[(pos + 1) % ws]
+                        pm_s[u] |= 1 << v; pm_s[v] |= 1 << u
+                        tx_shard = (pos - step) % ws
+                        rx_shard = (pos - step - 1) % ws
+                        tx_s[u] = r_offs_ring[tx_shard]
+                        rx_s[u] = r_offs_ring[rx_shard]
+                        fp_s.append((u, v, 0))
+                    my_rx_sh = (inv_pos[my_r] - step - 1) % ws
+                    my_rcnt = max(1, r_cnts_ring[my_rx_sh])
+                    res_st = (TRANSPORT_DIRECT_RING, best_r_s if step == 0 else 1, 0, step_us, gslots if rem_sl0 >= gslots else 0, "row")
+                    st_i = len(ring_stages)
+                    ring_stages.append(
+                        replace(
+                            _mk(st_i, "reduce_scatter", pm_s, rx_s, tx_s, my_rcnt, 0, res_st, st_i - 1, st_i - 1, False, eppf=ep_step, st_ck="allreduce", shard_b_ov=max(1, my_rcnt * int(cols) * eb), flow_pairs_ov=fp_s),
+                            chain_to_stage=st_i + 1,
+                        )
+                    )
+                # Phase 2: W - 1 all_gather stages (skip_own_add=2 pure overwrite)
+                for step in range(ws - 1):
+                    pm_s = [1 << u for u in range(ws)]
+                    tx_s = [0] * ws
+                    rx_s = [0] * ws
+                    fp_s = []
+                    for pos, u in enumerate(ring_order):
+                        v = ring_order[(pos + 1) % ws]
+                        pm_s[u] |= 1 << v; pm_s[v] |= 1 << u
+                        tx_shard = (pos + 1 - step) % ws
+                        rx_shard = (pos - step) % ws
+                        tx_s[u] = r_offs_ring[tx_shard]
+                        rx_s[u] = r_offs_ring[rx_shard]
+                        fp_s.append((u, v, 0))
+                    my_rx_sh = (inv_pos[my_r] - step) % ws
+                    my_rcnt = max(1, r_cnts_ring[my_rx_sh])
+                    res_st = (TRANSPORT_DIRECT_RING, 1, 0, step_us, gslots if rem_sl0 >= gslots else 0, "row")
+                    st_i = len(ring_stages)
+                    is_last_ag = (step == ws - 2)
+                    ring_stages.append(
+                        replace(
+                            _mk(st_i, "all_gather", pm_s, rx_s, tx_s, my_rcnt, 2, res_st, st_i - 1, -1, is_last_ag, eppf=ep_step, st_ck="allreduce", shard_b_ov=max(1, my_rcnt * int(cols) * eb), flow_pairs_ov=fp_s),
+                            chain_to_stage=-1 if is_last_ag else st_i + 1,
+                        )
+                    )
+                cand_ring = _plan(tuple(ring_stages), round(best_r_us, 4), int(bn_nid), best_r_s, "allreduce")
             if best is None or cand_ring.est_us < best.est_us - 1e-9:
                 best = cand_ring
         # Multi-port packed streaming-reduction trees over the full physical fabric (including non-computing switch/relay nodes)

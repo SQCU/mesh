@@ -21,11 +21,15 @@ from .basis_gauge_types import (
 )
 from .codec_algebra import (
     ATOM_WIRE_BF16, RAD_FWHT64_BASIS, CodecExpr, DiagonalGauge, EquivalenceWitness,
-    OrthoWrap, can_absorb_ortho_into_weight, effective_bpe,
+    OrthoWrap, can_absorb_ortho_into_weight, codec_expr_structure, effective_bpe,
     evaluate_operator_moments, is_homomorphic_for_monoid, is_ortho_invariant_op,
 )
-from .hardware_model import ClusterGraph, NodeArch, TransportProfile, extract_fabric_link_envelope
+from .hardware_model import (
+    ClusterGraph, DmaDriverCaps, NodeArch, TransportProfile,
+    derive_codec_bw, estimate_wire_transfer_us, extract_fabric_link_envelope,
+)
 from .numerics_ir import COLLECTIVE_ALIASES as _COLLECTIVE_ALIASES
+from .solver_ledger import SCOPE_VERIFICATION
 
 DEFAULT_EGRAPH_RULE_GROUPS: frozenset[str] = frozenset({"weak_bisim", "collective_monoid", "ortho_hadamard", "adjoint", "rope_so2", "diag_gauge", "quant_gather_layout", "cut_vs_replicate", "factor_commute"})
 _ADJOINT_OP_MAP: dict[str, str] = {"fwht64": "fwht64", "fwht": "fwht", "ifwht64": "ifwht64", "inv_fwht": "inv_fwht", "rope": "rope_inv", "rope_inv": "rope", "diag_gauge": "diag_gauge", "diag_gauge_inv": "diag_gauge_inv", "allgather": "reducescatter_sum", "reducescatter_sum": "allgather", "broadcast": "allreduce_sum", "allreduce_sum": "allreduce_sum", "allreduce": "allreduce", "alltoall": "alltoall_t", "alltoall_t": "alltoall", "affine_scan_fwd": "affine_scan_rev", "affine_scan_rev": "affine_scan_fwd", "online_softmax_cp": "c0_sum_dq_rs_dkv"}
@@ -156,11 +160,20 @@ class FabricCodecCostModel:
     default_world_size: int = 2
     node_arch: NodeArch | None = None
     transport_profile: TransportProfile | None = None
+    dma_caps: DmaDriverCaps | None = None
+
+    def _resolve_effective_node(self, fab_arches: Sequence[NodeArch] = ()) -> NodeArch | None:
+        if self.node_arch is not None:
+            return self.node_arch
+        return min(fab_arches, key=lambda a: float(a.total_dram_bw_gbs) * float(a.mem_bw_efficiency)) if fab_arches else None
 
     def _resolve_node_dram_and_launch(self, fab_arches: Sequence[NodeArch] = ()) -> tuple[float, float]:
-        if self.node_arch is not None: return (max(1.0, float(self.node_arch.total_dram_bw_gbs)), float(self.node_arch.launch_alpha_us))
-        if fab_arches: return (max(1.0, min(float(a.total_dram_bw_gbs) for a in fab_arches)), max(float(a.launch_alpha_us) for a in fab_arches))
-        if self.default_dram_bw_gbs is not None and self.default_launch_us is not None: return (max(1.0, float(self.default_dram_bw_gbs)), float(self.default_launch_us))
+        if self.node_arch is not None:
+            return (max(1.0, float(self.node_arch.total_dram_bw_gbs) * float(self.node_arch.mem_bw_efficiency)), float(self.node_arch.launch_alpha_us))
+        if fab_arches:
+            return (max(1.0, min(float(a.total_dram_bw_gbs) * float(a.mem_bw_efficiency) for a in fab_arches)), max(float(a.launch_alpha_us) for a in fab_arches))
+        if self.default_dram_bw_gbs is not None and self.default_launch_us is not None:
+            return (max(1.0, float(self.default_dram_bw_gbs)), float(self.default_launch_us))
         raise ValueError("FabricCodecCostModel requires explicit node_arch, fabric with node_arches, or (default_dram_bw_gbs, default_launch_us)")
 
     def _fabric_link_stats(self, fab: Any) -> tuple[float, float, int]:
@@ -195,6 +208,13 @@ class FabricCodecCostModel:
             fab_arches = ()
         return (env.bw_gbs, env.latency_us, env.world_size, *self._resolve_node_dram_and_launch(fab_arches))
 
+    def _effective_fab_arches(self) -> Sequence[NodeArch]:
+        if isinstance(self.fabric, ClusterGraph):
+            return tuple(a for _, a in self.fabric.nodes)
+        if self.fabric is not None and isinstance(fam := getattr(self.fabric, "node_arches", None), Mapping):
+            return tuple(fam.values())
+        return ()
+
     def evaluate_codec(self, expr: CodecExpr) -> tuple[float, float, bool]:
         mom = evaluate_operator_moments(expr)
         mse = mom.rel_mse(depth_L=self.depth_L)
@@ -216,6 +236,9 @@ class FabricCodecCostModel:
         pd, op = _payload_to_dict(nd.payload), nd.op
         n_b = float(pd.get("logical_bytes", self.logical_bytes))
         bw, alpha, p, dbw, lu = self.fabric_params(axis=pd.get("axis") if isinstance(pd.get("axis"), str) else None)
+        eff_node = self._resolve_effective_node(self._effective_fab_arches())
+        caps = self.dma_caps if self.dma_caps is not None else DmaDriverCaps()
+        pg_b = max(1, int(caps.page_bytes))
         p, rf = max(1, p), (float(max(1, p) - 1) / float(max(1, p)) if p > 1 else 0.0)
         ce, inh = self.resolve_codec_expr(nd, child_nodes=child_nodes)
         bpe, kl_pen = 16.0, 0.0
@@ -228,21 +251,49 @@ class FabricCodecCostModel:
             qc = next((c for c in child_nodes if c.op in _QUANT_CODEC_OPS), None)
             bpe = float(_payload_to_dict(qc.payload).get("bpe", 4.5 if qc.op == "quant_nvfp4" else 8.0)) if qc else float(pd.get("unquant_bpe", pd.get("bpe", 16.0)))
         tk = float(max(1, int(pd.get("top_k", 1)))) if op == "ep_dispatch" else (float(max(1, int(_payload_to_dict(dc.payload).get("top_k", 1)))) if (op in _QUANT_CODEC_OPS and (dc := next((c for c in child_nodes if c.op == "ep_dispatch"), None))) else 1.0)
-        eff_b, wire_b, dram_2x = n_b * tk, n_b * tk * (bpe / 16.0), lu + (2.0 * n_b / (dbw * 1e9)) * 1e6
+        eff_b, wire_b = n_b * tk, n_b * tk * (bpe / 16.0)
+        dram_bytes_per_us = max(1e-6, dbw * 1e3)
+        dram_2x = lu + (2.0 * n_b / dram_bytes_per_us)
         no_enc = bpe >= 16.0 or inh or bool(pd.get("skip_fwht", False)) or any(c.op in _FWHT_OPS for c in child_nodes)
-        hop_s, wire_s = float(max(1, p - 1)) * alpha, (rf * wire_b / (bw * 1e9)) * 1e6
-        if op in ("allreduce_sum", "allreduce"): return 2.0 * (hop_s + wire_s) + (0.0 if no_enc else dram_2x) + kl_pen
-        if op in ("reducescatter_sum", "reducescatter", "allgather", "alltoall", "alltoall_t", "ep_dispatch"): return hop_s + wire_s + (0.0 if (no_enc or any(c.op in _QUANT_CODEC_OPS for c in child_nodes)) else dram_2x) + kl_pen
-        if op == "broadcast": return float(max(1, math.ceil(math.log2(max(2, p))))) * alpha + (wire_b / (bw * 1e9)) * 1e6 + (0.0 if no_enc else dram_2x) + kl_pen
-        if op in ("affine_scan_fwd", "affine_scan_rev", "online_softmax_cp", "c0_sum_dq_rs_dkv"): return (float(2 * max(1, math.ceil(math.log2(max(2, p))))) * alpha if op.startswith("affine_") else hop_s) + wire_s + kl_pen
-        if op in _QUANT_CODEC_OPS: return lu + ((eff_b + wire_b) / (dbw * 1e9)) * 1e6 + kl_pen
+        codec_alu_us = 0.0
+        if not no_enc:
+            if ce is not None and eff_node is not None:
+                enc_bw, dec_bw = derive_codec_bw(eff_node, codec_expr_structure(ce), basis_hoisted=bool(pd.get("skip_fwht", False)))
+                codec_alu_us = (eff_b / (enc_bw * 1e3) if enc_bw > 0.0 else 0.0) + (eff_b / (dec_bw * 1e3) if dec_bw > 0.0 else 0.0)
+            else:
+                codec_alu_us = dram_2x
+        def _wire_stage_us(stage_bytes: float, hops: int, c_us: float) -> float:
+            if p <= 1 and hops <= 0:
+                return lu + c_us
+            n_pg = max(1, int(math.ceil(max(1.0, stage_bytes) / float(pg_b))))
+            hop_lat = float(max(1, hops)) * alpha
+            return estimate_wire_transfer_us(stage_bytes, n_pg, bw_gbs=bw, latency_us=hop_lat, caps=caps, codec_us=c_us, launch_alpha_us=lu)
+
+        ring_bytes = rf * wire_b
+        ring_hops = max(1, p - 1)
+        if op in ("allreduce_sum", "allreduce"):
+            return 2.0 * _wire_stage_us(ring_bytes, ring_hops, 0.0) + codec_alu_us + kl_pen
+        if op in ("reducescatter_sum", "reducescatter", "allgather", "alltoall", "alltoall_t", "ep_dispatch"):
+            c_part = 0.0 if (no_enc or any(c.op in _QUANT_CODEC_OPS for c in child_nodes)) else codec_alu_us
+            return _wire_stage_us(ring_bytes, ring_hops, c_part) + kl_pen
+        if op == "broadcast":
+            return _wire_stage_us(wire_b, max(1, math.ceil(math.log2(max(2, p)))), codec_alu_us) + kl_pen
+        if op in ("affine_scan_fwd", "affine_scan_rev", "online_softmax_cp", "c0_sum_dq_rs_dkv"):
+            h_cnt = 2 * max(1, math.ceil(math.log2(max(2, p)))) if op.startswith("affine_") else ring_hops
+            return _wire_stage_us(ring_bytes, h_cnt, 0.0) + kl_pen
+        if op in _QUANT_CODEC_OPS:
+            if ce is not None and eff_node is not None:
+                enc_bw = derive_codec_bw(eff_node, codec_expr_structure(ce), basis_hoisted=bool(pd.get("skip_fwht", False)))[0]
+                if enc_bw > 0.0:
+                    return lu + ((eff_b + wire_b) / dram_bytes_per_us) + (eff_b / (enc_bw * 1e3)) + kl_pen
+            return lu + ((eff_b + wire_b) / dram_bytes_per_us) + kl_pen
         if op == "sharded_subgraph":
             sb, cu = float(pd.get("state_bytes", n_b)), float(pd.get("compute_us", 0.0))
-            return lu + ((sb / float(p)) / (dbw * 1e9)) * 1e6 + (cu / float(p))
+            return lu + ((sb / float(p)) / dram_bytes_per_us) + (cu / float(p))
         if op == "replicated_subgraph":
             sb, cu = float(pd.get("state_bytes", n_b)), float(pd.get("compute_us", 0.0))
-            return lu + (sb / (dbw * 1e9)) * 1e6 + cu
-        if op == "inv_norm": return lu + (n_b / (dbw * 1e9)) * 1e6
+            return lu + (sb / dram_bytes_per_us) + cu
+        if op == "inv_norm": return lu + (n_b / dram_bytes_per_us)
         if op == "scale_factor":
             return 0.05 if (len(child_nodes) >= 2 and isinstance(child_nodes[1].tile_op, ContractOp)) else dram_2x
         if op in _FWHT_OPS or op in _EXTRA_LOCAL_DRAM_OPS or isinstance(nd.tile_op, (ContractOp, RowFoldOp, IndexMapOp, FrameCastOp)): return dram_2x
@@ -256,12 +307,14 @@ class FabricCodecCostModel:
                 return 0.05 + self.kl_penalty_weight * fold_kl
             return 0.05
         if op in ("absorb_fwht64", "compose"): return 0.05
-        if op == "fold_monoid": return lu + (3.0 * n_b / (dbw * 1e9)) * 1e6 + kl_pen
-        if op == "fused_gather_res_norm": return (hop_s + wire_s if pd.get("collective") == "allgather" else 0.0) + lu + (2.5 * n_b / (dbw * 1e9)) * 1e6 + kl_pen
+        if op == "fold_monoid": return lu + (3.0 * n_b / dram_bytes_per_us) + kl_pen
+        if op == "fused_gather_res_norm":
+            comm_p = _wire_stage_us(ring_bytes, ring_hops, 0.0) if pd.get("collective") == "allgather" else 0.0
+            return comm_p + lu + (2.5 * n_b / dram_bytes_per_us) + kl_pen
         if op == "seq_barrier": return 4.0 * alpha
         if op == "par": return 0.1
         if op == "adjoint": return 0.1 if (child_nodes and all(not c.children and c.op not in _NON_LEAF_OPS for c in child_nodes)) else 500.0 + alpha
-        if op == "softcap": return (lu + (2.0 * n_b * float(p) / (dbw * 1e9)) * 1e6) if (any(c.op == "allgather" for c in child_nodes) and p > 1) else dram_2x
+        if op == "softcap": return (lu + (2.0 * n_b * float(p) / dram_bytes_per_us)) if (any(c.op == "allgather" for c in child_nodes) and p > 1) else dram_2x
         return 0.0 if not nd.children else lu
 
 
@@ -535,10 +588,37 @@ def _extract_repr_convert_spec(node: Any) -> tuple[str, str, str, str, str, str]
     return (sb, db, op.src_codomain, op.dst_codomain, op.src_gauge, op.dst_gauge) if sb else None
 
 
+def _node_logical_bytes(nd: Any, values: Mapping[str, Any]) -> int:
+    for nm in (*(getattr(nd, "outputs", ()) or ()), *(getattr(nd, "inputs", ()) or ())):
+        if nm is not None and (iv := values.get(nm)) is not None:
+            nb = int(getattr(iv, "nbytes", 0) or 0)
+            if nb > 0:
+                return nb
+    return 0
+
+
+def _is_softcap_pointwise(op: Any, nd: Any, ad: Mapping[str, Any]) -> bool:
+    if str(ad.get("op_kind", "")).strip().lower() == "softcap":
+        return True
+    u: Sequence[Any] = getattr(nd, "u", ()) or ()
+    if int(getattr(nd, "kind", -1)) == 4 and len(u) > 0 and int(u[0]) == 11:
+        return True
+    if isinstance(op, PointwiseOp) and tile_op_label(op) == "softcap":
+        return True
+    return False
+
+
 def mesh_ir_to_egraph(
-    nodes: Sequence[Any],
+    ir_graph: Any,
 ) -> tuple[EGraph, dict[str, int], dict[int, int]]:
-    """Ingest a full MeshIRGraph node sequence into a single EGraph for global saturation & extraction."""
+    """Bidirectional lift ``MeshIRGraph -> (EGraph, root_eids, node_map)`` preserving full op/effect/byte structure.
+
+    Accepts either a ``MeshIRGraph`` or a raw ``Sequence[IRNode]`` for backward compatibility.
+    ``root_eids`` maps every value name to its canonical e-class ID (with graph outputs in order);
+    ``node_map`` maps each original ``IRNode`` index to its e-class ID.
+    """
+    nodes = list(getattr(ir_graph, "nodes", ir_graph) or ())
+    values: Mapping[str, Any] = getattr(ir_graph, "values", None) or {}
     eg = EGraph()
     val_eid: dict[str, int] = {}
     node_eid: dict[int, int] = {}
@@ -554,11 +634,13 @@ def mesh_ir_to_egraph(
         ad = getattr(nd, "attrs", None) or {}
         op = getattr(nd, "op", None)
         ch = tuple(_get_val(nm) for nm in inps)
+        nb = _node_logical_bytes(nd, values)
+        op_kind_s = str(ad.get("op_kind") or ad.get("op") or "").strip().lower()
         eid: int
         if isinstance(op, FrameCastOp) and len(ch) >= 1:
             sb, db = _norm_basis_tag(op.src_basis), _norm_basis_tag(op.dst_basis)
-            if op.is_rope:
-                en_op = "rope_inv" if bool(getattr(op, "rope_inverse", False)) else "rope"
+            if op.is_rope or db == "rope" or sb == "rope":
+                en_op = "rope_inv" if (bool(getattr(op, "rope_inverse", False)) or (sb == "rope" and db != "rope")) else "rope"
                 pay: tuple[tuple[str, Any], ...] = (("theta_id", str(ad.get("theta_id", "default"))),)
             elif (
                 sb != db
@@ -572,25 +654,88 @@ def mesh_ir_to_egraph(
                     ("walsh_row", int(ad.get("walsh_row", 0))),
                     ("rad_sign_mask", int(ad.get("rad_sign_mask", 0))),
                 )
+            elif op.src_gauge != op.dst_gauge and sb == db and op.src_codomain == op.dst_codomain:
+                en_op = "diag_gauge_inv" if "inv" in str(op.dst_gauge).lower() else "diag_gauge"
+                pay = (("positive", bool(ad.get("positive", True))), ("scale_id", str(ad.get("scale_id", op.dst_gauge or "default"))))
+            elif (
+                (sb == db and op.src_gauge == op.dst_gauge and op.src_codomain != op.dst_codomain)
+                or op_kind_s in ("quant", "quant_nvfp4")
+                or int(getattr(nd, "kind", -1)) == 92
+            ):
+                dst_cd = str(op.dst_codomain or "").lower()
+                en_op = "quant_nvfp4" if (op_kind_s == "quant_nvfp4" or "nvfp4" in dst_cd or "fp4" in dst_cd) else "quant"
+                qp_d: dict[str, Any] = {"bpe": float(ad.get("bpe", 4.5 if en_op == "quant_nvfp4" else 8.0))}
+                if nb > 0:
+                    qp_d["logical_bytes"] = nb
+                if isinstance(ad.get("codec"), str):
+                    qp_d["codec"] = str(ad["codec"])
+                pay = tuple(sorted(qp_d.items()))
             else:
                 en_op = "frame_cast"
                 pay = (("src_basis", sb), ("dst_basis", db), ("src_codomain", op.src_codomain), ("dst_codomain", op.dst_codomain), ("src_gauge", op.src_gauge), ("dst_gauge", op.dst_gauge))
             eid = eg.add(ENode(en_op, (ch[0],), pay, op))
         elif isinstance(op, RowFoldOp) and op.is_norm and len(ch) >= 1:
-            has_nonunif = bool(ad.get("has_nonuniform_gamma", False))
-            eid = eg.add(ENode("lifted_norm", (ch[0],), (("has_nonuniform_gamma", has_nonunif),), op))
+            # Non-uniform per-channel gamma blocks uniform scalar commutation unless scalar_norm_weight=True.
+            has_gamma_inp = len(inps) >= 2 and not bool(ad.get("scalar_norm_weight", False))
+            has_nonunif = bool(ad.get("has_nonuniform_gamma", has_gamma_inp))
+            pay_n: list[tuple[str, Any]] = [("has_nonuniform_gamma", has_nonunif)]
+            if nb > 0:
+                pay_n.append(("logical_bytes", nb))
+            eid = eg.add(ENode("lifted_norm", (ch[0],), tuple(sorted(pay_n)), op))
         elif isinstance(op, ContractOp) and len(ch) >= 2:
-            # EGraph contract convention puts (w_gate/weight, activation, *extra_inputs) so
-            # 2-input factor_commute matches ch[1]=lifted_norm(x) while dual gate/up preserves w_up.
-            eid = eg.add(ENode("contract", (ch[1], ch[0], *ch[2:]), (("node_idx", idx),), op))
+            if op_kind_s in ("dot", "dot_qk", "qk_dot") or bool(ad.get("is_qk_dot", False)):
+                pay_qk: tuple[tuple[str, Any], ...] = tuple(sorted((("node_idx", idx), *( (("logical_bytes", nb),) if nb > 0 else () ))))
+                eid = eg.add(ENode("dot_qk", (ch[0], ch[1], *ch[2:]), pay_qk, op))
+            else:
+                # EGraph contract convention puts (w_gate/weight, activation, *extra_inputs) so
+                # 2-input factor_commute matches ch[1]=lifted_norm(x) while dual gate/up preserves w_up.
+                pay_c: tuple[tuple[str, Any], ...] = tuple(sorted((("node_idx", idx), *( (("logical_bytes", nb),) if nb > 0 else () ))))
+                eid = eg.add(ENode("contract", (ch[1], ch[0], *ch[2:]), pay_c, op))
         elif isinstance(op, TransferOp) and len(ch) >= 1:
-            ck = _COLL_KIND_ALIASES.get(str(op.collective_kind or "").strip().lower(), "p2p")
+            raw_ck = str(op.collective_kind or ad.get("collective_kind") or "").strip().lower()
+            ck = _COLL_KIND_ALIASES.get(raw_ck, "p2p")
             mk = str(ad.get("monoid_kind", ad.get("monoid", "c0_add"))).strip().lower()
-            en_op = "allreduce_sum" if (ck == "all_reduce" and mk in ("c0_add", "c0_sum", "sum", "add")) else (
-                "reducescatter_sum" if (ck == "reduce_scatter" and mk in ("c0_add", "c0_sum", "sum", "add")) else ck.replace("_", "")
-            )
-            pay_t = (("monoid_kind", mk), ("group", str(ad.get("group", "tp"))))
-            eid = eg.add(ENode(en_op, (ch[0],), pay_t, op))
+            if raw_ck == "ep_dispatch" or op_kind_s == "ep_dispatch":
+                en_op = "ep_dispatch"
+            elif ck == "all_reduce" and mk in ("c0_add", "c0_sum", "sum", "add"):
+                en_op = "allreduce_sum"
+            elif ck == "reduce_scatter" and mk in ("c0_add", "c0_sum", "sum", "add"):
+                en_op = "reducescatter_sum"
+            else:
+                en_op = ck.replace("_", "")
+            pay_d: dict[str, Any] = {"monoid_kind": mk, "group": str(ad.get("group", ad.get("group_name", "tp")))}
+            if nb > 0:
+                pay_d["logical_bytes"] = nb
+            if "top_k" in ad:
+                pay_d["top_k"] = int(ad["top_k"])
+            if isinstance(ad.get("wire_codec"), str) and ad["wire_codec"]:
+                pay_d["wire_codec"] = str(ad["wire_codec"])
+            eid = eg.add(ENode(en_op, (ch[0],), tuple(sorted(pay_d.items())), op))
+        elif op_kind_s in ("quant", "quant_nvfp4") or int(getattr(nd, "kind", -1)) == 92:
+            q_op = "quant_nvfp4" if (op_kind_s == "quant_nvfp4" or "nvfp4" in str(ad.get("codec", ad.get("wire_codec", ""))).lower()) else "quant"
+            q_pay: dict[str, Any] = {"bpe": float(ad.get("bpe", 4.5 if q_op == "quant_nvfp4" else 8.0))}
+            if nb > 0:
+                q_pay["logical_bytes"] = nb
+            if isinstance(ad.get("codec"), str):
+                q_pay["codec"] = str(ad["codec"])
+            eid = eg.add(ENode(q_op, (ch[0],), tuple(sorted(q_pay.items())), op))
+        elif _is_softcap_pointwise(op, nd, ad) and len(ch) == 1:
+            sc_pay: dict[str, Any] = {"softcap": float(ad.get("softcap", 30.0))}
+            if nb > 0:
+                sc_pay["logical_bytes"] = nb
+            eid = eg.add(ENode("softcap", (ch[0],), tuple(sorted(sc_pay.items())), op))
+        elif op_kind_s in ("sharded_subgraph", "replicated_subgraph") and len(ch) >= 1:
+            sg_pay: dict[str, Any] = {
+                "group": str(ad.get("group", "tp")),
+                "replicated_input": bool(ad.get("replicated_input", True)),
+                "state_bytes": float(ad.get("state_bytes", nb or 1024)),
+                "compute_us": float(ad.get("compute_us", 0.0)),
+            }
+            if nb > 0:
+                sg_pay["logical_bytes"] = nb
+            eid = eg.add(ENode(op_kind_s, ch, tuple(sorted(sg_pay.items())), op))
+        elif isinstance(op, PointwiseOp) and op.is_additive and len(ch) == 2:
+            eid = eg.add(ENode("add", ch, (("logical_bytes", nb),) if nb > 0 else (), op))
         else:
             op_tag = str(ad.get("op_kind") or (type(op).__name__ if op is not None else "op"))
             eid = eg.add(ENode(op_tag, ch, (("node_idx", idx),), op))
@@ -600,6 +745,503 @@ def mesh_ir_to_egraph(
             for oi, onm in enumerate(outs[1:], 1):
                 val_eid[onm] = eg.add(ENode("proj", (eid,), (("out_idx", oi),)))
     return eg, val_eid, node_eid
+
+
+def _merge_node_numerics(a: Any, b: Any, nir: Any) -> Any:
+    rank = {
+        nir.NumericsContract.BIT_EXACT: 0,
+        nir.NumericsContract.BOUNDED_ROUNDING: 1,
+        nir.NumericsContract.TRUTH_RELATIVE_REFINEMENT: 2,
+        nir.NumericsContract.APPROX_VARIANT: 3,
+    }
+    return b if rank.get(b, 0) > rank.get(a, 0) else a
+
+
+def _shape_nbytes(shape: tuple[int, ...], mg_dtype: int) -> int:
+    eb = 4 if int(mg_dtype) in (2, 3, 4) else 2
+    return max(eb, int(math.prod(max(1, int(d)) for d in shape)) * eb)
+
+
+def extracted_expr_to_mesh_ir(
+    extracted: ExtractedExpr | Mapping[str, ExtractedExpr],
+    template_graph: Any,
+    *,
+    root_outputs: Sequence[str] | None = None,
+    witnesses: Sequence[EquivalenceWitness] = (),
+    node_map: Mapping[int, int] | None = None,
+    world_size: int | None = None,
+) -> Any:
+    """Lower extracted ``EGraph`` expression tree(s) back into a canonical ``MeshIRGraph``.
+
+    Preserves ``IRValue`` metadata, ``RegionEffects``, ``NumericsContract``, ``ErrorCertificate``,
+    and ``SolverLedger`` provenance, and lowers global e-graph rewrites end-to-end:
+    - ``allreduce -> reducescatter + allgather``
+    - ``quant`` / ``softcap`` commuting across ``allgather`` / ``ep_dispatch``
+    - ``RMSNorm`` uniform factor commutation (``scale_factor(inv_norm(x), contract(w, x))``)
+    - relative ``RoPE`` SO(2) dot cancellation (``dot_rel_rope(q, k)``)
+    - ``cut_vs_replicate`` (``replicated_subgraph`` vs ``allreduce_sum(sharded_subgraph)``)
+    """
+    from . import numerics_ir as nir
+    from .algebra import ALG_C0_COMM, RMS_SQ_SUM_COMBINE_IR, ScalarBinary, ScalarConst, ScalarUnary, ScalarVar
+
+    orig_nodes = list(getattr(template_graph, "nodes", ()) or ())
+    orig_values: dict[str, Any] = {
+        k: (replace(v) if (is_dataclass(v) and not isinstance(v, type)) else v)
+        for k, v in (getattr(template_graph, "values", None) or {}).items()
+    }
+    orig_meta = dict(getattr(template_graph, "metadata", None) or {})
+    orig_pass_log = list(getattr(template_graph, "pass_log", ()) or ())
+    ledger = getattr(template_graph, "solver_ledger", None)
+
+    if isinstance(extracted, ExtractedExpr):
+        all_cons = {nm for nd in orig_nodes for nm in (getattr(nd, "inputs", ()) or ()) if nm is not None}
+        default_roots = [nm for nd in orig_nodes for nm in (getattr(nd, "outputs", ()) or ()) if nm is not None and nm not in all_cons]
+        r_name = (list(root_outputs)[0] if root_outputs else (default_roots[-1] if default_roots else "y_egraph"))
+        roots_map: dict[str, ExtractedExpr] = {r_name: extracted}
+    else:
+        roots_map = dict(extracted)
+
+    # Map original e-class IDs & op kinds back to original IRNodes for provenance preservation
+    orig_by_eclass: dict[int, list[Any]] = {}
+    if node_map:
+        for nidx, eid in node_map.items():
+            if 0 <= int(nidx) < len(orig_nodes):
+                orig_by_eclass.setdefault(int(eid), []).append(orig_nodes[int(nidx)])
+    orig_by_out: dict[str, Any] = {
+        nm: nd for nd in orig_nodes for nm in (getattr(nd, "outputs", ()) or ()) if nm is not None
+    }
+    orig_by_kind_op: dict[str, Any] = {}
+    for nd in orig_nodes:
+        op_k = str((getattr(nd, "attrs", None) or {}).get("op_kind", "")).strip().lower()
+        if op_k and op_k not in orig_by_kind_op:
+            orig_by_kind_op[op_k] = nd
+        if isinstance(nd.op, TransferOp):
+            orig_by_kind_op.setdefault("transfer", nd)
+        elif isinstance(nd.op, RowFoldOp) and nd.op.is_norm:
+            orig_by_kind_op.setdefault("norm", nd)
+
+    eff_ws = int(world_size or 0)
+    if eff_ws <= 1:
+        for nd in orig_nodes:
+            ad = getattr(nd, "attrs", None) or {}
+            if (ws_a := int(ad.get("world_size", ad.get("tp_size", 0)) or 0)) > 1:
+                eff_ws = ws_a
+                break
+            eff_c = getattr(getattr(nd, "effects", None), "collective", None)
+            if eff_c is not None and len(getattr(eff_c, "group_ranks", ()) or ()) > 1:
+                eff_ws = len(eff_c.group_ranks)
+                break
+    eff_ws = max(1, eff_ws)
+
+    new_nodes: list[Any] = []
+    new_values: dict[str, Any] = dict(orig_values)
+    memo: dict[tuple[Any, ...], str] = {}
+    applied_rewrites: list[str] = []
+    tmp_ctr = 0
+
+    def _fresh(prefix: str, target_out: str | None = None) -> str:
+        nonlocal tmp_ctr
+        if target_out and target_out not in {o for n in new_nodes for o in n.outputs}:
+            return target_out
+        while True:
+            cand = f"eg_{prefix}_{tmp_ctr}"
+            tmp_ctr += 1
+            if cand not in new_values:
+                return cand
+
+    def _val_template(nm: str | None) -> Any:
+        if nm and nm in new_values:
+            return new_values[nm]
+        if nm and nm in orig_values:
+            return orig_values[nm]
+        return next(iter(orig_values.values()), None)
+
+    def _ensure_val(nm: str, shape: tuple[int, ...], mg_dtype: int, ref_val: Any = None, *, is_had: bool | None = None) -> None:
+        if nm in new_values:
+            return
+        nb = _shape_nbytes(shape, mg_dtype)
+        if ref_val is not None and isinstance(ref_val, nir.IRValue):
+            new_values[nm] = replace(
+                ref_val,
+                name=nm,
+                shape=shape,
+                mg_dtype=mg_dtype,
+                nbytes=nb,
+                buf_id=-1,
+                buf_kind=nir.MG_BUF_ARENA,
+                is_persistent=False,
+                alias_of=None,
+                alias_byte_off=0,
+                in_hadamard_basis=ref_val.in_hadamard_basis if is_had is None else bool(is_had),
+            )
+        else:
+            new_values[nm] = nir.IRValue(nm, shape, mg_dtype, nb, in_hadamard_basis=bool(is_had))
+
+    def _lookup_orig(expr: ExtractedExpr, pd: Mapping[str, Any], target_out: str | None) -> Any:
+        if "node_idx" in pd:
+            ni = int(pd["node_idx"])
+            if 0 <= ni < len(orig_nodes):
+                return orig_nodes[ni]
+        if target_out and target_out in orig_by_out:
+            return orig_by_out[target_out]
+        if expr.eclass_id in orig_by_eclass and orig_by_eclass[expr.eclass_id]:
+            return orig_by_eclass[expr.eclass_id][0]
+        return None
+
+    def _emit(expr: ExtractedExpr, target_out: str | None = None) -> str:
+        pd = _payload_to_dict(expr.payload)
+        if expr.op == "input":
+            nm = str(pd.get("name", ""))
+            if not nm:
+                raise ValueError("ExtractedExpr input node missing 'name' payload")
+            return nm
+        child_names = tuple(_emit(c) for c in expr.children)
+        mkey = (expr.op, child_names, expr.payload)
+        if mkey in memo and (target_out is None or memo[mkey] == target_out):
+            return memo[mkey]
+
+        orig_nd = _lookup_orig(expr, pd, target_out)
+        base_num = getattr(orig_nd, "numerics", nir.NumericsContract.BOUNDED_ROUNDING)
+        base_cert = getattr(orig_nd, "cert", None)
+        base_eff = getattr(orig_nd, "effects", None)
+        in0_nm = child_names[0] if child_names else None
+        in0_v = _val_template(in0_nm)
+        in0_sh = tuple(getattr(in0_v, "shape", (1, 64)) or (1, 64))
+        in0_dt = int(getattr(in0_v, "mg_dtype", nir.MG_DTYPE_BF16))
+
+        out_nm = _fresh(expr.op, target_out=target_out)
+        if expr.op in ("reducescatter_sum", "reducescatter", "allgather", "allreduce_sum", "allreduce", "ep_dispatch", "alltoall", "alltoall_t", "broadcast", "affine_scan_fwd", "affine_scan_rev", "online_softmax_cp"):
+            ck_map = {
+                "reducescatter_sum": "reduce_scatter", "reducescatter": "reduce_scatter",
+                "allgather": "all_gather", "allreduce_sum": "all_reduce", "allreduce": "all_reduce",
+                "ep_dispatch": "all_to_all", "alltoall": "all_to_all", "alltoall_t": "all_to_all",
+                "broadcast": "broadcast", "affine_scan_fwd": "affine_scan_fwd",
+                "affine_scan_rev": "affine_scan_rev", "online_softmax_cp": "online_softmax",
+            }
+            ck = ck_map[expr.op]
+            # Derive exact post-collective shape (shard rows on reduce_scatter, gather rows on all_gather)
+            if target_out and target_out in orig_values:
+                out_sh = tuple(orig_values[target_out].shape)
+            elif ck == "reduce_scatter" and eff_ws > 1 and len(in0_sh) >= 2 and in0_sh[0] >= eff_ws and (in0_sh[0] % eff_ws) == 0:
+                out_sh = (in0_sh[0] // eff_ws, *in0_sh[1:])
+            elif ck == "all_gather" and eff_ws > 1 and len(in0_sh) >= 2:
+                out_sh = (in0_sh[0] * eff_ws, *in0_sh[1:])
+            else:
+                out_sh = in0_sh
+            _ensure_val(out_nm, out_sh, in0_dt, in0_v)
+            tpl_tx = orig_nd if (orig_nd is not None and isinstance(orig_nd.op, TransferOp)) else orig_by_kind_op.get("transfer")
+            gname = str(pd.get("group", (getattr(tpl_tx, "attrs", None) or {}).get("group", "tp")))
+            mk = str(pd.get("monoid_kind", "c0_add"))
+            ceff = getattr(getattr(tpl_tx, "effects", None), "collective", None)
+            ranks = tuple(getattr(ceff, "group_ranks", ()) or (tuple(range(eff_ws)) if eff_ws > 1 else ()))
+            new_ceff = nir.CollectiveEffect(
+                kind=ck.replace("_", ""),
+                alg_class=ALG_C0_COMM,
+                red_op=int(getattr(ceff, "red_op", 0) or 0),
+                group_ranks=ranks,
+                group_name=gname,
+                payload_count=1,
+                sync_mode=str(getattr(ceff, "sync_mode", "event") or "event"),
+            )
+            eff_n = nir.EffectSpec(
+                reads=(child_names[0],),
+                writes=(out_nm,),
+                collective=new_ceff,
+                fence_scope=str(getattr(base_eff, "fence_scope", "NONE") or "NONE"),
+                engine=str(getattr(base_eff, "engine", "default") or "default"),
+            )
+            tx_attrs = {
+                "node_id": f"eg_{expr.op}_{len(new_nodes)}",
+                "collective": True,
+                "collective_kind": ck,
+                "monoid_kind": mk,
+                "group": gname,
+                "world_size": eff_ws,
+                "tp_size": eff_ws,
+                **({"op_kind": "ep_dispatch"} if expr.op == "ep_dispatch" else {}),
+                **({"top_k": int(pd["top_k"])} if "top_k" in pd else {}),
+                **({"wire_codec": str(pd["wire_codec"])} if "wire_codec" in pd else {}),
+            }
+            new_nodes.append(
+                nir.IRNode(
+                    kind=nir.MG_OP_EP_RDMA_DISPATCH if expr.op == "ep_dispatch" else nir.MG_OP_ALLREDUCE,
+                    mg_dtype=in0_dt,
+                    inputs=[child_names[0]],
+                    outputs=[out_nm],
+                    u=[int(math.prod(out_sh)), 0, 0, 0, 0, 0, 0, 0],
+                    attrs=tx_attrs,
+                    effects=eff_n,
+                    numerics=base_num,
+                    cert=base_cert,
+                    op=TransferOp(collective_kind=ck),
+                )
+            )
+            if expr.op in ("reducescatter_sum", "reducescatter"):
+                applied_rewrites.append("factor_ar_to_rs_ag")
+        elif expr.op == "softcap":
+            cap = float(pd.get("softcap", 30.0))
+            _ensure_val(out_nm, in0_sh, in0_dt, in0_v)
+            sc_expr = ScalarBinary("mul", ScalarConst(cap), ScalarUnary("tanh", ScalarBinary("div", ScalarVar("x"), ScalarConst(cap))))
+            new_nodes.append(
+                nir.IRNode(
+                    kind=nir.MG_OP_ELEMENTWISE,
+                    mg_dtype=in0_dt,
+                    inputs=[child_names[0]],
+                    outputs=[out_nm],
+                    u=[nir.MG_EW_SOFTCAP, int(math.prod(in0_sh)), 0, 0, 0, 0, 0, 0],
+                    attrs={"node_id": f"eg_softcap_{len(new_nodes)}", "op_kind": "softcap", "softcap": cap},
+                    effects=nir.EffectSpec(reads=(child_names[0],), writes=(out_nm,)),
+                    numerics=base_num,
+                    cert=base_cert,
+                    op=PointwiseOp(expr=sc_expr),
+                )
+            )
+            applied_rewrites.append("commute_softcap")
+        elif expr.op in ("quant", "quant_nvfp4"):
+            _ensure_val(out_nm, in0_sh, in0_dt, in0_v)
+            q_codec = str(pd.get("codec", "nvfp4" if expr.op == "quant_nvfp4" else "int8"))
+            new_nodes.append(
+                nir.IRNode(
+                    kind=nir.MG_OP_QUANT_MATERIALIZE,
+                    mg_dtype=in0_dt,
+                    inputs=[child_names[0]],
+                    outputs=[out_nm],
+                    u=[int(math.prod(in0_sh)), 0, 0, 0, 0, 0, 0, 0],
+                    attrs={"node_id": f"eg_{expr.op}_{len(new_nodes)}", "op_kind": expr.op, "codec": q_codec, "bpe": float(pd.get("bpe", 4.5 if expr.op == "quant_nvfp4" else 8.0))},
+                    effects=nir.EffectSpec(reads=(child_names[0],), writes=(out_nm,)),
+                    numerics=_merge_node_numerics(base_num, nir.NumericsContract.TRUTH_RELATIVE_REFINEMENT, nir),
+                    cert=base_cert,
+                    op=FrameCastOp(src_codomain="bf16", dst_codomain="fp4" if expr.op == "quant_nvfp4" else "i8"),
+                )
+            )
+            applied_rewrites.append("commute_quant")
+        elif expr.op == "inv_norm":
+            # Scalar per-row 1 / rms(x) of shape (*in0_sh[:-1], 1) in FP32
+            inv_sh = (*in0_sh[:-1], 1) if len(in0_sh) >= 2 else (1,)
+            _ensure_val(out_nm, inv_sh, nir.MG_DTYPE_F32, in0_v)
+            tpl_norm = orig_by_kind_op.get("norm")
+            eps = float((getattr(tpl_norm, "attrs", None) or {}).get("eps", 1e-6))
+            new_nodes.append(
+                nir.IRNode(
+                    kind=nir.MG_OP_RMS_NORM,
+                    mg_dtype=nir.MG_DTYPE_F32,
+                    inputs=[child_names[0]],
+                    outputs=[out_nm],
+                    u=[int(math.prod(in0_sh[:-1])) if len(in0_sh) >= 2 else 1, int(in0_sh[-1]), 0, 0, 0, 0, 0, 0],
+                    attrs={"node_id": f"eg_inv_norm_{len(new_nodes)}", "op_kind": "inv_norm", "eps": eps, "scalar_norm_weight": True, "inv_rms_only": True},
+                    effects=nir.EffectSpec(reads=(child_names[0],), writes=(out_nm,)),
+                    numerics=base_num,
+                    cert=base_cert,
+                    op=RowFoldOp(combine=RMS_SQ_SUM_COMBINE_IR, has_affine_weight=False),
+                )
+            )
+            applied_rewrites.append("commute_uniform_rmsnorm_factor")
+        elif expr.op == "scale_factor" and len(child_names) == 2:
+            # child_names[0] is scalar/row factor, child_names[1] is main tensor (e.g. contract(w, x))
+            main_v = _val_template(child_names[1])
+            main_sh = tuple(getattr(main_v, "shape", in0_sh) or in0_sh)
+            main_dt = int(getattr(main_v, "mg_dtype", in0_dt))
+            _ensure_val(out_nm, main_sh, main_dt, main_v)
+            new_nodes.append(
+                nir.IRNode(
+                    kind=nir.MG_OP_ELEMENTWISE,
+                    mg_dtype=main_dt,
+                    inputs=[child_names[1], child_names[0]],
+                    outputs=[out_nm],
+                    u=[nir.MG_EW_MUL, int(math.prod(main_sh)), 0, 0, 0, 0, 0, 0],
+                    attrs={"node_id": f"eg_scale_factor_{len(new_nodes)}", "op_kind": "scale_factor", "k_invariant": True},
+                    effects=nir.EffectSpec(reads=(child_names[1], child_names[0]), writes=(out_nm,)),
+                    numerics=base_num,
+                    cert=base_cert,
+                    op=PointwiseOp(expr=ScalarBinary("mul", ScalarVar("x"), ScalarVar("y"))),
+                )
+            )
+            applied_rewrites.append("commute_uniform_rmsnorm_factor")
+        elif expr.op == "dot_rel_rope" and len(child_names) >= 2:
+            q_v, k_v = _val_template(child_names[0]), _val_template(child_names[1])
+            q_sh = tuple(getattr(q_v, "shape", in0_sh) or in0_sh)
+            k_sh = tuple(getattr(k_v, "shape", in0_sh) or in0_sh)
+            out_sh = tuple(orig_values[target_out].shape) if (target_out and target_out in orig_values) else (q_sh[0], k_sh[0])
+            _ensure_val(out_nm, out_sh, in0_dt, q_v)
+            m_d = int(q_sh[0]) if len(q_sh) >= 2 else 1
+            n_d = int(k_sh[0]) if len(k_sh) >= 2 else 1
+            k_d = int(q_sh[-1]) if q_sh else 64
+            new_nodes.append(
+                nir.IRNode(
+                    kind=nir.MG_OP_LINEAR,
+                    mg_dtype=in0_dt,
+                    inputs=[child_names[0], child_names[1]],
+                    outputs=[out_nm],
+                    u=[m_d, n_d, k_d, 0, 0, 0, 0, 0],
+                    attrs={"node_id": f"eg_dot_rel_rope_{len(new_nodes)}", "op_kind": "dot_rel_rope", "relative_rope": True, "is_qk_dot": True},
+                    effects=nir.EffectSpec(reads=(child_names[0], child_names[1]), writes=(out_nm,)),
+                    numerics=base_num,
+                    cert=base_cert,
+                    op=ContractOp(),
+                )
+            )
+            applied_rewrites.append("rope_so2_rel_dot_cancel")
+        elif expr.op in ("replicated_subgraph", "sharded_subgraph"):
+            out_sh = tuple(orig_values[target_out].shape) if (target_out and target_out in orig_values) else in0_sh
+            _ensure_val(out_nm, out_sh, in0_dt, in0_v)
+            new_nodes.append(
+                nir.IRNode(
+                    kind=getattr(orig_nd, "kind", nir.MG_OP_ELEMENTWISE),
+                    mg_dtype=in0_dt,
+                    inputs=list(child_names),
+                    outputs=[out_nm],
+                    u=list(getattr(orig_nd, "u", [int(math.prod(out_sh)), 0, 0, 0, 0, 0, 0, 0])),
+                    attrs={
+                        **(dict(getattr(orig_nd, "attrs", None) or {})),
+                        "node_id": f"eg_{expr.op}_{len(new_nodes)}",
+                        "op_kind": expr.op,
+                        "replicated": expr.op == "replicated_subgraph",
+                        "state_bytes": float(pd.get("state_bytes", _shape_nbytes(out_sh, in0_dt))),
+                        "compute_us": float(pd.get("compute_us", 0.0)),
+                    },
+                    effects=nir.EffectSpec(reads=tuple(child_names), writes=(out_nm,)),
+                    numerics=base_num,
+                    cert=base_cert,
+                    op=getattr(orig_nd, "op", PointwiseOp(expr=ScalarVar("x"))),
+                )
+            )
+            applied_rewrites.append(f"cut_vs_replicate:{expr.op}")
+        elif expr.op == "contract" and len(child_names) >= 2:
+            # EGraph stores (weight, activation, *extra); MeshIR ContractOp takes (activation, weight, *extra).
+            ir_inps: list[str | None] = [child_names[1], child_names[0], *child_names[2:]]
+            if orig_nd is not None and isinstance(orig_nd.op, ContractOp):
+                cloned = _clone_ir_node(orig_nd, nir)
+                cloned.inputs = list(ir_inps)
+                cloned.outputs = [out_nm]
+                cloned.effects = replace(cloned.effects, reads=tuple(x for x in ir_inps if x is not None), writes=(out_nm,))
+                ref_o = orig_values.get(orig_nd.outputs[0]) if (orig_nd.outputs and orig_nd.outputs[0]) else in0_v
+                out_sh = tuple(getattr(ref_o, "shape", in0_sh) or in0_sh)
+                out_dt = int(getattr(ref_o, "mg_dtype", in0_dt))
+                _ensure_val(out_nm, out_sh, out_dt, ref_o)
+                new_nodes.append(cloned)
+            else:
+                x_v, w_v = _val_template(child_names[1]), _val_template(child_names[0])
+                x_sh = tuple(getattr(x_v, "shape", (1, 64)) or (1, 64))
+                w_sh = tuple(getattr(w_v, "shape", (64, 64)) or (64, 64))
+                out_sh = (*x_sh[:-1], w_sh[0])
+                _ensure_val(out_nm, out_sh, in0_dt, x_v)
+                new_nodes.append(
+                    nir.IRNode(
+                        kind=nir.MG_OP_LINEAR,
+                        mg_dtype=in0_dt,
+                        inputs=ir_inps,
+                        outputs=[out_nm],
+                        u=[int(math.prod(x_sh[:-1])) if len(x_sh) >= 2 else 1, int(w_sh[0]), int(x_sh[-1]), 0, 0, 0, 0, 0],
+                        attrs={"node_id": f"eg_contract_{len(new_nodes)}"},
+                        effects=nir.EffectSpec(reads=tuple(x for x in ir_inps if x is not None), writes=(out_nm,)),
+                        numerics=base_num,
+                        cert=base_cert,
+                        op=ContractOp(),
+                    )
+                )
+        elif expr.op in ("fwht64", "ifwht64", "rope", "rope_inv", "diag_gauge", "diag_gauge_inv") and len(child_names) >= 1:
+            _ensure_val(out_nm, in0_sh, in0_dt, in0_v, is_had=(expr.op == "fwht64"))
+            if expr.op in ("rope", "rope_inv"):
+                fc_op = FrameCastOp(is_rope=True, rope_inverse=(expr.op == "rope_inv"))
+            elif expr.op in ("fwht64", "ifwht64"):
+                fc_op = FrameCastOp(src_basis="identity" if expr.op == "fwht64" else "fwht64", dst_basis="fwht64" if expr.op == "fwht64" else "identity")
+            else:
+                fc_op = FrameCastOp(src_gauge="unit", dst_gauge=str(pd.get("scale_id", "diag")))
+            new_nodes.append(
+                nir.IRNode(
+                    kind=getattr(orig_nd, "kind", nir.MG_OP_ELEMENTWISE),
+                    mg_dtype=in0_dt,
+                    inputs=[child_names[0]],
+                    outputs=[out_nm],
+                    u=[int(math.prod(in0_sh)), 0, 0, 0, 0, 0, 0, 0],
+                    attrs={"node_id": f"eg_{expr.op}_{len(new_nodes)}", **{k: v for k, v in pd.items()}},
+                    effects=nir.EffectSpec(reads=(child_names[0],), writes=(out_nm,)),
+                    numerics=base_num,
+                    cert=base_cert,
+                    op=fc_op,
+                )
+            )
+        elif expr.op == "add" and len(child_names) == 2:
+            _ensure_val(out_nm, in0_sh, in0_dt, in0_v)
+            new_nodes.append(
+                nir.IRNode(
+                    kind=nir.MG_OP_ELEMENTWISE,
+                    mg_dtype=in0_dt,
+                    inputs=[child_names[0], child_names[1]],
+                    outputs=[out_nm],
+                    u=[nir.MG_EW_ADD, int(math.prod(in0_sh)), 0, 0, 0, 0, 0, 0],
+                    attrs={"node_id": f"eg_add_{len(new_nodes)}", "op_kind": "add"},
+                    effects=nir.EffectSpec(reads=(child_names[0], child_names[1]), writes=(out_nm,)),
+                    numerics=base_num,
+                    cert=base_cert,
+                    op=PointwiseOp(expr=ScalarBinary("add", ScalarVar("x"), ScalarVar("y"))),
+                )
+            )
+        elif orig_nd is not None:
+            cloned = _clone_ir_node(orig_nd, nir)
+            cloned.inputs = list(child_names) + list(cloned.inputs[len(child_names):])
+            cloned.outputs = [out_nm] + list(cloned.outputs[1:])
+            cloned.effects = replace(cloned.effects, reads=tuple(x for x in cloned.inputs if x is not None), writes=tuple(x for x in cloned.outputs if x is not None))
+            ref_o = orig_values.get(orig_nd.outputs[0]) if (orig_nd.outputs and orig_nd.outputs[0]) else in0_v
+            _ensure_val(out_nm, tuple(getattr(ref_o, "shape", in0_sh) or in0_sh), int(getattr(ref_o, "mg_dtype", in0_dt)), ref_o)
+            new_nodes.append(cloned)
+        else:
+            _ensure_val(out_nm, in0_sh, in0_dt, in0_v)
+            new_nodes.append(
+                nir.IRNode(
+                    kind=nir.MG_OP_ELEMENTWISE,
+                    mg_dtype=in0_dt,
+                    inputs=list(child_names),
+                    outputs=[out_nm],
+                    u=[int(math.prod(in0_sh)), 0, 0, 0, 0, 0, 0, 0],
+                    attrs={"node_id": f"eg_{expr.op}_{len(new_nodes)}", "op_kind": expr.op, **pd},
+                    effects=nir.EffectSpec(reads=tuple(child_names), writes=(out_nm,)),
+                    numerics=base_num,
+                    cert=base_cert,
+                    op=PointwiseOp(expr=ScalarVar("x")),
+                )
+            )
+
+        memo[mkey] = out_nm
+        return out_nm
+
+    emitted_roots: dict[str, str] = {}
+    for r_nm, r_expr in roots_map.items():
+        emitted_roots[r_nm] = _emit(r_expr, target_out=r_nm)
+
+    live_vals = {nm for nd in new_nodes for nm in (*(getattr(nd, "inputs", ()) or ()), *(getattr(nd, "outputs", ()) or ())) if nm is not None} | set(emitted_roots.values())
+    pruned_values = {k: v for k, v in new_values.items() if k in live_vals or bool(getattr(v, "is_persistent", False))}
+
+    err_cert = certificate_for_witnesses(witnesses)
+    if ledger is not None and hasattr(ledger, "with_property"):
+        ledger = ledger.with_property(
+            "egraph_extracted_rewrites",
+            "graph",
+            tuple(dict.fromkeys(applied_rewrites)),
+            producer="bisim_rewrites.extracted_expr_to_mesh_ir",
+            consumer_scope=SCOPE_VERIFICATION,
+            allow_refine=True,
+        )
+        ledger = ledger.with_property(
+            "egraph_error_certificate",
+            "graph",
+            err_cert,
+            producer="bisim_rewrites.extracted_expr_to_mesh_ir",
+            consumer_scope=SCOPE_VERIFICATION,
+            allow_refine=True,
+        )
+
+    orig_meta["egraph_extracted_rewrites"] = list(dict.fromkeys(applied_rewrites))
+    orig_meta["egraph_error_certificate"] = {"kl_divergence": err_cert.kl_divergence, "rel_rmse_bound": err_cert.rel_rmse_bound, "witness_tier": err_cert.witness_tier.value, "sources": list(err_cert.sources)}
+    orig_pass_log.append(f"extracted_expr_to_mesh_ir(nodes={len(new_nodes)},rewrites={len(applied_rewrites)})")
+    return template_graph.derive(
+        nodes=new_nodes,
+        values=pruned_values,
+        pass_log=orig_pass_log,
+        metadata=orig_meta,
+        solver_ledger=ledger,
+        pass_name="extracted_expr_to_mesh_ir",
+    )
 
 
 def _has_non_cancellable_effects(nd: Any) -> bool:
@@ -714,16 +1356,18 @@ def canonicalize_graph_via_egraph(
             meta_d["coded_edge_reps"] = cer
         ledger = _remap_dead_ledger_keys(ledger, dead_to_live, reason="egraph_cancel_ortho_pair")
     # Saturate & extract the canonicalized whole-graph EGraph once with FabricCodecCostModel (when hardware context is available)
-    eg_final, final_val_eids, final_node_eids = mesh_ir_to_egraph(nodes)
+    mid_graph = ir_graph.derive(nodes=nodes, values=values_d, pass_log=pass_log, metadata=meta_d, solver_ledger=ledger, pass_name="canonicalize_graph_via_egraph.pre_extract") if hasattr(ir_graph, "derive") else None
+    eg_final, final_val_eids, final_node_eids = mesh_ir_to_egraph(mid_graph if mid_graph is not None else nodes)
     eg_final.saturate_weak_bisim(max_iters=4)
     eff_cm = cost_model
     if eff_cm is None and (node is not None or fabric is not None or transport_profile is not None):
-        def_bw = max(1.0, float(node.total_dram_bw_gbs)) if (node is not None and fabric is None and transport_profile is None) else None
+        def_bw = max(1.0, float(node.total_dram_bw_gbs) * float(node.mem_bw_efficiency)) if (node is not None and fabric is None and transport_profile is None) else None
         def_alpha = float(node.launch_alpha_us) if (node is not None and fabric is None and transport_profile is None) else None
         eff_cm = FabricCodecCostModel(fabric=fabric, node_arch=node, transport_profile=transport_profile, default_bw_gbs=def_bw, default_alpha_us=def_alpha)
     all_consumed = {nm for nd in nodes for nm in (getattr(nd, "inputs", ()) or ()) if nm is not None}
     root_vals = [nm for nd in nodes for nm in (getattr(nd, "outputs", ()) or ()) if nm is not None and nm not in all_consumed]
     extracted_roots: list[tuple[str, str, float]] = []
+    extracted_trees: dict[str, ExtractedExpr] = {}
     all_witnesses: list[EquivalenceWitness] = []
     seen_w: set[EquivalenceWitness] = set()
     for rnm in root_vals:
@@ -731,6 +1375,7 @@ def canonicalize_graph_via_egraph(
             if eff_cm is not None:
                 rcost, rtree, rws = eg_final.extract_with_model(final_val_eids[rnm], eff_cm)
                 extracted_roots.append((rnm, rtree.op, float(rcost)))
+                extracted_trees[rnm] = rtree
                 for w in rws:
                     if w not in seen_w:
                         seen_w.add(w); all_witnesses.append(w)
@@ -740,6 +1385,36 @@ def canonicalize_graph_via_egraph(
                 for w in eg_final.witnesses:
                     if w not in seen_w:
                         seen_w.add(w); all_witnesses.append(w)
+
+    # Lower extracted global rewrites end-to-end when the extracted tree strictly rewrites a global pattern
+    _GLOBAL_REWRITE_OPS = frozenset({"reducescatter_sum", "dot_rel_rope", "replicated_subgraph", "scale_factor"})
+    def _has_global_rewrite(t: ExtractedExpr) -> bool:
+        if t.op in _GLOBAL_REWRITE_OPS:
+            return True
+        if t.op in ("allgather", "ep_dispatch") and any(c.op in ("softcap", "quant", "quant_nvfp4") for c in t.children):
+            return True
+        return any(_has_global_rewrite(c) for c in t.children)
+
+    if mid_graph is not None and extracted_trees and any(_has_global_rewrite(t) for t in extracted_trees.values()):
+        orig_ops_set = {str((getattr(nd, "attrs", None) or {}).get("op_kind", "")).strip().lower() for nd in nodes}
+        # Only materialize lowering when the extracted tree actually differs structurally from the input graph
+        if any(
+            (t.contains_op("dot_rel_rope") and "dot_rel_rope" not in orig_ops_set)
+            or (t.contains_op("replicated_subgraph") and "replicated_subgraph" not in orig_ops_set)
+            or (t.contains_op("scale_factor") and "scale_factor" not in orig_ops_set)
+            or (t.contains_op("reducescatter_sum") and not any(isinstance(nd.op, TransferOp) and _COLL_KIND_ALIASES.get(str(nd.op.collective_kind or "").lower(), "") == "reduce_scatter" for nd in nodes))
+            or (t.op in ("allgather", "ep_dispatch") and any(c.op in ("softcap", "quant", "quant_nvfp4") for c in t.children))
+            for t in extracted_trees.values()
+        ):
+            lowered_g = extracted_expr_to_mesh_ir(
+                extracted_trees, mid_graph, witnesses=tuple(all_witnesses), node_map=final_node_eids,
+            )
+            nodes = list(lowered_g.nodes)
+            values_d = dict(lowered_g.values)
+            meta_d = dict(lowered_g.metadata)
+            pass_log = list(lowered_g.pass_log)
+            ledger = lowered_g.solver_ledger
+            n_rew += max(1, len(meta_d.get("egraph_extracted_rewrites") or ()))
 
     nids, shared_g, comm_dec = [_ir_node_id(nd, i) for i, nd in enumerate(nodes)], [], []
     node_ops = [nd.op for nd in nodes]
@@ -909,5 +1584,5 @@ __all__ = [
     "ENode", "ErrorBudget", "ErrorCertificate", "ExtractedExpr", "FabricCodecCostModel",
     "WitnessTier", "_fold_monoid_is_diag_gauge_homomorphic", "_fold_monoid_is_fwht_homomorphic",
     "adjoint_op", "canonicalize_graph_via_egraph", "certificate_for_witnesses",
-    "fuse_epilogue_and_transfer_ops",
+    "extracted_expr_to_mesh_ir", "fuse_epilogue_and_transfer_ops", "mesh_ir_to_egraph",
 ]

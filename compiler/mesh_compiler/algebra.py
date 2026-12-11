@@ -6,7 +6,7 @@ Pure Python stdlib only.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
 import math
@@ -455,12 +455,52 @@ class MonoidCombineIR:
     def is_standard_online_softmax(self) -> bool:
         return self == ONLINE_SOFTMAX_COMBINE_IR
 
-    def eval_stream(self, xs: tuple[float, ...], vs: tuple[tuple[float, ...], ...] | None = None) -> tuple[tuple[float, ...], tuple[float, ...] | None]:
+    def combine_partials(
+        self,
+        a_state: Sequence[float],
+        b_state: Sequence[float],
+        a_vec: Sequence[float] | None = None,
+        b_vec: Sequence[float] | None = None,
+    ) -> tuple[tuple[float, ...], tuple[float, ...] | None]:
+        """Combine two partial monoid carriers ``(a_state, a_vec) (+) (b_state, b_vec)``."""
+        env: dict[str, float] = {}
+        for ci, cn in enumerate(self.scalar_carriers):
+            env[f"a_{cn}"] = float(a_state[ci])
+            env[f"b_{cn}"] = float(b_state[ci])
+        new_state = tuple(eval_scalar_expr(e, env) for e in self.combine_exprs)
+        for ci, cn in enumerate(self.scalar_carriers):
+            env[f"new_{cn}"] = new_state[ci]
+        new_vec: tuple[float, ...] | None = None
+        if self.vector_update is not None and a_vec is not None and b_vec is not None:
+            alpha = eval_scalar_expr(self.vector_update[0], env)
+            if self.is_commutative:
+                swapped: dict[str, float] = {}
+                for ci, cn in enumerate(self.scalar_carriers):
+                    swapped[f"a_{cn}"] = float(b_state[ci])
+                    swapped[f"b_{cn}"] = float(a_state[ci])
+                    swapped[f"new_{cn}"] = new_state[ci]
+                beta = eval_scalar_expr(self.vector_update[0], swapped)
+            else:
+                beta = eval_scalar_expr(self.vector_update[1], env)
+            new_vec = tuple(alpha * float(a_vec[d]) + beta * float(b_vec[d]) for d in range(len(a_vec)))
+        return new_state, new_vec
+
+    def eval_partial(
+        self,
+        xs: Sequence[float],
+        vs: Sequence[Sequence[float]] | None = None,
+        *,
+        aux_as: Sequence[float] | None = None,
+    ) -> tuple[tuple[float, ...], tuple[float, ...] | None]:
+        """Fold a sequence into an unfinalized monoid carrier ``(scalar_state, vec_acc)``."""
         state = list(self.identities)
         vec_acc: list[float] | None = [0.0] * len(vs[0]) if (self.has_vector_carrier and vs) else None
         for idx, xv in enumerate(xs):
-            lifted = [eval_scalar_expr(e, {"x": float(xv)}) for e in self.lift_exprs]
-            env: dict[str, float] = {"x": float(xv)}
+            lift_env: dict[str, float] = {"x": float(xv)}
+            if aux_as is not None:
+                lift_env["a"] = float(aux_as[idx])
+            lifted = [eval_scalar_expr(e, lift_env) for e in self.lift_exprs]
+            env: dict[str, float] = dict(lift_env)
             for ci, cn in enumerate(self.scalar_carriers):
                 env[f"a_{cn}"] = state[ci]
                 env[f"b_{cn}"] = lifted[ci]
@@ -473,13 +513,27 @@ class MonoidCombineIR:
                 vrow = vs[idx]
                 vec_acc = [alpha * vec_acc[d] + beta * float(vrow[d]) for d in range(len(vec_acc))]
             state = new_state
-        fenv = {cn: state[ci] for ci, cn in enumerate(self.scalar_carriers)}
-        fenv["count_n"] = float(len(xs))
+        return tuple(state), (tuple(vec_acc) if vec_acc is not None else None)
+
+    def finalize_state(
+        self,
+        state: Sequence[float],
+        vec_acc: Sequence[float] | None = None,
+        *,
+        count_n: float = 0.0,
+    ) -> tuple[tuple[float, ...], tuple[float, ...] | None]:
+        """Finalize a monoid carrier into observable scalar and vector outputs."""
+        fenv = {cn: float(state[ci]) for ci, cn in enumerate(self.scalar_carriers)}
+        fenv["count_n"] = float(count_n)
         scal_out = tuple(eval_scalar_expr(e, fenv) for e in self.finalize_exprs)
         vec_out: tuple[float, ...] | None = None
         if vec_acc is not None and self.vector_finalize is not None:
-            vec_out = tuple(eval_scalar_expr(self.vector_finalize, {**fenv, self.vector_carrier_name: val}) for val in vec_acc)
+            vec_out = tuple(eval_scalar_expr(self.vector_finalize, {**fenv, self.vector_carrier_name: float(val)}) for val in vec_acc)
         return scal_out, vec_out
+
+    def eval_stream(self, xs: tuple[float, ...], vs: tuple[tuple[float, ...], ...] | None = None, *, aux_as: tuple[float, ...] | None = None) -> tuple[tuple[float, ...], tuple[float, ...] | None]:
+        state, vec_acc = self.eval_partial(xs, vs, aux_as=aux_as)
+        return self.finalize_state(state, vec_acc, count_n=float(len(xs)))
 
 
 _C = ScalarConst
@@ -1013,6 +1067,7 @@ class IndexMapOp:
 class TransferOp:
     collective_kind: str = "p2p"
     is_fused_norm: bool = False
+    combine: MonoidCombineIR | None = None
 
 
 TileOp = ContractOp | Stream2COp | RowFoldOp | ScanOp | PointwiseOp | FrameCastOp | IndexMapOp | TransferOp
