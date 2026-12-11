@@ -142,10 +142,12 @@ def _run_sm120_program_fp32(prog: TileMonoidProgram, *inputs: list[float], out_s
     cg = CompiledSM120MeshGraph(solved, node=SM120_NODE)
     try:
         dev = torch.device("cuda", 0)
-        t_ins = [torch.tensor([arr], dtype=torch.float32, device=dev) for arr in inputs]
+        with allow_compiler_frontend("test_05_sm120_prep"):
+            t_ins = [torch.tensor([arr], dtype=torch.float32, device=dev) for arr in inputs]
         y = cg(*t_ins)
-        torch.cuda.synchronize(dev)
-        return [float(v) for v in y.cpu().reshape(-1).tolist()]
+        with allow_compiler_frontend("test_05_sm120_readback"):
+            torch.cuda.synchronize(dev)
+            return [float(v) for v in y.cpu().reshape(-1).tolist()]
     finally:
         cg.close()
 

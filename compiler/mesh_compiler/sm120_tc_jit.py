@@ -1351,7 +1351,8 @@ def _emit_unified_tc_gemm(
         lay_sfx += f"_lo_{o_lay_custom[1]}_{o_lay_custom[2]}_{o_lay_custom[3]}"
         lay_feats.append(f"layout_o={o_lay_custom}")
     base = prog.name if prog is not None else ("nvfp4_gemm" if eff_nvfp4 else ("mxfp8_gemm" if use_any_mxfp8_mma else ("fp8_gemm" if is_fp8 else "gemm")))
-    kname = sanitize_ident(kernel_name or f"sm120_tc_{base}_{eff_bm}x{eff_bn}x{eff_bk}_s{eff_stages}{'_sk' + str(eff_sk) if eff_sk > 1 else ''}{'_nvfp4' if eff_nvfp4 else ('_mxfp8' if use_any_mxfp8_mma else ('_fp8' if is_fp8 else ''))}{lay_sfx}")
+    trans_sfx = f"_ta{int(trans_a)}_tb{int(trans_b)}" if (trans_a, trans_b) != (False, True) else ""
+    kname = sanitize_ident(kernel_name or f"sm120_tc_{base}_{eff_bm}x{eff_bn}x{eff_bk}_s{eff_stages}{'_sk' + str(eff_sk) if eff_sk > 1 else ''}{'_nvfp4' if eff_nvfp4 else ('_mxfp8' if use_any_mxfp8_mma else ('_fp8' if is_fp8 else ''))}{trans_sfx}{lay_sfx}")
     epv, (sh, msk, c_ty) = (32 if use_nvfp4_mma else (16 // elem_bytes)), ((4, 15, "uint8_t") if elem_bytes == 1 else (3, 7, "uint16_t"))
     a_sr_e = str(a_lay_custom[1]) if a_lay_custom is not None else "K"
     a_sc_i = int(a_lay_custom[2]) if a_lay_custom is not None else 1
@@ -1407,11 +1408,12 @@ def _emit_unified_tc_gemm(
             else:
                 b_c_term = "gc" if b_sc == 1 else f"(int64_t)gc * {b_sc}"
                 load_b = [f"            for (int idx = tid; idx < {eff_bn * eff_bk}; idx += {threads}) {{ int r = idx / {eff_bk}, c = idx % {eff_bk}, gr = bn0 + r, gc = k_off + c; reinterpret_cast<{c_ty}*>(sB + r * {row_v4} + tc_swz(r, c >> {sh}))[c & {msk}] = (gr < N && gc < K) ? {b_sym}[b_batch + (int64_t)gr * {b_sr} + {b_c_term}] : 0; }}"]
-        elif trans_b or is_direct_w_bf16:
+        elif trans_b:
             b_sym = "w_data" if is_direct_w_bf16 else "B_mat"
             load_b = _emit_tc_gemm_cp_async_stage(smem_ptr="sB", total_v4=smem_b_v4, row_v4=row_v4, threads=threads, row_base="bn0", row_lim="N", k_off_expr="k_off", k_lim_expr="K", epv=epv, elem_bytes=elem_bytes, g_ptr_expr=f"{b_sym} + b_batch + (int64_t)gr * K + gc", fast_flag="fast_b", swz_fn="tc_swz", indent="            ")
         else:
-            load_b = [f"            for (int idx = tid; idx < {eff_bn * eff_bk}; idx += {threads}) {{ int r = idx / {eff_bk}, c = idx % {eff_bk}, gr = bn0 + r, gc = k_off + c; reinterpret_cast<{c_ty}*>(sB + r * {row_v4} + tc_swz(r, c >> {sh}))[c & {msk}] = (gr < N && gc < K) ? B_mat[b_batch + (int64_t)gc * N + gr] : 0; }}"]
+            b_sym = "w_data" if is_direct_w_bf16 else "B_mat"
+            load_b = [f"            for (int idx = tid; idx < {eff_bn * eff_bk}; idx += {threads}) {{ int r = idx / {eff_bk}, c = idx % {eff_bk}, gr = bn0 + r, gc = k_off + c; reinterpret_cast<{c_ty}*>(sB + r * {row_v4} + tc_swz(r, c >> {sh}))[c & {msk}] = (gr < N && gc < K) ? {b_sym}[b_batch + (int64_t)gc * N + gr] : 0; }}"]
     fp8_sc = ("" if sp_nvfp4 is not None else " * w_gscale[0]") if use_w4a4_nvfp4_tc else (" * (scale_a * scale_b)" if ((is_fp8 or eff_nvfp4) and scale_mode == "per_tensor") else "")
     mma_lines = _emit_mma_inner_loop(tm=tm, tn=tn, k_per_stage=k_per_stage, row_v4=row_v4, swz_fn="tc_swz", mma_fn=mma_fn, is_nvfp4_sf=use_block_sf_mma, indent="            ")
     sparse_tail_lines: list[str] = []
@@ -1487,7 +1489,7 @@ def _emit_unified_tc_gemm(
         batch_setup = [
             f"    const int64_t a_batch = {a_batch_expr}, b_batch = {b_batch_expr};",
             f"    const bool fast_a = ((({a_align_sr}) & {epv - 1}) == 0) && ((reinterpret_cast<uintptr_t>(A + a_batch) & 15ULL) == 0ULL);",
-            *([f"    const bool fast_b = ((({b_align_sr}) & {epv - 1}) == 0) && ((reinterpret_cast<uintptr_t>({'w_data' if is_direct_w_bf16 else 'B_mat'} + b_batch) & 15ULL) == 0ULL);"] if (weight_micro is None and (trans_b or is_direct_w_bf16 or b_lay_custom is not None)) else []),
+            *([f"    const bool fast_b = ((({b_align_sr}) & {epv - 1}) == 0) && ((reinterpret_cast<uintptr_t>({'w_data' if is_direct_w_bf16 else 'B_mat'} + b_batch) & 15ULL) == 0ULL);"] if (weight_micro is None and (trans_b or b_lay_custom is not None)) else []),
         ]
     smem_decls = ([f"    u128_t* sB_scratch = smem + {eff_stages * stage_v4};"] if stage_raw_b else []) + ([f"    u128_t* s_lut_base = smem + {eff_stages * stage_v4 + sb_scratch_v4};"] if lut_smem else [])
     is_codec_bf16 = weight_micro is not None and not use_w4a4_nvfp4_tc and not use_w8a8_mxfp8_tc
