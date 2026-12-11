@@ -557,30 +557,38 @@ def _validate_err_fields(kl: float, rmse: float, tier: WitnessTier, bits: int, n
 class ErrorBudget:
     max_total_kl: float = 0.05; max_rel_rmse: float = 0.02
     min_witness_tier: WitnessTier = WitnessTier.RATE_DISTORTION; min_acc_bits: int = 32
+    temperature: float = 0.7
     def __post_init__(self) -> None:
         _validate_err_fields(self.max_total_kl, self.max_rel_rmse, self.min_witness_tier, self.min_acc_bits, ("max_total_kl", "max_rel_rmse", "min_witness_tier"))
+        if not math.isfinite(self.temperature) or self.temperature <= 0.0:
+            raise ValueError(f"Invalid temperature={self.temperature!r}")
 
 @dataclass(frozen=True)
 class ErrorCertificate:
     kl_divergence: float = 0.0; rel_rmse_bound: float = 0.0
     witness_tier: WitnessTier = WitnessTier.EXACT; min_acc_bits: int = 32; sources: tuple[str, ...] = ()
+    walsh_rows: tuple[int, ...] = ()
 
     def __post_init__(self) -> None:
         _validate_err_fields(self.kl_divergence, self.rel_rmse_bound, self.witness_tier, self.min_acc_bits, ("kl_divergence", "rel_rmse_bound", "witness_tier"))
 
     @classmethod
-    def identity(cls) -> ErrorCertificate: return cls(0.0, 0.0, WitnessTier.EXACT, sys.maxsize, ())
+    def identity(cls) -> ErrorCertificate: return cls(0.0, 0.0, WitnessTier.EXACT, sys.maxsize, (), ())
 
-    def compose(self, other: ErrorCertificate, *, independent: bool = False) -> ErrorCertificate:
+    def compose(self, other: ErrorCertificate, *, independent: bool | None = None) -> ErrorCertificate:
+        is_indep = (
+            bool(self.walsh_rows) and bool(other.walsh_rows) and set(self.walsh_rows).isdisjoint(other.walsh_rows)
+        ) if independent is None else bool(independent)
         rmse = (
             math.hypot(self.rel_rmse_bound, other.rel_rmse_bound)
-            if independent
+            if is_indep
             else (self.rel_rmse_bound + other.rel_rmse_bound)
         )
         return ErrorCertificate(
             self.kl_divergence + other.kl_divergence, rmse,
             worst_tier(self.witness_tier, other.witness_tier), min(self.min_acc_bits, other.min_acc_bits),
             self.sources + other.sources,
+            tuple(dict.fromkeys((*self.walsh_rows, *other.walsh_rows))),
         )
 
     def _budget_breaches(self, b: ErrorBudget) -> list[str]:

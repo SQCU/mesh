@@ -837,3 +837,202 @@ def test_exact_discrete_pareto_non_convex_counterexample_03_l44(monkeypatch: pyt
     assert plan.assignments[0].expr == ca.ATOM_INT6
     assert math.isclose(plan.total_weight_bytes, 2.0, abs_tol=1e-9)
     assert math.isclose(plan.total_weighted_kl, 6.0, abs_tol=1e-9)
+
+
+def test_waterfilling_breakpoint_table_runtime_gpu_dispatch_03_l20() -> None:
+    """Lower WaterfillingBreakpointTable into SCOPE_EXECUTION_BACKEND and execute live AIR64 dispatch on M5 Max GPU."""
+    from mesh_compiler.codec_micro_ir import emit_waterfilling_dispatch_cuda, pack_waterfilling_breakpoint_table
+    from mesh_compiler.metal_solved_exec import CompiledMetalSolvedGraph
+    from mesh_compiler.solver_ledger import SCOPE_EXECUTION_BACKEND
+
+    g = MeshIRGraph(
+        values={
+            "x": IRValue("x", (16, 128), 0, 16 * 128 * 2, buf_kind=1),
+            "w1": IRValue("w1", (128, 128), 0, 128 * 128 * 2, buf_kind=0),
+            "y": IRValue("y", (16, 128), 0, 16 * 128 * 2, buf_kind=1),
+        },
+        nodes=[
+            IRNode(kind=MG_OP_LINEAR, mg_dtype=0, inputs=["x", "w1"], outputs=["y"], u=[16, 128, 128, 0, 0, 0, 0, 0], attrs={"node_id": "lin1"}, op=ContractOp()),
+        ],
+    )
+    solved = compile_to_solved_tile_graph(g, M5_MAX_NODE, output_names=("y",))
+    # Verify promoted from SCOPE_VERIFICATION -> SCOPE_EXECUTION_BACKEND!
+    prop = solved.solver_ledger.get_property("activation_breakpoint_table", "graph")
+    assert prop is not None and prop.consumer_scope == SCOPE_EXECUTION_BACKEND
+    table = prop.value
+    assert len(table.breakpoints) >= 2
+    packed = pack_waterfilling_breakpoint_table(table)
+    assert len(packed) == 16 + 12 * len(table.breakpoints)
+
+    # Verify CUDA emitter for SM120.
+    cu_wf = emit_waterfilling_dispatch_cuda(table)
+    assert "__shfl_xor_sync" in cu_wf and "bp_lam_hi" in cu_wf and "out_codec_ids" in cu_wf
+
+    # Compile through CompiledMetalSolvedGraph (discharging SCOPE_EXECUTION_BACKEND receipt) and run live GPU kernel!
+    w1_t = torch.randn(128, 128, dtype=torch.bfloat16) * 0.05
+    compiled = CompiledMetalSolvedGraph(solved, param_tensors={"w1": w1_t}, node_arch=M5_MAX_NODE)
+    try:
+        assert compiled.activation_breakpoint_table is table
+        # Construct 4 blocks with wide dynamic range spanning breakpoint transitions.
+        lam_mid = next((float(bp.lam_hi) for bp in table.breakpoints if math.isfinite(float(bp.lam_hi)) and float(bp.lam_hi) > 0.0), 1.0)
+        x_blk = torch.zeros(4, 64, dtype=torch.float32)
+        x_blk[0] = 0.01  # very low energy -> lowest breakpoint
+        x_blk[1] = math.sqrt(max(1e-4, lam_mid * 0.25) / 64.0)
+        x_blk[2] = math.sqrt(max(1e-2, lam_mid * 2.5) / 64.0)
+        x_blk[3] = math.sqrt(max(1.0, lam_mid * 50.0) / 64.0)  # high energy outlier -> highest breakpoint
+        gpu_cids, gpu_e = compiled.run_online_waterfilling(x_blk, lam_scale=1.0)
+        host_e = x_blk.pow(2).sum(dim=-1)
+        assert torch.allclose(gpu_e, host_e, rtol=1e-3, atol=1e-5)
+        expected_cids = torch.tensor([table._select_bp(float(e)).codec_idx for e in host_e.tolist()], dtype=torch.int32)
+        assert torch.equal(gpu_cids, expected_cids), f"GPU waterfill cids {gpu_cids.tolist()} != host {expected_cids.tolist()}"
+        assert int(gpu_cids[0]) != int(gpu_cids[3])  # quiet vs heavy outlier block select distinct codecs!
+    finally:
+        compiled.close()
+
+
+def test_jacobian_depth_allocation_and_operand_tuple_dp_03_l36() -> None:
+    """Verify Jacobian-weighted depth allocation & solve_operand_tuple_dp wiring (no uniform 1/N or None moments)."""
+    from mesh_compiler.basis_gauge_types import ErrorBudget, WitnessTier
+    from mesh_compiler.graph_lowering_dp import (
+        _compute_jacobian_contract_allocations,
+        _infer_specs_for_graph,
+        _weight_codec_candidates_for_node,
+    )
+
+    ch_e = [100.0] * 64 + [0.1] * 64  # strongly bimodal 1000:1 channel energy spectrum
+    tm_w = ca.TensorMoments(raw_bulk_peak_to_rms2=(6.0, 3.0, 2.0, 1.5), is_measured=True)
+    g = MeshIRGraph(
+        values={
+            "x": IRValue("x", (16, 128), 0, 16 * 128 * 2, buf_kind=1),
+            "w1": IRValue("w1", (128, 128), 0, 128 * 128 * 2, buf_kind=0),
+            "h": IRValue("h", (16, 128), 0, 16 * 128 * 2, buf_kind=1),
+            "w2": IRValue("w2", (128, 128), 0, 128 * 128 * 2, buf_kind=0),
+            "y": IRValue("y", (16, 128), 0, 16 * 128 * 2, buf_kind=1),
+        },
+        nodes=[
+            IRNode(kind=MG_OP_LINEAR, mg_dtype=0, inputs=["x", "w1"], outputs=["h"], u=[16, 128, 128, 0, 0, 0, 0, 0], attrs={"node_id": "lin1", "layer_idx": 0}, op=ContractOp()),
+            IRNode(kind=MG_OP_LINEAR, mg_dtype=0, inputs=["h", "w2"], outputs=["y"], u=[16, 128, 128, 0, 0, 0, 0, 0], attrs={"node_id": "lm_head", "layer_idx": 1}, op=ContractOp()),
+        ],
+        metadata={
+            "empirical_sensitivities": {"lin1": 1.0, "lm_head": 10.0},
+            "channel_energies": {"w1": ch_e, "w2": ch_e},
+            "weight_moments": {"w1": tm_w, "w2": tm_w},
+        },
+    )
+    budget = ErrorBudget(max_total_kl=0.08, max_rel_rmse=0.10, min_witness_tier=WitnessTier.RATE_DISTORTION, temperature=0.7)
+    specs = _infer_specs_for_graph(g)
+    sens, rmse_caps, kl_caps, _seeds = _compute_jacobian_contract_allocations(
+        specs, g, M5_MAX_NODE, error_budget=budget, edge_codec_constraints=None,
+    )
+    # High-sensitivity lm_head MUST receive strictly tighter RMSE & KL caps than lin1 (never uniform 1/2)!
+    assert sens[1] > sens[0]
+    assert rmse_caps[1] < rmse_caps[0]
+    assert kl_caps[1] < kl_caps[0]
+    assert math.isclose(rmse_caps[0] + rmse_caps[1], budget.max_rel_rmse, rel_tol=1e-6)
+
+    w_cands, act_cands = _weight_codec_candidates_for_node(
+        specs[0], g, M5_MAX_NODE, error_budget=budget, edge_codec_constraints=None, n_contracts=2,
+        op_rmse_cap=rmse_caps[0], op_kl_cap=kl_caps[0],
+    )
+    assert len(w_cands) >= 2 and len(act_cands) >= 1
+    # End-to-end compilation under Jacobian budget succeeds cleanly.
+    solved = compile_to_solved_tile_graph(g, M5_MAX_NODE, error_budget=budget, output_names=("y",))
+    assert solved.error_certificate.is_within_budget(budget)
+
+
+def test_dynamic_activation_candidates_blocksplit_and_mixed_radix_03_l37() -> None:
+    """Verify solve_graph_lowering_plan dynamically introduces K-aligned BlockSplitSum & MixedRadixPack activation states."""
+    from mesh_compiler.graph_lowering_dp import (
+        _infer_specs_for_graph,
+        _node_legal_input_states,
+        _spec_with_weight_codec,
+        default_candidate_states_for_node,
+        solve_graph_lowering_plan,
+    )
+
+    bs_w = ca.BlockSplitSum((ca.BlockStratum("hi", 64, ca.ATOM_WIRE_BF16), ca.BlockStratum("lo", 64, ca.ATOM_INT6)))
+    mr_w = ca.MixedRadixPack(ca.ATOM_INT8, row_pack=1, col_pack=2, base_a=1, base_w=5, q_a_max=127, q_w_max=2, k_window=64, carry_free_mma=False, lane_radices=(5, 5), hw_w_bits=8)
+    g = MeshIRGraph(
+        values={
+            "x": IRValue("x", (16, 128), 0, 16 * 128 * 2, buf_kind=1),
+            "w1": IRValue("w1", (128, 128), 0, 128 * 128 * 2, buf_kind=0, codec_expr=bs_w),
+            "h": IRValue("h", (16, 128), 0, 16 * 128 * 2, buf_kind=1),
+            "w2": IRValue("w2", (128, 128), 0, 128 * 128 * 2, buf_kind=0, codec_expr=mr_w),
+            "y": IRValue("y", (16, 128), 0, 16 * 128 * 2, buf_kind=1),
+        },
+        nodes=[
+            IRNode(kind=MG_OP_LINEAR, mg_dtype=0, inputs=["x", "w1"], outputs=["h"], u=[16, 128, 128, 0, 0, 0, 0, 0], attrs={"node_id": "lin_bs"}, op=ContractOp()),
+            IRNode(kind=MG_OP_LINEAR, mg_dtype=0, inputs=["h", "w2"], outputs=["y"], u=[16, 128, 128, 0, 0, 0, 0, 0], attrs={"node_id": "lin_mr"}, op=ContractOp()),
+        ],
+    )
+    # Build aligned BlockSplitSum & MixedRadixPack activation states (absent from static default_candidate_states_for_node).
+    static_cands = default_candidate_states_for_node(M5_MAX_NODE)
+    bs_act_st = PhysicalEdgeRepr.from_codec(ca.BlockSplitSum((ca.BlockStratum("hi", 64, ca.ATOM_WIRE_BF16), ca.BlockStratum("lo", 64, ca.ATOM_INT6))))
+    mr_act_st = PhysicalEdgeRepr.from_codec(mr_w, row_scaled=True)
+    assert bs_act_st not in static_cands and mr_act_st not in static_cands
+
+    specs = _infer_specs_for_graph(g)
+    sp_bs = _spec_with_weight_codec(specs[0], bs_w, M5_MAX_NODE)
+    sp_mr = _spec_with_weight_codec(specs[1], mr_w, M5_MAX_NODE)
+    feas_bs = _node_legal_input_states(sp_bs, (*static_cands, bs_act_st), M5_MAX_NODE)
+    feas_mr = _node_legal_input_states(sp_mr, (*static_cands, mr_act_st), M5_MAX_NODE)
+    assert bs_act_st in feas_bs
+    assert mr_act_st in feas_mr
+
+    # Full Viterbi DP compiles cleanly with dynamically injected states.
+    plan = solve_graph_lowering_plan(g, M5_MAX_NODE, output_names=("y",))
+    assert "lin_bs" in plan.choices and "lin_mr" in plan.choices
+
+
+def test_error_certificate_antithetic_quadrature_and_calibrated_kl_03_l38() -> None:
+    """Verify ErrorCertificate l1 vs l2 antithetic Walsh quadrature and calibrated temperature/Hessian KL."""
+    from mesh_compiler.basis_gauge_types import ErrorCertificate, WitnessTier
+    from mesh_compiler.graph_lowering_dp import _aggregate_error_certificate
+
+    # 1. Disjoint antithetic Walsh rows automatically compose in l2 quadrature (sqrt(0.03^2 + 0.04^2) = 0.05).
+    c_w0 = ErrorCertificate(kl_divergence=0.01, rel_rmse_bound=0.03, witness_tier=WitnessTier.RATE_DISTORTION, sources=("l0",), walsh_rows=(0,))
+    c_w1 = ErrorCertificate(kl_divergence=0.02, rel_rmse_bound=0.04, witness_tier=WitnessTier.RATE_DISTORTION, sources=("l1",), walsh_rows=(1,))
+    c_indep = c_w0.compose(c_w1)
+    assert math.isclose(c_indep.rel_rmse_bound, 0.05, abs_tol=1e-12)
+    assert c_indep.walsh_rows == (0, 1)
+
+    # 2. Same Walsh row or unrotated/empty Walsh rows compose in correlated worst-case l1 sum (0.03 + 0.04 = 0.07).
+    c_w0b = ErrorCertificate(kl_divergence=0.02, rel_rmse_bound=0.04, witness_tier=WitnessTier.RATE_DISTORTION, sources=("l1",), walsh_rows=(0,))
+    assert math.isclose(c_w0.compose(c_w0b).rel_rmse_bound, 0.07, abs_tol=1e-12)
+    c_id0 = ErrorCertificate(kl_divergence=0.01, rel_rmse_bound=0.03, witness_tier=WitnessTier.RATE_DISTORTION, sources=("id0",))
+    c_id1 = ErrorCertificate(kl_divergence=0.02, rel_rmse_bound=0.04, witness_tier=WitnessTier.RATE_DISTORTION, sources=("id1",))
+    assert math.isclose(c_id0.compose(c_id1).rel_rmse_bound, 0.07, abs_tol=1e-12)
+    assert math.isclose(c_id0.compose(c_id1, independent=True).rel_rmse_bound, 0.05, abs_tol=1e-12)
+
+    # 3. Calibrated temperature/Hessian KL strictly depends on T and H (not raw kl_divergence == mse).
+    kl_t1 = ca.calibrate_kl_from_mse(0.01, temperature=1.0, hessian_trace=1.0)
+    kl_t05 = ca.calibrate_kl_from_mse(0.01, temperature=0.5, hessian_trace=1.0)
+    kl_h5 = ca.calibrate_kl_from_mse(0.01, temperature=1.0, hessian_trace=5.0)
+    assert math.isclose(kl_t1, 0.005, abs_tol=1e-12)
+    assert math.isclose(kl_t05, 4.0 * kl_t1, rel_tol=1e-9)
+    assert math.isclose(kl_h5, 5.0 * kl_t1, rel_tol=1e-9)
+
+    # 4. Graph-level _aggregate_error_certificate gives strictly smaller RMSE for distinct antithetic Walsh rows than same row!
+    def _compile_pair(b0: ca.OrthoBasis, b1: ca.OrthoBasis) -> Any:
+        g = MeshIRGraph(
+            values={
+                "x": IRValue("x", (16, 128), 0, 16 * 128 * 2, buf_kind=1),
+                "w1": IRValue("w1", (128, 128), 0, 128 * 128 * 2, buf_kind=0, codec_expr=ca.OrthoWrap(b0, ca.ATOM_INT4)),
+                "h": IRValue("h", (16, 128), 0, 16 * 128 * 2, buf_kind=1),
+                "w2": IRValue("w2", (128, 128), 0, 128 * 128 * 2, buf_kind=0, codec_expr=ca.OrthoWrap(b1, ca.ATOM_INT4)),
+                "y": IRValue("y", (16, 128), 0, 16 * 128 * 2, buf_kind=1),
+            },
+            nodes=[
+                IRNode(kind=MG_OP_LINEAR, mg_dtype=0, inputs=["x", "w1"], outputs=["h"], u=[16, 128, 128, 0, 0, 0, 0, 0], attrs={"node_id": "l0"}, op=ContractOp()),
+                IRNode(kind=MG_OP_LINEAR, mg_dtype=0, inputs=["h", "w2"], outputs=["y"], u=[16, 128, 128, 0, 0, 0, 0, 0], attrs={"node_id": "l1"}, op=ContractOp()),
+            ],
+        )
+        return compile_to_solved_tile_graph(g, M5_MAX_NODE, output_names=("y",))
+
+    s_same = _compile_pair(ca.antithetic_fwht64_basis(0), ca.antithetic_fwht64_basis(0))
+    s_anti = _compile_pair(ca.antithetic_fwht64_basis(0), ca.antithetic_fwht64_basis(1))
+    c_same = _aggregate_error_certificate(s_same.ops, s_same.edges, temperature=1.0)
+    c_anti = _aggregate_error_certificate(s_anti.ops, s_anti.edges, temperature=1.0)
+    assert c_anti.rel_rmse_bound < c_same.rel_rmse_bound * 0.80
+    c_hot = _aggregate_error_certificate(s_anti.ops, s_anti.edges, temperature=0.5, hessian_traces={"w1": 3.0, "w2": 3.0})
+    assert c_hot.kl_divergence > c_anti.kl_divergence * 4.0

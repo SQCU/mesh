@@ -1217,6 +1217,23 @@ def best_hw_operand_for_codec(expr: CodecExpr, node: str | NodeArch) -> HwOperan
     st = _structure_for_node(expr, arch)
     return best if (best := arch.best_mma_operand(st.supported_operands())) is not None else (HwOperand.BF16 if arch.supports_mma(HwOperand.BF16) else HwOperand.F32)
 
+def calibrate_kl_from_mse(
+    rel_mse: float,
+    *,
+    temperature: float = 0.7,
+    hessian_trace: float = 1.0,
+    depth_L: int = 1,
+) -> float:
+    """Calibrated temperature/Hessian logit KL bound: ``0.5 * (H / T^2) * rel_mse * (1 + 0.02 * (L - 1))``."""
+    m = max(0.0, float(rel_mse))
+    if m == 0.0:
+        return 0.0
+    t = max(1e-3, float(temperature))
+    h = max(1e-6, float(hessian_trace))
+    depth_scale = 1.0 + 0.02 * float(max(0, int(depth_L) - 1))
+    return 0.5 * (h / (t * t)) * m * depth_scale
+
+
 def evaluate_codec_expr(
     expr: CodecExpr, *, channel_energies: Sequence[float] | None = None, tensor_moments: TensorMoments | None = None,
     partner_bases: Sequence[OrthoBasis] | None = None, m: int = 8, n: int = 4096, k: int = 4096,
@@ -2610,7 +2627,7 @@ __all__ = [
     "RoundingMode", "ScaleFmt", "ShardSpec", "SparseDtype", "SparseOutlierSplit", "StreamLutCode",
     "SubspaceSplitSum", "TensorMoments", "UnwrappedCodecExpr",
     "WaterfillingBreakpoint", "WaterfillingBreakpointTable", "WorkloadContract", "adjoint_codec_expr", "antithetic_fwht64_basis",
-    "best_hw_operand_for_codec", "bulk_bpe_of", "can_absorb_ortho_into_weight",
+    "best_hw_operand_for_codec", "bulk_bpe_of", "calibrate_kl_from_mse", "can_absorb_ortho_into_weight",
     "codec_expr_structure", "codec_expr_tag", "codec_roofline_factors", "collectives_share_communicator", "crt_garner_constants", "descriptor_to_codec_expr",
     "effective_bpe", "effects_conflict", "evaluate_bilinear_pair", "evaluate_codec_expr", "evaluate_operator_moments",
     "is_forbidden_dense_int8_codec", "is_homomorphic_for_monoid", "is_ortho_invariant_op",

@@ -582,6 +582,13 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                     del active_lanes[sk]
 
         with open_execution_receipt(solved, "CompiledSM120MeshGraph", world_size=self.world_size, acknowledge_single_rank=False) as receipt:
+            self.activation_breakpoint_table: Any = receipt.consume_optional("activation_breakpoint_table", "graph") if receipt is not None else None
+            self.waterfilling_table_bytes: bytes = b""
+            self.waterfilling_cuda_src: str = ""
+            if self.activation_breakpoint_table is not None:
+                from .codec_micro_ir import emit_waterfilling_dispatch_cuda, pack_waterfilling_breakpoint_table
+                self.waterfilling_table_bytes = pack_waterfilling_breakpoint_table(self.activation_breakpoint_table)
+                self.waterfilling_cuda_src = emit_waterfilling_dispatch_cuda(self.activation_breakpoint_table)
             sched = resolve_compiled_schedule(solved, receipt, node_arch=self.node_arch, world_size=self.world_size)
             self._execution_schedule: DagExecutionSchedule = sched
             self._concurrent_overlaps: int = int(sched.concurrent_overlaps)

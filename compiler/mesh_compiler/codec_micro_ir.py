@@ -3653,11 +3653,152 @@ def emit_codec_page_unpack_cuda(expr: CodecExpr, fn_name: str, *, page_bytes: in
     return _emit_codec_page_cuda(expr, fn_name, direction="decode", page_bytes=page_bytes, skip_fwht=skip_fwht)
 
 
+def pack_waterfilling_breakpoint_table(table: Any) -> bytes:
+    """Pack a ``WaterfillingBreakpointTable`` into little-endian POD bytes for runtime GPU waterfilling dispatch.
+
+    Layout:
+      - Header (16 B): ``(num_breakpoints: u32, block_size: u32, target_kl: f32, temperature: f32)``
+      - ``lam_hi[num_breakpoints]: f32`` (with ``+inf`` encoded as ``3.4028235e38`` for fast-math comparison)
+      - ``codec_ids[num_breakpoints]: i32``
+      - ``unit_distortions[num_breakpoints]: f32``
+    """
+    bps = tuple(getattr(table, "breakpoints", ()) or ())
+    nb = len(bps)
+    if nb == 0:
+        raise ValueError("Cannot pack empty WaterfillingBreakpointTable")
+    hdr = struct.pack("<IIff", nb, int(table.block_size), float(table.target_kl), float(table.temperature))
+    lam_hi = struct.pack(f"<{nb}f", *(3.4028234663852886e38 if not math.isfinite(float(b.lam_hi)) else float(b.lam_hi) for b in bps))
+    cids = struct.pack(f"<{nb}i", *(int(b.codec_idx) for b in bps))
+    dists = struct.pack(f"<{nb}f", *(float(b.unit_distortion) for b in bps))
+    return hdr + lam_hi + cids + dists
+
+
+def emit_waterfilling_dispatch_air_ssa(
+    table: Any,
+    fn_name: str = "mesh_waterfill_dispatch",
+) -> tuple[str, tuple[tuple[str, str, str], ...]]:
+    """Emit standalone AIR64 LLVM IR kernel executing online energy-based ``WaterfillingBreakpointTable`` dispatch.
+
+    Each 32-lane SIMD threadgroup handles one 64-element activation block: reduces live block L2 energy
+    ``e_b = sum_{j=0}^{63} x_j^2``, evaluates ``eff_lam = lam_scale * e_b``, performs branchless
+    piecewise-constant breakpoint selection over the compiled table, and writes ``(out_codec_ids[blk], out_energy[blk])``.
+    """
+    bps = tuple(getattr(table, "breakpoints", ()) or ())
+    nb = len(bps)
+    if nb == 0:
+        raise ValueError("Cannot emit AIR waterfilling dispatch for empty WaterfillingBreakpointTable")
+    dyn_args: tuple[tuple[str, str, str], ...] = (
+        ("buf_r", "float", "X"),
+        ("buf_r", "float", "bp_lam_hi"),
+        ("buf_r", "i32", "bp_codec_ids"),
+        ("buf_w", "i32", "out_codec_ids"),
+        ("buf_w", "float", "out_energy"),
+        ("buf_r", "float", "lam_scale_buf"),
+        ("group_u1", "", "blk"),
+        ("lane", "", "lane"),
+    )
+    lines: list[str] = [
+        f"define void @{fn_name}("
+        "float addrspace(1)* %X, float addrspace(1)* %bp_lam_hi, i32 addrspace(1)* %bp_codec_ids, "
+        "i32 addrspace(1)* %out_codec_ids, float addrspace(1)* %out_energy, float addrspace(1)* %lam_scale_buf, "
+        "i32 %blk, i32 %lane) #0 {",
+        "entry:",
+        "  %blk64 = zext i32 %blk to i64",
+        "  %base = shl nuw i64 %blk64, 6",
+        "  %l2 = shl nuw i32 %lane, 1",
+        "  %l2_1 = or i32 %l2, 1",
+        "  %l2_64 = zext i32 %l2 to i64",
+        "  %l2_1_64 = zext i32 %l2_1 to i64",
+        "  %o0 = add nuw i64 %base, %l2_64",
+        "  %o1 = add nuw i64 %base, %l2_1_64",
+        "  %p0 = getelementptr inbounds float, float addrspace(1)* %X, i64 %o0",
+        "  %p1 = getelementptr inbounds float, float addrspace(1)* %X, i64 %o1",
+        "  %x0 = load float, float addrspace(1)* %p0, align 4",
+        "  %x1 = load float, float addrspace(1)* %p1, align 4",
+        "  %sq0 = fmul fast float %x0, %x0",
+        "  %sq1 = fmul fast float %x1, %x1",
+        "  %psq = fadd fast float %sq0, %sq1",
+        "  %eb = call fast float @air.simd_sum.f32(float %psq) #15",
+        "  %is_l0 = icmp eq i32 %lane, 0",
+        "  br i1 %is_l0, label %select_bp, label %done",
+        "select_bp:",
+        "  %lam = load float, float addrspace(1)* %lam_scale_buf, align 4",
+        "  %eff0 = fmul fast float %lam, %eb",
+        "  %pos = fcmp fast ogt float %eff0, 0.000000e+00",
+        "  %eff = select i1 %pos, float %eff0, float 0.000000e+00",
+        f"  %c_last_p = getelementptr inbounds i32, i32 addrspace(1)* %bp_codec_ids, i64 {nb - 1}",
+        "  %c_last = load i32, i32 addrspace(1)* %c_last_p, align 4",
+    ]
+    cur_cid = "%c_last"
+    for bi in range(nb - 2, -1, -1):
+        lines.extend([
+            f"  %lh_p{bi} = getelementptr inbounds float, float addrspace(1)* %bp_lam_hi, i64 {bi}",
+            f"  %lh{bi} = load float, float addrspace(1)* %lh_p{bi}, align 4",
+            f"  %cid_p{bi} = getelementptr inbounds i32, i32 addrspace(1)* %bp_codec_ids, i64 {bi}",
+            f"  %cid{bi} = load i32, i32 addrspace(1)* %cid_p{bi}, align 4",
+            f"  %lt{bi} = fcmp olt float %eff, %lh{bi}",
+            f"  %sel{bi} = select i1 %lt{bi}, i32 %cid{bi}, i32 {cur_cid}",
+        ])
+        cur_cid = f"%sel{bi}"
+    lines.extend([
+        "  %oc_p = getelementptr inbounds i32, i32 addrspace(1)* %out_codec_ids, i64 %blk64",
+        f"  store i32 {cur_cid}, i32 addrspace(1)* %oc_p, align 4",
+        "  %oe_p = getelementptr inbounds float, float addrspace(1)* %out_energy, i64 %blk64",
+        "  store float %eb, float addrspace(1)* %oe_p, align 4",
+        "  br label %done",
+        "done:",
+        "  ret void",
+        "}",
+    ])
+    return "\n".join(lines) + "\n", dyn_args
+
+
+def emit_waterfilling_dispatch_cuda(
+    table: Any,
+    fn_name: str = "sm120_waterfill_dispatch",
+) -> str:
+    """Emit CUDA kernel executing online energy-based ``WaterfillingBreakpointTable`` dispatch on SM120."""
+    bps = tuple(getattr(table, "breakpoints", ()) or ())
+    nb = len(bps)
+    if nb == 0:
+        raise ValueError("Cannot emit CUDA waterfilling dispatch for empty WaterfillingBreakpointTable")
+    return f"""extern "C" __global__ void {fn_name}(
+    const float* __restrict__ X,
+    const float* __restrict__ bp_lam_hi,
+    const int32_t* __restrict__ bp_codec_ids,
+    int32_t* __restrict__ out_codec_ids,
+    float* __restrict__ out_energy,
+    float lam_scale,
+    int32_t n_blocks
+) {{
+    const int32_t blk = (int32_t)blockIdx.x;
+    const uint32_t lane = threadIdx.x & 31u;
+    if (blk >= n_blocks) return;
+    const int64_t base = ((int64_t)blk) << 6;
+    const float x0 = X[base + (int64_t)(lane * 2u)];
+    const float x1 = X[base + (int64_t)(lane * 2u + 1u)];
+    float eb = x0 * x0 + x1 * x1;
+    for (int off = 16; off > 0; off >>= 1) eb += __shfl_xor_sync(0xFFFFFFFFu, eb, off);
+    if (lane == 0u) {{
+        const float eff = fmaxf(0.0f, lam_scale * eb);
+        int32_t sel = bp_codec_ids[{nb - 1}];
+        #pragma unroll
+        for (int i = {nb - 2}; i >= 0; --i) {{
+            if (eff < bp_lam_hi[i]) sel = bp_codec_ids[i];
+        }}
+        out_codec_ids[blk] = sel;
+        out_energy[blk] = eb;
+    }}
+}}
+"""
+
+
 __all__ = [
     "AirSsaBackend", "AppleNaxSramLayout", "BufferSpec", "CodecMicroEmitter", "CodecMicroOp", "CodecMicroProgram",
     "CodecPageLayout", "CodecTransducerSpec", "CombineStrataOp", "CudaBackend", "DequantAtomOp", "DiagonalGaugeOp", "LoadBitsOp", "OrthoTransformOp",
     "QuantEncodeOp", "RadixPackOp", "RadixUnpackOp", "ResidualSubOp", "ScaleApplyOp", "SliceStratumOp",
     "SparseSelectOp", "TransducerFootprint", "TransducerStratum", "codec_page_layout", "compute_apple_nax_sram_layout",
     "describe_transducer_footprint", "emit_codec_air_ssa", "emit_codec_cuda", "emit_codec_page_pack_cuda",
-    "emit_codec_page_unpack_cuda", "lift_domain_to_codec_expr", "lower_codec_expr", "lower_codec_to_transducer",
+    "emit_codec_page_unpack_cuda", "emit_waterfilling_dispatch_air_ssa", "emit_waterfilling_dispatch_cuda",
+    "lift_domain_to_codec_expr", "lower_codec_expr", "lower_codec_to_transducer", "pack_waterfilling_breakpoint_table",
 ]

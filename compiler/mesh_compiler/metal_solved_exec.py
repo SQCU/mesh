@@ -1174,6 +1174,15 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
         dispatches, xfers = list[_MetalKernelDispatch](), list[TileTransferEdge]()
         op_pos, op_span, op_xfer = dict[str, tuple[int, SolvedTileOp]](), dict[str, tuple[int, int]](), dict[str, bool]()
         with open_execution_receipt(solved, "CompiledMetalSolvedGraph", world_size=self.world_size, acknowledge_single_rank=True) as receipt:
+            self.activation_breakpoint_table: Any = receipt.consume_optional("activation_breakpoint_table", "graph") if receipt is not None else None
+            self.waterfilling_table_bytes: bytes = b""
+            self.waterfilling_air_ir: str = ""
+            self._waterfill_dyn_args: tuple[tuple[str, str, str], ...] = ()
+            self._waterfill_pipe: MetalPipeline | None = None
+            if self.activation_breakpoint_table is not None:
+                from .codec_micro_ir import emit_waterfilling_dispatch_air_ssa, pack_waterfilling_breakpoint_table
+                self.waterfilling_table_bytes = pack_waterfilling_breakpoint_table(self.activation_breakpoint_table)
+                self.waterfilling_air_ir, self._waterfill_dyn_args = emit_waterfilling_dispatch_air_ssa(self.activation_breakpoint_table)
             sched = resolve_compiled_schedule(solved, receipt, node_arch=self.node_arch, world_size=self.world_size)
             self._execution_schedule: DagExecutionSchedule = sched
             self._concurrent_overlaps = int(sched.concurrent_overlaps)
@@ -2294,6 +2303,63 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
 
     def submit_step(self, *inputs: torch.Tensor) -> MetalPendingStep:
         return self._submit_impl(inputs)
+
+    def run_online_waterfilling(self, x: torch.Tensor, *, lam_scale: float = 1.0) -> tuple[torch.Tensor, torch.Tensor]:
+        """Execute the compiled AIR64 ``WaterfillingBreakpointTable`` dispatch kernel on live Metal GPU.
+
+        Args:
+            x: Activation tensor whose total element count is a positive multiple of 64.
+            lam_scale: Scalar Lagrangian multiplier scaling live per-block L2 energy ``e_b``.
+
+        Returns:
+            ``(codec_ids[n_blocks]: int32, block_energies[n_blocks]: float32)`` computed on GPU.
+        """
+        if self.activation_breakpoint_table is None or not self.waterfilling_air_ir:
+            raise RuntimeError("CompiledMetalSolvedGraph has no lowered WaterfillingBreakpointTable")
+        xf = x.detach().to(device="cpu", dtype=torch.float32).contiguous().reshape(-1)
+        n_el = int(xf.numel())
+        if n_el <= 0 or (n_el % 64) != 0:
+            raise ValueError(f"run_online_waterfilling requires positive multiple-of-64 elements, got {n_el}")
+        n_blocks = n_el // 64
+        if self._waterfill_pipe is None:
+            from . import air_emitter as ae
+            from .hardware_model import air_capability_for_node
+            cap = air_capability_for_node(self.node_arch)
+            mb = ae.AirModuleBuilder(cap, module_name="mesh_online_waterfill")
+            mb._specs.append(ae.AirKernelSpec(name="mesh_waterfill_dispatch", kind="custom", max_wg_size=32, dyn_args=self._waterfill_dyn_args))
+            mb._bodies.append(self.waterfilling_air_ir)
+            mlib = ae.compile_air_metallib(mb.build_ir(), cap)
+            self._waterfill_pipe = self._load_pipelines(mlib, ("mesh_waterfill_dispatch",), "apple_air")["mesh_waterfill_dispatch"]
+        nb_bp = len(self.activation_breakpoint_table.breakpoints)
+        lam_hi_bytes = self.waterfilling_table_bytes[16 : 16 + 4 * nb_bp]
+        cid_bytes = self.waterfilling_table_bytes[16 + 4 * nb_bp : 16 + 8 * nb_bp]
+        bx = self.device.alloc_buffer(max(16, n_el * 4))
+        blh = self.device.alloc_buffer(max(16, len(lam_hi_bytes)))
+        bcid = self.device.alloc_buffer(max(16, len(cid_bytes)))
+        bout_c = self.device.alloc_buffer(max(16, n_blocks * 4))
+        bout_e = self.device.alloc_buffer(max(16, n_blocks * 4))
+        blam = self.device.alloc_buffer(16)
+        try:
+            bx.copy_from_bytes(struct.pack(f"<{n_el}f", *xf.tolist()), 0)
+            blh.copy_from_bytes(lam_hi_bytes, 0)
+            bcid.copy_from_bytes(cid_bytes, 0)
+            blam.copy_from_bytes(struct.pack("<f", float(lam_scale)), 0)
+            enc = self.device.new_command_encoder()
+            enc.set_pipeline(self._waterfill_pipe)
+            enc.set_buffer(bx, 0, 0)
+            enc.set_buffer(blh, 0, 1)
+            enc.set_buffer(bcid, 0, 2)
+            enc.set_buffer(bout_c, 0, 3)
+            enc.set_buffer(bout_e, 0, 4)
+            enc.set_buffer(blam, 0, 5)
+            enc.dispatch((n_blocks, 1, 1), (32, 1, 1))
+            enc.commit_async().wait()
+            cids = torch.tensor(struct.unpack(f"<{n_blocks}i", ctypes.string_at(bout_c.ptr, n_blocks * 4)), dtype=torch.int32)
+            energies = torch.tensor(struct.unpack(f"<{n_blocks}f", ctypes.string_at(bout_e.ptr, n_blocks * 4)), dtype=torch.float32)
+            return cids, energies
+        finally:
+            for bf in (bx, blh, bcid, bout_c, bout_e, blam):
+                bf.close()
 
     @staticmethod
     def _encode_metal_dispatch(
