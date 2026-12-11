@@ -1896,7 +1896,13 @@ def pack_weights_for_solved_graph(
             w_raw = raw.detach()
             sh, nel, rbytes = tuple(int(d) for d in w_raw.shape), int(w_raw.numel()), int(w_raw.numel() * w_raw.element_size())
             out_had_basis: tuple[OrthoBasis, bool] | None = None
-            if w_raw.ndim == 2 and sh[0] >= 64 and (sh[0] % 64) == 0:
+            w_ct_consumers = [op for op in solved.ops if ename in op.in_edges[1:] and op.tile_program is not None and op.tile_program.has_contraction]
+            all_tb_false_w = bool(w_ct_consumers) and all(
+                not bool(dict(op.tile_program.metadata).get("trans_b", True))
+                for op in w_ct_consumers if op.tile_program is not None
+            )
+            out_axis_len = sh[1] if (w_raw.ndim == 2 and all_tb_false_w) else (sh[0] if w_raw.ndim == 2 else 0)
+            if w_raw.ndim == 2 and out_axis_len >= 64 and (out_axis_len % 64) == 0:
                 consumer_out_bases: list[tuple[OrthoBasis, bool] | None] = []
                 for op in solved.ops:
                     op_a = dict(op.attrs)
@@ -1915,7 +1921,12 @@ def pack_weights_for_solved_graph(
                 out_had_basis = unique_out_bases[0] if (len(unique_out_bases) == 1 and unique_out_bases[0] is not None) else None
                 if out_had_basis is not None:
                     out_ob, out_tr = out_had_basis
-                    w_raw = _apply_ortho_torch(w_raw.float().transpose(0, 1).contiguous(), out_ob, inverse=out_tr).transpose(0, 1).contiguous().to(w_raw.dtype)
+                    if all_tb_false_w:
+                        # For trans_b=False (e.g. linear_dx = dY @ W), the output axis is axis 1 (last axis) of W.
+                        w_raw = _apply_ortho_torch(w_raw.float().contiguous(), out_ob, inverse=out_tr).to(w_raw.dtype)
+                    else:
+                        # For trans_b=True (e.g. linear = X @ W^T), the output axis is axis 0 of W.
+                        w_raw = _apply_ortho_torch(w_raw.float().transpose(0, 1).contiguous(), out_ob, inverse=out_tr).transpose(0, 1).contiguous().to(w_raw.dtype)
             cexpr = (
                 ((codec_exprs.get(ename) or codec_exprs.get(rec_sd_key)) if codec_exprs else None)
                 or next((ce for op in solved.ops if ename in op.in_edges for ce in (getattr(op.tile_program, "weight_codec", None), dict(op.attrs).get("weight_codec"), dict(op.attrs).get("codec_expr"), getattr(op.orig_ir_node, "attrs", {}).get("weight_codec") if op.orig_ir_node else None, getattr(op.orig_ir_node, "attrs", {}).get("codec_expr") if op.orig_ir_node else None) if isinstance(ce, CodecExpr)), None)

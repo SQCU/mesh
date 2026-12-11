@@ -1172,14 +1172,16 @@ def resolve_canonical_epilogue(prog: TileMonoidProgram, epilogue_expr: Any = Non
     scalar_expr = ep.get("epilogue_expr", meta.get("epilogue_expr", None))
     quantizes_i8 = "quant_i8" in op_kinds
     quantizes_fp8 = "quant_fp8" in op_kinds
-    has_non_scalar_stage = has_bias or has_residual or (ortho_transform is not None) or bool(has_fwht64 and not skip_fwht) or quantizes_i8 or quantizes_fp8
+    explicit_ifwht = "ifwht64" in op_kinds
+    emit_fwht64 = bool(has_fwht64 and (explicit_ifwht or not skip_fwht))
+    has_non_scalar_stage = has_bias or has_residual or (ortho_transform is not None) or emit_fwht64 or quantizes_i8 or quantizes_fp8
     if scalar_expr is not None:
         is_scalar_only = not has_non_scalar_stage
         is_identity = False
     else:
         is_scalar_only = (not has_non_scalar_stage and not act_conflict and (act is None or _is_hw_unary_act(act)) and all(_is_hw_unary_act(op) for op in op_kinds) and len(op_kinds) <= 1 and (act is None or all(op == act for op in op_kinds)))
         is_identity = is_scalar_only and act is None and not op_kinds and alpha == 1.0 and beta == 0.0 and softcap == 0.0
-    return CanonicalEpiloguePlan(act, alpha, beta, softcap, has_bias, has_residual, ortho_transform, bool(has_fwht64 and not skip_fwht), walsh_row, skip_fwht, direct_ring_publish, is_identity, is_scalar_only, not is_identity, rad_sign_mask, has_fwht64, scalar_expr, quantizes_i8, quantizes_fp8)
+    return CanonicalEpiloguePlan(act, alpha, beta, softcap, has_bias, has_residual, ortho_transform, emit_fwht64, walsh_row, skip_fwht, direct_ring_publish, is_identity, is_scalar_only, not is_identity, rad_sign_mask, has_fwht64, scalar_expr, quantizes_i8, quantizes_fp8)
 
 def reject_dense_int8_materialization(prog: TileMonoidProgram) -> None:
     """Fail-closed invariant: no contraction or attention may materialize a uniform dense INT8 tensor across all tiles."""

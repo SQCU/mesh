@@ -1668,7 +1668,7 @@ def _emit_row_quant_or_fwht_tail(
     eval_pair_vec: Callable[[str, str], tuple[str, str]] | None, ret_blk: str, tg_pfx: str,
     deadzone_thresh: float = 0.0, deadzone_scale: float = 1.0, skip_mask_block: int = 0, km_row64: str = "",
     ozaki_cfg: tuple[tuple[int, ...], int, int, int, bool, int, int] | None = None,
-    rows_tot: int = 0,
+    rows_tot: int = 0, is_inv_fwht: bool = False,
 ) -> None:
     """Single composable per-row transform tail (FWHT64, outlier-split, per-row i8/ternary, block64, Ozaki CRT)."""
     t_init, t_step = ("%tid", nsg * 32) if nsg > 1 else ("%lane", 32)
@@ -1900,8 +1900,13 @@ def _emit_row_quant_or_fwht_tail(
             z0 = em.emit_if_val(ok0, lambda: eval_col(c0, f"{pfx}_0"), _F32_ZERO, pfx=f"{pfx}_v0")
             z1 = em.emit_if_val(ok1, lambda: eval_col(c1, f"{pfx}_1"), _F32_ZERO, pfx=f"{pfx}_v1")
         if do_fwht:
-            fw_ir, z0, z1 = _emit_fwht64_ssa(z0, z1, "%lane", em.ssa(f"{tg_pfx}fw")[1:], apply_sign=(rad_hoist_mask is not None))
-            em.emit_block(fw_ir)
+            if is_inv_fwht and rad_hoist_mask is not None:
+                fw_ir, z0, z1 = _emit_fwht64_ssa(z0, z1, "%lane", em.ssa(f"{tg_pfx}fw")[1:], apply_sign=False)
+                em.emit_block(fw_ir)
+                z0, z1 = em.f32_mul(z0, "%rs0", f"{pfx}_ir0"), em.f32_mul(z1, "%rs1", f"{pfx}_ir1")
+            else:
+                fw_ir, z0, z1 = _emit_fwht64_ssa(z0, z1, "%lane", em.ssa(f"{tg_pfx}fw")[1:], apply_sign=(rad_hoist_mask is not None))
+                em.emit_block(fw_ir)
         if deadzone_thresh > 0.0:
             z0 = _emit_deadzone_f32(em, z0, deadzone_thresh, f"{pfx}_dz0")
             z1 = _emit_deadzone_f32(em, z1, deadzone_thresh, f"{pfx}_dz1")
@@ -1988,7 +1993,7 @@ def _emit_row_transform_kernel(
     radix_pack_gen_cfg: tuple[int, int, int, tuple[float, bool, TensorAtom, TensorAtom] | None] | None = None,
     ozaki_cfg: tuple[tuple[int, ...], int, int, bool, int, int] | None = None,
     deadzone_thresh: float = 0.0, deadzone_scale: float = 1.0, skip_mask_block: int = 0, skip_mask_bm: int = 32,
-    coherent_in_va: bool = False,
+    coherent_in_va: bool = False, is_inv_fwht: bool = False,
 ) -> tuple[AirKernelSpec, str]:
     """Single unified Apple AIR row-transform transducer (per-row i8/ternary, radix-pack2, block64, Ozaki CRT)."""
     nsg = max(1, min(8, int(nsg)))
@@ -2251,7 +2256,7 @@ def _emit_row_transform_kernel(
         ret_blk=ret_blk, tg_pfx=tg_pfx, deadzone_thresh=deadzone_thresh, deadzone_scale=deadzone_scale,
         skip_mask_block=skip_mask_block, km_row64=km_row64,
         ozaki_cfg=(ozaki_cfg[0], ozaki_cfg[1], ozaki_cfg[2], rows, ozaki_cfg[3], ozaki_cfg[4], ozaki_cfg[5]) if ozaki_cfg is not None else None,
-        rows_tot=rows,
+        rows_tot=rows, is_inv_fwht=is_inv_fwht,
     )
     return em.finish_kernel(args, ret_blk, max_wg=max_wg)
 
@@ -2460,6 +2465,9 @@ def _lower_pointwise_kernel(prog: TileMonoidProgram, kernel_name: str, plan: Can
         scale_mode = str(meta.get("scale_mode", "per_row" if do_qi8 else "block64")).strip().lower()
         args_rw = tuple(in_args + [("buf_w", _atom_llvm_ty(o_atom)[1], "Z")] + ([("buf_w", "float", "SX")] if do_qi8 else []) + ([("buf_w", "bfloat", "O_hi")] if outlier_split_k > 0 else []) + ([("buf_rw", "i32", "K_MASK")] if smb > 0 else []) + ([("tid", "", "tid"), ("group_u2", "", "group")] if pw_nsg > 1 else [("lane", "", "lane"), ("group_u2", "", "group")]))
         rad_m = int(plan.rad_sign_mask) & ((1 << 64) - 1)
+        is_inv_fwht_pw = any(str(op).lower() == "ifwht64" for op in (meta.get("epilogue_op_kinds") or ())) or any(
+            getattr(ep, "expr_kind", "") == "ifwht64" for ep in (meta.get("epilogue_ops") or ())
+        )
         vec_in = all_bf16 and ((C_pw % 64) == 0) and ((outlier_split_k % 2) == 0)
         return _emit_row_transform_kernel(
             kernel_name, rows=R_pw, cols=C_pw, nsg=pw_nsg, args=args_rw, out_buf="%Z", scale_buf="%SX", out_atom=o_atom,
@@ -2468,6 +2476,7 @@ def _lower_pointwise_kernel(prog: TileMonoidProgram, kernel_name: str, plan: Can
             use_tg_cache=((C_pw - outlier_split_k) <= 4096) if outlier_split_k > 0 else (bool(tile_plan.use_tg_cache) if tile_plan is not None else (C_pw <= 4096)),
             eval_col_fn=_pw_one, eval_pair_fn=_pw_pair_bf16 if vec_in else None, tg_pfx="pw",
             deadzone_thresh=dz_thr, deadzone_scale=dz_sc, skip_mask_block=smb, skip_mask_bm=sm_bm,
+            is_inv_fwht=is_inv_fwht_pw,
         )
 
     args = in_args + [("buf_w", _atom_llvm_ty(o_atom)[1], "Z"), ("gid_u1", "", "gid")]
@@ -2657,7 +2666,7 @@ def _lower_repr_convert_kernel(prog: TileMonoidProgram, kernel_name: str, plan: 
             eval_col_fn=rc_eval_one,
             eval_pair_fn=(lambda e, rb, col, p: _load_bf16_pair_f32(e, x_buf_v, e.i64_offset(rb, col, 1, f"{p}_i"), f"{p}_rcx", coherent=coh_in_va)) if vec_rc else None,
             tg_pfx="rc", deadzone_thresh=dz_thr, deadzone_scale=dz_sc, skip_mask_block=smb, skip_mask_bm=sm_bm,
-            coherent_in_va=coh_in_va,
+            coherent_in_va=coh_in_va, is_inv_fwht=is_inv_fwht,
         )
 
     args = [("buf_r", _atom_llvm_ty(src_a)[1], "X")] + ([("buf_r", "float", "SX_IN")] if src_q else []) + ([("buf_r", "float", "GAUGE")] if needs_gauge else []) + [("buf_w", _atom_llvm_ty(dst_a)[1], "Y")] + ([("buf_w", "float", "SY_OUT")] if dst_q else []) + [("lane", "", "lane"), ("group_u2", "", "group")]

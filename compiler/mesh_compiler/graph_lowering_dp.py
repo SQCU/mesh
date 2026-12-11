@@ -1482,6 +1482,11 @@ def _build_tile_program_for_node(spec: _NodeSpec, in_state: PhysicalEdgeRepr, ou
         r_pw, c_pw, fv = max(1, spec.batch * spec.m), max(1, spec.n), (spec.ir_node.f if spec.ir_node is not None else ())
         alpha = float(fv[0]) if len(fv) > 0 else float(ad.get("alpha", 1.0))
         pw_meta = _stream_ext_meta(out_state)
+        if "ifwht64" in ep_k and isinstance(in_state.basis, Fwht64Basis):
+            pw_meta["rad_sign_mask"] = int(in_state.basis.effective_rad_sign_mask)
+            pw_meta["skip_fwht"] = False
+        elif "fwht64" in ep_k and isinstance(out_state.basis, Fwht64Basis):
+            pw_meta["rad_sign_mask"] = int(out_state.basis.effective_rad_sign_mask)
         bmod = int(ad["shape"][-1]) if (op.broadcast_mod > 0 and isinstance(ad.get("shape"), (tuple, list)) and ad["shape"]) else (c_pw if op.broadcast_mod > 0 else 0)
         return _apply_preserved_program_fields(lift_pointwise_to_tile_ir(max(1, spec.out_elems or (r_pw * c_pw)), pw, rows=r_pw, cols=c_pw, in_atom=ia, out_atom=poa, alpha=1.0 if (alpha == 0.0 and pw not in ("scale", "add_scale", "res_scale", "add_const", "rsub_const")) else alpha, beta=float(fv[1]) if len(fv) > 1 else float(ad.get("beta", 0.0)), epilogue_ops=tuple(EpilogueNode(f"ep_{i}", ("Z",), ek) for i, ek in enumerate(ep_k)), expr=op.expr, broadcast_mod=bmod, is_bwd=op.is_bwd, bwd_of=op.bwd_of, name=spec.node_id), spec, in_state, extra_meta=pw_meta or None)
     if isinstance(op, IndexMapOp):
