@@ -1729,15 +1729,20 @@ def run_live_distributed_suite(
             h0, h1 = hosts_sm[0], hosts_sm[1]
             with ThreadPoolExecutor(max_workers=2) as sex:
                 list(sex.map(lambda h: _sync_stage_to_host(local_stage, h), (h0, h1)))
-            # Copy compiled libsm120_*.so into stage on h0, and sync to h1 so both hosts load identical binaries
+            # Copy compiled libsm120_*.so into stage on h0, and stream from h0 -> h1 via controller SSH
             subprocess.run(
                 ["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", h0, "cp -f ~/mesh/compiler/mesh_compiler/csrc/libsm120_*.so ~/mesh-pareto-stage/compiler/mesh_compiler/csrc/"],
                 capture_output=True, text=True, check=False, timeout=15,
             )
-            subprocess.run(
-                ["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", h0, f"scp -q -o BatchMode=yes ~/mesh-pareto-stage/compiler/mesh_compiler/csrc/libsm120_*.so {shlex.quote(h1)}:~/mesh-pareto-stage/compiler/mesh_compiler/csrc/"],
-                capture_output=True, text=True, check=False, timeout=25,
+            tar_pull = subprocess.run(
+                ["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", h0, "tar -C ~/mesh/compiler/mesh_compiler/csrc -cf - libsm120_ep_ipc.so libsm120_ops.so"],
+                capture_output=True, check=False, timeout=20,
             )
+            if tar_pull.returncode == 0 and tar_pull.stdout:
+                subprocess.run(
+                    ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", h1, "mkdir -p ~/mesh-pareto-stage/compiler/mesh_compiler/csrc && tar -C ~/mesh-pareto-stage/compiler/mesh_compiler/csrc -xf -"],
+                    input=tar_pull.stdout, capture_output=True, check=False, timeout=20,
+                )
             loc_ips_h0 = ",".join(str(r["local_ip"]) for r in nic_rails)
             peer_ips_h0 = ",".join(str(r["peer_ip"]) for r in nic_rails)
             port_base0 = 29100 + (os.getpid() % 500) * 16
