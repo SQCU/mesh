@@ -403,8 +403,9 @@ private:
 	friend class MeshUKProbeUserClient;
 	IOReturn publishVolume(MeshUKSharedExtent *extent, uint64_t &handle);
 	MeshUKSharedExtent *retainVolume(uint64_t handle);
-	bool retireVolumes(MeshUKProbeUserClient *owner, uint64_t handle, MeshUKVolumeUser *&users);
-	void releaseVolume(MeshUKSharedExtent *extent, MeshUKVolumeUser *user = nullptr);
+	bool retireVolumes(MeshUKProbeUserClient *owner, uint64_t handle, MeshUKVolumeUser *&users,
+	                   IOReturn &status);
+	IOReturn releaseVolume(MeshUKSharedExtent *extent, MeshUKVolumeUser *user = nullptr);
 
 	IOLock *fVolLock {nullptr};
 	MeshUKSharedExtent *fVolumes[MESH_UK_MAX_ARENA_EXTENTS] {};
@@ -446,7 +447,7 @@ private:
 		MeshUKArenaBinding *nextRetired;
 	};
 
-	void destroyArenaBinding(MeshUKArenaBinding *binding);
+	IOReturn destroyArenaBinding(MeshUKArenaBinding *binding);
 	MeshUKArenaBinding *retireArenaBindingLocked(MeshUKArenaBinding *binding);
 	IOReturn releaseDirectMappingsLockedSafe();
 	IOReturn releaseRingsLockedSafe();
@@ -455,17 +456,20 @@ private:
 	IOReturn drainDoorbells(bool waitForWire);
 	IOReturn releaseRingResources();
 	void faultTeardown(IOReturn status);
-	void releaseWireCmdsLockedSafe();
+	IOReturn recordPinCleanup(IOReturn status);
+	IOReturn completeSessionPin(IOMemoryDescriptor *md, uint64_t bytes,
+	                            IODirection direction = kIODirectionInOut);
+	IOReturn releaseWireCmdsLockedSafe();
 	IOReturn releasePathsLockedSafe(uint32_t mask = 3u);
 	void beginPathDeactivation(IOThunderboltPath *path, bool rx);
 	IOReturn waitForPathDeactivation(uint32_t mask);
-	void finishPathDeactivation(IOThunderboltPath *path, bool rx, IOReturn status);
-	void unpinArenaSlotLockedSafe(uint32_t slot);
-	void unpinArenaLockedSafe();
+	IOReturn finishPathDeactivation(IOThunderboltPath *path, bool rx, IOReturn status);
+	IOReturn unpinArenaSlotLockedSafe(uint32_t slot);
+	IOReturn unpinArenaLockedSafe();
 	IOReturn pinArenaSlot(uint64_t slot, uint64_t va, uint64_t len,
 	                     uint64_t dir, uint64_t handle, uint64_t *output, bool legacy = false);
-	void unpinBufferLockedSafe();
-	void reclaimRetiredPins();
+	IOReturn unpinBufferLockedSafe();
+	IOReturn reclaimRetiredPins();
 	void detachEventsLockedSafe();
 	IOReturn quiesceSession(bool localOnly = false);
 	IOReturn quiesceVolumeUsers(MeshUKVolumeUser *&users);
@@ -541,6 +545,7 @@ private:
 	bool fQuiescing {false};
 	bool fTeardownFaulted {false};
 	IOReturn fTeardownStatus {kIOReturnSuccess};
+	IOReturn fPinCleanupStatus {kIOReturnSuccess};
 	uint64_t fPendingVolumeHandle {0};
 	MeshUKVolumeUser *fVolumeUnpinUsers {nullptr};
 	MeshUKVolumeUser *fQuiesceUsers {nullptr};
@@ -725,15 +730,20 @@ static IOReturn preparePinnedMemory(task_t task, uint64_t va, uint64_t bytes, IO
 	return kr;
 }
 
-static void completePinnedMemory(IOMemoryDescriptor *md, uint64_t bytes,
-                                IODirection direction = kIODirectionInOut) {
+static IOReturn firstFailure(IOReturn first, IOReturn second) {
+	return first == kIOReturnSuccess ? second : first;
+}
+
+static IOReturn completePinnedMemory(IOMemoryDescriptor *md, uint64_t bytes,
+                                    IODirection direction = kIODirectionInOut) {
 	const IOReturn status = md->complete(direction);
 	if (status == kIOReturnSuccess) {
 		OSAddAtomic64(-static_cast<SInt64>(bytes), &gMeshUKGlobalPinnedBytes);
+		md->release();
 	} else {
 		MESH_UK_LOG("pinned memory completion failed (%#x, %llu bytes)", status, bytes);
 	}
-	md->release();
+	return status;
 }
 
 void MeshUKSharedExtent::enterDMA() {
@@ -806,7 +816,7 @@ MeshUKSharedExtent *MeshUKProbe::retainVolume(uint64_t handle) {
 	return extent;
 }
 
-void MeshUKProbe::releaseVolume(MeshUKSharedExtent *extent, MeshUKVolumeUser *user) {
+IOReturn MeshUKProbe::releaseVolume(MeshUKSharedExtent *extent, MeshUKVolumeUser *user) {
 	IOLockLock(fVolLock);
 	if (user && !extent->retired) {
 		*user->prev = user->next;
@@ -822,9 +832,10 @@ void MeshUKProbe::releaseVolume(MeshUKSharedExtent *extent, MeshUKVolumeUser *us
 		user->client->release();
 		IOFree(user, sizeof(*user));
 	}
+	IOReturn status = kIOReturnSuccess;
 	if (last) {
 		if (extent->md) {
-			completePinnedMemory(extent->md, extent->bytes);
+			status = completePinnedMemory(extent->md, extent->bytes);
 		}
 		task_deallocate(extent->sourceTask);
 		if (extent->cmdLock) {
@@ -832,9 +843,11 @@ void MeshUKProbe::releaseVolume(MeshUKSharedExtent *extent, MeshUKVolumeUser *us
 		}
 		IOFree(extent, sizeof(*extent));
 	}
+	return status;
 }
 
-bool MeshUKProbe::retireVolumes(MeshUKProbeUserClient *owner, uint64_t handle, MeshUKVolumeUser *&users) {
+bool MeshUKProbe::retireVolumes(MeshUKProbeUserClient *owner, uint64_t handle, MeshUKVolumeUser *&users,
+                                IOReturn &status) {
 	const uint64_t first = handle == 0 ? 0 : handle & 0xFFFFULL;
 	const uint64_t limit = handle == 0 ? MESH_UK_MAX_ARENA_EXTENTS : first + 1;
 	bool found = false;
@@ -859,7 +872,7 @@ bool MeshUKProbe::retireVolumes(MeshUKProbeUserClient *owner, uint64_t handle, M
 		IOLockUnlock(fVolLock);
 		if (extent) {
 			found = true;
-			releaseVolume(extent);
+			status = firstFailure(status, releaseVolume(extent));
 		}
 	}
 	return found;
@@ -1228,6 +1241,24 @@ void MeshUKProbeUserClient::faultTeardown(IOReturn status) {
 	MESH_UK_LOG("hardware teardown unconfirmed (%#x); retaining DMA backing", status);
 }
 
+IOReturn MeshUKProbeUserClient::recordPinCleanup(IOReturn status) {
+	if (status != kIOReturnSuccess) {
+		IOLockLock(fSessionLock);
+		fPinCleanupStatus = firstFailure(fPinCleanupStatus, status);
+		fLocalQuiesceDone = false;
+		fQuiesceDone = false;
+		fQuiesced = true;
+		IOLockUnlock(fSessionLock);
+		fProvider->transitionState(kMeshUKFaulted);
+	}
+	return status;
+}
+
+IOReturn MeshUKProbeUserClient::completeSessionPin(IOMemoryDescriptor *md, uint64_t bytes,
+                                                   IODirection direction) {
+	return recordPinCleanup(completePinnedMemory(md, bytes, direction));
+}
+
 template <class Queue>
 static IOReturn stopRingQueue(Queue *queue) {
 	if (!queue) {
@@ -1337,9 +1368,9 @@ IOReturn MeshUKProbeUserClient::releaseRingResources() {
 		status = releasePathsLockedSafe();
 	}
 	if (status == kIOReturnSuccess) {
-		releaseWireCmdsLockedSafe();
-		unpinArenaLockedSafe();
-		reclaimRetiredPins();
+		status = releaseWireCmdsLockedSafe();
+		status = firstFailure(status, unpinArenaLockedSafe());
+		status = firstFailure(status, reclaimRetiredPins());
 	}
 	return status;
 }
@@ -1351,10 +1382,11 @@ static void clearArenaDMA(IODMACommand *dma) {
 	}
 }
 
-void MeshUKProbeUserClient::destroyArenaBinding(MeshUKArenaBinding *binding) {
+IOReturn MeshUKProbeUserClient::destroyArenaBinding(MeshUKArenaBinding *binding) {
 	if (!binding) {
-		return;
+		return kIOReturnSuccess;
 	}
+	IOReturn status = kIOReturnSuccess;
 	auto *shared = binding->shared;
 	if (shared) {
 		shared->enterDMA();
@@ -1363,14 +1395,15 @@ void MeshUKProbeUserClient::destroyArenaBinding(MeshUKArenaBinding *binding) {
 	clearArenaDMA(binding->rxDMA);
 	if (shared) {
 		shared->leaveDMA();
-		fProvider->releaseVolume(shared, binding->volumeUser);
+		status = recordPinCleanup(fProvider->releaseVolume(shared, binding->volumeUser));
 	}
 	if (binding->privateMD) {
-		completePinnedMemory(binding->privateMD, binding->bytes);
+		status = firstFailure(status, completeSessionPin(binding->privateMD, binding->bytes));
 	}
 	OSSafeReleaseNULL(binding->txMapper);
 	OSSafeReleaseNULL(binding->rxMapper);
 	IOFree(binding, sizeof(*binding));
+	return status;
 }
 
 MeshUKProbeUserClient::MeshUKArenaBinding *MeshUKProbeUserClient::retireArenaBindingLocked(
@@ -1384,20 +1417,21 @@ MeshUKProbeUserClient::MeshUKArenaBinding *MeshUKProbeUserClient::retireArenaBin
 	return binding;
 }
 
-void MeshUKProbeUserClient::unpinArenaSlotLockedSafe(uint32_t slot) {
+IOReturn MeshUKProbeUserClient::unpinArenaSlotLockedSafe(uint32_t slot) {
 	IOLockLock(fSessionLock);
 	auto *binding = retireArenaBindingLocked(fArenaSlots[slot]);
 	fArenaSlots[slot] = nullptr;
 	IOLockUnlock(fSessionLock);
-	destroyArenaBinding(binding);
+	return destroyArenaBinding(binding);
 }
 
-void MeshUKProbeUserClient::unpinArenaLockedSafe() {
+IOReturn MeshUKProbeUserClient::unpinArenaLockedSafe() {
 	if (!fSessionLock) {
-		return;
+		return kIOReturnSuccess;
 	}
+	IOReturn status = kIOReturnSuccess;
 	for (uint32_t i = 0; i < MESH_UK_MAX_ARENA_EXTENTS; ++i) {
-		unpinArenaSlotLockedSafe(i);
+		status = firstFailure(status, unpinArenaSlotLockedSafe(i));
 	}
 	IOLockLock(fSessionLock);
 	const bool reclaim = !fRingsStarted && fDirectMappedMask == 0 && !fTeardownFaulted;
@@ -1410,12 +1444,13 @@ void MeshUKProbeUserClient::unpinArenaLockedSafe() {
 	IOLockUnlock(fSessionLock);
 	for (uint64_t i = 0; i < count; ++i) {
 		auto *next = retired->nextRetired;
-		destroyArenaBinding(retired);
+		status = firstFailure(status, destroyArenaBinding(retired));
 		retired = next;
 	}
+	return status;
 }
 
-void MeshUKProbeUserClient::unpinBufferLockedSafe() {
+IOReturn MeshUKProbeUserClient::unpinBufferLockedSafe() {
 	IOLockLock(fSessionLock);
 	if (auto *pin = fPinnedBuffer) {
 		fPinnedBuffer = nullptr;
@@ -1424,10 +1459,10 @@ void MeshUKProbeUserClient::unpinBufferLockedSafe() {
 		++fRetiredPinCount;
 	}
 	IOLockUnlock(fSessionLock);
-	reclaimRetiredPins();
+	return reclaimRetiredPins();
 }
 
-void MeshUKProbeUserClient::reclaimRetiredPins() {
+IOReturn MeshUKProbeUserClient::reclaimRetiredPins() {
 	IOLockLock(fSessionLock);
 	const bool reclaim = !fRingsStarted && fDirectMappedMask == 0 && !fTeardownFaulted;
 	auto *pin = reclaim ? fRetiredPins : nullptr;
@@ -1437,14 +1472,16 @@ void MeshUKProbeUserClient::reclaimRetiredPins() {
 		fRetiredPinCount = 0;
 	}
 	IOLockUnlock(fSessionLock);
+	IOReturn status = kIOReturnSuccess;
 	for (uint64_t i = 0; i < count; ++i) {
 		auto *next = pin->next;
 		clearArenaDMA(pin->dma);
-		completePinnedMemory(pin->md, pin->bytes);
+		status = firstFailure(status, completeSessionPin(pin->md, pin->bytes));
 		pin->mapper->release();
 		IOFree(pin, sizeof(*pin));
 		pin = next;
 	}
+	return status;
 }
 
 void MeshUKProbeUserClient::detachEventsLockedSafe() {
@@ -1474,7 +1511,7 @@ void MeshUKProbeUserClient::detachEventsLockedSafe() {
 	OSSafeReleaseNULL(wl);
 }
 
-void MeshUKProbeUserClient::releaseWireCmdsLockedSafe() {
+IOReturn MeshUKProbeUserClient::releaseWireCmdsLockedSafe() {
 	IOThunderboltTransmitCommand *txCmds[MESH_UK_WIRE_POOL] = {nullptr};
 	IOThunderboltReceiveCommand *rxCmds[MESH_UK_WIRE_POOL] = {nullptr};
 	IOMemoryDescriptor *txMD = nullptr;
@@ -1509,15 +1546,17 @@ void MeshUKProbeUserClient::releaseWireCmdsLockedSafe() {
 			rxCmds[i]->release();
 		}
 	}
+	IOReturn status = kIOReturnSuccess;
 	if (txMD) {
-		completePinnedMemory(txMD, bytes, kIODirectionOut);
+		status = completeSessionPin(txMD, bytes, kIODirectionOut);
 	}
 	if (rxMD) {
-		completePinnedMemory(rxMD, bytes, kIODirectionIn);
+		status = firstFailure(status, completeSessionPin(rxMD, bytes, kIODirectionIn));
 	}
+	return status;
 }
 
-void MeshUKProbeUserClient::finishPathDeactivation(IOThunderboltPath *path, bool rx, IOReturn status) {
+IOReturn MeshUKProbeUserClient::finishPathDeactivation(IOThunderboltPath *path, bool rx, IOReturn status) {
 	if (path && status == kIOReturnSuccess) {
 		status = path->deallocate();
 	}
@@ -1531,6 +1570,7 @@ void MeshUKProbeUserClient::finishPathDeactivation(IOThunderboltPath *path, bool
 	if (status == kIOReturnSuccess) {
 		OSSafeReleaseNULL(path);
 	}
+	return status;
 }
 
 void MeshUKProbeUserClient::beginPathDeactivation(IOThunderboltPath *path, bool rx) {
@@ -1623,10 +1663,12 @@ IOReturn MeshUKProbeUserClient::quiesceSession(bool localOnly) {
 	if (!localOnly) {
 		const IOReturn local = quiesceSession(true);
 		if (!beginVolumeTraversal()) {
-			return kIOReturnTimeout;
+			return firstFailure(local, kIOReturnTimeout);
 		}
-		IOReturn status = local;
-		if (local == kIOReturnSuccess) {
+		IOLockLock(fSessionLock);
+		IOReturn status = firstFailure(local, fPinCleanupStatus);
+		IOLockUnlock(fSessionLock);
+		if (status == kIOReturnSuccess) {
 			status = quiesceVolumeUsers(fQuiesceUsers);
 			if (status == kIOReturnSuccess) {
 				status = quiesceVolumeUsers(fVolumeUnpinUsers);
@@ -1644,13 +1686,14 @@ IOReturn MeshUKProbeUserClient::quiesceSession(bool localOnly) {
 	for (uint32_t iter = 0; iter < 500u; ++iter) {
 		IOLockLock(fSessionLock);
 		const bool localDone = fLocalQuiesceDone;
+		const IOReturn pinStatus = fPinCleanupStatus;
 		const bool run = !localDone && !fMethodActive && !fQuiescing;
 		if (run) {
 			fQuiescing = true;
 		}
 		IOLockUnlock(fSessionLock);
 		if (localDone) {
-			return kIOReturnSuccess;
+			return pinStatus;
 		}
 		if (run) {
 			fProvider->transitionState(kMeshUKDraining);
@@ -1665,14 +1708,17 @@ IOReturn MeshUKProbeUserClient::quiesceSession(bool localOnly) {
 				if (status == kIOReturnSuccess) {
 					status = paths;
 				}
-				fProvider->retireVolumes(this, 0, fQuiesceUsers);
+				IOReturn volume = kIOReturnSuccess;
+				fProvider->retireVolumes(this, 0, fQuiesceUsers, volume);
+				recordPinCleanup(volume);
 				if (status == kIOReturnSuccess) {
-					releaseWireCmdsLockedSafe();
-					unpinArenaLockedSafe();
-					unpinBufferLockedSafe();
+					status = releaseWireCmdsLockedSafe();
+					status = firstFailure(status, unpinArenaLockedSafe());
+					status = firstFailure(status, unpinBufferLockedSafe());
 				}
 			}
 			IOLockLock(fSessionLock);
+			status = firstFailure(status, fPinCleanupStatus);
 			fLocalQuiesceDone = status == kIOReturnSuccess;
 			fQuiescing = false;
 			IOLockUnlock(fSessionLock);
@@ -1706,19 +1752,20 @@ IOReturn MeshUKProbeUserClient::quiesceVolumeUsers(MeshUKVolumeUser *&users) {
 		return user == nullptr;
 	};
 	bool traversed = visitUsers(users);
-	bool clean = true;
+	IOReturn status = kIOReturnSuccess;
 	for (uint64_t iter = 0; pending && iter < discovered && mach_absolute_time() < deadline; ++iter) {
 		auto *client = pending;
 		pending = client->fTraversalNext;
 		client->fTraversalNext = visited;
 		visited = client;
-		if (client->quiesceSession(true) == kIOReturnSuccess) {
+		const IOReturn local = client->quiesceSession(true);
+		if (local == kIOReturnSuccess) {
 			traversed = visitUsers(client->fQuiesceUsers) && visitUsers(client->fVolumeUnpinUsers) && traversed;
 		} else {
-			clean = false;
+			status = firstFailure(status, local);
 		}
 	}
-	const bool complete = clean && traversed && !pending;
+	const bool complete = status == kIOReturnSuccess && traversed && !pending;
 	const uint64_t scanned = static_cast<uint64_t>(MESH_UK_MAX_ARENA_EXTENTS) * 16384u - remaining;
 	const auto releaseUsers = [scanned](MeshUKVolumeUser *&list) {
 		for (uint64_t i = 0; list && i < scanned; ++i) {
@@ -1752,7 +1799,7 @@ IOReturn MeshUKProbeUserClient::quiesceVolumeUsers(MeshUKVolumeUser *&users) {
 	if (complete) {
 		releaseUsers(users);
 	}
-	return complete ? kIOReturnSuccess : kIOReturnTimeout;
+	return complete ? kIOReturnSuccess : firstFailure(status, kIOReturnTimeout);
 }
 
 void MeshUKProbeUserClient::preserveVolumeUsers(MeshUKVolumeUser *&users) {
@@ -1787,13 +1834,17 @@ void MeshUKProbeUserClient::stop(IOService *provider) {
 }
 
 void MeshUKProbeUserClient::free() {
-	quiesceSession();
+	const IOReturn status = quiesceSession();
 	if (fProvider) {
 		preserveVolumeUsers(fQuiesceUsers);
 		preserveVolumeUsers(fVolumeUnpinUsers);
 	}
 	if (fSessionLock) {
-		IOLockFree(fSessionLock);
+		if (status == kIOReturnSuccess) {
+			IOLockFree(fSessionLock);
+		} else {
+			MESH_UK_LOG("free: retaining session lock after quiesce failure (%#x)", status);
+		}
 		fSessionLock = nullptr;
 	}
 	OSSafeReleaseNULL(fProvider);
@@ -1976,11 +2027,15 @@ IOReturn MeshUKProbeUserClient::submitWireTx(uint32_t slot, uint64_t off, uint64
 void MeshUKProbeUserClient::sOnGpuDoorbellTx(OSObject *target, IOSurfaceSharedEvent *event,
                                              uint64_t value, uint64_t token) {
 	auto *self = OSDynamicCast(MeshUKProbeUserClient, target);
-	if (!self || !self->fSessionLock) {
+	if (!self) {
 		return;
 	}
-	const uint32_t slot = static_cast<uint32_t>(token & (MESH_UK_WIRE_POOL - 1u));
-	self->submitWireTx(slot, static_cast<uint64_t>(slot) * 4096u, 0, event, token);
+	self->retain();
+	if (self->fSessionLock) {
+		const uint32_t slot = static_cast<uint32_t>(token & (MESH_UK_WIRE_POOL - 1u));
+		self->submitWireTx(slot, static_cast<uint64_t>(slot) * 4096u, 0, event, token);
+	}
+	self->release();
 }
 
 void MeshUKProbeUserClient::sOnPathActivate(void *target, void *param, IOReturn status, void *obj) {
@@ -2136,16 +2191,16 @@ IOReturn MeshUKProbeUserClient::sPinBuffer(MeshUKProbeUserClient *target, void *
 	IODMACommand *dma = IODMACommand::withSpecification(
 	    IODMACommand::OutputHost64, 64, 0, IODMACommand::kMapped, 0, dmaAlign, mapper, nullptr);
 	if (!dma) {
-		completePinnedMemory(md, len);
+		const IOReturn cleanup = target->completeSessionPin(md, len);
 		mapper->release();
-		return kIOReturnNoMemory;
+		return firstFailure(cleanup, kIOReturnNoMemory);
 	}
 	kr = dma->setMemoryDescriptor(md, true);
 	if (kr != kIOReturnSuccess) {
 		dma->release();
-		completePinnedMemory(md, len);
+		const IOReturn cleanup = target->completeSessionPin(md, len);
 		mapper->release();
-		return kr;
+		return firstFailure(cleanup, kr);
 	}
 
 	UInt64 offset = 0;
@@ -2173,15 +2228,15 @@ IOReturn MeshUKProbeUserClient::sPinBuffer(MeshUKProbeUserClient *target, void *
 	if (totalMapped != len) {
 		dma->clearMemoryDescriptor();
 		dma->release();
-		completePinnedMemory(md, len);
+		const IOReturn cleanup = target->completeSessionPin(md, len);
 		mapper->release();
-		return kIOReturnNotAligned;
+		return firstFailure(cleanup, kIOReturnNotAligned);
 	}
 
 	auto *pin = static_cast<LegacyPin *>(IOMallocZero(sizeof(LegacyPin)));
 	if (pin) {
 		*pin = {md, dma, mapper, totalMapped, nullptr};
-		target->unpinBufferLockedSafe();
+		kr = target->unpinBufferLockedSafe();
 	}
 	IOLockLock(target->fSessionLock);
 	const bool publish = pin && !target->fQuiesced;
@@ -2196,9 +2251,9 @@ IOReturn MeshUKProbeUserClient::sPinBuffer(MeshUKProbeUserClient *target, void *
 		}
 		dma->clearMemoryDescriptor();
 		dma->release();
-		completePinnedMemory(md, len);
+		kr = firstFailure(kr, target->completeSessionPin(md, len));
 		mapper->release();
-		return pin ? kIOReturnAborted : kIOReturnNoMemory;
+		return firstFailure(kr, pin ? kIOReturnAborted : kIOReturnNoMemory);
 	}
 
 	args->scalarOutput[0] = nSegs;
@@ -2213,9 +2268,9 @@ IOReturn MeshUKProbeUserClient::sUnpinBuffer(MeshUKProbeUserClient *target, void
 	if (!target || !args) {
 		return kIOReturnBadArgument;
 	}
-	target->unpinBufferLockedSafe();
-	args->scalarOutput[0] = 1ULL;
-	return kIOReturnSuccess;
+	const IOReturn status = target->unpinBufferLockedSafe();
+	args->scalarOutput[0] = status == kIOReturnSuccess;
+	return status;
 }
 
 IOReturn MeshUKProbeUserClient::sAttachEvents(MeshUKProbeUserClient *target, void *ref,
@@ -2672,13 +2727,11 @@ IOReturn MeshUKProbeUserClient::sPathOpen(MeshUKProbeUserClient *target, void *r
 	if (rxp) {
 		IOReturn kr = rxp->allocate();
 		if (kr != kIOReturnSuccess) {
-			if (txp) {
-				txp->deallocate();
-				txp->release();
-			}
+			const IOReturn cleanup = txp ? target->finishPathDeactivation(txp, false, kIOReturnSuccess)
+			                             : kIOReturnSuccess;
 			rxp->release();
 			ctrl->release();
-			return kr;
+			return firstFailure(cleanup, kr);
 		}
 	}
 
@@ -2709,15 +2762,13 @@ IOReturn MeshUKProbeUserClient::sPathOpen(MeshUKProbeUserClient *target, void *r
 				target->fRxPathActDone = 1;
 			}
 			IOLockUnlock(target->fSessionLock);
-			target->release();
-			txp->deallocate();
-			txp->release();
+			IOReturn cleanup = target->finishPathDeactivation(txp, false, kIOReturnSuccess);
 			if (rxp) {
-				rxp->deallocate();
-				rxp->release();
+				cleanup = firstFailure(cleanup, target->finishPathDeactivation(rxp, true, kIOReturnSuccess));
 			}
+			target->release();
 			ctrl->release();
-			return kr;
+			return firstFailure(cleanup, kr);
 		}
 	}
 	if (rxp) {
@@ -2874,13 +2925,14 @@ IOReturn MeshUKProbeUserClient::sWirePrep(MeshUKProbeUserClient *target, void *r
 		kr = preparePinnedMemory(target->fTask, rxVA, bufBytes, rxMD, kIODirectionIn);
 	}
 	if (kr != kIOReturnSuccess) {
+		IOReturn cleanup = kIOReturnSuccess;
 		if (txMD) {
-			completePinnedMemory(txMD, bufBytes, kIODirectionOut);
+			cleanup = target->completeSessionPin(txMD, bufBytes, kIODirectionOut);
 		}
 		txq->release();
 		rxq->release();
 		ctrl->release();
-		return kr;
+		return firstFailure(cleanup, kr);
 	}
 
 	IOThunderboltTransmitCommand *txCmds[MESH_UK_WIRE_POOL] = {nullptr};
@@ -2911,12 +2963,12 @@ IOReturn MeshUKProbeUserClient::sWirePrep(MeshUKProbeUserClient *target, void *r
 			if (txCmds[i]) { txCmds[i]->setMemoryDescriptor(nullptr); txCmds[i]->release(); }
 			if (rxCmds[i]) { rxCmds[i]->setMemoryDescriptor(nullptr); rxCmds[i]->release(); }
 		}
-		completePinnedMemory(txMD, bufBytes, kIODirectionOut);
-		completePinnedMemory(rxMD, bufBytes, kIODirectionIn);
-		return kr;
+		const IOReturn tx = target->completeSessionPin(txMD, bufBytes, kIODirectionOut);
+		const IOReturn rx = target->completeSessionPin(rxMD, bufBytes, kIODirectionIn);
+		return firstFailure(firstFailure(tx, rx), kr);
 	}
 
-	target->releaseWireCmdsLockedSafe();
+	kr = target->releaseWireCmdsLockedSafe();
 	bool quiesced = false;
 	IOLockLock(target->fSessionLock);
 	quiesced = target->fQuiesced;
@@ -2943,9 +2995,9 @@ IOReturn MeshUKProbeUserClient::sWirePrep(MeshUKProbeUserClient *target, void *r
 			rxCmds[i]->setMemoryDescriptor(nullptr);
 			rxCmds[i]->release();
 		}
-		completePinnedMemory(txMD, bufBytes, kIODirectionOut);
-		completePinnedMemory(rxMD, bufBytes, kIODirectionIn);
-		return kIOReturnAborted;
+		kr = firstFailure(kr, target->completeSessionPin(txMD, bufBytes, kIODirectionOut));
+		kr = firstFailure(kr, target->completeSessionPin(rxMD, bufBytes, kIODirectionIn));
+		return firstFailure(kr, kIOReturnAborted);
 	}
 
 	args->scalarOutput[0] = MESH_UK_WIRE_POOL;
@@ -3385,7 +3437,7 @@ IOReturn MeshUKProbeUserClient::pinArenaSlot(uint64_t slot, uint64_t va, uint64_
 		OSSafeReleaseNULL(staged.txMapper);
 		OSSafeReleaseNULL(staged.rxMapper);
 		if (staged.privateMD) {
-			completePinnedMemory(staged.privateMD, staged.bytes);
+			kr = firstFailure(completeSessionPin(staged.privateMD, staged.bytes), kr);
 		}
 		if (fresh) {
 			IOFree(fresh, sizeof(*fresh));
@@ -3395,10 +3447,9 @@ IOReturn MeshUKProbeUserClient::pinArenaSlot(uint64_t slot, uint64_t va, uint64_
 		}
 	}
 	if (shared && (same || kr != kIOReturnSuccess)) {
-		fProvider->releaseVolume(shared);
+		kr = firstFailure(recordPinCleanup(fProvider->releaseVolume(shared)), kr);
 	}
-	destroyArenaBinding(replaced);
-	return kr;
+	return firstFailure(destroyArenaBinding(replaced), kr);
 }
 
 IOReturn MeshUKProbeUserClient::sArenaPin(MeshUKProbeUserClient *target, void *ref,
@@ -3406,7 +3457,10 @@ IOReturn MeshUKProbeUserClient::sArenaPin(MeshUKProbeUserClient *target, void *r
 	if (!target || !args) {
 		return kIOReturnBadArgument;
 	}
-	target->unpinArenaLockedSafe();
+	const IOReturn status = target->unpinArenaLockedSafe();
+	if (status != kIOReturnSuccess) {
+		return status;
+	}
 	return target->pinArenaSlot(0, args->scalarInput[0], args->scalarInput[1], 3, 0, args->scalarOutput);
 }
 
@@ -3431,9 +3485,9 @@ IOReturn MeshUKProbeUserClient::sUnpinSlot(MeshUKProbeUserClient *target, void *
 	if (slot >= MESH_UK_MAX_ARENA_EXTENTS) {
 		return kIOReturnBadArgument;
 	}
-	target->unpinArenaSlotLockedSafe(static_cast<uint32_t>(slot));
-	args->scalarOutput[0] = 1;
-	return kIOReturnSuccess;
+	const IOReturn status = target->unpinArenaSlotLockedSafe(static_cast<uint32_t>(slot));
+	args->scalarOutput[0] = status == kIOReturnSuccess;
+	return status;
 }
 
 IOReturn MeshUKProbeUserClient::sVolumePin(MeshUKProbeUserClient *target, void *ref,
@@ -3462,8 +3516,8 @@ IOReturn MeshUKProbeUserClient::sVolumePin(MeshUKProbeUserClient *target, void *
 		IOLockUnlock(target->fSessionLock);
 	}
 	if (kr != kIOReturnSuccess) {
-		target->fProvider->releaseVolume(extent);
-		return kr;
+		const IOReturn cleanup = target->recordPinCleanup(target->fProvider->releaseVolume(extent));
+		return firstFailure(cleanup, kr);
 	}
 	args->scalarOutput[0] = handle;
 	args->scalarOutput[1] = in[2];
@@ -3493,14 +3547,18 @@ IOReturn MeshUKProbeUserClient::sVolumeUnpin(MeshUKProbeUserClient *target, void
 	if (handlePending && handlePending != handle) {
 		status = kIOReturnTimeout;
 	} else if (!handlePending) {
-		if (!target->fProvider->retireVolumes(target, handle, target->fVolumeUnpinUsers)) {
+		if (!target->fProvider->retireVolumes(target, handle, target->fVolumeUnpinUsers, status)) {
 			status = kIOReturnNotFound;
 		} else {
+			target->recordPinCleanup(status);
 			handlePending = handle;
 		}
 	}
 	if (status == kIOReturnSuccess) {
 		status = target->quiesceVolumeUsers(target->fVolumeUnpinUsers);
+		IOLockLock(target->fSessionLock);
+		status = firstFailure(status, target->fPinCleanupStatus);
+		IOLockUnlock(target->fSessionLock);
 		if (status == kIOReturnSuccess) {
 			handlePending = 0;
 		}
@@ -3527,9 +3585,9 @@ IOReturn MeshUKProbeUserClient::sArenaUnpin(MeshUKProbeUserClient *target, void 
 	if (!target || !args) {
 		return kIOReturnBadArgument;
 	}
-	target->unpinArenaLockedSafe();
-	args->scalarOutput[0] = 1ULL;
-	return kIOReturnSuccess;
+	const IOReturn status = target->unpinArenaLockedSafe();
+	args->scalarOutput[0] = status == kIOReturnSuccess;
+	return status;
 }
 
 extern "C" {
