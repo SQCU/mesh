@@ -994,13 +994,10 @@ def test_live_sm120_invert_sigma_gemm_and_group_doorbell() -> None:
         db_sid = cmg.slot_index("mm0__pub_doorbell")
         db_off = int(cmg.slot_alias_offset[db_sid])
         assert cmg.shared_page_table_buf is not None
-        out_sid = cmg.slot_index("y")
-        out_off = int(cmg.slot_alias_offset[out_sid])
-        out_nb = int(cmg.slot_bytes[out_sid])
         with allow_compiler_frontend():
-            # Poison BOTH doorbell and y_out buffer AND switch to a brand-new input x_gpu_2 so stale run-1 data can never pass!
+            # Poison BOTH doorbell and the real persistent out_gpu buffer AND switch to a brand-new input x_gpu_2 so stale run-1 data can never pass!
             cmg.shared_page_table_buf[db_off : db_off + 16].zero_()
-            cmg.shared_page_table_buf[out_off : out_off + out_nb].zero_()
+            out_gpu.zero_()
             x_2 = (-1.75 * x + 0.35).to(torch.bfloat16)
             x_gpu_2 = x_2.cuda()
             ref_2 = x_2.float() @ w.float().T
@@ -1010,7 +1007,7 @@ def test_live_sm120_invert_sigma_gemm_and_group_doorbell() -> None:
             grp_sum_gpu = torch.zeros(4, dtype=torch.float32, device="cuda")
         fold_wait_src = "\n".join([
             "typedef int int32_t; typedef unsigned int uint32_t; typedef unsigned short uint16_t;",
-            'extern "C" __global__ void await_group_doorbell_fold(volatile uint32_t* db, const uint16_t* y_out, int32_t* woke, float* grp_sums, uint32_t target_ep, int32_t cols) {',
+            'extern "C" __global__ void await_group_doorbell_fold(volatile uint32_t* db, const volatile uint16_t* y_out, int32_t* woke, float* grp_sums, uint32_t target_ep, int32_t cols) {',
             '    const int32_t g = (int32_t)blockIdx.x;',
             '    if (g >= 4 || threadIdx.x != 0) return;',
             '    unsigned long long spins = 0ULL;',
@@ -1032,10 +1029,11 @@ def test_live_sm120_invert_sigma_gemm_and_group_doorbell() -> None:
         fw_mod, fw_fn = drv.load_ptx_module(fw_ptx, "await_group_doorbell_fold")
         try:
             db_ptr = int(cmg.shared_page_table_buf.data_ptr()) + db_off
-            y_ptr = int(cmg.shared_page_table_buf.data_ptr()) + out_off
+            y_ptr = int(out_gpu.data_ptr())
             fw_args = pack_kernel_args(("ptr", "ptr", "ptr", "ptr", "u32", "i32"), [db_ptr, y_ptr, woke_gpu.data_ptr(), grp_sum_gpu.data_ptr(), 7, 256])
             drv.launch_kernel(fw_fn, (4, 1, 1), (32, 1, 1), fw_args, stream=int(fold_stream.cuda_stream))
-            _ = cmg(x_gpu_2)
+            out_gpu_2 = cmg(x_gpu_2)
+            assert int(out_gpu_2.data_ptr()) == y_ptr, "Expected persistent output buffer pointer"
             with allow_compiler_frontend():
                 fold_stream.synchronize()
                 torch.cuda.synchronize()
