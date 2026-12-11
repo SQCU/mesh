@@ -2271,3 +2271,105 @@ def test_codex_round2_counterexamples_04() -> None:
             assert float((yf0.cpu() - exp_f32).abs().max()) < 1e-5, f"FP32 C0_ADD r0 mismatch: {yf0.cpu().tolist()}"
             assert float((yf1.cpu() - exp_f32).abs().max()) < 1e-5, f"FP32 C0_ADD r1 mismatch: {yf1.cpu().tolist()}"
         cf32_r0.close(); cf32_r1.close()
+
+    # --- Codex Round-14 counterexample probes ---
+    # (L17m) allreduce_sum(linear(absorb_fwht64(w, effect_id=0), x)) with ContractOp must NOT acquire skip_fwht=True
+    # (nor when side="out" has effect_id=0), while pure side="out" DOES acquire skip_fwht=True
+    for eff_pay in ((("effect_id", 0),), (("effect_id", 0), ("side", "out"))):
+        eg_sf = EGraph()
+        w_sf = eg_sf.add(ENode("input", ()))
+        x_sf = eg_sf.add(ENode("input", ()))
+        wa_sf = eg_sf.add(ENode("absorb_fwht64", (w_sf,), eff_pay))
+        lin_sf = eg_sf.add(ENode("linear", (wa_sf, x_sf), (), ContractOp()))
+        ar_sf = eg_sf.add(ENode("allreduce_sum", (lin_sf,)))
+        eg_sf.saturate_weak_bisim(max_iters=3)
+        assert not any(
+            n.op == "allreduce_sum" and dict(n.payload).get("skip_fwht") is True
+            for n in eg_sf._cls(ar_sf)
+        ), f"Effectful absorb_fwht64 ({eff_pay}) leaked skip_fwht=True: {eg_sf._cls(ar_sf)}"
+    eg_sf_ok = EGraph()
+    w_ok = eg_sf_ok.add(ENode("input", ()))
+    x_ok = eg_sf_ok.add(ENode("input", ()))
+    wa_ok = eg_sf_ok.add(ENode("absorb_fwht64", (w_ok,), (("side", "out"),)))
+    lin_ok = eg_sf_ok.add(ENode("linear", (wa_ok, x_ok), (), ContractOp()))
+    ar_ok = eg_sf_ok.add(ENode("allreduce_sum", (lin_ok,)))
+    eg_sf_ok.saturate_weak_bisim(max_iters=3)
+    assert any(
+        n.op == "allreduce_sum" and dict(n.payload).get("skip_fwht") is True
+        for n in eg_sf_ok._cls(ar_ok)
+    ), f"Pure output-side absorb_fwht64 failed to derive skip_fwht=True: {eg_sf_ok._cls(ar_ok)}"
+
+    # (L30j) NIC-rail FP32 RAW_U8 C0_ADD all_reduce binds non-null nic_handle into u[4] (in_slots[3]==-1)
+    # and executes live over TCP NIC rail on 2x RTX 5090
+    from mesh_compiler.abi_schema import Sm120GraphOpKind
+    fab_nic2 = InterconnectFabric(
+        "roce_2",
+        tuple(
+            InterconnectLink(
+                f"roce_{u}_{v}", "rdma_roce", 25.0, 5.0, True, 8, u, v, 0, 0, 25.0, 25.0,
+                TransferMechanism.TB5_MESH0_RDMA_WRITE, SyncDomain.MTL_SHARED_EVENT,
+            )
+            for u, v in ((0, 1), (1, 0))
+        ),
+        dma_caps=DmaDriverCaps(),
+        node_arches={0: SM120_NODE, 1: SM120_NODE},
+    )
+    g_nic_f32 = MeshIRGraph(
+        values={"x": IRValue("x", (1, 8), 2, 32, buf_kind=1), "y": IRValue("y", (1, 8), 2, 32, buf_kind=1)},
+        nodes=[IRNode(kind=MG_OP_ALLREDUCE, mg_dtype=2, inputs=["x"], outputs=["y"], u=[1, 8, 0, 0, 0, 0, 0, 0], attrs={"node_id": "ar_nic_f32", "collective_kind": "all_reduce", "wire_codec": "fp32", "transport_kind": "rdma_roce"}, op=TransferOp(collective_kind="all_reduce", combine=SUM_COMBINE_IR))],
+    )
+    snic_r0 = compile_to_solved_tile_graph(g_nic_f32, SM120_NODE, input_names=["x"], output_names=["y"], fabric=fab_nic2, world_size=2, rank=0, participants=parts2)
+    dummy_h = 0x12345678
+    cnic_chk = CompiledSM120MeshGraph(snic_r0, node=SM120_NODE, world_size=2, rank=0, nic_rail_handle=dummy_h)
+    nic_pubs = [d for d in cnic_chk.op_descs if int(d.op_kind) == int(Sm120GraphOpKind.NIC_PUBLISH)]
+    nic_aws = [d for d in cnic_chk.op_descs if int(d.op_kind) == int(Sm120GraphOpKind.NIC_AWAIT_FOLD)]
+    assert nic_pubs and nic_aws, f"Expected NIC_PUBLISH and NIC_AWAIT_FOLD ops, got {[int(d.op_kind) for d in cnic_chk.op_descs]}"
+    for nd in (*nic_pubs, *nic_aws):
+        assert int(nd.in_slots[3]) == -1 and int(nd.u[4]) == dummy_h, f"NIC handle not bound in u[4]: in_slots={list(nd.in_slots)}, u={list(nd.u)}"
+        assert int(nd.u[0]) == 1 and int(nd.u[1]) == 32, f"FP32 RAW_U8 NIC row_elems must be 32B: u={list(nd.u)}"
+    if torch.cuda.is_available() and torch.cuda.device_count() >= 2:
+        import concurrent.futures
+        import ctypes
+        import socket
+        from mesh_compiler.sm120_backend import load_sm120_ep_ipc_lib
+        ep_lib = load_sm120_ep_ipc_lib()
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s_tmp:
+            s_tmp.bind(("127.0.0.1", 0))
+            port_n = int(s_tmp.getsockname()[1])
+        ip_arr = (ctypes.c_char_p * 1)(b"127.0.0.1")
+        port_arr = (ctypes.c_int * 1)(port_n)
+        h0_p, h1_p = ctypes.c_void_p(), ctypes.c_void_p()
+        d0, d1 = torch.device("cuda", 0), torch.device("cuda", 1)
+        def _mk_nic(dev: torch.device, is_srv: int, out_p: ctypes.c_void_p) -> int:
+            with torch.cuda.device(dev):
+                return int(ep_lib.sm120_nic_rail_create(4, 4096, 1, ip_arr, port_arr, ip_arr, port_arr, is_srv, ctypes.byref(out_p)))
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+                f_srv = ex.submit(_mk_nic, d0, 1, h0_p)
+                f_cli = ex.submit(_mk_nic, d1, 0, h1_p)
+                rc0, rc1 = f_srv.result(), f_cli.result()
+            assert rc0 == 0 and rc1 == 0 and h0_p.value and h1_p.value, f"sm120_nic_rail_create failed: rc=({rc0},{rc1})"
+            snic_r1 = compile_to_solved_tile_graph(g_nic_f32, SM120_NODE, input_names=["x"], output_names=["y"], fabric=fab_nic2, world_size=2, rank=1, participants=parts2)
+            cn0 = CompiledSM120MeshGraph(snic_r0, node=SM120_NODE, world_size=2, rank=0, nic_rail_handle=h0_p)
+            cn1 = CompiledSM120MeshGraph(snic_r1, node=SM120_NODE, world_size=2, rank=1, nic_rail_handle=h1_p)
+            try:
+                with allow_compiler_frontend("test_04_r14_nic_f32"):
+                    xn0 = torch.tensor([[1.25, 2.5, 3.75, 4.0, 5.25, 6.5, 7.75, 8.0]], dtype=torch.float32, device=d0)
+                    xn1 = torch.tensor([[0.75, 1.5, 0.25, 2.0, 0.75, 1.5, 0.25, 2.0]], dtype=torch.float32, device=d1)
+                    torch.cuda.synchronize(d0); torch.cuda.synchronize(d1)
+                with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+                    fn0 = ex.submit(lambda: cn0(xn0))
+                    fn1 = ex.submit(lambda: cn1(xn1))
+                    yn0, yn1 = fn0.result(), fn1.result()
+                with allow_compiler_frontend("test_04_r14_nic_f32_chk"):
+                    torch.cuda.synchronize(d0); torch.cuda.synchronize(d1)
+                    exp_n = xn0.cpu() + xn1.cpu()
+                    assert float((yn0.cpu() - exp_n).abs().max()) < 1e-5, f"NIC FP32 C0_ADD r0 mismatch: {yn0.cpu().tolist()}"
+                    assert float((yn1.cpu() - exp_n).abs().max()) < 1e-5, f"NIC FP32 C0_ADD r1 mismatch: {yn1.cpu().tolist()}"
+            finally:
+                cn0.close(); cn1.close()
+        finally:
+            if h0_p.value:
+                with torch.cuda.device(d0): ep_lib.sm120_nic_rail_destroy(h0_p)
+            if h1_p.value:
+                with torch.cuda.device(d1): ep_lib.sm120_nic_rail_destroy(h1_p)
