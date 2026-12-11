@@ -621,7 +621,7 @@ class _LowerBuilder:
                 pfxs_r = [f"{pfx}s{st}_" for st in range(n_st)] if n_st > 1 else [pfx]
                 if cb_lat is not None:
                     self.add_output(BufferSpec(cb_lat, "u8", "coset", 8 if lat in ("e8", "d8") else 16, read_only=False))
-                cur_src_r, last_rec_r = src, src
+                cur_src_r, recs_r = src, []
                 for st_i, spfx in enumerate(pfxs_r):
                     wb, sb_r, cb_r, lb_r = f"{spfx}rans_words", f"{spfx}rans_states", f"{spfx}rans_counts", f"{spfx}rans_lut"
                     for sp in (
@@ -648,17 +648,21 @@ class _LowerBuilder:
                         qo, cur_src_r, wb, sc_r, "MEALY_RANS_I8" if ent == "mealy_rans" else "RANS_I8", sfmt_r, 16, ent, expr.block_size,
                         lut_entries=1024, coset_buf=use_cb_r, lattice_coset=lat if use_cb_r else None, rans_states_buf=sb_r, rans_counts_buf=cb_r, rans_lut_buf=lb_r,
                     ))
-                    last_rec_r = qo
+                    recs_r.append(qo)
                     if st_i + 1 < len(pfxs_r):
                         rem_r = self.next_ssa(f"rans_rem{st_i}")
                         self.ops.append(ResidualSubOp(rem_r, cur_src_r, qo))
                         cur_src_r = rem_r
-                return last_rec_r
+                if need_recon and len(recs_r) > 1:
+                    acc_r = self.next_ssa("rans_rvq_rec")
+                    self.ops.append(CombineStrataOp(acc_r, tuple(recs_r), "add", kind="dual_rvq" if len(recs_r) == 2 else "rvq", saturate_i8=False))
+                    return acc_r
+                return recs_r[-1]
             pk, dt, bb = _BITS_TO_PACKING[b], ("u32" if (b == 6 and gd == 1) else "u8"), max(1, ((64 // gd) * b + 7) // 8)
             pfxs = [f"{pfx}s{st}_" for st in range(expr.stages)] if expr.stages > 1 else [pfx]
             if cb_lat is not None:
                 self.add_output(BufferSpec(cb_lat, "u8", "coset", 8 if lat in ("e8", "d8") else 16, read_only=False))
-            cur_src, last_rec = src, src
+            cur_src, recs_lut = src, []
             for st_i, spfx in enumerate(pfxs):
                 ob = f"{spfx}data"; self.add_output(BufferSpec(ob, dt, "output", bb, read_only=False))
                 sb: str | None = None
@@ -677,12 +681,16 @@ class _LowerBuilder:
                     qo, cur_src, ob, sb, "LUT_I8" if expr.codebook_codomain == "int8" else "LUT16", sfmt, b, pk, expr.block_size,
                     lut_entries=expr.lut_entries, coset_buf=use_cb, lattice_coset=lat if use_cb else None,
                 ))
-                last_rec = qo
+                recs_lut.append(qo)
                 if st_i + 1 < len(pfxs):
                     rem = self.next_ssa(f"rvq_rem{st_i}")
                     self.ops.append(ResidualSubOp(rem, cur_src, qo))
                     cur_src = rem
-            return last_rec
+            if need_recon and len(recs_lut) > 1:
+                acc_l = self.next_ssa("rvq_rec")
+                self.ops.append(CombineStrataOp(acc_l, tuple(recs_lut), "add", kind="dual_rvq" if len(recs_lut) == 2 else "rvq", saturate_i8=False))
+                return acc_l
+            return recs_lut[-1]
         if isinstance(expr, CodecAtom):
             if expr.kind == AtomKind.ZERO: return src
             ak, bw, pk, dt, bb, _sg, bias, sf, sdt, sbs, sbb, gm, _nlut = _ATOM_SPEC[expr.kind]

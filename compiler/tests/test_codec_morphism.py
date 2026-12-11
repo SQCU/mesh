@@ -1430,6 +1430,21 @@ def test_native_lowering_rans_lattice_sparse_cpasync_radix_pack_03_l26() -> None
             assert gpu_wd == [int(v) for v in mix_st["rans_words"].reshape(-1).tolist()]
             assert gpu_ct == [int(v) for v in mix_st["rans_counts"].reshape(-1).tolist()]
 
+    # Verify ResidualCode wrapping a 2-stage rANS base accumulates q0 + q1 before computing outer residual x - (q0 + q1)!
+    res_rans2 = ca.ResidualCode(
+        base=ca.StreamLutCode(bits_per_index=4, stages=2, codebook_codomain="int8", entropy_wrap="rans"),
+        residual=ca.ATOM_INT4,
+    )
+    from mesh_compiler.codec_micro_ir import CombineStrataOp as _CombOp_L26, ResidualSubOp as _ResSubOp_L26
+    rr_enc = lower_codec_expr(res_rans2, direction="encode", wire_page_mode=True)
+    comb_ops = [op for op in rr_enc.ops if isinstance(op, _CombOp_L26)]
+    rsub_ops = [op for op in rr_enc.ops if isinstance(op, _ResSubOp_L26)]
+    assert len(comb_ops) >= 1 and len(rsub_ops) >= 2 and rsub_ops[-1].rhs == comb_ops[0].out and len(comb_ops[0].sources) == 2
+    _pg_rr, _lay_rr, dec_rr = _run_air_codec_on_metal(res_rans2, x64 * 3.5, coherent=False, do_decode=True)
+    assert dec_rr is not None and torch.isfinite(dec_rr).all()
+    snr_rr = 10.0 * math.log10(float((x64 * 3.5).pow(2).mean()) / max(1e-12, float((dec_rr - x64 * 3.5).pow(2).mean())))
+    assert snr_rr > 45.0, f"ResidualCode(rans_s2 + int4) live GPU SNR too low ({snr_rr:.2f} dB; expected >45 dB with accumulated q0+q1)"
+
     # (b) SM120 non-16B block_bytes safe copy (no misaligned cp_async_16B).
     lines_24 = "\n".join(_emit_tc_raw_b_cp_async(smem_braw_v4=64, raw_v4=2, threads=128, raw_ptr="w_data", nkb_expr="num_k_blks", block_bytes=24, zfill_ptr="A"))
     assert "cp_async_16B(" not in lines_24 and "rem_b" in lines_24
