@@ -1178,7 +1178,7 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
             self.waterfilling_table_bytes: bytes = b""
             self.waterfilling_air_ir: str = ""
             self._waterfill_dyn_args: tuple[tuple[str, str, str], ...] = ()
-            self._waterfill_pipe: MetalPipeline | None = None
+            self._waterfill_pipes: dict[int, MetalPipeline] = {}
             if self.activation_breakpoint_table is not None:
                 from .codec_micro_ir import emit_waterfilling_dispatch_air_ssa, pack_waterfilling_breakpoint_table
                 self.waterfilling_table_bytes = pack_waterfilling_breakpoint_table(self.activation_breakpoint_table)
@@ -2326,19 +2326,30 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
         if n_el <= 0 or (n_el % 64) != 0:
             raise ValueError(f"run_online_waterfilling requires positive multiple-of-64 elements, got {n_el}")
         n_blocks = n_el // 64
-        if self._waterfill_pipe is None:
+        pb = int(page_bytes)
+        from .codec_micro_ir import codec_page_layout, emit_waterfilling_dispatch_air_ssa
+        min_pb = max(
+            (codec_page_layout(bp.codec, page_bytes=max(1, pb)).block_bytes for bp in self.activation_breakpoint_table.breakpoints),
+            default=64,
+        )
+        if pb < min_pb:
+            raise ValueError(f"run_online_waterfilling page_bytes={pb} smaller than largest breakpoint block_bytes={min_pb}")
+        wf_pipe = self._waterfill_pipes.get(pb)
+        if wf_pipe is None:
             from . import air_emitter as ae
             from .hardware_model import air_capability_for_node
             cap = air_capability_for_node(self.node_arch)
-            mb = ae.AirModuleBuilder(cap, module_name="mesh_online_waterfill")
-            mb._specs.append(ae.AirKernelSpec(name="mesh_waterfill_dispatch", kind="custom", max_wg_size=32, dyn_args=self._waterfill_dyn_args))
-            mb._bodies.append(self.waterfilling_air_ir)
+            wf_ir, wf_args = (self.waterfilling_air_ir, self._waterfill_dyn_args) if pb == 4096 else emit_waterfilling_dispatch_air_ssa(self.activation_breakpoint_table, page_bytes=pb)
+            mb = ae.AirModuleBuilder(cap, module_name=f"mesh_online_waterfill_p{pb}")
+            mb._specs.append(ae.AirKernelSpec(name="mesh_waterfill_dispatch", kind="custom", max_wg_size=32, dyn_args=wf_args))
+            mb._bodies.append(wf_ir)
             mlib = ae.compile_air_metallib(mb.build_ir(), cap)
-            self._waterfill_pipe = self._load_pipelines(mlib, ("mesh_waterfill_dispatch",), "apple_air")["mesh_waterfill_dispatch"]
+            wf_pipe = self._load_pipelines(mlib, ("mesh_waterfill_dispatch",), "apple_air")["mesh_waterfill_dispatch"]
+            self._waterfill_pipes[pb] = wf_pipe
         nb_bp = len(self.activation_breakpoint_table.breakpoints)
         lam_hi_bytes = self.waterfilling_table_bytes[16 : 16 + 4 * nb_bp]
         cid_bytes = self.waterfilling_table_bytes[16 + 4 * nb_bp : 16 + 8 * nb_bp]
-        tot_page_b = n_blocks * int(page_bytes)
+        tot_page_b = n_blocks * pb
         bx = self.device.alloc_buffer(max(16, n_el * 4))
         blh = self.device.alloc_buffer(max(16, len(lam_hi_bytes)))
         bcid = self.device.alloc_buffer(max(16, len(cid_bytes)))
@@ -2353,7 +2364,7 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
             blam.copy_from_bytes(struct.pack("<f", float(lam_scale)), 0)
             bpages.copy_from_bytes(b"\x00" * tot_page_b, 0)
             enc = self.device.new_command_encoder()
-            enc.set_pipeline(self._waterfill_pipe)
+            enc.set_pipeline(wf_pipe)
             enc.set_buffer(bx, 0, 0)
             enc.set_buffer(blh, 0, 1)
             enc.set_buffer(bcid, 0, 2)

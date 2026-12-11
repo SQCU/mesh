@@ -104,6 +104,7 @@ class RadixPackOp:
     row_pack: int = 1; col_pack: int = 2; base_a: int = 1; base_w: int = 64
     q_a_max: int = 1; q_w_max: int = 1; k_window: int = 64
     scale_fmt: str = "f32"; hw_w_bits: int = 8
+    mr_unsigned_dense: bool = False; mr_radices: tuple[int, ...] = ()
 
 @dataclass(frozen=True)
 class RadixUnpackOp:
@@ -535,9 +536,10 @@ class _LowerBuilder:
                 cb = int(expr.hw_w_bits)
                 dt, bb = ("u8", 64) if cb <= 8 else (("u16", 128) if cb <= 16 else ("u32", 256))
                 mr_sb = f"{pfx}scale"
+                rads = tuple(max(2, int(r)) for r in expr.effective_radices)
                 self.add_output(BufferSpec(ob, dt, "output", bb, read_only=False))
                 self.add_output(BufferSpec(mr_sb, "f16", "scale", 2, read_only=False))
-                self.ops.append(RadixPackOp(ro, src, ob, mr_sb, int(expr.row_pack), int(expr.col_pack), int(expr.base_a), int(expr.base_w), int(expr.q_a_max), int(expr.q_w_max), int(expr.k_window), scale_fmt="fp16", hw_w_bits=cb))
+                self.ops.append(RadixPackOp(ro, src, ob, mr_sb, int(expr.row_pack), int(expr.col_pack), int(expr.base_a), int(expr.base_w), int(expr.q_a_max), int(expr.q_w_max), int(expr.k_window), scale_fmt="fp16", hw_w_bits=cb, mr_unsigned_dense=True, mr_radices=rads))
                 return ro
             rsb = f"{pfx}rscale"
             self.add_output(BufferSpec(ob, "i8", "output", 64, read_only=False))
@@ -960,6 +962,52 @@ class AirSsaBackend:
     def radix_pack(self, op: RadixPackOp, src: tuple[str, str], p: str, q: str, out: list[str]) -> tuple[str, str]:
         sfmt = (op.scale_fmt if op.scale_buf else "none")
         pk = "u16" if int(op.hw_w_bits) == 16 else ("u32" if int(op.hw_w_bits) > 16 else "byte")
+        if op.mr_unsigned_dense and op.mr_radices:
+            # Canonical unsigned mixed-radix ABI (matches codec_optimizer._quantize_mixed_radix_lane_2d & DequantAtomOp).
+            rads = tuple(max(2, int(r)) for r in op.mr_radices)
+            strides: list[int] = []
+            st_c = 1
+            for rv_i in rads:
+                strides.append(st_c); st_c *= rv_i
+            sa, sb = src
+            if self.row_var is not None and len(rads) > 1:
+                out.append(f"  %{q}_mrl = urem i32 {self.row_var}, {len(rads)}")
+                r_v, st_v, h_v, inv_h_v = str(rads[0]), str(strides[0]), _air_f32_hex(0.5 * float(rads[0] - 1)), _air_f32_hex(1.0 / max(0.5, 0.5 * float(rads[0] - 1)))
+                for li in range(1, len(rads)):
+                    out.append(
+                        f"  %{q}_eq{li} = icmp eq i32 %{q}_mrl, {li}\n"
+                        f"  %{q}_rv{li} = select i1 %{q}_eq{li}, i32 {rads[li]}, i32 {r_v}\n"
+                        f"  %{q}_sv{li} = select i1 %{q}_eq{li}, i32 {strides[li]}, i32 {st_v}\n"
+                        f"  %{q}_hv{li} = select i1 %{q}_eq{li}, float {_air_f32_hex(0.5 * float(rads[li] - 1))}, float {h_v}\n"
+                        f"  %{q}_ihv{li} = select i1 %{q}_eq{li}, float {_air_f32_hex(1.0 / max(0.5, 0.5 * float(rads[li] - 1)))}, float {inv_h_v}"
+                    )
+                    r_v, st_v, h_v, inv_h_v = f"%{q}_rv{li}", f"%{q}_sv{li}", f"%{q}_hv{li}", f"%{q}_ihv{li}"
+                out.append(f"  %{q}_rm1i = sub nuw i32 {r_v}, 1\n  %{q}_rm1 = uitofp i32 %{q}_rm1i to float")
+                rm1_v = f"%{q}_rm1"
+            else:
+                r0 = rads[0]
+                st_v, h_v, inv_h_v, rm1_v = "1", _air_f32_hex(0.5 * float(r0 - 1)), _air_f32_hex(1.0 / max(0.5, 0.5 * float(r0 - 1))), _air_f32_hex(float(r0 - 1))
+            bm, _ = self._emit_pair_absmax(sa, sb, q, out, simd_max=True)
+            out.append(
+                f"  %{q}_sc0 = fmul fast float {bm}, {inv_h_v}\n"
+                f"  %{q}_sc = call fast float @air.fast_fmax.f32(float %{q}_sc0, float {_air_f32_hex(1e-7)}) #11"
+            )
+            sc_rec = self._emit_store_scale_blk64(f"%{q}_sc", op.scale_buf, sfmt, q, out)
+            out.append(f"  %{q}_inv = fdiv fast float 1.000000e+00, {sc_rec}")
+            mask_bits = 0xFFFFFFFF if pk == "u32" else (0xFFFF if pk == "u16" else 0xFF)
+            us, recs = [], []
+            for i, s in ((0, sa), (1, sb)):
+                out.append(
+                    f"  %{q}_d{i} = fmul fast float {s}, %{q}_inv\n  %{q}_sh{i} = fadd fast float %{q}_d{i}, {h_v}\n"
+                    f"  %{q}_r{i} = call fast float @air.fast_rint.f32(float %{q}_sh{i}) #11\n"
+                    f"  %{q}_c{i} = call fast float @air.fast_clamp.f32(float %{q}_r{i}, float 0.000000e+00, float {rm1_v}) #11\n"
+                    f"  %{q}_ui{i} = fptoui float %{q}_c{i} to i32\n  %{q}_pk{i} = mul nuw i32 %{q}_ui{i}, {st_v}\n"
+                    f"  %{q}_u{i} = and i32 %{q}_pk{i}, {mask_bits}\n"
+                    f"  %{q}_dc{i} = fsub fast float %{q}_c{i}, {h_v}\n  %{q}_rec{i} = fmul fast float %{q}_dc{i}, {sc_rec}"
+                )
+                us.append(f"%{q}_u{i}"); recs.append(f"%{q}_rec{i}")
+            self._emit_pack_store(us[0], us[1], op.out_buf, pk, p, q, out)
+            return (recs[0], recs[1])
         qmax_ov = float(max(1, int(op.q_w_max)))
         return self._qenc(QuantEncodeOp(op.out, op.src, op.out_buf, op.scale_buf, "INT8", sfmt, int(op.hw_w_bits), pk, 64, qmax_override=qmax_ov), src, p, q, out)
 
@@ -1307,7 +1355,7 @@ class AirSsaBackend:
         if ak == "ZERO": out.append(f"  {va} = fadd fast float 0.000000e+00, 0.000000e+00\n  {vb} = fadd fast float 0.000000e+00, 0.000000e+00")
         elif ak == "NVFP4": out.append(_air_e2m1(sa, va, f"{q}_a") + "\n" + _air_e2m1(sb, vb, f"{q}_b"))
         elif ak == "MXFP8": out.append(_air_e4m3(sa, va, f"{q}_a") + "\n" + _air_e4m3(sb, vb, f"{q}_b"))
-        elif ak == "MIXED_RADIX_I8" and op.mr_unsigned_dense and op.mr_radices and self.row_var is not None:
+        elif ak == "MIXED_RADIX_I8" and op.mr_unsigned_dense and op.mr_radices:
             rads = tuple(max(2, int(r)) for r in op.mr_radices)
             mr_cp = len(rads)
             # Branchless exact unsigned mixed-radix lane extraction: d_v = (u // stride_v) % rad_v - 0.5*(rad_v - 1)
@@ -1319,6 +1367,17 @@ class AirSsaBackend:
                 else:
                     m_bar = ((1 << 32) + d_val - 1) // d_val
                     out.append(f"  {dst_v} = tail call i32 @air.mul_hi.u.i32(i32 {src_v}, i32 {m_bar}) #11")
+            if self.row_var is None:
+                rv0 = rads[0]
+                half_h0 = _air_f32_hex(0.5 * float(rv0 - 1))
+                for i, s, v in ((0, sa, va), (1, sb, vb)):
+                    if (rv0 & (rv0 - 1)) == 0:
+                        out.append(f"  %{q}_dg{i}_0 = and i32 {s}, {rv0 - 1}")
+                    else:
+                        _udiv_const(s, rv0, f"%{q}_dq{i}_0", f"{q}_dq{i}_0")
+                        out.append(f"  %{q}_dm{i}_0 = mul nuw i32 %{q}_dq{i}_0, {rv0}\n  %{q}_dg{i}_0 = sub nuw i32 {s}, %{q}_dm{i}_0")
+                    out.append(f"  %{q}_df{i}_0 = uitofp i32 %{q}_dg{i}_0 to float\n  {v} = fsub fast float %{q}_df{i}_0, {half_h0}")
+                return (va, vb)
             if (mr_cp & (mr_cp - 1)) == 0:
                 out.append(f"  %{q}_mrl = and i32 {self.row_var}, {mr_cp - 1}")
             else:
@@ -3055,9 +3114,45 @@ class CudaBackend:
         _ = p
         va, vb = f"{q}_a", f"{q}_b"
         sfmt = op.scale_fmt if op.scale_buf else "none"
+        cty = "uint32_t" if int(op.hw_w_bits) > 16 else ("uint16_t" if int(op.hw_w_bits) == 16 else "uint8_t")
+        if op.mr_unsigned_dense and op.mr_radices:
+            rads = tuple(max(2, int(r)) for r in op.mr_radices)
+            strides: list[int] = []
+            st_c = 1
+            for rv_i in rads:
+                strides.append(st_c); st_c *= rv_i
+            rv_expr = getattr(self, "row_var", None) or "0u"
+            st_arr = ", ".join(f"{sv}u" for sv in strides)
+            rd_arr = ", ".join(f"{rv}u" for rv in rads)
+            hf_arr = ", ".join(f"{0.5 * float(rv - 1):.1f}f" for rv in rads)
+            out.append(
+                f"    constexpr uint32_t {q}_st[{len(rads)}] = {{{st_arr}}}, {q}_rd[{len(rads)}] = {{{rd_arr}}};\n"
+                f"    constexpr float {q}_hf[{len(rads)}] = {{{hf_arr}}};\n"
+                f"    uint32_t {q}_mrl = ((uint32_t)({rv_expr})) % {len(rads)}u;\n"
+                f"    float {q}_hv = {q}_hf[{q}_mrl], {q}_rm1 = float({q}_rd[{q}_mrl] - 1u);\n"
+                f"    float {q}_mx = warp_reduce_max(fmaxf(fabsf({src[0]}), fabsf({src[1]})));\n"
+                f"    float {q}_sc = fmaxf({q}_mx / fmaxf({q}_hv, 0.5f), 1e-7f), {q}_sc_r = {q}_sc;"
+            )
+            if op.scale_buf and sfmt != "none":
+                if sfmt == "fp16":
+                    out.append(
+                        f"    __half {q}_sch = f32_to_f16_rn({q}_sc); {q}_sc_r = __half2float({q}_sch);\n"
+                        f"    if (lane == 0u) {{ *reinterpret_cast<__half*>(&{op.scale_buf}[0]) = {q}_sch; }}"
+                    )
+                else:
+                    out.append(f"    if (lane == 0u) {{ {op.scale_buf}[0] = {q}_sc; }}")
+            out.append(
+                f"    float {q}_inv = 1.0f / {q}_sc_r;\n"
+                f"    float {q}_u0f = fminf({q}_rm1, fmaxf(0.0f, rintf({src[0]} * {q}_inv + {q}_hv))),\n"
+                f"          {q}_u1f = fminf({q}_rm1, fmaxf(0.0f, rintf({src[1]} * {q}_inv + {q}_hv)));\n"
+                f"    uint32_t {q}_pk0 = ((uint32_t){q}_u0f) * {q}_st[{q}_mrl], {q}_pk1 = ((uint32_t){q}_u1f) * {q}_st[{q}_mrl];\n"
+                f"    {op.out_buf}[lane * 2u] = ({cty}){q}_pk0; {op.out_buf}[lane * 2u + 1u] = ({cty}){q}_pk1;\n"
+                f"    float {va} = ({q}_u0f - {q}_hv) * {q}_sc_r, {vb} = ({q}_u1f - {q}_hv) * {q}_sc_r;"
+            )
+            return (va, vb)
         self._sym_quant(src[0], src[1], va, vb, q, float(max(1, int(op.q_w_max))), op.scale_buf, sfmt, out)
-        cty = "uint32_t" if int(op.hw_w_bits) > 16 else ("uint16_t" if int(op.hw_w_bits) == 16 else "int8_t")
-        out.append(f"    {op.out_buf}[lane * 2u] = ({cty}){q}_i0; {op.out_buf}[lane * 2u + 1u] = ({cty}){q}_i1;")
+        s_cty = "uint32_t" if int(op.hw_w_bits) > 16 else ("uint16_t" if int(op.hw_w_bits) == 16 else "int8_t")
+        out.append(f"    {op.out_buf}[lane * 2u] = ({s_cty}){q}_i0; {op.out_buf}[lane * 2u + 1u] = ({s_cty}){q}_i1;")
         return (va, vb)
 
     def mmse_gain(self, op: MmseGainOp, orig: tuple[str, str], recon: tuple[str, str], q: str, out: list[str]) -> tuple[str, str]:

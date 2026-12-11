@@ -906,6 +906,18 @@ def test_waterfilling_breakpoint_table_runtime_gpu_dispatch_03_l20() -> None:
             assert torch.allclose(dec_b, ref_dec_b, rtol=1e-5, atol=1e-5), f"Waterfill block {bi} codec={sel_codec.label()} mismatch vs dedicated encoder"
             rel_errs.append(float((dec_b - x_blk[bi]).pow(2).mean().sqrt() / x_blk[bi].pow(2).mean().sqrt().clamp_min(1e-6)))
         assert rel_errs[3] < 1e-3, f"High-energy outlier block expected high-precision encoding, got rel_err={rel_errs[3]}"
+        # Codex catch #1: custom page_bytes stride MUST re-emit kernel with matching stride (and reject too-small strides!).
+        cids_2k, e_2k, pages_2k = compiled.run_online_waterfilling(x_blk, lam_scale=1.0, page_bytes=2048)
+        assert torch.equal(cids_2k, gpu_cids) and torch.allclose(e_2k, gpu_e, rtol=1e-4, atol=1e-5)
+        assert len(pages_2k) == 4 * 2048
+        with pytest.raises(ValueError, match="smaller than largest breakpoint"):
+            compiled.run_online_waterfilling(x_blk, lam_scale=1.0, page_bytes=16)
+        # Codex catch #2: MixedRadixPack(carry_free_mma=False) unsigned dense encode/decode matches canonical ABI (no shifted-digit corruption!).
+        mr_dense = ca.MixedRadixPack(ca.ATOM_INT8, row_pack=1, col_pack=5, base_a=1, base_w=3, q_a_max=127, q_w_max=1, k_window=64, carry_free_mma=False, lane_radices=(3, 3, 3, 3, 3), hw_w_bits=8)
+        x_tern = torch.tensor([-1.0, 0.0, 1.0, 0.0] * 16, dtype=torch.float32) * 0.75
+        _pg_mr, _lay_mr, dec_mr = _run_air_codec_on_metal(mr_dense, x_tern, coherent=False, do_decode=True)
+        assert dec_mr is not None
+        assert torch.allclose(dec_mr, x_tern, rtol=1e-2, atol=1e-2), f"Unsigned dense MixedRadixPack roundtrip drifted: max_err={(dec_mr - x_tern).abs().max().item()}"
     finally:
         compiled.close()
 
@@ -966,6 +978,13 @@ def test_jacobian_depth_allocation_and_operand_tuple_dp_03_l36() -> None:
         edge_codec_constraints={"w1": (ca.ATOM_INT4, ca.ATOM_WIRE_BF16), "w2": (ca.ATOM_INT4, ca.ATOM_WIRE_BF16)},
     )
     assert "lin1" in plan_jac.choices and "lm_head" in plan_jac.choices
+    # Codex catch: singleton weight constraint MUST still enforce error_budget on free activation candidates!
+    plan_sing = solve_graph_lowering_plan(
+        g, M5_MAX_NODE, error_budget=ErrorBudget(max_total_kl=1e-5, max_rel_rmse=1e-4, min_witness_tier=WitnessTier.RATE_DISTORTION, temperature=1.0),
+        output_names=("y",),
+        edge_codec_constraints={"w1": (ca.ATOM_WIRE_BF16,), "w2": (ca.ATOM_WIRE_BF16,)},
+    )
+    assert plan_sing.choices["lin1"].input_state.is_bf16 and plan_sing.choices["lm_head"].input_state.is_bf16
     # End-to-end compilation under Jacobian budget succeeds cleanly.
     solved = compile_to_solved_tile_graph(g, M5_MAX_NODE, error_budget=budget, output_names=("y",))
     assert solved.error_certificate.is_within_budget(budget)
@@ -1020,6 +1039,9 @@ def test_dynamic_activation_candidates_blocksplit_and_mixed_radix_03_l37() -> No
     )
     assert bs_bad_perm not in _node_legal_input_states(sp_bs, (*static_cands, bs_bad_perm), M5_MAX_NODE)
     assert mr_bad_pack not in _node_legal_input_states(sp_mr, (*static_cands, mr_bad_pack), M5_MAX_NODE)
+    # Codex catch: spoofed physical radix_pack=(2,5) / q_max=2 with matching embedded codec_expr MUST be rejected!
+    mr_spoofed_phys = PhysicalEdgeRepr.from_codec(mr_w, row_scaled=True, radix_pack=(2, 5), q_max=2)
+    assert mr_spoofed_phys not in _node_legal_input_states(sp_mr, (*static_cands, mr_spoofed_phys), M5_MAX_NODE)
 
     # Full Viterbi DP accepts pinned dynamic BlockSplitSum input end-to-end (proving it competes on the frontier!).
     plan = solve_graph_lowering_plan(g, M5_MAX_NODE, pinned_edge_states={"x": bs_act_st}, output_names=("y",))
@@ -1052,10 +1074,11 @@ def test_error_certificate_antithetic_quadrature_and_calibrated_kl_03_l38() -> N
     c_u = ErrorCertificate(0.0, 1.0, WitnessTier.RATE_DISTORTION, sources=("U",))
     c_a = ErrorCertificate(0.0, 1.0, WitnessTier.RATE_DISTORTION, sources=("A",), walsh_rows=(0,))
     c_b = ErrorCertificate(0.0, 1.0, WitnessTier.RATE_DISTORTION, sources=("B",), walsh_rows=(1,))
-    lhs_assoc = c_u.compose(c_a).compose(c_b).rel_rmse_bound
-    rhs_assoc = c_u.compose(c_a.compose(c_b)).rel_rmse_bound
-    assert math.isclose(lhs_assoc, 1.0 + math.sqrt(2.0), abs_tol=1e-12)
-    assert math.isclose(rhs_assoc, 1.0 + math.sqrt(2.0), abs_tol=1e-12)
+    lhs_assoc = c_u.compose(c_a).compose(c_b)
+    rhs_assoc = c_u.compose(c_a.compose(c_b))
+    assert lhs_assoc == rhs_assoc
+    assert c_a.compose(c_b) == c_b.compose(c_a)
+    assert math.isclose(lhs_assoc.rel_rmse_bound, 1.0 + math.sqrt(2.0), abs_tol=1e-12)
 
     # Unrecognized Rademacher sign mask must NOT fabricate a Walsh row ID (conservatively stays correlated).
     from mesh_compiler.graph_lowering_dp import _extract_walsh_rows_for_codec
@@ -1094,3 +1117,26 @@ def test_error_certificate_antithetic_quadrature_and_calibrated_kl_03_l38() -> N
     assert c_anti.rel_rmse_bound < c_same.rel_rmse_bound * 0.80
     c_hot = _aggregate_error_certificate(s_anti.ops, s_anti.edges, temperature=0.5, hessian_traces={"w1": 3.0, "w2": 3.0})
     assert c_hot.kl_divergence > c_anti.kl_divergence * 4.0
+    # Codex catch: lossy activation edge without explicit hessian_traces receives inferred J_l^2 curvature!
+    def _compile_lossy_act(sens_pair: tuple[float, float]) -> Any:
+        g_act = MeshIRGraph(
+            values={
+                "x": IRValue("x", (16, 128), 0, 16 * 128 * 2, buf_kind=1),
+                "w1": IRValue("w1", (128, 128), 0, 128 * 128 * 2, buf_kind=0, codec_expr=ca.ATOM_WIRE_BF16),
+                "h": IRValue("h", (16, 128), 0, 16 * 128 * 2, buf_kind=1),
+                "w2": IRValue("w2", (128, 128), 0, 128 * 128 * 2, buf_kind=0, codec_expr=ca.ATOM_WIRE_BF16),
+                "y": IRValue("y", (16, 128), 0, 16 * 128 * 2, buf_kind=1),
+            },
+            nodes=[
+                IRNode(kind=MG_OP_LINEAR, mg_dtype=0, inputs=["x", "w1"], outputs=["h"], u=[16, 128, 128, 0, 0, 0, 0, 0], attrs={"node_id": "lin_a"}, op=ContractOp()),
+                IRNode(kind=MG_OP_LINEAR, mg_dtype=0, inputs=["h", "w2"], outputs=["y"], u=[16, 128, 128, 0, 0, 0, 0, 0], attrs={"node_id": "lin_b"}, op=ContractOp()),
+            ],
+            metadata={"empirical_sensitivities": {"lin_a": sens_pair[0], "lin_b": sens_pair[1]}},
+        )
+        return compile_to_solved_tile_graph(
+            g_act, M5_MAX_NODE, output_names=("y",),
+            pinned_edge_states={"x": PhysicalEdgeRepr.from_codec(ca.ATOM_INT8, row_scaled=True)},
+        )
+    s_lo = _compile_lossy_act((1.0, 9.0))
+    s_hi = _compile_lossy_act((9.0, 1.0))
+    assert s_hi.error_certificate.kl_divergence > 10.0 * s_lo.error_certificate.kl_divergence

@@ -1429,10 +1429,14 @@ def _node_legal_input_states(spec: _NodeSpec, cand_tuple: tuple[PhysicalEdgeRepr
                     and (st_a.is_fwht64 if spec.w_is_had else st_a.is_identity_basis)
                 )
             if isinstance(ac, MixedRadixPack) and use_mr_i8 and isinstance(w_core_bs, MixedRadixPack):
+                phys_rp_ok = (st_a.radix_pack == eff_rp) if eff_rp != (1, 1) else (not st_a.is_radix_packed)
+                phys_qa_ok = (st_a.q_max == eff_qa) if (eff_qa < 127 and st_a.is_i8) else (st_a.q_max in (31, 127) or not st_a.is_i8)
                 return (
                     int(ac.row_pack) == int(w_core_bs.row_pack)
                     and int(ac.base_a) == int(w_core_bs.base_a)
                     and int(ac.q_a_max) == int(w_core_bs.q_a_max)
+                    and phys_rp_ok
+                    and phys_qa_ok
                     and (st_a.is_fwht64 if spec.w_is_had else st_a.is_identity_basis)
                 )
             return False
@@ -1877,7 +1881,12 @@ def solve_graph_lowering_plan(
             if isinstance(sp.op, TransferOp) and p_in is not None and p_out is not None and p_in != STD_ZERO_STATE and p_in != p_out and not (p_in.is_bf16 and p_out.is_fwht64 and (p_out.is_i8 or p_out.is_bf16)):
                 raise ValueError(f"Conflicting pinned_edge_states on transfer node {sp.node_id!r}: input={p_in.pretty()} != output={p_out.pretty()}")
         opts_u: list[tuple[OpNodeLoweringChoice, float]] = []
-        budget_active_u = (error_budget is not None and len(w_cands_by_node[u]) > 1 and isinstance(sp.op, ContractOp))
+        budget_active_u = (
+            error_budget is not None
+            and error_budget.min_witness_tier is not WitnessTier.EXACT
+            and isinstance(sp.op, ContractOp)
+            and (len(w_cands_by_node[u]) > 1 or len(cand_tuple) > 1)
+        )
         max_rmse_u = float(rmse_caps.get(u, float(error_budget.max_rel_rmse))) if (budget_active_u and error_budget is not None) else float("inf")
         _we_u, tm_a_u, tm_w_u, ch_e_u = _extract_contract_telemetry(sp, ir_graph) if budget_active_u else (None, None, None, None)
         for wc_cand in w_cands_by_node[u]:
@@ -3868,15 +3877,25 @@ def compile_to_solved_tile_graph(
     if isinstance(md_ht, Mapping):
         for hk, hv in md_ht.items():
             h_traces[str(hk)] = max(1e-6, float(hv))
+    j_curv_by_op: dict[str, float] = {}
     for sp in specs:
         if sp.idx in jac_sens_map:
             # Logit variance scales quadratically with Jacobian sensitivity: H_eff = J_l^2 when explicit Hessian trace is absent.
             j_curv = float(jac_sens_map[sp.idx]) ** 2
+            j_curv_by_op[sp.node_id] = j_curv
             h_traces.setdefault(f"{sp.node_id}:weight", j_curv)
             if sp.ir_node is not None:
-                for inp in sp.ir_node.inputs[1:]:
-                    if inp is not None and inp in final_edges and final_edges[inp].is_weight:
+                for inp in sp.ir_node.inputs:
+                    if inp is not None and inp in final_edges:
                         h_traces.setdefault(inp, j_curv)
+                for out_nm in sp.ir_node.outputs:
+                    if out_nm is not None and out_nm in final_edges:
+                        h_traces.setdefault(out_nm, j_curv)
+    for op in final_ops:
+        if (jc := j_curv_by_op.get(op.op_id)) is not None:
+            for enm in (*op.in_edges, *op.out_edges):
+                if enm in final_edges:
+                    h_traces.setdefault(enm, jc)
     err_temp = float(eff_budget.temperature)
     err_cert = _aggregate_error_certificate(final_ops, final_edges, raw_reps_m, temperature=err_temp, hessian_traces=h_traces)
     if error_budget is not None:

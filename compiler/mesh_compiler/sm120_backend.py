@@ -269,7 +269,7 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
         self.op_descs: tuple[Any, ...] = (); self.slot_names: tuple[str, ...] = (); self.slot_bytes: tuple[int, ...] = ()
         self.slot_alias_base: tuple[int, ...] = (); self.slot_alias_offset: tuple[int, ...] = (); self.aux_i64: tuple[int, ...] = (); self.aux_f32: tuple[float, ...] = ()
         self.user_ph_names: list[str] = []; self.out_names: list[str] = []; self._io_param_slots: list[tuple[int, str]] = []; self._io_output_specs: list[tuple[int, str, tuple[int, ...], torch.dtype]] = []
-        self._waterfill_cuda_mod: int = 0; self._waterfill_cuda_fn: int = 0; self._waterfill_driver: Any = None
+        self._waterfill_cuda_mods: dict[int, tuple[int, int]] = {}; self._waterfill_driver: Any = None
         self.num_io = self.num_slots = self.num_ops = self.fused_ops = self.arena_bytes = self.scratch_bytes = 0
         solved = self._resolve_to_solved_tile_graph(graph_or_program, sample_inputs=sample_inputs, input_names=input_names, output_names=output_names)
         if (pw := auto_pack_weights(solved, param_tensors, self.packed_weights)) is not self.packed_weights:
@@ -830,16 +830,27 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
         if n_el <= 0 or (n_el % 64) != 0:
             raise ValueError(f"run_online_waterfilling requires positive multiple-of-64 elements, got {n_el}")
         n_blocks = n_el // 64
+        pb = int(page_bytes)
+        from .codec_micro_ir import codec_page_layout, emit_waterfilling_dispatch_cuda
+        min_pb = max(
+            (codec_page_layout(bp.codec, page_bytes=max(1, pb)).block_bytes for bp in self.activation_breakpoint_table.breakpoints),
+            default=64,
+        )
+        if pb < min_pb:
+            raise ValueError(f"run_online_waterfilling page_bytes={pb} smaller than largest breakpoint block_bytes={min_pb}")
         dev = xf.device
         dev_idx = 0 if dev.index is None else int(dev.index)
         from .sm120_nvrtc_runtime import NvrtcBinding, SM120_COMMON_INCLUDE, pack_kernel_args
-        if self._waterfill_cuda_fn == 0:
-            full_src = SM120_COMMON_INCLUDE + "\n" + self.waterfilling_cuda_src
-            ptx = NvrtcBinding().compile_to_ptx(full_src, program_name="sm120_waterfill_dispatch.cu")
-            drv = CudaDriverBinding()
+        if pb not in self._waterfill_cuda_mods:
+            cu_src = self.waterfilling_cuda_src if pb == 4096 else emit_waterfilling_dispatch_cuda(self.activation_breakpoint_table, page_bytes=pb)
+            full_src = SM120_COMMON_INCLUDE + "\n" + cu_src
+            ptx = NvrtcBinding().compile_to_ptx(full_src, program_name=f"sm120_waterfill_dispatch_p{pb}.cu")
+            drv = self._waterfill_driver or CudaDriverBinding()
             drv.ensure_context(device=dev_idx)
             mod_h, fn_h = drv.load_ptx_module(ptx, "sm120_waterfill_dispatch")
-            self._waterfill_driver, self._waterfill_cuda_mod, self._waterfill_cuda_fn = drv, int(mod_h), int(fn_h)
+            self._waterfill_driver = drv
+            self._waterfill_cuda_mods[pb] = (int(mod_h), int(fn_h))
+        _mod_h, fn_h = self._waterfill_cuda_mods[pb]
         nb_bp = len(self.activation_breakpoint_table.breakpoints)
         lam_hi_t = torch.tensor(
             list(struct.unpack(f"<{nb_bp}f", self.waterfilling_table_bytes[16 : 16 + 4 * nb_bp])),
@@ -851,13 +862,13 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
         )
         out_c = torch.empty((n_blocks,), dtype=torch.int32, device=dev)
         out_e = torch.empty((n_blocks,), dtype=torch.float32, device=dev)
-        out_p = torch.zeros((n_blocks, int(page_bytes)), dtype=torch.uint8, device=dev)
+        out_p = torch.zeros((n_blocks, pb), dtype=torch.uint8, device=dev)
         ct_args = pack_kernel_args(
             ("ptr", "ptr", "ptr", "ptr", "ptr", "ptr", "f32", "i32"),
             [xf.data_ptr(), lam_hi_t.data_ptr(), cid_t.data_ptr(), out_c.data_ptr(), out_e.data_ptr(), out_p.data_ptr(), float(lam_scale), int(n_blocks)],
             label="sm120_waterfill_dispatch",
         )
-        self._waterfill_driver.launch_kernel(self._waterfill_cuda_fn, (n_blocks, 1, 1), (32, 1, 1), ct_args)
+        self._waterfill_driver.launch_kernel(fn_h, (n_blocks, 1, 1), (32, 1, 1), ct_args)
         return out_c, out_e, out_p
 
     def replay_captured(self, stream_ptr: int | None = None, *, n_reps: int = 1) -> Any:
@@ -910,9 +921,11 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
         if (lib := getattr(self, "_lib", None)) is not None and (handle := getattr(self, "_handle", 0)) != 0:
             with contextlib.suppress(OSError, ctypes.ArgumentError): lib.sm120_graph_destroy(ctypes.c_void_p(handle))
         self._handle, self._device, self._io_ptrs_buf = 0, None, None
-        if getattr(self, "_waterfill_cuda_mod", 0) and getattr(self, "_waterfill_driver", None) is not None:
-            with contextlib.suppress(RuntimeError, OSError): self._waterfill_driver.unload_module(self._waterfill_cuda_mod)
-            self._waterfill_cuda_mod = self._waterfill_cuda_fn = 0
+        if getattr(self, "_waterfill_cuda_mods", None) and getattr(self, "_waterfill_driver", None) is not None:
+            for mod_h, _fn_h in list(self._waterfill_cuda_mods.values()):
+                if mod_h:
+                    with contextlib.suppress(RuntimeError, OSError): self._waterfill_driver.unload_module(mod_h)
+            self._waterfill_cuda_mods.clear()
         for entry in getattr(self, "_cu_func_entries", ()):
             if entry.owned_cubin_module and entry.driver is not None:
                 with contextlib.suppress(RuntimeError, OSError): entry.driver.unload_module(entry.owned_cubin_module)

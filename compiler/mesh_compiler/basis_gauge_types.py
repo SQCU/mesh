@@ -598,7 +598,7 @@ class ErrorCertificate:
         kl = self.kl_divergence + other.kl_divergence
         tier = worst_tier(self.witness_tier, other.witness_tier)
         bits = min(self.min_acc_bits, other.min_acc_bits)
-        srcs = self.sources + other.sources
+        srcs = tuple(sorted((*self.sources, *other.sources)))
         if independent is False:
             tot = self.rel_rmse_bound + other.rel_rmse_bound
             return ErrorCertificate(kl, tot, tier, bits, srcs, (), tot, ())
@@ -624,7 +624,7 @@ class ErrorCertificate:
         b_sorted = tuple(sorted(buckets.items()))
         indep_l2 = math.sqrt(sum(v * v for _, v in b_sorted)) if b_sorted else 0.0
         tot = corr + indep_l2
-        w_rows = tuple(dict.fromkeys((*self.walsh_rows, *other.walsh_rows)))
+        w_rows = tuple(sorted(set(self.walsh_rows) | set(other.walsh_rows)))
         return ErrorCertificate(kl, tot, tier, bits, srcs, w_rows, corr, b_sorted)
 
     def _budget_breaches(self, b: ErrorBudget) -> list[str]:
