@@ -3622,7 +3622,9 @@ def solve_dag_execution_schedule(
         if op.op_id in absorbed:
             continue
         is_tx_op = isinstance(_solved_op_tile_op(op), TransferOp)
-        eng_id = "dma_nhi" if (world_size > 1 and is_tx_op) else isa_engine_id(op.lowering_isa)
+        base_eng = "dma_nhi" if (world_size > 1 and is_tx_op) else isa_engine_id(op.lowering_isa)
+        op_sid_m = int(op_stream.get(op.op_id, 0))
+        eng_id = f"{base_eng}_s{op_sid_m}" if op_sid_m > 0 else base_eng
         cex_m = ledger.get("collective_execution", op.op_id) if (world_size > 1 and is_tx_op) else None
         ng_op = max(1, int(getattr(cex_m, "strip_count", 1) or 1)) if cex_m is not None else 1
         dur_op = float(cex_m.est_us) if (cex_m is not None and float(cex_m.est_us) > 0.0) else max(0.05, float(op.est_us))
@@ -4223,8 +4225,14 @@ def solve_execution_lowering_plan(
     n_icb_stages = len(live_ops) + (1 if in_b > 0 else 0) + (1 if out_b > 0 else 0) + (1 if wb_b > 0 else 0) + 1
     icb_disp_us = icb_stage_alpha * float(n_icb_stages)
     t_icb_est = 0.65 + est_comp + wb_icb_us + icb_disp_us
+    # Persistent megakernel executes live ops sequentially behind device barriers, so its cost
+    # naturally competes against the true multi-stream concurrent makespan `est_comp`:
+    # when concurrent branch overlap saves more than dispatch overhead, multi-stream DIRECT_CB wins.
     use_mega = mega_plan is not None and float(mega_plan.est_total_us) <= t_icb_est
-    transport = _EXEC_TRANSPORT_TABLE[(has_host_copro, supports_apple_mega, can_persistent, use_mega)]
+    if num_streams > 1 and not use_mega and not has_host_copro:
+        transport = ExecutionTransport.DIRECT_CB
+    else:
+        transport = _EXEC_TRANSPORT_TABLE[(has_host_copro, supports_apple_mega, can_persistent, use_mega)]
     first_is_xfer = bool(live_ops) and world_size > 1 and isinstance(_solved_op_tile_op(live_ops[0]), TransferOp)
     trigger = TriggerSource.RDMA_EPOCH if first_is_xfer else TriggerSource.CPU_SLC_DOORBELL
     watchdog_budget_us = 2_000_000.0
