@@ -696,12 +696,14 @@ static int connect_one_rail(const char* local_ip, int local_port, const char* pe
         addr.sin_port = htons(static_cast<uint16_t>(local_port));
         addr.sin_addr.s_addr = (local_ip && local_ip[0]) ? inet_addr(local_ip) : htonl(INADDR_ANY);
         if (::bind(lfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 || ::listen(lfd, 4) != 0) { ::close(lfd); return -1; }
+        pollfd lpfd{lfd, POLLIN, 0};
+        if (::poll(&lpfd, 1, 20000) <= 0) { ::close(lfd); return -1; }
         int cfd = ::accept(lfd, nullptr, nullptr);
         ::close(lfd);
         if (cfd >= 0) tune_rail_socket(cfd);
         return cfd;
     }
-    for (int attempt = 0; attempt < 200; ++attempt) {
+    for (int attempt = 0; attempt < 2000; ++attempt) {
         int fd = ::socket(AF_INET, SOCK_STREAM, 0);
         if (fd < 0) return -1;
         if (local_ip && local_ip[0]) {
