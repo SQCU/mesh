@@ -417,7 +417,9 @@ static inline double wait_slot_feedback(
 ) {
     if (target_token == 0) return 0.0;
     for (int spins = 0; spins < 2000000; spins++) {
-        if (fb.token[slot].load(std::memory_order_acquire) == target_token) {
+        const uint64_t token = fb.token[slot].load(std::memory_order_acquire);
+        if (token > target_token) return 0.0;
+        if (token == target_token) {
             std::lock_guard<std::mutex> lock(fb.feedback_mu);
             return fb.token[slot].load(std::memory_order_relaxed) == target_token ? timestamps[slot] : 0.0;
         }
@@ -830,8 +832,6 @@ static int icb_submit_with_inputs_core(
     std::atomic_thread_fence(std::memory_order_release);
     g->next_seq = seq;
     g->slot_seq[g_slot] = seq;
-    MeshMetalTimestampHandle *th = g->slot_handles[g_slot];
-    th->_seq = seq;
 
     uint32_t loc = (uint32_t)g_slot * g->icb_slot_stride;
     uint32_t len = g->icb_slot_stride;
@@ -846,7 +846,7 @@ static int icb_submit_with_inputs_core(
     }
 
     if (out_seq) *out_seq = seq;
-    if (out_timing_handle) *out_timing_handle = (__bridge void *)th;
+    if (out_timing_handle) *out_timing_handle = nullptr;
     return 0;
 }
 
@@ -1127,10 +1127,8 @@ static int mega_submit_with_inputs_impl(
     if (seq == 0u) return -6;
     g->mega_inflight.push_back({seq, g_slot});
     g->slot_seq[g_slot] = seq;
-    MeshMetalTimestampHandle *th = g->slot_handles[g_slot];
-    th->_seq = seq;
     if (out_seq) *out_seq = seq;
-    if (out_timing_handle) *out_timing_handle = (__bridge void *)th;
+    if (out_timing_handle) *out_timing_handle = nullptr;
     return 0;
 }
 
@@ -1602,7 +1600,7 @@ static int mtl3_single_submit_impl(
         [cb commit];
     }
     if (out_seq) *out_seq = seq;
-    if (out_timing_handle) *out_timing_handle = (__bridge void *)th;
+    if (out_timing_handle) *out_timing_handle = (__bridge void *)g->slot_last_cb3[g_slot];
     return 0;
 }
 
@@ -1725,7 +1723,7 @@ static int mtl3_multi_submit_impl(
         [cbs[0] commit];
     }
     if (out_seq) *out_seq = seq;
-    if (out_timing_handle) *out_timing_handle = (__bridge void *)th;
+    if (out_timing_handle) *out_timing_handle = (__bridge void *)g->slot_last_cb3[g_slot];
     return 0;
 }
 
@@ -2777,6 +2775,16 @@ static void read_slot_timing(MeshMetalGraph *g, int g_slot, MeshMetalStepTiming 
 void mesh_metal_graph_slot_timing(MeshMetalGraph *g, int g_slot, MeshMetalStepTiming *out) {
     std::lock_guard<std::mutex> op_lock(g->op_mu);
     read_slot_timing(g, g_slot, out);
+}
+
+int mesh_metal_graph_seq_timing(MeshMetalGraph *g, int g_slot, uint32_t seq, MeshMetalStepTiming *out) {
+    std::lock_guard<std::mutex> op_lock(g->op_mu);
+    if (g->slot_seq[g_slot] != seq) {
+        *out = {0.0, 0.0, 0.0, 0.0, MESH_MTL_TIMING_UNAVAILABLE};
+        return 1;
+    }
+    read_slot_timing(g, g_slot, out);
+    return 0;
 }
 
 int mesh_metal_graph_run_collective_steps(

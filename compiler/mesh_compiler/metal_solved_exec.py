@@ -128,6 +128,7 @@ class _ObjCRuntime:
         self._mtl_default_dev: Any = _bind_c(metal, "MTLCreateSystemDefaultDevice", [], vp)
         addr = _req(int(ctypes.cast(objc.objc_msgSend, vp).value or 0), "Failed to resolve objc_msgSend")
         self.msg_void, self.msg_ptr, self.msg_u64, self.msg_cstr = ctypes.CFUNCTYPE(None, vp, vp)(addr), ctypes.CFUNCTYPE(vp, vp, vp)(addr), ctypes.CFUNCTYPE(u64, vp, vp)(addr), ctypes.CFUNCTYPE(cstr, vp, vp)(addr)
+        self.msg_double = ctypes.CFUNCTYPE(ctypes.c_double, vp, vp)(addr)
         self.msg_ptr_cstr, self.msg_ptr_u64_u64 = ctypes.CFUNCTYPE(vp, vp, vp, cstr)(addr), ctypes.CFUNCTYPE(vp, vp, vp, u64, u64)(addr)
         self.msg_ptr_u64, self.msg_void_u64 = ctypes.CFUNCTYPE(vp, vp, vp, u64)(addr), ctypes.CFUNCTYPE(None, vp, vp, u64)(addr)
         self.msg_ptr_ptr_u64_u64_ptr, self.msg_ptr_ptr = ctypes.CFUNCTYPE(vp, vp, vp, vp, u64, u64, vp)(addr), ctypes.CFUNCTYPE(vp, vp, vp, vp)(addr)
@@ -424,6 +425,7 @@ def _load_metal_graph_exec_lib() -> ctypes.CDLL:
         _bind_c(lib, "mesh_metal_graph_slot_wall_us", [vp, ci], f64)
         _bind_c(lib, "mesh_metal_graph_uses_gpu_counters", [vp], ci)
         _bind_c(lib, "mesh_metal_graph_slot_timing", [vp, ci, ctypes.POINTER(_MetalStepTiming)], None)
+        _bind_c(lib, "mesh_metal_graph_seq_timing", [vp, ci, u32, ctypes.POINTER(_MetalStepTiming)], ci)
         _bind_c(lib, "mesh_metal_graph_run_collective_steps", [vp, u64, u64, ctypes.POINTER(_MetalStepTiming)], ci)
         _bind_c(lib, "mesh_metal_graph_set_ring_patch_counters", [vp, u64, u64, vp], ci)
         _bind_c(lib, "mesh_metal_graph_add_ring_crossing_patch", [vp, ci, u64, vp, vp, vp, ci, vp, vp, vp], ci)
@@ -453,9 +455,24 @@ class MetalPendingCommandBuffer:
     def gpu_time_us(self) -> float:
         if self._timing is not None:
             return self._timing.gpu_us
-        if not self._done and self._native_lib is not None and self._native_graph:
-            return float(self._native_lib.mesh_metal_graph_slot_gpu_us(self._native_graph, self._native_slot))
-        return 0.0
+        return 0.0 if self._done else self._read_timing().gpu_us
+
+    def _read_timing(self) -> _MetalStepTiming:
+        timing = _MetalStepTiming()
+        if self._native_lib is not None and self._native_graph:
+            stale = self._native_lib.mesh_metal_graph_seq_timing(
+                self._native_graph, self._native_slot, self._native_seq, ctypes.byref(timing),
+            )
+            if stale:
+                return timing
+        if self._cmd_buf:
+            rt = self._rt
+            start = rt.msg_double(self._cmd_buf, rt.sel(b"GPUStartTime"))
+            end = rt.msg_double(self._cmd_buf, rt.sel(b"GPUEndTime"))
+            timing.gpu_us = (end - start) * 1e6 if end > start > 0.0 else 0.0
+        elif math.isnan(timing.gpu_us):
+            timing.gpu_us = 0.0
+        return timing
 
     def _release_cmd_buf(self) -> None:
         cmd_buf, self._cmd_buf = self._cmd_buf, 0
@@ -470,11 +487,7 @@ class MetalPendingCommandBuffer:
                 rc = int(self._native_lib.mesh_metal_graph_wait(self._native_graph, self._native_seq, self._native_slot))
                 if rc != 0:
                     raise RuntimeError(f"Native Metal graph wait failed (rc={rc})")
-                gpu_us = self._native_lib.mesh_metal_graph_slot_gpu_us(self._native_graph, self._native_slot)
-                timing = _MetalStepTiming()
-                self._native_lib.mesh_metal_graph_slot_timing(self._native_graph, self._native_slot, ctypes.byref(timing))
-                timing.gpu_us = gpu_us
-                self._timing = timing
+                self._timing = self._read_timing()
             finally:
                 self._done = True
                 self._release_cmd_buf()
@@ -484,6 +497,7 @@ class MetalPendingCommandBuffer:
             rt.v(self._cmd_buf, b"waitUntilCompleted")
             if (st := rt.u(self._cmd_buf, b"status")) == _MTL_CMD_ERROR or st != _MTL_CMD_COMPLETED:
                 raise RuntimeError(f"Metal command buffer failed (status={st}): {rt.nserror_to_str(rt.p(self._cmd_buf, b'error'))}")
+            self._timing = self._read_timing()
         finally:
             self._done = True
             self._release_cmd_buf()
