@@ -2726,7 +2726,8 @@ def solve_dag_execution_schedule(
 
     active_r_rng: dict[int, list[tuple[int, int]]] = {}
     active_w_rng: dict[int, list[tuple[int, int]]] = {}
-    stream_last_rng_access: list[tuple[int, int, int]] = []  # (lo, hi, stream_id)
+    stream_last_rng_access: list[tuple[int, int, int]] = []
+    stream_last_rng_write: list[tuple[int, int, int]] = []  # (lo, hi, stream_id)
     for op in final_ops:
         if op.op_id in absorbed:
             host_id = absorbed[op.op_id]
@@ -2784,6 +2785,10 @@ def solve_dag_execution_schedule(
             for lo_p, hi_p, ps_p in stream_last_rng_access:
                 if ps_p != sid and lo_w < hi_p and lo_p < hi_w and ps_p not in waits:
                     waits.append(ps_p)
+        for lo_r, hi_r in er_r:
+            for lo_p, hi_p, ps_p in stream_last_rng_write:
+                if ps_p != sid and lo_r < hi_p and lo_p < hi_r and ps_p not in waits:
+                    waits.append(ps_p)
         if self_sync:
             bar = False
             overlaps += 1
@@ -2804,6 +2809,8 @@ def solve_dag_execution_schedule(
             ar_r.extend(er_r); aw_r.extend(ew_r)
         for lo_a, hi_a in (*er_r, *ew_r):
             stream_last_rng_access.append((lo_a, hi_a, sid))
+        for lo_w, hi_w in ew_r:
+            stream_last_rng_write.append((lo_w, hi_w, sid))
         stream_has_prev.add(sid)
         prev_live_op[sid] = op.op_id
         op_stream[op.op_id] = sid

@@ -1314,6 +1314,35 @@ def test_factored_low_rank_subspace_and_residual_contraction_03_l25() -> None:
         )
         assert sched_w.op_plans[op1_t.op_id].barrier_before is True
 
+        # Cross-stream RAW hazard on differently named physically aliased edges:
+        # stream 0 writes "alias_w", transfer op on stream 1 reads differently named "alias_r" at the SAME offset 8192!
+        from mesh_compiler.tile_monoid_ir import TransferOp as _TxOp_L25
+        op_w_s0 = dc_replace_l25(op0_t, op_id="op_write_s0", in_edges=("x",), out_edges=("alias_w",))
+        tx_tp = dc_replace_l25(op0_t.tile_program, op=_TxOp_L25(collective_kind="p2p")) if op0_t.tile_program is not None else None
+        op_r_s1 = dc_replace_l25(op1_t, op_id="op_read_s1", in_edges=("alias_r",), out_edges=("alias_out",), tile_program=tx_tp)
+        e_tmpl = next(iter(s_base_test.edges.values()))
+        raw_edges = {
+            **s_base_test.edges,
+            "alias_w": dc_replace_l25(e_tmpl, name="alias_w", nbytes=4096),
+            "alias_r": dc_replace_l25(e_tmpl, name="alias_r", nbytes=4096),
+            "alias_out": dc_replace_l25(e_tmpl, name="alias_out", nbytes=4096),
+        }
+        pt_raw = dc_replace_l25(
+            s_base_test.page_table_plan,
+            program_buffer_offsets={"main": {"alias_w": 8192, "alias_r": 8192, "alias_out": 16384}},
+            persistent_offsets={},
+            slab_offsets={},
+            total_page_table_bytes=32768,
+        )
+        sched_raw = solve_dag_execution_schedule(
+            (op_w_s0, op_r_s1), raw_edges, (), s_base_test.solver_ledger, M5_MAX_NODE,
+            world_size=2, page_table_plan=pt_raw,
+        )
+        p_w = sched_raw.op_plans["op_write_s0"]
+        p_r = sched_raw.op_plans["op_read_s1"]
+        assert p_w.stream_id != p_r.stream_id, "Expected distinct streams for compute vs transfer op"
+        assert p_w.stream_id in p_r.wait_streams, f"Cross-stream aliased RAW hazard missed: {p_r.wait_streams}"
+
 
 def test_native_lowering_rans_lattice_sparse_cpasync_radix_pack_03_l26() -> None:
     """Verify native AIR+CUDA lowering for StreamLutCode(rans/mealy_rans/lattice), SM120 non-16B cp.async, AIR row_pack>=2 & q_a_max<127, and SM120 Mode D MR."""
@@ -1330,15 +1359,22 @@ def test_native_lowering_rans_lattice_sparse_cpasync_radix_pack_03_l26() -> None
     stream_codecs = [
         ca.StreamLutCode(bits_per_index=4, stages=1, codebook_codomain="int8", entropy_wrap="rans"),
         ca.StreamLutCode(bits_per_index=4, stages=1, codebook_codomain="int8", entropy_wrap="mealy_rans"),
+        ca.StreamLutCode(bits_per_index=4, stages=2, codebook_codomain="int8", entropy_wrap="rans"),
         ca.StreamLutCode(bits_per_index=4, stages=1, codebook_codomain="int8", lattice_coset="e8"),
         ca.StreamLutCode(bits_per_index=4, stages=1, codebook_codomain="int8", lattice_coset="d4"),
     ]
     w_test = torch.randn(16, 128, dtype=torch.float32) * 0.4
     for sc in stream_codecs:
-        _pg, _lay, dec = _run_air_codec_on_metal(sc, x64, coherent=False, do_decode=True)
+        x_in = (x64 * 3.5) if sc.stages > 1 else x64
+        _pg, _lay, dec = _run_air_codec_on_metal(sc, x_in, coherent=False, do_decode=True)
         assert dec is not None and torch.isfinite(dec).all()
-        snr_db = 10.0 * math.log10(float(x64.pow(2).mean()) / max(1e-12, float((dec - x64).pow(2).mean())))
+        snr_db = 10.0 * math.log10(float(x_in.pow(2).mean()) / max(1e-12, float((dec - x_in).pow(2).mean())))
         assert snr_db > 12.0, f"{sc.label()}: live GPU AIR encode->decode SNR too low ({snr_db:.2f} dB)"
+        if sc.stages > 1 and sc.entropy_wrap in ("rans", "mealy_rans"):
+            # Wire-page mode encode and decode must BOTH carry the f32 block scale (no dropped scale on stages > 1).
+            w_enc = lower_codec_expr(sc, direction="encode", wire_page_mode=True)
+            w_dec = lower_codec_expr(sc, direction="decode", wire_page_mode=True)
+            assert any(b.name == "scale" for b in w_enc.outputs) and any(b.name == "scale" for b in w_dec.inputs)
         # Packing parity: all decode buffer specs exist in packed streams.
         dec_prog = lower_codec_expr(sc, direction="decode")
         enc_prog = lower_codec_expr(sc, direction="encode")

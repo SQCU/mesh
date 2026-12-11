@@ -367,7 +367,7 @@ class _LowerBuilder:
             self.ops.append(DequantAtomOp(lv, cur, "LATTICE_E8_I8" if lat in ("e8", "d8") else "LATTICE_D4_I8", None, 0, 0, cd, lattice_coset=lat, coset_buf=cb))
             cur = lv
         if self.wire_page_mode and bool(expr.dyadic_default) and gd == 1:
-            if expr.stages > 1:
+            if expr.stages > 1 and expr.entropy_wrap not in ("mealy_rans", "rans"):
                 return cur
             sb_w, sv_w = f"{pfx}scale", self.next_ssa("sc")
             self.add_input(BufferSpec(sb_w, "f32", "scale", 4))
