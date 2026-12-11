@@ -3931,7 +3931,22 @@ def solve_persistent_kernel_plan(
     out_bytes = sum(int(edges[nm].nbytes) for nm in output_names if nm in edges)
     wb_bytes = sum(int(sz) for s, d, sz in writeback_pairs if sz > 0 and s != d)
     t_io_base = ((2.0 * float(in_bytes + out_bytes) / (dram_bw * 1e9)) + (float(in_bytes + wb_bytes * 2) / (l2_bw * 1e9))) * 1e6
-    mega_extra_regs = 32 + 4 * min(4, len(live_ops))
+    has_split_k = any(str(op.op_kind).endswith("_split_s1") for op in live_ops)
+    n_nax_ops = sum(
+        1 for op in live_ops
+        if op.tile_program is not None and isinstance(op.tile_program.op, ContractOp)
+        and not str(op.op_kind).endswith("_split_s2")
+    )
+    split_partial_bytes = sum(
+        max(1, int(op.tile_program.batch))
+        * max(1, int(getattr(op.plan, "split_factor", 1) or 1))
+        * max(1, int(op.tile_program.m))
+        * max(1, int(op.tile_program.n))
+        * 4
+        for op in live_ops
+        if str(op.op_kind).endswith("_split_s1") and op.tile_program is not None and op.plan is not None
+    )
+    mega_extra_regs = 32 + 4 * min(4, len(live_ops)) + (28 * (n_nax_ops - 1) if (has_split_k and n_nax_ops >= 2) else 0)
     alpha_db = 0.65
 
     best_plan: PersistentKernelPlan | None = None
@@ -4185,6 +4200,9 @@ def solve_persistent_kernel_plan(
                             xd_edges, live_ops, edges, chosen_tiles, node, active_doms,
                             in_bytes=in_bytes, domain_split_mode=dom_split, input_names=input_names,
                         )
+                        if split_partial_bytes > 0 and dom_split == "tile_replicated" and not df.intra_dispatch_invalidates_remote_l2():
+                            # Uncached system_coherent.volatile FP32 partial-sum write+read across UltraFusion dies
+                            t_xd_us += (2.0 * float(split_partial_bytes) / (max(1.0, dram_bw * 0.15) * 1e9)) * 1e6 + 2.0 * bar_xd_us
                         cand_modes = []
                         if geom_kind == "unpinned" and ec.single_dispatch_spans_domains:
                             needs_prb = pl.mapping_kind == "hardware_probe"
