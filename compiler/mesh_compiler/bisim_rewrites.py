@@ -303,7 +303,9 @@ class FabricCodecCostModel:
             return 2.0 * _wire_stage_us(ring_bytes, ring_hops, 0.0) + codec_alu_us + kl_pen
         if op in ("reducescatter_sum", "reducescatter", "allgather", "alltoall", "alltoall_t", "ep_dispatch"):
             c_part = 0.0 if (no_enc or any(c.op in _QUANT_CODEC_OPS for c in child_nodes)) else codec_alu_us
-            return _wire_stage_us(ring_bytes, ring_hops, c_part, stage_elems=ring_elems) + kl_pen
+            # Separate allgather immediately after reducescatter incurs an inter-collective fence/doorbell vs fused allreduce.
+            sep_sync_us = float(caps.doorbell_alpha_us) if (op == "allgather" and any(c.op in ("reducescatter_sum", "reducescatter") for c in child_nodes)) else 0.0
+            return _wire_stage_us(ring_bytes, ring_hops, c_part, stage_elems=ring_elems) + sep_sync_us + kl_pen
         if op == "broadcast":
             return _wire_stage_us(wire_b, max(1, math.ceil(math.log2(max(2, p)))), codec_alu_us, stage_elems=max(1, int(round(max(1.0, n_b * tk) / 2.0)))) + kl_pen
         if op in ("affine_scan_fwd", "affine_scan_rev", "online_softmax_cp", "c0_sum_dq_rs_dkv"):
@@ -754,7 +756,14 @@ def mesh_ir_to_egraph(
         elif isinstance(op, TransferOp) and len(ch) >= 1:
             raw_ck = str(op.collective_kind or ad.get("collective_kind") or "").strip().lower()
             ck = _COLL_KIND_ALIASES.get(raw_ck, "p2p")
-            mk = str(ad.get("monoid_kind", ad.get("monoid", "c0_add"))).strip().lower()
+            op_cir = op.combine if op.combine is not None else ad.get("combine_ir", ad.get("monoid_combine_ir"))
+            if "monoid_kind" in ad or "monoid" in ad:
+                mk = str(ad.get("monoid_kind", ad.get("monoid", "c0_add"))).strip().lower()
+            elif op_cir is not None:
+                from .algebra import SUM_COMBINE_IR, classify_monoid_algebra
+                mk = "c0_add" if op_cir == SUM_COMBINE_IR else f"custom_{classify_monoid_algebra(op_cir).alg_class}"
+            else:
+                mk = "c0_add"
             if raw_ck == "ep_dispatch" or op_kind_s == "ep_dispatch":
                 en_op = "ep_dispatch"
             elif ck == "all_reduce" and mk in ("c0_add", "c0_sum", "sum", "add"):
@@ -1024,7 +1033,24 @@ def extracted_expr_to_mesh_ir(
                 fence_scope=str(getattr(base_eff, "fence_scope", "NONE") or "NONE"),
                 engine=str(getattr(base_eff, "engine", "default") or "default"),
             )
+            tpl_tx_attrs = dict(getattr(tpl_tx, "attrs", None) or {})
+            preserved_tx_meta = {
+                k: tpl_tx_attrs[k]
+                for k in (
+                    "global_k",
+                    "max_wire_kl",
+                    "root_rank",
+                    "src_rank",
+                    "dst_rank",
+                    "rank_row_counts",
+                    "monoid_combine_ir",
+                    "scan_gain_mode",
+                    "egraph_wire_hadamard_legal",
+                )
+                if k in tpl_tx_attrs
+            }
             tx_attrs = {
+                **preserved_tx_meta,
                 "node_id": f"eg_{expr.op}_{len(new_nodes)}",
                 "collective": True,
                 "collective_kind": ck,

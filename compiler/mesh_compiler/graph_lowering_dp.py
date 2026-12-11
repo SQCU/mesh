@@ -3091,17 +3091,26 @@ def _solve_collective_plans_into_ledger(
         active_parts = eff_parts
         if len(eff_parts) >= 2 and peer_arches:
             from .fabric_flow_ir import solve_stage_participant_subset
-            p_wc = getattr(prod_op.tile_program, "weight_codec", None) if (prod_op is not None and prod_op.tile_program is not None) else None
-            p_k = max(64, int(ma.get("global_k", 0) or (int(prod_op.tile_program.k) if (prod_op is not None and prod_op.tile_program is not None and int(prod_op.tile_program.k) > 0) else int(cols))))
-            sub_wc_lbl, sub_wce = min(dedup_cands, key=lambda kv: float(effective_bpe(kv[1])))
-            sub_is_comp = is_compressed_wire_codec(sub_wc_lbl)
-            sub_wr = max(0.25, float(effective_bpe(sub_wce)) / 8.0)
-            sub_pk = True if sub_is_comp else False
-            stage_sub_plan = solve_stage_participant_subset(
-                codec_expr=p_wc, m=max(1, int(rows)), n=max(1, int(cols)), k=p_k,
-                fabric=eff_fab, participants=eff_parts, node_arches=peer_arches, dma_caps=eff_caps,
-                elem_bytes=elem_b, collective_kind=ck, wire_codec=sub_wc_lbl, wire_ratio=sub_wr, is_packed_wire=sub_pk,
-            )
+            prod_sub_plan = None
+            if prod_op is not None and prod_op.op_kind == "transfer":
+                prod_grp = str(dict(prod_op.attrs).get("group", "tp"))
+                cur_grp = str(ma.get("group", "tp"))
+                if prod_grp == cur_grp:
+                    prod_sub_plan = ledger.get("stage_participant_subset", prod_op.op_id)
+            if prod_sub_plan is not None:
+                stage_sub_plan = prod_sub_plan
+            else:
+                p_wc = getattr(prod_op.tile_program, "weight_codec", None) if (prod_op is not None and prod_op.tile_program is not None) else None
+                p_k = max(64, int(ma.get("global_k", 0) or (int(prod_op.tile_program.k) if (prod_op is not None and prod_op.tile_program is not None and int(prod_op.tile_program.k) > 0) else int(cols))))
+                sub_wc_lbl, sub_wce = min(dedup_cands, key=lambda kv: float(effective_bpe(kv[1])))
+                sub_is_comp = is_compressed_wire_codec(sub_wc_lbl)
+                sub_wr = max(0.25, float(effective_bpe(sub_wce)) / 8.0)
+                sub_pk = True if sub_is_comp else False
+                stage_sub_plan = solve_stage_participant_subset(
+                    codec_expr=p_wc, m=max(1, int(rows)), n=max(1, int(cols)), k=p_k,
+                    fabric=eff_fab, participants=eff_parts, node_arches=peer_arches, dma_caps=eff_caps,
+                    elem_bytes=elem_b, collective_kind=ck, wire_codec=sub_wc_lbl, wire_ratio=sub_wr, is_packed_wire=sub_pk,
+                )
             act_set = set(stage_sub_plan.active_participants)
             if act_set and len(act_set) < len(eff_parts):
                 active_parts = tuple(p for p in eff_parts if int(p.node_id) in act_set)
