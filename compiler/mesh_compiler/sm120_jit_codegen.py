@@ -13,7 +13,7 @@ from typing import Any, assert_never
 from .abi_schema import TAIL_SCALE_ALIGN_BYTES, emit_tail_scale_offset_c_expr, tail_scale_offset_bytes
 from .algebra import (
     ALG_C0_COMM, ALG_C1_LIFTED, ALG_C2_INTERVAL, ONLINE_LSE_COMBINE_IR, WELFORD_COMBINE_IR,
-    FrameCastOp, MonoidCombineIR, PointwiseOp, RowFoldOp,
+    FrameCastOp, IndexMapOp, MonoidCombineIR, PointwiseOp, RowFoldOp,
     ScalarBinary, ScalarConst, ScalarExpr, ScalarSelect, ScalarUnary, ScalarVar, ScanOp,
     classify_monoid_algebra, scalar_expr_from_op, scalar_expr_unary_activation, tile_op_label,
 )
@@ -1553,6 +1553,43 @@ def _emit_rope_kernel(
 
 
 
+def _emit_shift_prev_kernel(
+    prog: TileMonoidProgram, ep_ops: tuple[EpilogueOp, ...], kernel_name: str, transfer_mode: str, *, plan: ParetoTilePlan | None = None,
+) -> Sm120JitKernelSource:
+    """Emit SM120 kernel for ``IndexMapOp(kind='shift_prev')``: ``out[b, t, d] = 0 if t == 0 else in[b, t - 1, d]``."""
+    n_warps = _plan_num_warps(plan)
+    meta = dict(prog.metadata)
+    l_dim = max(1, int(meta.get("seq_len", prog.m)))
+    d_dim = max(1, int(meta.get("d_state", prog.n)))
+    in_atom = prog.inputs[0].primary_atom if prog.inputs else TensorAtom.BF16
+    out_atom = prog.epilogue.out_type.primary_atom if prog.epilogue.out_type else in_atom
+    in_bf16, o_bf16 = _atom_is_bf16(in_atom), _atom_is_bf16(out_atom)
+    in_ty, o_ty = _c_elem_type(in_bf16), _c_elem_type(o_bf16)
+    body = [
+        "    const int64_t tid = static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(blockDim.x) + static_cast<int64_t>(threadIdx.x);",
+        "    const int64_t stride = static_cast<int64_t>(gridDim.x) * static_cast<int64_t>(blockDim.x), n_tot = static_cast<int64_t>(numel);",
+        f"    constexpr int64_t SEQ_LEN = {l_dim}LL, D_STRIDE = {d_dim}LL;",
+        "    for (int64_t idx = tid; idx < n_tot; idx += stride) {",
+        "        const int64_t t = (idx / D_STRIDE) % SEQ_LEN;",
+        f"        const float out_v = (t == 0LL) ? 0.0f : {_load_expr('X[idx - D_STRIDE]', in_bf16)};",
+        f"        O[idx] = {_store_expr('out_v', o_bf16)};",
+        "    }",
+    ]
+    params = [
+        (f"const {in_ty}* __restrict__ X", "X", "ptr"),
+        (f"{o_ty}* __restrict__ O", "O", "ptr"),
+        ("int32_t numel", "numel", "i32"),
+    ]
+    return _emit_kernel(
+        kernel_name=kernel_name, params=params, body_stmts=body, program_kind="index_map",
+        monoid_kind=prog.monoid.combine_kind, epilogue_ops=ep_ops,
+        default_block=(n_warps * _SM120_WARP_SIZE, 1, 1), smem_bytes=0,
+        features=[f"shift_prev:L={l_dim},D={d_dim}"], stage_role="pointwise",
+        output_param_names=("O",), bf16=(in_bf16 or o_bf16), transfer_mode=transfer_mode,
+        tile_config=(("num_warps", n_warps),),
+    )
+
+
 def _emit_scalar_expr_cuda(expr: ScalarExpr, env: Mapping[str, str]) -> str:
     if isinstance(expr, ScalarConst):
         return _fmt_f32(float(expr.value))
@@ -1561,8 +1598,8 @@ def _emit_scalar_expr_cuda(expr: ScalarExpr, env: Mapping[str, str]) -> str:
     if isinstance(expr, ScalarUnary):
         v = _emit_scalar_expr_cuda(expr.x, env)
         op = expr.op
-        if op == "exp": return f"__expf({v})"
-        if op == "exp2": return f"exp2f({v})"
+        if op == "exp": return f"__expf(fminf(fmaxf(({v}), -88.0f), 88.0f))"
+        if op == "exp2": return f"exp2f(fminf(fmaxf(({v}), -126.0f), 126.0f))"
         if op == "log": return f"__logf(fmaxf({v}, 1e-30f))"
         if op == "log2": return f"log2f(fmaxf({v}, 1e-30f))"
         if op == "sqrt": return f"sqrtf(fmaxf({v}, 0.0f))"
@@ -1571,10 +1608,10 @@ def _emit_scalar_expr_cuda(expr: ScalarExpr, env: Mapping[str, str]) -> str:
         if op == "neg": return f"(-({v}))"
         if op == "tanh": return f"tanhf({v})"
         if op == "relu": return f"fmaxf({v}, 0.0f)"
-        if op == "sigmoid": return f"(1.0f / (1.0f + __expf(-({v}))))"
-        if op == "silu": return f"(({v}) / (1.0f + __expf(-({v}))))"
-        if op == "gelu": return f"(0.5f * ({v}) * (1.0f + tanhf(0.7978845608f * (({v}) + 0.044715f * ({v}) * ({v}) * ({v})))))"
-        if op == "recip": return f"(1.0f / ({v}))"
+        if op == "sigmoid": return f"(1.0f / (1.0f + __expf(-fminf(fmaxf(({v}), -88.0f), 88.0f))))"
+        if op == "silu": return f"(([&](float _x){{ return _x / (1.0f + __expf(-fminf(fmaxf(_x, -88.0f), 88.0f))); }})({v}))"
+        if op == "gelu": return f"(([&](float _x){{ return 0.5f * _x * (1.0f + tanhf(0.7978845608f * (_x + 0.044715f * _x * _x * _x))); }})({v}))"
+        if op == "recip": return f"(([&](float _x){{ return _x != 0.0f ? (1.0f / _x) : 0.0f; }})({v}))"
         raise ValueError(f"Unsupported CUDA ScalarUnary op={op!r}")
     if isinstance(expr, ScalarBinary):
         a, b = _emit_scalar_expr_cuda(expr.a, env), _emit_scalar_expr_cuda(expr.b, env)
@@ -1582,10 +1619,10 @@ def _emit_scalar_expr_cuda(expr: ScalarExpr, env: Mapping[str, str]) -> str:
         if bop == "add": return f"(({a}) + ({b}))"
         if bop == "sub": return f"(({a}) - ({b}))"
         if bop == "mul": return f"(({a}) * ({b}))"
-        if bop == "div": return f"(({a}) / ({b}))"
+        if bop == "div": return f"(([&](float _a, float _b){{ return _b != 0.0f ? (_a / _b) : 0.0f; }})({a}, {b}))"
         if bop == "max": return f"fmaxf({a}, {b})"
         if bop == "min": return f"fminf({a}, {b})"
-        if bop == "pow": return f"powf(fmaxf({a}, 0.0f), {b})"
+        if bop == "pow": return f"(([&](float _a, float _b){{ if (_b == 0.0f) return 1.0f; if (_a <= 1e-30f) return 0.0f; return __expf(fminf(fmaxf(_b * __logf(_a), -88.0f), 88.0f)); }})({a}, {b}))"
         raise ValueError(f"Unsupported CUDA ScalarBinary op={bop!r}")
     if isinstance(expr, ScalarSelect):
         l, r = _emit_scalar_expr_cuda(expr.lhs, env), _emit_scalar_expr_cuda(expr.rhs, env)
@@ -1827,6 +1864,8 @@ def lower_tile_monoid_to_sm120_cuda(
         return _with_explicit_sm120_grid(_emit_rope_kernel(prog, eff_eps, kname, tx_mode, plan=eff_plan), prog, eff_plan)
     if not c_nodes and isinstance(op, FrameCastOp) and not op.is_rope:
         return _with_explicit_sm120_grid(_emit_row_transform_kernel(prog, eff_eps, kname, tx_mode, plan=eff_plan), prog, eff_plan)
+    if not c_nodes and isinstance(op, IndexMapOp) and op.kind == "shift_prev":
+        return _with_explicit_sm120_grid(_emit_shift_prev_kernel(prog, eff_eps, kname, tx_mode, plan=eff_plan), prog, eff_plan)
     if not c_nodes and prog.is_elementwise_map:
         return _with_explicit_sm120_grid(_emit_pointwise_kernel(prog, eff_eps, kname, tx_mode, plan=eff_plan), prog, eff_plan)
     if len(c_nodes) >= 2 and cir.has_vector_carrier:

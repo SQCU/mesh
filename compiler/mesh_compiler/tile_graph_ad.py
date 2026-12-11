@@ -7,21 +7,26 @@ from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace as dc_replace
 import math
-from typing import Any
+from typing import Any, Literal
 
 from . import fabric_flow_ir as ff, numerics_ir as nir, tile_monoid_ir as tmi
 from .algebra import (
-    ContractOp, FrameCastOp, IndexMapOp, MATRIX_SCAN_COMBINE_IR, ONLINE_LSE_COMBINE_IR,
+    AFFINE_SCAN_COMBINE_IR, BUILTIN_COMBINE_IRS, ContractOp, FrameCastOp, IndexMapOp,
+    MATRIX_SCAN_COMBINE_IR, MonoidCombineIR, ONLINE_LSE_COMBINE_IR, ONLINE_SOFTMAX_COMBINE_IR,
     PointwiseOp, RowFoldOp, SUM_COMBINE_IR, ScanOp, Stream2COp,
     ScalarBinary, ScalarConst, ScalarExpr, ScalarUnary, ScalarVar,
     TransferOp, classify_monoid_algebra, scalar_expr_diff, tile_op_is_rematerializable, tile_op_label,
 )
-from .codec_algebra import CodecExpr, DataDomain, adjoint_codec_expr, parse_codec_expr, unwrap_codec_transforms
+from .codec_algebra import CodecExpr, DataDomain, adjoint_codec_expr, is_homomorphic_for_monoid, parse_codec_expr, unwrap_codec_transforms
 from .contract_ir import MixedTensorDomain, StratumSpec, TensorAtom, TensorContract
 from .graph_lowering_dp import compile_to_solved_tile_graph
 from .hardware_model import NodeArch
 from .numerics_ir import IRNode, IRValue, MeshIRGraph
 from .tile_monoid_ir import TileMonoidProgram
+from .tile_morphism_ir import (
+    Locus, MonoidSpecLaw, RoutingHypergraph, adjoint_routing_hypergraph,
+    build_collective_routing_hypergraph,
+)
 
 
 @dataclass(frozen=True)
@@ -50,6 +55,10 @@ _XFER_ALIASES = {
     "c2_affine_scan": "affine_scan",
     "affine_scan_fwd": "affine_scan_fwd",
     "affine_scan_rev": "affine_scan_rev",
+    "matrix_scan": "matrix_scan",
+    "c2_matrix_scan": "matrix_scan",
+    "matrix_scan_fwd": "matrix_scan_fwd",
+    "matrix_scan_rev": "matrix_scan_rev",
 }
 _XFER_IMAPS = {
     "all_reduce": (ff.TileIndexMapKind.CONTIGUOUS, ff.TileIndexMapKind.CONTIGUOUS, True),
@@ -98,35 +107,174 @@ def _clone_node(nd: IRNode, extra: Mapping[str, Any] | None = None) -> IRNode:
 def _topo_order(g: MeshIRGraph) -> list[int]:
     return g.dataflow_index()[2]
 
-def _transfer_prog(ck: str, r: int, c: int, ws: int, wc: str, lin: bool, ia: TensorAtom, oa: TensorAtom) -> TileMonoidProgram:
+def _transfer_prog(
+    ck: str, r: int, c: int, ws: int, wc: str, lin: bool, ia: TensorAtom, oa: TensorAtom,
+    *, monoid_kind: str | None = None, combine_ir: MonoidCombineIR | None = None,
+    wire_codec_expr: CodecExpr | None = None, is_block_scalar_gain: bool = True,
+    extra_meta: tuple[tuple[str, Any], ...] = (),
+) -> TileMonoidProgram:
     ck = _XFER_ALIASES.get(ck.strip().lower(), "all_reduce")
     bas = "fwht64" if "had" in wc else "id"
-    return tmi.lift_transfer_to_tile_ir(ck, r, c, ws, in_atom=ia, out_atom=oa, in_basis=bas, out_basis=bas, wire_codec=wc, is_linear_homomorphic=lin)
+    return tmi.lift_transfer_to_tile_ir(
+        ck, r, c, ws, in_atom=ia, out_atom=oa, in_basis=bas, out_basis=bas,
+        wire_codec=wc, wire_codec_expr=wire_codec_expr, is_linear_homomorphic=lin,
+        monoid_kind=monoid_kind, combine_ir=combine_ir,
+        is_block_scalar_gain=is_block_scalar_gain, extra_meta=extra_meta,
+    )
 
-def _adj_transfer_stages(nd: IRNode, ck: str, ws: int, wc: str, lin: bool, r: int, c: int) -> tuple[tuple[str, ff.TileTransferEdge, CodecExpr, bool], ...]:
+
+def _resolve_participant_loci(a: Mapping[str, Any], ws: int) -> tuple[Locus, ...]:
+    raw = a.get("participants")
+    if isinstance(raw, (tuple, list)) and raw:
+        loci: list[Locus] = []
+        for idx, p in enumerate(raw):
+            if isinstance(p, Locus):
+                loci.append(p)
+            elif isinstance(p, ff.Placement):
+                loci.append(Locus(int(p.node_id), int(p.device_id)))
+            elif isinstance(p, int) and not isinstance(p, bool):
+                loci.append(Locus(int(p), 0))
+            else:
+                loci.append(Locus(idx, 0))
+        return tuple(loci)
+    return tuple(Locus(r, 0) for r in range(max(1, int(ws))))
+
+
+def _adj_transfer_stages(
+    nd: IRNode, ck: str, ws: int, wc: str, lin: bool, r: int, c: int,
+) -> tuple[tuple[str, ff.TileTransferEdge, tuple[ff.TileTransferEdge, ...], RoutingHypergraph, CodecExpr, MonoidCombineIR | None, bool], ...]:
     a, rex, eed = nd.attrs, nd.attrs.get("wire_codec_expr"), nd.attrs.get("transfer_edge")
-    if isinstance(eed, ff.TileTransferEdge):
-        fe, bex = eed, (rex if isinstance(rex, CodecExpr) else eed.codec)
+    fwd_op = nd.op if isinstance(nd.op, TransferOp) else None
+    bex = (
+        rex if isinstance(rex, CodecExpr)
+        else (eed.codec if isinstance(eed, ff.TileTransferEdge) else parse_codec_expr(wc, -1.0, "fwht64" if "had" in wc else "identity"))
+    )
+    sk, dk, red = _XFER_IMAPS.get(ck, (ff.TileIndexMapKind.CONTIGUOUS, ff.TileIndexMapKind.CONTIGUOUS, False))
+    is_ortho = any(b.is_hadamard for b in unwrap_codec_transforms(bex).ortho_bases)
+    ihad = ("had" in wc) or is_ortho or bool(a.get("egraph_wire_hadamard_legal", False))
+    sb = str(a.get("src_basis", eed.src_basis if isinstance(eed, ff.TileTransferEdge) else ("had64" if (ihad and lin) else "id")))
+    db = str(a.get("dst_basis", eed.dst_basis if isinstance(eed, ff.TileTransferEdge) else ("had64" if (ihad and lin) else "id")))
+    default_mk = (
+        "c1_online_softmax" if ck == "online_softmax"
+        else ("c2_matrix_scan" if ck.startswith("matrix_scan")
+        else ("c2_affine_scan" if ck.startswith("affine_scan")
+        else ("c0_add" if red else "overwrite")))
+    )
+    raw_mk = a.get("monoid_kind", a.get("monoid", eed.monoid_kind if isinstance(eed, ff.TileTransferEdge) else None))
+    mk = str(getattr(raw_mk, "value", raw_mk) if raw_mk is not None else default_mk).strip().lower()
+    if mk == "overwrite" and (red or ck in ("online_softmax", "affine_scan", "affine_scan_fwd", "affine_scan_rev", "matrix_scan", "matrix_scan_fwd", "matrix_scan_rev")):
+        mk = default_mk
+    fwd_cir: MonoidCombineIR | None = (
+        fwd_op.combine if (fwd_op is not None and fwd_op.combine is not None)
+        else (a.get("combine_ir") if isinstance(a.get("combine_ir"), MonoidCombineIR) else BUILTIN_COMBINE_IRS.get(mk))
+    )
+    if fwd_cir is None:
+        if mk == "c1_online_softmax":
+            fwd_cir = ONLINE_SOFTMAX_COMBINE_IR
+        elif mk == "c2_matrix_scan":
+            fwd_cir = MATRIX_SCAN_COMBINE_IR
+        elif mk == "c2_affine_scan":
+            fwd_cir = AFFINE_SCAN_COMBINE_IR
+        elif red:
+            fwd_cir = SUM_COMBINE_IR
+    fwd_scan_dir = str(
+        a.get("scan_direction", a.get("direction", eed.scan_direction if isinstance(eed, ff.TileTransferEdge) else ("reverse" if ck.endswith("_rev") else "forward")))
+    ).strip().lower() or "forward"
+    fwd_gain_mode = str(
+        a.get("scan_gain_mode", eed.scan_gain_mode if isinstance(eed, ff.TileTransferEdge) else ("matrix_wy" if ck.startswith("matrix_scan") else "scalar"))
+    ).strip().lower() or "scalar"
+    fwd_block_sc = bool(a.get("is_block_scalar_gain", eed.is_block_scalar_gain if isinstance(eed, ff.TileTransferEdge) else (fwd_gain_mode == "scalar")))
+    fwd_trans_t = bool(a.get("transition_transpose", eed.transition_transpose if isinstance(eed, ff.TileTransferEdge) else False))
+    fwd_root = a.get("root_rank", None)
+    fwd_root_i = int(fwd_root) if (fwd_root is not None and not isinstance(fwd_root, bool)) else None
+    loci = _resolve_participant_loci(a, ws)
+    mon_law = MonoidSpecLaw.from_combine_ir(fwd_cir) if fwd_cir is not None else None
+    raw_rhg = a.get("routing_hypergraph")
+    if isinstance(raw_rhg, RoutingHypergraph):
+        fwd_rhg = raw_rhg
     else:
-        bex = rex if isinstance(rex, CodecExpr) else parse_codec_expr(wc, -1.0, "fwht64" if "had" in wc else "identity")
-        is_ortho = any(b.is_hadamard for b in unwrap_codec_transforms(bex).ortho_bases)
-        sk, dk, red = _XFER_IMAPS.get(ck, (ff.TileIndexMapKind.CONTIGUOUS, ff.TileIndexMapKind.CONTIGUOUS, False))
-        ihad = ("had" in wc) or is_ortho or bool(a.get("egraph_wire_hadamard_legal", False))
-        sb, db = str(a.get("src_basis", "had64" if (ihad and lin) else "id")), str(a.get("dst_basis", "had64" if (ihad and lin) else "id"))
-        default_mk = "c1_online_softmax" if ck == "online_softmax" else ("c2_affine_scan" if ck.startswith("affine_scan") else ("c0_add" if red else "overwrite"))
-        fe = ff.TileTransferEdge(f"{a.get('node_id', f'xfer_{ck}')}_edge", ff.Placement(0, int(a.get("src_rank", 0))), ff.Placement(0, int(a.get("dst_rank", 1 if ws > 1 else 0))), r, c, src_index_map=ff.TileIndexMap(sk), dst_index_map=ff.TileIndexMap(dk), codec=bex, monoid_kind=str(a.get("monoid_kind", default_mk)).strip().lower() if (red or ck in ("online_softmax", "affine_scan", "affine_scan_fwd", "affine_scan_rev")) else "overwrite", src_basis=sb, dst_basis=db, skip_encode_fwht=bool(a.get("skip_encode_fwht", sb == "had64" and is_ortho and lin)), skip_decode_fwht=bool(a.get("skip_decode_fwht", db == "had64" and is_ortho and lin)))
-    ar = ff.adjoint_tile_transfer_edge(fe)
-    ae_tuple: tuple[ff.TileTransferEdge, ...] = ar if isinstance(ar, tuple) else (ar,)
-    adj_c = ff.adjoint_collective_op(ck)
+        fwd_rhg = build_collective_routing_hypergraph(
+            ck,
+            loci,
+            wire_codec=bex,
+            monoid=mon_law,
+            root_rank=fwd_root_i,
+            scan_direction=fwd_scan_dir,
+            src_rank=int(a.get("src_rank", 0)),
+            dst_rank=int(a.get("dst_rank", 1 if ws > 1 else 0)),
+            port_name=str(a.get("node_id", f"xfer_{ck}")),
+        )
+    adj_rhg = adjoint_routing_hypergraph(fwd_rhg, wire_codec_adjoint=adjoint_codec_expr)
+    adj_codec = adjoint_codec_expr(bex)
+    raw_fwd_edges = a.get("transfer_edges")
+    if isinstance(raw_fwd_edges, (tuple, list)) and raw_fwd_edges and all(isinstance(e, ff.TileTransferEdge) for e in raw_fwd_edges):
+        fwd_edges: tuple[ff.TileTransferEdge, ...] = tuple(raw_fwd_edges)
+    elif isinstance(eed, ff.TileTransferEdge):
+        fwd_edges = (eed,)
+    elif fwd_rhg.hops:
+        fwd_edges = tuple(
+            ff.TileTransferEdge(
+                f"{a.get('node_id', f'xfer_{ck}')}_h{hi}",
+                ff.Placement(int(h.src.node_id), int(h.src.device_id)),
+                ff.Placement(int(h.dst.node_id), int(h.dst.device_id)),
+                r,
+                c,
+                src_index_map=ff.TileIndexMap(sk),
+                dst_index_map=ff.TileIndexMap(dk),
+                codec=h.wire_codec,
+                monoid_kind=mk,
+                alg_class=int(fwd_cir.alg_class) if fwd_cir is not None else 0,
+                link_id=h.link_id,
+                src_basis=sb,
+                dst_basis=db,
+                skip_encode_fwht=bool(a.get("skip_encode_fwht", sb == "had64" and is_ortho and lin)),
+                skip_decode_fwht=bool(a.get("skip_decode_fwht", db == "had64" and is_ortho and lin)),
+                is_block_scalar_gain=fwd_block_sc,
+                scan_direction=fwd_scan_dir,
+                scan_gain_mode=fwd_gain_mode,
+                transition_transpose=fwd_trans_t,
+            )
+            for hi, h in enumerate(fwd_rhg.hops)
+        )
+    else:
+        p0 = ff.Placement(int(loci[0].node_id), int(loci[0].device_id))
+        fwd_edges = (
+            ff.TileTransferEdge(
+                f"{a.get('node_id', f'xfer_{ck}')}_self",
+                p0, p0, r, c,
+                src_index_map=ff.TileIndexMap(sk), dst_index_map=ff.TileIndexMap(dk),
+                codec=bex, monoid_kind=mk,
+                alg_class=int(fwd_cir.alg_class) if fwd_cir is not None else 0,
+                src_basis=sb, dst_basis=db,
+                skip_encode_fwht=bool(a.get("skip_encode_fwht", sb == "had64" and is_ortho and lin)),
+                skip_decode_fwht=bool(a.get("skip_decode_fwht", db == "had64" and is_ortho and lin)),
+                is_block_scalar_gain=fwd_block_sc, scan_direction=fwd_scan_dir,
+                scan_gain_mode=fwd_gain_mode, transition_transpose=fwd_trans_t,
+            ),
+        )
+    adj_c = ff.adjoint_collective_op(
+        ck,
+        root_rank=(fwd_root_i if ck in ("all_reduce", "allreduce", "allreduce_sum") else None),
+        scan_direction=fwd_scan_dir,
+    )
     ack_tuple: tuple[str, ...] = adj_c if isinstance(adj_c, tuple) else (adj_c,)
-    n_stages = max(len(ae_tuple), len(ack_tuple))
-    out_stages: list[tuple[str, ff.TileTransferEdge, CodecExpr, bool]] = []
-    for idx in range(n_stages):
-        ae = ae_tuple[min(idx, len(ae_tuple) - 1)]
-        ack = ack_tuple[min(idx, len(ack_tuple) - 1)]
-        ae_ortho = any(b.is_hadamard for b in unwrap_codec_transforms(ae.codec).ortho_bases)
-        ahad = bool(lin and (ae_ortho or ae.src_basis == "had64" or ae.dst_basis == "had64" or bool(a.get("egraph_wire_hadamard_legal", False))))
-        out_stages.append((ack, ae, (bex if isinstance(rex, CodecExpr) else ae.codec), ahad))
+    per_branch_edges: list[list[ff.TileTransferEdge]] = [[] for _ in range(len(ack_tuple))]
+    for fe in reversed(fwd_edges):
+        ar = ff.adjoint_tile_transfer_edge(fe)
+        ar_t: tuple[ff.TileTransferEdge, ...] = ar if isinstance(ar, tuple) else (ar,)
+        for b_idx in range(len(ack_tuple)):
+            ae_i = ar_t[min(b_idx, len(ar_t) - 1)]
+            per_branch_edges[b_idx].append(dc_replace(ae_i, codec=adjoint_codec_expr(ae_i.codec)))
+    out_stages: list[tuple[str, ff.TileTransferEdge, tuple[ff.TileTransferEdge, ...], RoutingHypergraph, CodecExpr, MonoidCombineIR | None, bool]] = []
+    for idx, ack in enumerate(ack_tuple):
+        b_edges = tuple(per_branch_edges[idx])
+        rep_ae = b_edges[0]
+        st_cir: MonoidCombineIR | None = SUM_COMBINE_IR if ck == "online_softmax" else fwd_cir
+        st_mk = rep_ae.monoid_kind
+        hom_ok = is_homomorphic_for_monoid(adj_codec, st_cir if st_cir is not None else st_mk, block_scalar_gain=rep_ae.effective_scalar_gain)
+        ae_ortho = any(b.is_hadamard for b in unwrap_codec_transforms(adj_codec).ortho_bases)
+        ahad = bool(lin and hom_ok and (ae_ortho or rep_ae.src_basis == "had64" or rep_ae.dst_basis == "had64" or bool(a.get("egraph_wire_hadamard_legal", False))))
+        out_stages.append((ack, rep_ae, b_edges, adj_rhg, adj_codec, st_cir, ahad))
     return tuple(out_stages)
 
 
@@ -289,12 +437,52 @@ class _ReverseModeEmitter:
         if sov: r, c = max(1, int(sov[0])), max(1, int(sov[1]))
         stages = _adj_transfer_stages(fwd, ck, ws, wc, lin, r, c)
         outs: list[str] = []
-        for st_i, (ack, ae, aex, ahad) in enumerate(stages):
+        for st_i, (ack, ae, adj_edges, adj_rhg, aex, st_cir, ahad) in enumerate(stages):
             st_base = base if len(stages) == 1 else f"{base}_p{st_i}"
             dx = self.reg(st_base, tmpl, shape=(r, c), dtype=int(fwd.mg_dtype)); dt = self.values[dx].mg_dtype; at = _mg_atom(dt)
-            ba: dict[str, Any] = {"ad_phase": "bwd", "op_kind": "transfer", "node_id": self._nid(f"transfer_{ack}_{suf}_p{st_i}" if len(stages) > 1 else f"transfer_{ack}_{suf}"), "adjoint_of_transfer": True, "adjoint_product_idx": st_i, "adjoint_product_arity": len(stages), "collective": True, "collective_kind": ack, "fwd_collective_kind": ck, "world_size": ws, "wire_codec": wc, "wire_codec_expr": aex, "transfer_edge": ae, "src_rank": int(ae.src.device_id), "dst_rank": int(ae.dst.device_id), "src_basis": ae.src_basis, "dst_basis": ae.dst_basis, "skip_encode_fwht": ae.skip_encode_fwht, "skip_decode_fwht": ae.skip_decode_fwht, "egraph_wire_hadamard_legal": ahad, "tile_program": _transfer_prog(ack, r, c, ws, wc, lin, at, at)}
+            ex_meta: tuple[tuple[str, Any], ...] = (
+                ("scan_direction", ae.scan_direction),
+                ("scan_gain_mode", ae.scan_gain_mode),
+                ("operand_order", ae.operand_order),
+                ("transition_transpose", ae.transition_transpose),
+            )
+            ba: dict[str, Any] = {
+                "ad_phase": "bwd", "op_kind": "transfer",
+                "node_id": self._nid(f"transfer_{ack}_{suf}_p{st_i}" if len(stages) > 1 else f"transfer_{ack}_{suf}"),
+                "adjoint_of_transfer": True, "adjoint_product_idx": st_i, "adjoint_product_arity": len(stages),
+                "collective": True, "collective_kind": ack, "fwd_collective_kind": ck, "world_size": ws,
+                "wire_codec": wc, "wire_codec_expr": aex,
+                "transfer_edge": ae, "transfer_edges": adj_edges, "routing_hypergraph": adj_rhg,
+                "monoid_kind": ae.monoid_kind, "scan_gain_mode": ae.scan_gain_mode,
+                "is_block_scalar_gain": ae.is_block_scalar_gain, "scan_direction": ae.scan_direction,
+                "operand_order": ae.operand_order, "transition_transpose": ae.transition_transpose,
+                "src_rank": int(ae.src.node_id if (ae.src.node_id != ae.dst.node_id) else ae.src.device_id),
+                "dst_rank": int(ae.dst.node_id if (ae.src.node_id != ae.dst.node_id) else ae.dst.device_id),
+                "src_basis": ae.src_basis, "dst_basis": ae.dst_basis,
+                "skip_encode_fwht": ae.skip_encode_fwht, "skip_decode_fwht": ae.skip_decode_fwht,
+                "egraph_wire_hadamard_legal": ahad,
+                "tile_program": _transfer_prog(
+                    ack, r, c, ws, wc, ahad or lin, at, at,
+                    monoid_kind=ae.monoid_kind, combine_ir=st_cir, wire_codec_expr=aex,
+                    is_block_scalar_gain=ae.is_block_scalar_gain, extra_meta=ex_meta,
+                ),
+            }
+            if st_cir is not None:
+                ba["combine_ir"] = st_cir
+            if "root_rank" in a and a["root_rank"] is not None:
+                ba["root_rank"] = int(a["root_rank"])
+            if "participants" in a and a["participants"] is not None:
+                ba["participants"] = a["participants"]
             # Each product adjoint branch (e.g. bwd_dq, bwd_dkv) consumes the same upstream cotangent ig independently.
-            self._emit_bwd(IRNode(nir.MG_OP_ALLREDUCE if (ack == "all_reduce" or not isinstance(op, TransferOp)) else int(fwd.kind), dt, [ig], [dx], [r * c, r, c, 0, 0, 0, 0, 0], attrs=ba), fwd=fwd)
+            self._emit_bwd(
+                IRNode(
+                    nir.MG_OP_ALLREDUCE if (ack == "all_reduce" or not isinstance(op, TransferOp)) else int(fwd.kind),
+                    dt, [ig], [dx], [r * c, r, c, 0, 0, 0, 0, 0],
+                    op=TransferOp(collective_kind=ack, combine=st_cir),
+                    attrs=ba,
+                ),
+                fwd=fwd,
+            )
             outs.append(dx)
         return tuple(outs)
 
@@ -387,15 +575,31 @@ class _ReverseModeEmitter:
         if not (nx or nwg or nwu): return
         m, n, k = self._infer_mnk(nd, x, wg, out); dt = self.values[dy].mg_dtype if dy in self.values else int(nd.mg_dtype)
         fwd_ec = nd.attrs.get("contract") if isinstance(nd.attrs.get("contract"), TensorContract) else None
-        gate = self._ct(nir.MG_OP_LINEAR, "linear", x, wg, f"{out}_gate_recomp", out, (m, k), (n, k), (m, n), (m, n, k), False, True, dt, f"gate_recomp_{out}", fwd_contract=fwd_ec, fwd_attrs=nd.attrs)
-        up = self._ct(nir.MG_OP_LINEAR, "linear", x, wu, f"{out}_up_recomp", out, (m, k), (n, k), (m, n), (m, n, k), False, True, dt, f"up_recomp_{out}", fwd_contract=fwd_ec, fwd_attrs=nd.attrs)
+        def _branch_attrs(tag: str, wnm: str) -> dict[str, Any]:
+            ba = dict(nd.attrs)
+            w_val = self.values.get(wnm)
+            wc = nd.attrs.get(f"{tag}_weight_codec") or (getattr(w_val, "codec_expr", None) if w_val is not None else None) or nd.attrs.get("weight_codec")
+            if wc is not None:
+                ba["weight_codec"] = wc
+                if isinstance(wc, CodecExpr):
+                    ba["codec_expr"] = wc
+            if (bd := nd.attrs.get(f"{tag}_b_domain")) is not None:
+                ba["b_domain"] = bd
+            return ba
+        g_attrs, u_attrs = _branch_attrs("gate", wg), _branch_attrs("up", wu)
+        saved_g, saved_u = nd.attrs.get("saved_gate"), nd.attrs.get("saved_up")
+        if isinstance(saved_g, str) and saved_g in self.values and isinstance(saved_u, str) and saved_u in self.values:
+            gate, up = saved_g, saved_u
+        else:
+            gate = self._ct(nir.MG_OP_LINEAR, "linear", x, wg, f"{out}_gate_recomp", out, (m, k), (n, k), (m, n), (m, n, k), False, True, dt, f"gate_recomp_{out}", fwd_contract=fwd_ec, fwd_attrs=g_attrs)
+            up = self._ct(nir.MG_OP_LINEAR, "linear", x, wu, f"{out}_up_recomp", out, (m, k), (n, k), (m, n), (m, n, k), False, True, dt, f"up_recomp_{out}", fwd_contract=fwd_ec, fwd_attrs=u_attrs)
         act_k = str(nd.attrs.get("act_kind", "silu" if _u(nd, 3, 1) == 1 else "gelu")).strip().lower()
         glu_expr = ScalarBinary("mul", ScalarUnary("gelu" if act_k in ("gelu", "geglu") else "silu", ScalarVar("x")), ScalarVar("y"))
         act_u = "gelu" if act_k in ("gelu", "geglu") else "silu"
         grads = self._vjp_scalar_expr(glu_expr, dy, {"x": gate, "y": up}, label=f"{act_u}_glu", active_vars={"x": nx or nwg, "y": nx or nwu})
-        for tag, gr, wn, nw in (("gate", grads.get("x"), wg, nwg), ("up", grads.get("y"), wu, nwu)):
-            if gr and nx: self.accum(x, self._ct(nir.MG_OP_LINEAR_DX, "linear_dx", gr, wn, f"d_{x}_{tag}", x, (m, n), (n, k), (m, k), (m, k, n), False, False, dt, f"{tag}_dx_{x}", fwd_contract=fwd_ec, fwd_attrs=nd.attrs, adjoint_codec=True))
-            if gr and nw: self.accum(wn, self._ct(nir.MG_OP_LINEAR_DW, "linear_dw", gr, x, f"d_{wn}", wn, (m, n), (m, k), (n, k), (n, k, m), True, False, dt, f"{tag}_dw_{wn}", fwd_contract=fwd_ec, fwd_attrs=nd.attrs, adjoint_codec=True))
+        for tag, gr, wn, nw, br_a in (("gate", grads.get("x"), wg, nwg, g_attrs), ("up", grads.get("y"), wu, nwu, u_attrs)):
+            if gr and nx: self.accum(x, self._ct(nir.MG_OP_LINEAR_DX, "linear_dx", gr, wn, f"d_{x}_{tag}", x, (m, n), (n, k), (m, k), (m, k, n), False, False, dt, f"{tag}_dx_{x}", fwd_contract=fwd_ec, fwd_attrs=br_a, adjoint_codec=True))
+            if gr and nw: self.accum(wn, self._ct(nir.MG_OP_LINEAR_DW, "linear_dw", gr, x, f"d_{wn}", wn, (m, n), (m, k), (n, k), (n, k, m), True, False, dt, f"{tag}_dw_{wn}", fwd_contract=fwd_ec, fwd_attrs=br_a, adjoint_codec=True))
 
     def _vjp_bias_add(self, nd: IRNode) -> None:
         if (od := self._od(nd)) is None or not (inps := [x for x in nd.inputs if x]): return
@@ -500,7 +704,12 @@ class _ReverseModeEmitter:
             # Explicit right-shift by 1 along sequence axis (y_prev[t] = y[t-1] for t > 0, else 0) so d_a[t] = db[t] * y[t-1]
             y_prev = self.reg(f"{out}_shift_prev", out, shape=(bsz, lsz, dsz) if bsz > 1 else (lsz, dsz), dtype=int(nd.mg_dtype))
             yp_v = self.values[y_prev]; nel_p, rp, cp = _shape_rc(yp_v.shape, max(1, lsz * dsz)); at_p = _mg_atom(yp_v.mg_dtype)
-            tp_sh = dc_replace(tmi.lift_pointwise_to_tile_ir(nel_p, "shift_prev", rows=rp, cols=cp, in_atom=at_p, out_atom=at_p), op=IndexMapOp(kind="shift_prev", concat_dim=-2))
+            _tp_sh_base = tmi.lift_pointwise_to_tile_ir(nel_p, "shift_prev", rows=rp, cols=cp, in_atom=at_p, out_atom=at_p)
+            tp_sh = dc_replace(
+                _tp_sh_base,
+                op=IndexMapOp(kind="shift_prev", concat_dim=-2),
+                metadata=(*_tp_sh_base.metadata, ("batch", bsz), ("seq_len", lsz), ("d_state", dsz), ("numel", nel_p)),
+            )
             self._emit_bwd(IRNode(nir.MG_OP_ELEMENTWISE, yp_v.mg_dtype, [out], [y_prev], [nel_p, nir.MG_EW_COPY, lsz, dsz, bsz, 1, 0, 0], op=IndexMapOp(kind="shift_prev", concat_dim=-2), attrs={"ad_phase": "bwd", "op_kind": "shift_prev", "scan_shift": -1, "seq_len": lsz, "d_state": dsz, "batch": bsz, "node_id": self._nid(f"scan_shift_prev_{out}"), "tile_program": tp_sh}), fwd=nd)
             self.accum(anm, self._pw([db, y_prev], f"d_{anm}", anm, nir.MG_EW_MUL, "mul", extra={"scan_shift": -1, "reduce_d_to_scalar": bool(is_sc and av and av.shape and int(av.shape[-1]) == 1)}))
 
@@ -712,7 +921,12 @@ class _ReverseModeEmitter:
                 self._emit_bwd(IRNode(nir.MG_OP_AIR_KERNEL, dt, fwd_inps_full, [s_traj], [lsz, dk, dv, bsz, wy_rk or 0, 0, 0, 0], op=ScanOp(combine=MATRIX_SCAN_COMBINE_IR, gain_rank=max(2, int(op.gain_rank)), direction=op.direction), attrs={"ad_phase": "remat", "op_kind": "c2_matrix_scan_traj_remat", "matrix_scan": True, "batch": bsz, "seq_len": lsz, "d_k": dk, "d_v": dv, "wy_rank": wy_rk or 0, "scan_direction": op.direction, "direction": op.direction, "node_id": self._nid(f"matrix_scan_traj_{out}"), "tile_program": fwd_tp_full}), fwd=nd)
             s_prev = self.reg(f"{out}_shift_prev", None, shape=ds_sh, dtype=dt)
             sp_v = self.values[s_prev]; nel_p, rp, cp = _shape_rc(sp_v.shape, max(1, lsz * dk * dv)); at_p = _mg_atom(sp_v.mg_dtype)
-            tp_sh = dc_replace(tmi.lift_pointwise_to_tile_ir(nel_p, "shift_prev", rows=rp, cols=cp, in_atom=at_p, out_atom=at_p), op=IndexMapOp(kind="shift_prev", concat_dim=-3 if len(ds_sh) >= 3 else -2))
+            _tp_sh_base = tmi.lift_pointwise_to_tile_ir(nel_p, "shift_prev", rows=rp, cols=cp, in_atom=at_p, out_atom=at_p)
+            tp_sh = dc_replace(
+                _tp_sh_base,
+                op=IndexMapOp(kind="shift_prev", concat_dim=-3 if len(ds_sh) >= 3 else -2),
+                metadata=(*_tp_sh_base.metadata, ("batch", bsz), ("seq_len", lsz), ("d_state", dk * dv), ("numel", nel_p)),
+            )
             self._emit_bwd(IRNode(nir.MG_OP_ELEMENTWISE, sp_v.mg_dtype, [s_traj], [s_prev], [nel_p, nir.MG_EW_COPY, lsz, dk * dv, bsz, 1, 0, 0], op=IndexMapOp(kind="shift_prev", concat_dim=-3 if len(ds_sh) >= 3 else -2), attrs={"ad_phase": "bwd", "op_kind": "shift_prev", "scan_shift": -1, "seq_len": lsz, "node_id": self._nid(f"mscan_shift_prev_{out}"), "tile_program": tp_sh}), fwd=nd)
             da_mat_sh = (*ds_sh[:-2], dk, dk) if len(ds_sh) >= 2 else (dk, dk)
             if ynm is None:
@@ -897,6 +1111,95 @@ def _apply_remat(g: MeshIRGraph, arch: NodeArch, fwd_prod: Mapping[str, IRNode],
     if not rvals: return g, (), 0
     return g.derive(nodes=nodes, values=values, pass_log=list(g.pass_log) + [f"tile_graph_ad:page_table_remat({len(rvals)})"], pass_name="tile_graph_ad.page_table_remat"), tuple(rvals), len(rvals)
 
+def _decompose_dual_gate_up_act_fwd(nodes: list[IRNode], values: dict[str, IRValue], used_ids: set[str]) -> list[IRNode]:
+    """Decompose differentiable dual ``gate_up_act`` forward nodes into saveable coded
+    ``gate_pre`` / ``up_pre`` linear projections + pointwise ``act(gate_pre) * up_pre``.
+
+    This eliminates unconditional backward recomputation (zero extra recompute FLOPs when
+    budget permits saving) and delegates eviction + coded remat of ``gate_pre`` / ``up_pre``
+    to ``CooperativePageTablePlan`` under ``memory_budget_bytes``.
+    """
+    out_nodes: list[IRNode] = []
+    for nd in nodes:
+        tp = nd.attrs.get("tile_program")
+        tpm = dict(tp.metadata) if isinstance(tp, TileMonoidProgram) else {}
+        is_dual = isinstance(nd.op, ContractOp) and (
+            nd.op.is_dual or bool(nd.attrs.get("dual_contract_act")) or "gate_up_n" in tpm or bool(tpm.get("dual_contract_act"))
+        )
+        if not (is_dual and len(nd.inputs) >= 3 and all(nd.inputs[:3]) and nd.outputs and nd.outputs[0]):
+            out_nodes.append(nd)
+            continue
+        x, wg, wu = nd.inputs[0], nd.inputs[1], nd.inputs[2]
+        out = nd.outputs[0]
+        assert x is not None and wg is not None and wu is not None and out is not None
+        xsh = values[x].shape if x in values else ()
+        wsh = values[wg].shape if wg in values else ()
+        ysh = values[out].shape if out in values else ()
+        m = max(1, _u(nd, 0) or (int(math.prod(xsh[:-1])) if len(xsh) >= 2 else 1))
+        n = max(1, _u(nd, 1) or (int(wsh[0]) if len(wsh) >= 2 else (int(ysh[-1]) if ysh else 1)))
+        k = max(1, _u(nd, 2) or (int(xsh[-1]) if xsh else (int(wsh[1]) if len(wsh) >= 2 else 1)))
+        out_val = values.get(out)
+        dt = int(out_val.mg_dtype) if out_val is not None else int(nd.mg_dtype)
+        pre_sh = tuple(int(d) for d in out_val.shape) if (out_val is not None and out_val.shape) else (m, n)
+        fwd_ec = nd.attrs.get("contract") if isinstance(nd.attrs.get("contract"), TensorContract) else None
+        base_attrs = {
+            ak: av for ak, av in nd.attrs.items()
+            if ak not in ("tile_program", "contract", "dual_contract_act", "gate_up_n", "node_id", "op_kind", "act_kind")
+        }
+        nid_base = str(nd.attrs.get("node_id") or out)
+        pre_names: list[str] = []
+        for tag, wnm in (("gate", wg), ("up", wu)):
+            pnm = _uniq(f"{out}_{tag}_pre", values)
+            values[pnm] = _make_grad_val(pnm, out_val, shape=pre_sh, dtype=dt)
+            br_attrs = dict(base_attrs)
+            w_val = values.get(wnm)
+            wc = nd.attrs.get(f"{tag}_weight_codec") or (getattr(w_val, "codec_expr", None) if w_val is not None else None) or nd.attrs.get("weight_codec")
+            if wc is not None:
+                br_attrs["weight_codec"] = wc
+                if isinstance(wc, CodecExpr):
+                    br_attrs["codec_expr"] = wc
+            if (bd := nd.attrs.get(f"{tag}_b_domain")) is not None:
+                br_attrs["b_domain"] = bd
+            elif fwd_ec is not None and fwd_ec.b_domain is not None:
+                br_attrs["b_domain"] = fwd_ec.b_domain
+            a_dom = (fwd_ec.a_domain if (fwd_ec is not None and fwd_ec.a_domain is not None) else MixedTensorDomain.uniform(k, _mg_atom(values[x].mg_dtype if x in values else dt)))
+            b_dom = (br_attrs["b_domain"] if isinstance(br_attrs.get("b_domain"), MixedTensorDomain) else MixedTensorDomain.uniform(k, _mg_atom(values[wnm].mg_dtype if wnm in values else dt)))
+            ec_br = TensorContract.from_matmul((m, k), (n, k), trans_a=False, trans_b=True, a_domain=a_dom, b_domain=b_dom)
+            if fwd_ec is not None:
+                ec_br = dc_replace(ec_br, compute_atom=fwd_ec.compute_atom)
+            tp_br = tmi.lift_contract_to_tile_ir(ec_br, out_domain=MixedTensorDomain.uniform(n, _mg_atom(dt)), attrs=br_attrs or None)
+            bnid = _uniq(f"{nid_base}_{tag}_pre", used_ids)
+            used_ids.add(bnid)
+            out_nodes.append(
+                IRNode(
+                    nir.MG_OP_LINEAR, dt, [x, wnm], [pnm], [m, n, k, 0, 0, 0, 0, 0],
+                    op=ContractOp(trans_a=False, trans_b=True, is_dual=False),
+                    region_id=int(nd.region_id), branch_id=int(nd.branch_id),
+                    numerics=nd.numerics, cert=nd.cert,
+                    attrs={**br_attrs, "ad_phase": "fwd", "op_kind": "linear", "node_id": bnid, "contract": ec_br, "tile_program": tp_br},
+                )
+            )
+            pre_names.append(pnm)
+        act_k = str(nd.attrs.get("act_kind", "silu" if _u(nd, 3, 1) == 1 else "gelu")).strip().lower()
+        act_u: Literal["gelu", "silu"] = "gelu" if act_k in ("gelu", "geglu") else "silu"
+        glu_expr = ScalarBinary("mul", ScalarUnary(act_u, ScalarVar("x")), ScalarVar("y"))
+        nel_g, rg, cg = _shape_rc(pre_sh, m * n)
+        at_g = _mg_atom(dt)
+        tp_glu = tmi.lift_pointwise_to_tile_ir(nel_g, f"{act_u}_glu", rows=rg, cols=cg, in_atom=at_g, out_atom=at_g, expr=glu_expr)
+        gnid = _uniq(f"{nid_base}_glu", used_ids)
+        used_ids.add(gnid)
+        out_nodes.append(
+            IRNode(
+                nir.MG_OP_ELEMENTWISE, dt, [pre_names[0], pre_names[1]], [out], [nel_g, nir.MG_EW_MUL, 0, 0, 0, 0, 0, 0],
+                op=PointwiseOp(expr=glu_expr),
+                region_id=int(nd.region_id), branch_id=int(nd.branch_id),
+                numerics=nd.numerics, cert=nd.cert,
+                attrs={"ad_phase": "fwd", "op_kind": f"{act_u}_glu", "node_id": gnid, "tile_program": tp_glu},
+            )
+        )
+    return out_nodes
+
+
 def differentiate_mesh_ir_graph(
     ir_graph: MeshIRGraph, *, wrt_inputs: Sequence[str] | None = None, output_names: Sequence[str] | None = None,
     node_arch: NodeArch | None = None, memory_budget_bytes: int | None = None,
@@ -908,7 +1211,9 @@ def differentiate_mesh_ir_graph(
     for i, nd in enumerate(ir_graph.nodes):
         nid = _uniq(str(nd.attrs.get("node_id") or nd.attrs.get("name") or f"fwd_{i}_{tile_op_label(nd.op)}"), used)
         used.add(nid); cnodes.append(_clone_node(nd, {"ad_phase": "fwd", "node_id": nid}))
-    cloned = ir_graph.derive(nodes=cnodes, values={k: dc_replace(v) for k, v in ir_graph.values.items()}, pass_log=list(ir_graph.pass_log), metadata=dict(ir_graph.metadata), pass_name="tile_graph_ad.clone")
+    cvalues = {k: dc_replace(v) for k, v in ir_graph.values.items()}
+    cnodes = _decompose_dual_gate_up_act_fwd(cnodes, cvalues, used)
+    cloned = ir_graph.derive(nodes=cnodes, values=cvalues, pass_log=list(ir_graph.pass_log), metadata=dict(ir_graph.metadata), pass_name="tile_graph_ad.clone")
     if any(not isinstance(nd.attrs.get("tile_program"), TileMonoidProgram) for nd in cloned.nodes if not (nd.attrs.get("is_graph_output") and not nd.outputs)):
         annotate_mesh_ir_with_tile_programs(cloned)
     fwd_cnt, topo = len(cloned.nodes), _topo_order(cloned)
@@ -936,8 +1241,9 @@ def differentiate_mesh_ir_graph(
     g = cloned.derive(nodes=list(cloned.nodes) + list(em.bwd_nodes), values=cloned.values, pass_log=list(cloned.pass_log) + ["tile_graph_ad:reverse_mode_vjp"], metadata={**cloned.metadata, "ad_differentiated": True, "cotangent_inputs": tuple(cots)}, pass_name="tile_graph_ad.reverse_mode_vjp")
     in_grads = {nm: em.cot[nm] for nm in wrts if nm in em.cot}; rvals: tuple[str, ...] = (); rcnt = 0
     if memory_budget_bytes is not None and node_arch is not None and g.nodes:
-        fset, gset = set(fwd_order), set(in_grads.values())
-        g, rvals, rcnt = _apply_remat(g, node_arch, fwd_prod, fwd_order, list(dict.fromkeys([nm for nm, v in g.values.items() if nm not in fset and not _is_weight(v) and nm not in gset] + cots)), list(dict.fromkeys([*outs, *in_grads.values()])), int(memory_budget_bytes))
+        all_prod = {o for nd in g.nodes for o in nd.outputs if o is not None}
+        gset = set(in_grads.values())
+        g, rvals, rcnt = _apply_remat(g, node_arch, fwd_prod, fwd_order, list(dict.fromkeys([nm for nm, v in g.values.items() if nm not in all_prod and not _is_weight(v) and nm not in gset] + cots)), list(dict.fromkeys([*outs, *in_grads.values()])), int(memory_budget_bytes))
     return DifferentiatedGraphResult(g, tuple(cots), in_grads, _saved_acts(g.nodes, fwd_order), rvals, fwd_cnt, len(em.bwd_nodes), rcnt)
 
 __all__ = ["DifferentiatedGraphResult", "differentiate_mesh_ir_graph"]

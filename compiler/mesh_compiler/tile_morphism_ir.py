@@ -21,7 +21,7 @@ from typing import Any, Generic, Literal, TypeVar
 
 from .algebra import ALG_C2_INTERVAL, MonoidCombineIR, classify_monoid_algebra
 from .basis_gauge_types import AlgebraicFrame, ErrorCertificate, IDENTITY_FRAME, SyncDomainKind
-from .codec_algebra import ATOM_WIRE_BF16, CodecExpr, is_homomorphic_for_monoid
+from .codec_algebra import ATOM_WIRE_BF16, CodecExpr, adjoint_codec_expr, is_homomorphic_for_monoid
 from .tile_monoid_ir import AffineGuard, IndirectTileDomain, LayoutMorphism
 
 S = TypeVar("S")
@@ -696,12 +696,174 @@ def solve_quotient_blocks_2d(
     return gm, gn, _q
 
 
+def _reverse_hop_link_id(link_id: str, src: Locus, dst: Locus) -> str:
+    if not link_id or (src.node_id == dst.node_id and src.device_id == dst.device_id):
+        return link_id
+    sn, dn, sg, dg = int(src.node_id), int(dst.node_id), int(src.device_id), int(dst.device_id)
+    pats: tuple[tuple[str, str], ...] = (
+        (f"_n{sn}_to_n{dn}", f"_n{dn}_to_n{sn}"),
+        (f"n{sn}_to_n{dn}", f"n{dn}_to_n{sn}"),
+        (f"_r{sn}_to_r{dn}", f"_r{dn}_to_r{sn}"),
+        (f"r{sn}_to_r{dn}", f"r{dn}_to_r{sn}"),
+        (f"_g{sg}_to_g{dg}", f"_g{dg}_to_g{sg}"),
+        (f"_{sn}_{dn}", f"_{dn}_{sn}"),
+    )
+    for pat, rep in pats:
+        if pat in link_id:
+            return link_id.replace(pat, rep, 1)
+    return f"rev_{link_id}"
+
+
+def adjoint_routing_hypergraph(
+    rhg: RoutingHypergraph,
+    *,
+    wire_codec_adjoint: Callable[[CodecExpr], CodecExpr] | None = None,
+) -> RoutingHypergraph:
+    """Contravariant dagger functor on a distributed ``RoutingHypergraph``.
+
+    Swaps sources <-> sinks, reverses every directed ``Hop`` (preserving link identity
+    direction reversal and transforming ``wire_codec`` via ``adjoint_codec_expr``), and
+    reverses interval order on non-commutative C2 ``FoldVertex`` reductions.
+    """
+    adj_c = wire_codec_adjoint or adjoint_codec_expr
+    adj_hops = tuple(
+        Hop(
+            src=h.dst,
+            dst=h.src,
+            link_id=_reverse_hop_link_id(h.link_id, h.src, h.dst),
+            wire_codec=adj_c(h.wire_codec),
+            wire_layout=h.wire_layout,
+            vc_id=h.vc_id,
+            completion_scope=h.completion_scope,
+        )
+        for h in reversed(rhg.hops)
+    )
+    adj_folds = tuple(
+        FoldVertex(
+            locus=fv.locus,
+            monoid=fv.monoid,
+            state=replace(fv.state, codec=adj_c(fv.state.codec)),
+            input_intervals=(
+                tuple(reversed(fv.input_intervals))
+                if fv.monoid.requires_contiguous_intervals
+                else fv.input_intervals
+            ),
+        )
+        for fv in reversed(rhg.fold_vertices)
+    )
+    return RoutingHypergraph(
+        sources=rhg.sinks,
+        sinks=rhg.sources,
+        hops=adj_hops,
+        fold_vertices=adj_folds,
+    )
+
+
+def build_collective_routing_hypergraph(
+    collective_kind: str,
+    participants: Sequence[Locus],
+    *,
+    wire_codec: CodecExpr = ATOM_WIRE_BF16,
+    wire_layout: LayoutMorphism | None = None,
+    monoid: MonoidSpecLaw[Any] | None = None,
+    frame: AlgebraicFrame = IDENTITY_FRAME,
+    root_rank: int | None = None,
+    scan_direction: str = "forward",
+    src_rank: int = 0,
+    dst_rank: int = 1,
+    port_name: str = "transfer",
+) -> RoutingHypergraph:
+    """Construct the full multi-rank ``RoutingHypergraph`` across all ``W`` participants."""
+    loci = tuple(participants) if participants else (Locus(0, 0),)
+    ws = len(loci)
+    lay = wire_layout or LayoutMorphism((1,), (1,), 2)
+    ck = str(collective_kind).strip().lower()
+    rr = int(root_rank) % ws if (root_rank is not None and ws > 0) else 0
+    sr = int(src_rank) % ws if ws > 0 else 0
+    dr = int(dst_rank) % ws if ws > 0 else 0
+
+    def _occ(r: int, phase: OccPhase) -> Occ:
+        return ((0, port_name, (r,)), 0, phase)
+
+    def _hop(u: int, v: int, vc: int = 0) -> Hop:
+        return Hop(
+            src=loci[u],
+            dst=loci[v],
+            link_id=f"{ck}_r{u}_to_r{v}",
+            wire_codec=wire_codec,
+            wire_layout=lay,
+            vc_id=vc & 0xFF,
+            completion_scope=VisibilityScope.FABRIC,
+        )
+
+    fstate = TileFiberState(frame=frame, codec=wire_codec, layout=lay)
+    sources: tuple[tuple[Occ, Locus], ...] = ()
+    sinks: tuple[tuple[Occ, Locus], ...] = ()
+    hops: list[Hop] = []
+    folds: list[FoldVertex] = []
+    if ws <= 1:
+        sources = ((_occ(0, "hop_tx"), loci[0]),)
+        sinks = ((_occ(0, "hop_rx"), loci[0]),)
+    elif ck == "p2p":
+        sources = ((_occ(sr, "hop_tx"), loci[sr]),)
+        sinks = ((_occ(dr, "hop_rx"), loci[dr]),)
+        if sr != dr:
+            hops.append(_hop(sr, dr, 0))
+    elif ck == "broadcast":
+        sources = ((_occ(rr, "hop_tx"), loci[rr]),)
+        sinks = tuple((_occ(r, "hop_rx"), loci[r]) for r in range(ws))
+        for r in range(ws):
+            if r != rr:
+                hops.append(_hop(rr, r, r))
+    elif ck in ("all_reduce", "allreduce", "allreduce_sum") and root_rank is not None:
+        sources = tuple((_occ(r, "hop_tx"), loci[r]) for r in range(ws))
+        sinks = ((_occ(rr, "hop_rx"), loci[rr]),)
+        for r in range(ws):
+            if r != rr:
+                hops.append(_hop(r, rr, r))
+        if monoid is not None:
+            folds.append(FoldVertex(loci[rr], monoid, fstate))
+    elif ck in ("affine_scan", "c2_affine_scan", "affine_scan_fwd", "affine_scan_rev", "matrix_scan", "c2_matrix_scan", "matrix_scan_fwd", "matrix_scan_rev"):
+        is_rev = ck.endswith("_rev") or (not ck.endswith("_fwd") and str(scan_direction).strip().lower() == "reverse")
+        sources = tuple((_occ(r, "hop_tx"), loci[r]) for r in range(ws))
+        sinks = tuple((_occ(r, "hop_rx"), loci[r]) for r in range(ws))
+        stride = 1
+        rnd = 0
+        while stride < ws:
+            for idx in range(ws - stride):
+                u, v = (idx + stride, idx) if is_rev else (idx, idx + stride)
+                hops.append(_hop(u, v, rnd))
+            stride <<= 1
+            rnd += 1
+        if monoid is not None:
+            for r in range(ws):
+                ivs = ((r, r + 1), (r + 1, ws)) if is_rev else ((0, r), (r, r + 1))
+                folds.append(FoldVertex(loci[r], monoid, fstate, input_intervals=ivs))
+    else:
+        # Symmetric all-to-all / all_reduce / reduce_scatter / all_gather / online_softmax across ALL W participants
+        sources = tuple((_occ(r, "hop_tx"), loci[r]) for r in range(ws))
+        sinks = tuple((_occ(r, "hop_rx"), loci[r]) for r in range(ws))
+        if ws <= 4 or ck in ("all_to_all", "alltoall", "all_to_all_dispatch", "all_to_all_combine", "ep_dispatch", "ep_combine"):
+            for u in range(ws):
+                for v in range(ws):
+                    if u != v:
+                        hops.append(_hop(u, v, u))
+        else:
+            for u in range(ws):
+                hops.append(_hop(u, (u + 1) % ws, u))
+        if monoid is not None:
+            for r in range(ws):
+                folds.append(FoldVertex(loci[r], monoid, fstate))
+    return RoutingHypergraph(sources=sources, sinks=sinks, hops=tuple(hops), fold_vertices=tuple(folds))
+
+
 __all__ = [
     "Coord", "DistributedTileSet", "EngineKind", "Fiber", "FoldVertex", "Hop",
     "Key", "Locus", "MemSpace", "MonoidSpecLaw", "Occ", "OccPhase", "PhysicalRegion",
     "Placement", "RegionEffects", "RoutingHypergraph", "ScheduledTileMorphism",
     "SyncGroup", "Synchronization", "Term", "TileFiberState", "TileIndexSpace",
     "TileMorphism", "TileMorphismError", "Traversal", "VisibilityScope",
+    "adjoint_routing_hypergraph", "build_collective_routing_hypergraph",
     "build_lex_swizzled_traversal", "compose_tile_morphisms", "solve_quotient_blocks_2d",
     "verify_scheduled_tile_morphism", "verify_zero_copy_swizzle_compatibility",
 ]

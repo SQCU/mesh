@@ -147,6 +147,8 @@ def adjoint_collective_op(op_kind: str, *, root_rank: int | None = None, scan_di
     k = str(op_kind).strip().lower()
     if k in ("affine_scan", "c2_affine_scan", "affine_scan_fwd", "affine_scan_rev"):
         return "affine_scan_rev" if (k == "affine_scan_fwd" or (k in ("affine_scan", "c2_affine_scan") and scan_direction == "forward")) else "affine_scan_fwd"
+    if k in ("matrix_scan", "c2_matrix_scan", "matrix_scan_fwd", "matrix_scan_rev"):
+        return "matrix_scan_rev" if (k == "matrix_scan_fwd" or (k in ("matrix_scan", "c2_matrix_scan") and scan_direction == "forward")) else "matrix_scan_fwd"
     if k in ("hier_softmax_reduce", "online_softmax", "online_softmax_cp", "c1_online_softmax"): return ("all_reduce", "reduce_scatter")
     if k in ("all_reduce", "allreduce", "allreduce_sum"): return "broadcast" if root_rank is not None else "all_reduce"
     if k in _ADJOINT_DUAL_OPS: return _ADJOINT_DUAL_OPS[k]

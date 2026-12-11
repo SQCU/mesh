@@ -10,9 +10,9 @@ import math
 from typing import Any, Callable
 
 from .algebra import (
-    ContractOp, PointwiseOp, RowFoldOp,
+    ContractOp, IndexMapOp, PointwiseOp, RowFoldOp,
     ScalarBinary, ScalarConst, ScalarExpr, ScalarSelect, ScalarUnary, ScalarVar, ScanOp,
-    scalar_expr_from_op, scalar_expr_unary_activation,
+    eval_scalar_expr, scalar_expr_from_op, scalar_expr_unary_activation,
 )
 from .basis_gauge_types import type_check_program
 from .codec_micro_ir import lift_domain_to_codec_expr, lower_codec_to_transducer
@@ -486,39 +486,6 @@ def _emit_sm120_simt(prog: TileMonoidProgram, plan: ParetoTilePlan, node: NodeAr
     return _cuda_artifact(LoweringISA.SM120_SIMT, prog, plan, node, srcs)
 
 
-def _eval_scalar_expr_py(ex: ScalarExpr, env: Mapping[str, float]) -> float:
-    if isinstance(ex, ScalarConst): return float(ex.value)
-    if isinstance(ex, ScalarVar): return float(env.get(ex.name, 0.0))
-    if isinstance(ex, ScalarUnary):
-        v = _eval_scalar_expr_py(ex.x, env)
-        if ex.op == "abs": return abs(v)
-        if ex.op == "neg": return -v
-        if ex.op == "relu": return v if v > 0.0 else 0.0
-        if ex.op == "exp": return math.exp(max(-80.0, min(80.0, v)))
-        if ex.op == "exp2": return math.pow(2.0, max(-80.0, min(80.0, v)))
-        if ex.op == "log": return math.log(max(1e-38, v))
-        if ex.op == "log2": return math.log2(max(1e-38, v))
-        if ex.op == "sqrt": return math.sqrt(max(0.0, v))
-        if ex.op == "rsqrt": return 1.0 / math.sqrt(max(1e-38, v))
-        if ex.op == "tanh": return math.tanh(v)
-        if ex.op == "sigmoid": return 1.0 / (1.0 + math.exp(max(-80.0, min(80.0, -v))))
-        if ex.op == "silu": return v / (1.0 + math.exp(max(-80.0, min(80.0, -v))))
-        if ex.op == "gelu": return 0.5 * v * (1.0 + math.tanh(0.7978845608 * (v + 0.044715 * v * v * v)))
-        return 1.0 / v if v != 0.0 else 0.0
-    if isinstance(ex, ScalarBinary):
-        a, b = _eval_scalar_expr_py(ex.a, env), _eval_scalar_expr_py(ex.b, env)
-        if ex.op == "add": return a + b
-        if ex.op == "sub": return a - b
-        if ex.op == "mul": return a * b
-        if ex.op == "div": return a / b if b != 0.0 else 0.0
-        if ex.op == "max": return a if a >= b else b
-        if ex.op == "min": return a if a <= b else b
-        return math.pow(a, b)
-    lhs, rhs = _eval_scalar_expr_py(ex.lhs, env), _eval_scalar_expr_py(ex.rhs, env)
-    cmp_ok = (lhs < rhs) if ex.cmp_op == "lt" else ((lhs <= rhs) if ex.cmp_op == "le" else ((lhs > rhs) if ex.cmp_op == "gt" else ((lhs >= rhs) if ex.cmp_op == "ge" else (lhs == rhs))))
-    return _eval_scalar_expr_py(ex.t_val if cmp_ok else ex.f_val, env)
-
-
 def _emit_python_ref(prog: TileMonoidProgram, plan: ParetoTilePlan, node: NodeArch) -> LoweredDispatchArtifact:
     """Universal bottom lowerer: literal nested Python for-loops with ``.tolist()`` and sync at every loop depth."""
     ep_plan = resolve_canonical_epilogue(prog)
@@ -530,10 +497,10 @@ def _emit_python_ref(prog: TileMonoidProgram, plan: ParetoTilePlan, node: NodeAr
 
     def _apply_ep(v: float) -> float:
         if ep_plan.scalar_expr is not None and ep_expr is not None:
-            return _eval_scalar_expr_py(ep_expr, {"x": v})
+            return eval_scalar_expr(ep_expr, {"x": v})
         if alpha != 1.0: v *= alpha
-        if softcap > 0.0: v = _eval_scalar_expr_py(scalar_expr_from_op("softcap", alpha=softcap), {"x": v})
-        if ep_expr is not None: v = _eval_scalar_expr_py(ep_expr, {"x": v})
+        if softcap > 0.0: v = eval_scalar_expr(scalar_expr_from_op("softcap", alpha=softcap), {"x": v})
+        if ep_expr is not None: v = eval_scalar_expr(ep_expr, {"x": v})
         return v
 
     def _run_python_ref(*inputs: Any, sync: Callable[[], None] | None = None) -> list[Any]:
@@ -558,6 +525,31 @@ def _emit_python_ref(prog: TileMonoidProgram, plan: ParetoTilePlan, node: NodeAr
                     row.append(_apply_ep(acc))
                 out.append(row)
             return out
+        if isinstance(prog.op, IndexMapOp) and prog.op.kind == "shift_prev":
+            meta_sp = dict(prog.metadata)
+            b_sp = max(1, int(meta_sp.get("batch", prog.batch)))
+            l_sp = max(1, int(meta_sp.get("seq_len", prog.m)))
+            d_sp = max(1, int(meta_sp.get("d_state", prog.n)))
+            def _flatten(obj: Any) -> list[float]:
+                if isinstance(obj, list):
+                    acc_f: list[float] = []
+                    for item in obj:
+                        acc_f.extend(_flatten(item))
+                    return acc_f
+                return [float(obj)]
+            flat_in = _flatten(raw[0])
+            out_sp: list[list[list[float]]] = []
+            for bi in range(b_sp):
+                b_mat: list[list[float]] = []
+                for ti in range(l_sp):
+                    _sync()
+                    if ti == 0:
+                        b_mat.append([0.0] * d_sp)
+                    else:
+                        base_i = (bi * l_sp + (ti - 1)) * d_sp
+                        b_mat.append([_apply_ep(flat_in[base_i + di]) for di in range(d_sp)])
+                out_sp.append(b_mat)
+            return out_sp[0] if b_sp == 1 else out_sp
         if isinstance(prog.op, PointwiseOp):
             ex = prog.op.expr
             A0 = raw[0]
@@ -570,7 +562,7 @@ def _emit_python_ref(prog: TileMonoidProgram, plan: ParetoTilePlan, node: NodeAr
                 for j, xv in enumerate(row_a):
                     _sync()
                     env = {"x": float(xv), "y": float(row_b[j]) if (row_b is not None and j < len(row_b)) else 0.0}
-                    out_r.append(_apply_ep(_eval_scalar_expr_py(ex, env)))
+                    out_r.append(_apply_ep(eval_scalar_expr(ex, env)))
                 out_pw.append(out_r)
             return out_pw
         if isinstance(prog.op, RowFoldOp):
@@ -582,14 +574,14 @@ def _emit_python_ref(prog: TileMonoidProgram, plan: ParetoTilePlan, node: NodeAr
                 state = [float(v) for v in cir.identities]
                 for xv in row_a:
                     _sync()
-                    lifted = [_eval_scalar_expr_py(le, {"x": float(xv)}) for le in cir.lift_exprs]
+                    lifted = [eval_scalar_expr(le, {"x": float(xv)}) for le in cir.lift_exprs]
                     c_env: dict[str, float] = {}
                     for ci, cn in enumerate(cir.scalar_carriers):
                         c_env[f"a_{cn}"] = state[ci]
                         c_env[f"b_{cn}"] = lifted[ci]
-                    state = [_eval_scalar_expr_py(ce, c_env) for ce in cir.combine_exprs]
+                    state = [eval_scalar_expr(ce, c_env) for ce in cir.combine_exprs]
                 f_env = {cn: state[ci] for ci, cn in enumerate(cir.scalar_carriers)}
-                out_rf.append([_apply_ep(_eval_scalar_expr_py(fe, f_env)) for fe in cir.finalize_exprs])
+                out_rf.append([_apply_ep(eval_scalar_expr(fe, f_env)) for fe in cir.finalize_exprs])
             return out_rf
         return raw[0] if raw else []
 

@@ -23,7 +23,8 @@ from .abi_schema import (
 )
 from .algebra import (
     RED_SUM_F32, REGISTRY as ALGEBRA_REGISTRY, ContractOp, FrameCastOp, IndexMapOp,
-    PointwiseOp, RowFoldOp, ScalarBinary, ScalarVar, ScanOp, Stream2COp, TileOp, TransferOp, tile_op_label,
+    PointwiseOp, RowFoldOp, ScalarBinary, ScalarVar, ScanOp, Stream2COp, TileOp, TransferOp,
+    tile_op_is_rematerializable, tile_op_label,
 )
 from .basis_gauge_types import (
     FWHT64_BASIS_TYPE, IDENTITY_BASIS_TYPE, UNIT_GAUGE_TYPE, AlgebraicFrame, BasisGaugeTypeError,
@@ -880,8 +881,8 @@ def _index_map_preserves_last_axis(op: TileOp, ir_node: IRNode, fin: IRValue | N
         r = len(raw_p)
         norm_p = tuple(int(a) % r for a in raw_p)
         return norm_p[-1] == r - 1
-    if kind in ("reshape", "broadcast"):
-        return bool(in_sh and out_sh and in_sh[-1] == out_sh[-1])
+    if kind in ("reshape", "broadcast", "shift_prev"):
+        return bool(in_sh and out_sh and in_sh[-1] == out_sh[-1]) if kind != "shift_prev" else True
     if kind == "slice":
         if not in_sh:
             return False
@@ -1420,7 +1421,13 @@ def _build_tile_program_for_node(spec: _NodeSpec, in_state: PhysicalEdgeRepr, ou
         bmod = int(ad["shape"][-1]) if (op.broadcast_mod > 0 and isinstance(ad.get("shape"), (tuple, list)) and ad["shape"]) else (c_pw if op.broadcast_mod > 0 else 0)
         return _apply_preserved_program_fields(lift_pointwise_to_tile_ir(max(1, spec.out_elems or (r_pw * c_pw)), pw, rows=r_pw, cols=c_pw, in_atom=ia, out_atom=poa, alpha=1.0 if (alpha == 0.0 and pw not in ("scale", "add_scale", "res_scale", "add_const", "rsub_const")) else alpha, beta=float(fv[1]) if len(fv) > 1 else float(ad.get("beta", 0.0)), epilogue_ops=tuple(EpilogueNode(f"ep_{i}", ("Z",), ek) for i, ek in enumerate(ep_k)), expr=op.expr, broadcast_mod=bmod, is_bwd=op.is_bwd, bwd_of=op.bwd_of, name=spec.node_id), spec, in_state, extra_meta=pw_meta or None)
     if isinstance(op, IndexMapOp):
-        return _apply_preserved_program_fields(_build_vector_tile_program(spec.node_id, spec.batch, spec.m, spec.n, ia, oa, expr_kind=op.kind, extra_meta=(("op_family", "c0_index_map"), ("index_map_kind", op.kind))), spec, in_state)
+        im_meta: tuple[tuple[str, Any], ...] = (("op_family", "c0_index_map"), ("index_map_kind", op.kind))
+        if op.kind == "shift_prev":
+            b_sp = max(1, int(ad.get("batch", spec.batch) or spec.batch))
+            l_sp = max(1, int(ad.get("seq_len", spec.m) or spec.m))
+            d_sp = max(1, int(ad.get("d_state", spec.n) or spec.n))
+            im_meta = (*im_meta, ("batch", b_sp), ("seq_len", l_sp), ("d_state", d_sp), ("numel", b_sp * l_sp * d_sp))
+        return _apply_preserved_program_fields(_build_vector_tile_program(spec.node_id, spec.batch, spec.m, spec.n, ia, oa, expr_kind=op.kind, extra_meta=im_meta), spec, in_state)
     raise ValueError(f"Unsupported op {op!r} ({kind!r}) for node {spec.node_id!r} (refusing silent vector identity fallback)")
 
 
@@ -2124,7 +2131,8 @@ def solve_graph_lowering_plan(
             if isinstance(wc_cand, CodecExpr):
                 ts_oz = lower_codec_to_transducer(wc_cand, sp.k, node, skip_fwht=sp_w.w_is_had)
                 if isinstance(ts_oz.ozaki_spec, OzakiCrtCode):
-                    oz_st = PhysicalEdgeRepr.from_codec(ts_oz.ozaki_spec, row_scaled=True, hi_k=sp_w.w_outlier_split_k)
+                    oz_act_c: CodecExpr = OrthoWrap(RAD_FWHT64_BASIS, ts_oz.ozaki_spec) if sp_w.w_is_had else ts_oz.ozaki_spec
+                    oz_st = PhysicalEdgeRepr.from_codec(oz_act_c, row_scaled=True, hi_k=sp_w.w_outlier_split_k)
                     if oz_st not in cands:
                         cands.append(oz_st)
                 # Dynamic K-aligned BlockSplitSum activation states competing on the Viterbi Pareto frontier (03 L37).
@@ -2348,7 +2356,7 @@ def solve_graph_lowering_plan(
             if inp_w is None:
                 continue
             val_w = ir_graph.values.get(inp_w)
-            if _is_weight_value(val_w) or (sp_u.weight_codec is not None and ii_w >= 1):
+            if _is_weight_value(val_w) or (val_w is None and sp_u.weight_codec is not None and ii_w >= 1):
                 sw_cons_dp.setdefault(inp_w, []).append((u, ch_u))
     sw_conflicts: list[tuple[str, int, int]] = []
     for w_nm, c_list in sorted(sw_cons_dp.items()):
@@ -4654,6 +4662,7 @@ def compile_to_solved_tile_graph(
         _reg_edge(ce, pk_sh, pk_el, tgt_st, cid, sus)
         return ce
 
+    req_in_set = set(input_names or ())
     for u in topo:
         sp, nd, ch = specs[u], mg.nodes[u], dp_plan.choices[specs[u].node_id]
         if ch.weight_codec is not None:
@@ -4664,7 +4673,7 @@ def compile_to_solved_tile_graph(
         for ii, inp in enumerate(nd.inputs):
             if inp is None: continue
             val = mg.values.get(inp)
-            if _is_weight_value(val) or (sp.weight_codec is not None and ii >= 1 and inp not in prod_ir):
+            if _is_weight_value(val) or (val is None and sp.weight_codec is not None and ii >= 1 and inp not in prod_ir and inp not in req_in_set):
                 if inp not in estate:
                     ish, iel = _infer_edge_shape_and_elems(inp, mg.values)
                     _reg_edge(inp, ish, iel, _infer_external_value_state(val) if val is not None else ch.input_state, None, 0.0, True)
@@ -5056,6 +5065,8 @@ def compile_to_solved_tile_graph(
     else: out_list = [nm for nm in ref_order if nm in produced and nm not in consumed and nm not in w_set]
     in_set, out_set = set(in_list), set(out_list)
     pers_set = {e for p in state_pairs for e in p} | {e for p in persistent_ports for e in (p.in_edge, p.out_edge, p.step_cursor_edge) if e is not None}
+    op_by_id = {op.op_id: op for op in final_ops}
+    is_ad_graph = bool(mg.metadata.get("ad_differentiated", False))
     enbytes, lifetimes = {}, []
     for nm in ref_order:
         st, nel, val = estate[nm], eelems.get(nm, 0), mg.values.get(nm)
@@ -5067,7 +5078,20 @@ def compile_to_solved_tile_graph(
         if nm not in in_set and nm not in out_set and nm not in w_set and nm not in pers_set:
             ds = fw_step[nm]
             u_steps = tuple(sorted(use_steps_map.get(nm, {ds})))
-            lifetimes.append(BufferLifetime(nm, nb, ds, max(ds, lr_step.get(nm, ds)), 256, False, remat_cost_us=eprod_us.get(nm, 0.0), use_steps=u_steps))
+            is_pinned = False
+            if is_ad_graph:
+                prod_op = op_by_id.get(eprod.get(nm) or "")
+                p_ir = prod_op.orig_ir_node if (prod_op is not None and not prod_op.is_inserted_seam) else None
+                can_remat = (
+                    p_ir is not None
+                    and p_ir.attrs.get("ad_phase") == "fwd"
+                    and not p_ir.effects.mutates
+                    and p_ir.effects.collective is None
+                    and p_ir.effects.fence_scope == "NONE"
+                    and tile_op_is_rematerializable(p_ir.op)
+                )
+                is_pinned = not can_remat
+            lifetimes.append(BufferLifetime(nm, nb, ds, max(ds, lr_step.get(nm, ds)), 256, is_pinned, remat_cost_us=eprod_us.get(nm, 0.0), use_steps=u_steps))
     rports, seen_sp = list(persistent_ports), {(p.in_edge, p.out_edge) for p in persistent_ports}
     for ie, oe in state_pairs:
         if (ie, oe) not in seen_sp:

@@ -358,6 +358,8 @@ import struct as _struct
 # Exact IEEE-754 float32 value of 1e-30f (1.0000000031710769e-30) so Python float64 eval/AD,
 # Apple AIR float32, and SM120 CUDA float32 share the bit-identical clamping boundary.
 SCALAR_POS_EPS: float = float(_struct.unpack("<f", _struct.pack("<f", 1.0e-30))[0])
+SCALAR_EXP_CLAMP: float = 88.0
+SCALAR_EXP2_CLAMP: float = 126.0
 
 
 def eval_scalar_expr(expr: ScalarExpr, env: Mapping[str, float]) -> float:
@@ -368,8 +370,8 @@ def eval_scalar_expr(expr: ScalarExpr, env: Mapping[str, float]) -> float:
     if isinstance(expr, ScalarUnary):
         v = eval_scalar_expr(expr.x, env)
         uop = expr.op
-        if uop == "exp": return math.exp(min(88.0, max(-88.0, v)))
-        if uop == "exp2": return math.pow(2.0, min(126.0, max(-126.0, v)))
+        if uop == "exp": return math.exp(min(SCALAR_EXP_CLAMP, max(-SCALAR_EXP_CLAMP, v)))
+        if uop == "exp2": return math.pow(2.0, min(SCALAR_EXP2_CLAMP, max(-SCALAR_EXP2_CLAMP, v)))
         if uop == "log": return math.log(max(SCALAR_POS_EPS, v))
         if uop == "log2": return math.log2(max(SCALAR_POS_EPS, v))
         if uop == "sqrt": return math.sqrt(max(0.0, v))
@@ -378,8 +380,8 @@ def eval_scalar_expr(expr: ScalarExpr, env: Mapping[str, float]) -> float:
         if uop == "neg": return -v
         if uop == "tanh": return math.tanh(v)
         if uop == "relu": return v if v > 0.0 else 0.0
-        if uop == "sigmoid": return 1.0 / (1.0 + math.exp(-min(88.0, max(-88.0, v))))
-        if uop == "silu": return v / (1.0 + math.exp(-min(88.0, max(-88.0, v))))
+        if uop == "sigmoid": return 1.0 / (1.0 + math.exp(-min(SCALAR_EXP_CLAMP, max(-SCALAR_EXP_CLAMP, v))))
+        if uop == "silu": return v / (1.0 + math.exp(-min(SCALAR_EXP_CLAMP, max(-SCALAR_EXP_CLAMP, v))))
         if uop == "gelu": return 0.5 * v * (1.0 + math.tanh(0.7978845608028654 * (v + 0.044715 * v * v * v)))
         if uop == "recip": return 1.0 / v if v != 0.0 else 0.0
         raise ValueError(f"Unsupported ScalarUnary op={uop!r}")
@@ -392,7 +394,12 @@ def eval_scalar_expr(expr: ScalarExpr, env: Mapping[str, float]) -> float:
         if bop == "div": return a / b if b != 0.0 else 0.0
         if bop == "max": return a if a >= b else b
         if bop == "min": return a if a <= b else b
-        if bop == "pow": return math.pow(max(0.0, a), b)
+        if bop == "pow":
+            if b == 0.0:
+                return 1.0
+            if a <= SCALAR_POS_EPS:
+                return 0.0
+            return math.exp(min(SCALAR_EXP_CLAMP, max(-SCALAR_EXP_CLAMP, b * math.log(a))))
         raise ValueError(f"Unsupported ScalarBinary op={bop!r}")
     if isinstance(expr, ScalarSelect):
         l, r = eval_scalar_expr(expr.lhs, env), eval_scalar_expr(expr.rhs, env)
@@ -846,25 +853,62 @@ def scalar_expr_diff(expr: ScalarExpr, var: str) -> ScalarExpr:
         if op == "add": return _s_add(da, db)
         if op == "sub": return _s_sub(da, db)
         if op == "mul": return _s_add(_s_mul(da, expr.b), _s_mul(expr.a, db))
-        if op == "div": return _s_div(_s_sub(_s_mul(da, expr.b), _s_mul(expr.a, db)), _s_mul(expr.b, expr.b))
+        if op == "div":
+            return ScalarSelect(
+                "ne", expr.b, ScalarConst(0.0),
+                _s_div(_s_sub(_s_mul(da, expr.b), _s_mul(expr.a, db)), _s_mul(expr.b, expr.b)),
+                ScalarConst(0.0),
+            )
         if op == "max": return ScalarSelect("ge", expr.a, expr.b, da, db)
         if op == "min": return ScalarSelect("le", expr.a, expr.b, da, db)
-        if op == "pow" and isinstance(expr.b, ScalarConst):
-            return _s_mul(_s_mul(expr.b, ScalarBinary("pow", expr.a, ScalarConst(expr.b.value - 1.0))), da)
+        if op == "pow":
+            if isinstance(expr.b, ScalarConst) and expr.b.value == 0.0:
+                return ScalarConst(0.0)
+            u_pow = _s_mul(expr.b, ScalarUnary("log", expr.a))
+            if isinstance(db, ScalarConst) and db.value == 0.0:
+                if isinstance(expr.b, ScalarConst):
+                    raw_dp = _s_mul(_s_mul(expr.b, ScalarBinary("pow", expr.a, ScalarConst(expr.b.value - 1.0))), da)
+                else:
+                    raw_dp = _s_mul(_s_mul(expr.b, ScalarBinary("pow", expr.a, _s_sub(expr.b, ScalarConst(1.0)))), da)
+            else:
+                raw_dp = _s_mul(
+                    ScalarBinary("pow", expr.a, expr.b),
+                    _s_add(_s_mul(db, ScalarUnary("log", expr.a)), _s_div(_s_mul(expr.b, da), expr.a)),
+                )
+            clamped_dp = ScalarSelect(
+                "gt", u_pow, ScalarConst(-SCALAR_EXP_CLAMP),
+                ScalarSelect("lt", u_pow, ScalarConst(SCALAR_EXP_CLAMP), raw_dp, ScalarConst(0.0)),
+                ScalarConst(0.0),
+            )
+            return ScalarSelect(
+                "ne", expr.b, ScalarConst(0.0),
+                ScalarSelect("gt", expr.a, ScalarConst(SCALAR_POS_EPS), clamped_dp, ScalarConst(0.0)),
+                ScalarConst(0.0),
+            )
         raise ValueError(f"Unsupported symbolic derivative for binary op={op!r}")
     dx = scalar_expr_diff(expr.x, var)
     if isinstance(dx, ScalarConst) and dx.value == 0.0: return ScalarConst(0.0)
     uop, x = expr.op, expr.x
     if uop == "neg": return _s_neg(dx)
-    if uop == "exp": return _s_mul(ScalarUnary("exp", x), dx)
-    if uop == "exp2": return _s_mul(_s_mul(ScalarConst(math.log(2.0)), ScalarUnary("exp2", x)), dx)
+    if uop == "exp":
+        return ScalarSelect(
+            "gt", x, ScalarConst(-SCALAR_EXP_CLAMP),
+            ScalarSelect("lt", x, ScalarConst(SCALAR_EXP_CLAMP), _s_mul(ScalarUnary("exp", x), dx), ScalarConst(0.0)),
+            ScalarConst(0.0),
+        )
+    if uop == "exp2":
+        return ScalarSelect(
+            "gt", x, ScalarConst(-SCALAR_EXP2_CLAMP),
+            ScalarSelect("lt", x, ScalarConst(SCALAR_EXP2_CLAMP), _s_mul(_s_mul(ScalarConst(math.log(2.0)), ScalarUnary("exp2", x)), dx), ScalarConst(0.0)),
+            ScalarConst(0.0),
+        )
     if uop == "log": return ScalarSelect("gt", x, ScalarConst(SCALAR_POS_EPS), _s_div(dx, x), ScalarConst(0.0))
     if uop == "log2": return ScalarSelect("gt", x, ScalarConst(SCALAR_POS_EPS), _s_div(dx, _s_mul(ScalarConst(math.log(2.0)), x)), ScalarConst(0.0))
     if uop == "sqrt": return ScalarSelect("gt", x, ScalarConst(0.0), _s_div(_s_mul(ScalarConst(0.5), dx), ScalarUnary("sqrt", x)), ScalarConst(0.0))
     if uop == "rsqrt":
         r = ScalarUnary("rsqrt", x)
         return ScalarSelect("gt", x, ScalarConst(SCALAR_POS_EPS), _s_mul(_s_mul(ScalarConst(-0.5), _s_mul(r, _s_mul(r, r))), dx), ScalarConst(0.0))
-    if uop == "recip": return _s_div(_s_neg(dx), _s_mul(x, x))
+    if uop == "recip": return ScalarSelect("ne", x, ScalarConst(0.0), _s_div(_s_neg(dx), _s_mul(x, x)), ScalarConst(0.0))
     if uop == "abs": return ScalarSelect("ge", x, ScalarConst(0.0), dx, _s_neg(dx))
     if uop == "relu": return ScalarSelect("gt", x, ScalarConst(0.0), dx, ScalarConst(0.0))
     if uop == "tanh":
@@ -872,10 +916,19 @@ def scalar_expr_diff(expr: ScalarExpr, var: str) -> ScalarExpr:
         return _s_mul(_s_sub(ScalarConst(1.0), _s_mul(t, t)), dx)
     if uop == "sigmoid":
         s = ScalarUnary("sigmoid", x)
-        return _s_mul(_s_mul(s, _s_sub(ScalarConst(1.0), s)), dx)
+        return ScalarSelect(
+            "gt", x, ScalarConst(-SCALAR_EXP_CLAMP),
+            ScalarSelect("lt", x, ScalarConst(SCALAR_EXP_CLAMP), _s_mul(_s_mul(s, _s_sub(ScalarConst(1.0), s)), dx), ScalarConst(0.0)),
+            ScalarConst(0.0),
+        )
     if uop == "silu":
         s = ScalarUnary("sigmoid", x)
-        return _s_mul(_s_mul(s, _s_add(ScalarConst(1.0), _s_mul(x, _s_sub(ScalarConst(1.0), s)))), dx)
+        ds_term = ScalarSelect(
+            "gt", x, ScalarConst(-SCALAR_EXP_CLAMP),
+            ScalarSelect("lt", x, ScalarConst(SCALAR_EXP_CLAMP), _s_mul(_s_mul(x, _s_mul(s, _s_sub(ScalarConst(1.0), s))), dx), ScalarConst(0.0)),
+            ScalarConst(0.0),
+        )
+        return _s_add(_s_mul(s, dx), ds_term)
     if uop == "gelu":
         k0, k1 = ScalarConst(0.7978845608028654), ScalarConst(0.044715)
         x2 = _s_mul(x, x)
@@ -1142,6 +1195,7 @@ def tile_op_is_rematerializable(op: TileOp) -> bool:
     if isinstance(op, (PointwiseOp, FrameCastOp)): return True
     if isinstance(op, RowFoldOp): return op.is_euclidean_norm and not op.is_bwd
     if isinstance(op, IndexMapOp): return op.is_rematerializable
+    if isinstance(op, ContractOp): return (not op.is_grouped) and (not op.collective_kind)
     return False
 
 
