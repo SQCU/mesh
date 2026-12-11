@@ -120,8 +120,10 @@ def _run_air_codec_on_metal(
 
     mlib = ae.compile_air_metallib(mb.build_ir(), cap)
     pipes = dev.compile_metallib_pipelines(mlib, knames)
-    b_page = dev.alloc_buffer(4096)
-    b_page.copy_from_bytes(prefill_page if prefill_page is not None else (b"\x00" * 4096), 0)
+    lay_bytes = max((int(off) + int(bb) for _nm, _dt, bb, off, _al in lay.stream_specs), default=4096)
+    page_sz = max(4096, lay_bytes, len(prefill_page) if prefill_page is not None else 0)
+    b_page = dev.alloc_buffer(page_sz)
+    b_page.copy_from_bytes(prefill_page if prefill_page is not None else (b"\x00" * page_sz), 0)
     b_in = dev.alloc_buffer(256)
     b_in.copy_from_bytes(struct.pack("<64f", *x64.to(torch.float32).tolist()), 0)
     try:
@@ -132,7 +134,7 @@ def _run_air_codec_on_metal(
             enc.set_buffer(b_in, 0, 1)
             enc.dispatch((1, 1, 1), (32, 1, 1))
             enc.commit_async().wait()
-        page_bytes = ctypes.string_at(b_page.ptr, 4096)
+        page_bytes = ctypes.string_at(b_page.ptr, page_sz)
         out_t: torch.Tensor | None = None
         if do_decode:
             b_out = dev.alloc_buffer(256)
@@ -1181,3 +1183,267 @@ def test_error_certificate_antithetic_quadrature_and_calibrated_kl_03_l38() -> N
     s_lo = _compile_lossy_act((1.0, 9.0))
     s_hi = _compile_lossy_act((9.0, 1.0))
     assert s_hi.error_certificate.kl_divergence > 10.0 * s_lo.error_certificate.kl_divergence
+
+
+def test_factored_low_rank_subspace_and_residual_contraction_03_l25() -> None:
+    """SubspaceSplitSum & ResidualCode(rank_r > 0) lower via to_bilinear_terms into two-stage factored contractions."""
+    from mesh_compiler.eager_guard import allow_compiler_frontend
+    from mesh_compiler.hardware_model import RTX_5090_NODE
+    from mesh_compiler.metal_solved_exec import CompiledMetalSolvedGraph
+    from mesh_compiler.sm120_backend import CompiledSM120MeshGraph
+
+    with allow_compiler_frontend("test_03_l25_ref"):
+        torch.manual_seed(2026)
+        m_dim, n_dim, k_dim = 16, 128, 128
+        # Construct a genuinely structured low-rank + dense weight matrix so rank-8 captures major signal energy.
+        u_true = torch.randn(n_dim, 8, dtype=torch.float32) * 0.8
+        v_true = torch.randn(8, k_dim, dtype=torch.float32) * 0.8
+        w_dense = (u_true @ v_true + torch.randn(n_dim, k_dim, dtype=torch.float32) * 0.08).to(torch.bfloat16)
+        x_in = torch.randn(m_dim, k_dim, dtype=torch.bfloat16) * 0.25
+        y_ref = (x_in.float() @ w_dense.float().T)
+
+    codecs_to_test = [
+        ("subspace_fwht", ca.OrthoWrap(ca.RAD_FWHT64_BASIS, ca.SubspaceSplitSum(rank_r=8, k_total=k_dim, subspace=ca.ATOM_INT8, complement=ca.ATOM_INT4)), ca.OrthoWrap(ca.RAD_FWHT64_BASIS, ca.ATOM_INT4)),
+        ("residual_mmse", ca.ResidualCode(base=ca.ATOM_INT4, residual=ca.ATOM_INT8, rank_r=8, mmse_gauge=True), ca.ATOM_INT4),
+    ]
+    for tag, lr_codec, base_only_codec in codecs_to_test:
+        g_lr = MeshIRGraph(
+            values={
+                "x": IRValue("x", (m_dim, k_dim), 0, m_dim * k_dim * 2, buf_kind=1),
+                "w": IRValue("w", (n_dim, k_dim), 0, n_dim * k_dim * 2, buf_kind=0, codec_expr=lr_codec),
+                "y": IRValue("y", (m_dim, n_dim), 0, m_dim * n_dim * 2, buf_kind=1),
+            },
+            nodes=[
+                IRNode(kind=MG_OP_LINEAR, mg_dtype=0, inputs=["x", "w"], outputs=["y"], u=[m_dim, n_dim, k_dim, 0, 0, 0, 0, 0], attrs={"node_id": f"lin_{tag}"}, op=ContractOp()),
+            ],
+        )
+        solved_lr = compile_to_solved_tile_graph(g_lr, M5_MAX_NODE, output_names=("y",))
+        # Must emit 3 contractions (base + V + U) + 1 add, zero dense CombineStrataOp!
+        contract_ops = [op for op in solved_lr.ops if op.tile_program is not None and isinstance(op.tile_program.op, ContractOp)]
+        assert len(contract_ops) == 3, f"{tag}: expected 3 factored ContractOps, got {len(contract_ops)}"
+        assert any(op.in_edges[1] == "w__lr_v" and int(op.tile_program.n) == 64 for op in contract_ops)
+        assert any(op.in_edges[1] == "w__lr_u" and int(op.tile_program.k) == 64 for op in contract_ops)
+        flr_prop = solved_lr.solver_ledger.get_property("factored_low_rank_weights", "graph")
+        assert flr_prop is not None and "w" in flr_prop.value
+
+        # Execute live on M5 Max GPU via CompiledMetalSolvedGraph (pack_weights_for_solved_graph auto-decomposes W!).
+        packed_lr = co.pack_weights_for_solved_graph(solved_lr, {"w": w_dense})
+        assert "w__lr_base" in packed_lr.packed_tensors and "w__lr_v" in packed_lr.packed_tensors and "w__lr_u" in packed_lr.packed_tensors
+        exe_lr = CompiledMetalSolvedGraph(solved_lr, param_tensors={"w": w_dense}, packed_weights=packed_lr, node_arch=M5_MAX_NODE)
+        try:
+            y_lr = exe_lr(x_in).float()
+        finally:
+            exe_lr.close()
+        assert torch.isfinite(y_lr).all()
+        snr_lr = 10.0 * math.log10(float(y_ref.pow(2).mean()) / max(1e-12, float((y_lr - y_ref).pow(2).mean())))
+
+        # Compare against base-only codec (no low-rank correction): factored rank-8 must deliver substantially higher SNR!
+        g_base = MeshIRGraph(
+            values={
+                "x": IRValue("x", (m_dim, k_dim), 0, m_dim * k_dim * 2, buf_kind=1),
+                "w": IRValue("w", (n_dim, k_dim), 0, n_dim * k_dim * 2, buf_kind=0, codec_expr=base_only_codec),
+                "y": IRValue("y", (m_dim, n_dim), 0, m_dim * n_dim * 2, buf_kind=1),
+            },
+            nodes=[
+                IRNode(kind=MG_OP_LINEAR, mg_dtype=0, inputs=["x", "w"], outputs=["y"], u=[m_dim, n_dim, k_dim, 0, 0, 0, 0, 0], attrs={"node_id": f"lin_base_{tag}"}, op=ContractOp()),
+            ],
+        )
+        solved_base = compile_to_solved_tile_graph(g_base, M5_MAX_NODE, output_names=("y",))
+        exe_base = CompiledMetalSolvedGraph(solved_base, param_tensors={"w": w_dense}, node_arch=M5_MAX_NODE)
+        try:
+            y_base = exe_base(x_in).float()
+        finally:
+            exe_base.close()
+        snr_base = 10.0 * math.log10(float(y_ref.pow(2).mean()) / max(1e-12, float((y_base - y_ref).pow(2).mean())))
+        min_gain = 10.0 if tag == "subspace_fwht" else 0.5
+        assert snr_lr > snr_base + min_gain, f"{tag}: factored low-rank SNR ({snr_lr:.2f} dB) must beat base-only ({snr_base:.2f} dB) by >{min_gain} dB"
+        assert snr_lr > (35.0 if tag == "subspace_fwht" else 21.0), f"{tag}: factored low-rank SNR too low ({snr_lr:.2f} dB)"
+
+        # Verify SM120 lowering compiles cleanly with 3 factored contractions too.
+        solved_sm = compile_to_solved_tile_graph(g_lr, RTX_5090_NODE, output_names=("y",))
+        packed_sm = co.pack_weights_for_solved_graph(solved_sm, {"w": w_dense})
+        sm_exe = CompiledSM120MeshGraph(solved_sm, param_tensors={"w": w_dense}, packed_weights=packed_sm, node=RTX_5090_NODE)
+        assert len(sm_exe.op_descs) >= 4
+
+
+def test_native_lowering_rans_lattice_sparse_cpasync_radix_pack_03_l26() -> None:
+    """Verify native AIR+CUDA lowering for StreamLutCode(rans/mealy_rans/lattice), SM120 non-16B cp.async, AIR row_pack>=2 & q_a_max<127, and SM120 Mode D MR."""
+    from dataclasses import replace as dc_replace
+    from mesh_compiler.codec_micro_ir import emit_codec_cuda
+    from mesh_compiler.hardware_model import RTX_5090_NODE
+    from mesh_compiler.sm120_tc_jit import _emit_tc_raw_b_cp_async, lower_tc_gemm_to_sm120_cuda
+    from mesh_compiler.tile_air_lowering import lower_tile_monoid_to_air
+    from mesh_compiler.tile_monoid_ir import lift_repr_convert_to_tile_ir
+
+    # (a) StreamLutCode: rans, mealy_rans, lattice_coset="e8", lattice_coset="d4" — live M5 Max GPU roundtrip + packing + CUDA emission.
+    torch.manual_seed(42)
+    x64 = torch.randn(64, dtype=torch.float32) * 0.5
+    stream_codecs = [
+        ca.StreamLutCode(bits_per_index=4, stages=1, codebook_codomain="int8", entropy_wrap="rans"),
+        ca.StreamLutCode(bits_per_index=4, stages=1, codebook_codomain="int8", entropy_wrap="mealy_rans"),
+        ca.StreamLutCode(bits_per_index=4, stages=1, codebook_codomain="int8", lattice_coset="e8"),
+        ca.StreamLutCode(bits_per_index=4, stages=1, codebook_codomain="int8", lattice_coset="d4"),
+    ]
+    w_test = torch.randn(16, 128, dtype=torch.float32) * 0.4
+    for sc in stream_codecs:
+        _pg, _lay, dec = _run_air_codec_on_metal(sc, x64, coherent=False, do_decode=True)
+        assert dec is not None and torch.isfinite(dec).all()
+        snr_db = 10.0 * math.log10(float(x64.pow(2).mean()) / max(1e-12, float((dec - x64).pow(2).mean())))
+        assert snr_db > 12.0, f"{sc.label()}: live GPU AIR encode->decode SNR too low ({snr_db:.2f} dB)"
+        # Packing parity: all decode buffer specs exist in packed streams.
+        dec_prog = lower_codec_expr(sc, direction="decode")
+        enc_prog = lower_codec_expr(sc, direction="encode")
+        packed_streams: dict[str, torch.Tensor] = {}
+        co._pack_streams_recursive(w_test, sc, "", packed_streams, absorb_fwht64=False)
+        for bsp in dec_prog.inputs:
+            if not bsp.is_scalar:
+                assert bsp.name in packed_streams, f"{sc.label()}: missing packed stream {bsp.name!r}"
+        # CUDA emission for both encode & decode (f32 and i8) contains no AIR IR artifacts.
+        cu_dec = emit_codec_cuda(dec_prog, "test_dec")
+        cu_enc = emit_codec_cuda(enc_prog, "test_enc")
+        assert "__device__" in cu_dec and "__device__" in cu_enc
+        assert "@air." not in cu_dec and "addrspace(1)" not in cu_dec and "@air." not in cu_enc
+
+    # (b) SM120 non-16B block_bytes safe copy (no misaligned cp_async_16B).
+    lines_24 = "\n".join(_emit_tc_raw_b_cp_async(smem_braw_v4=64, raw_v4=2, threads=128, raw_ptr="w_data", nkb_expr="num_k_blks", block_bytes=24, zfill_ptr="A"))
+    assert "cp_async_16B(" not in lines_24 and "rem_b" in lines_24
+    lines_16 = "\n".join(_emit_tc_raw_b_cp_async(smem_braw_v4=64, raw_v4=1, threads=128, raw_ptr="w_data", nkb_expr="num_k_blks", block_bytes=16, zfill_ptr="A"))
+    assert "reinterpret_cast<uintptr_t>(src_p) & 15ULL" in lines_16
+    sp_codec = ca.SparseOutlierSplit(k_outliers=2, block_size=64, outlier=ca.ATOM_WIRE_BF16, bulk=ca.ATOM_FP4_E2M1)
+    g_sp = MeshIRGraph(
+        values={"x": IRValue("x", (64, 128), 0, 64 * 128 * 2, buf_kind=1), "w": IRValue("w", (64, 128), 0, 64 * 128 * 2, buf_kind=0, codec_expr=sp_codec), "y": IRValue("y", (64, 64), 0, 64 * 64 * 2, buf_kind=1)},
+        nodes=[IRNode(kind=MG_OP_LINEAR, mg_dtype=0, inputs=["x", "w"], outputs=["y"], u=[64, 64, 128, 0, 0, 0, 0, 0], attrs={"node_id": "sp_lin"}, op=ContractOp())],
+    )
+    sp_op = next(op for op in compile_to_solved_tile_graph(g_sp, RTX_5090_NODE, output_names=("y",)).ops if op.tile_program is not None and isinstance(op.tile_program.op, ContractOp))
+    sp_k = lower_tc_gemm_to_sm120_cuda(sp_op.tile_program, plan=sp_op.plan, weight_codec=sp_codec, kernel_name="sp_align_test")
+    assert "reinterpret_cast<uintptr_t>(sp_g) & 15ULL" in sp_k.cuda_source
+
+    # (c1) Apple AIR generalized row_pack == 3 (mr3x3 ternary), row_pack == 2 with q_a_max == 3, and row_pack == 1 with q_a_max == 3 on live M5 Max GPU!
+    cap = air_capability_for_node(M5_MAX_NODE)
+    dev = MetalDevice.system_default()
+    x_rp = torch.randn(6, 128, dtype=torch.bfloat16) * 0.6
+
+    def _run_air_rc(prog_rc: Any, kname: str, out_rows: int) -> tuple[torch.Tensor, torch.Tensor]:
+        air_ir, rep = lower_tile_monoid_to_air(prog_rc, cap=cap, kernel_name=kname)
+        mlib = ae.compile_air_metallib(air_ir, cap)
+        pipe = dev.compile_metallib_pipelines(mlib, [kname])[kname]
+        x_bytes = bytes(x_rp.view(torch.uint8).reshape(-1).tolist())
+        b_x = dev.alloc_buffer(len(x_bytes))
+        b_y = dev.alloc_buffer(out_rows * 128)
+        b_s = dev.alloc_buffer(6 * 4)
+        try:
+            b_x.copy_from_bytes(x_bytes, 0)
+            b_y.copy_from_bytes(b"\x00" * (out_rows * 128), 0)
+            b_s.copy_from_bytes(b"\x00" * (6 * 4), 0)
+            enc = dev.new_command_encoder()
+            enc.set_pipeline(pipe)
+            enc.set_buffer(b_x, 0, 0)
+            enc.set_buffer(b_y, 0, 1)
+            enc.set_buffer(b_s, 0, 2)
+            assert rep.launch_contract is not None
+            enc.dispatch(rep.launch_contract.launch_grid, rep.launch_contract.required_block_dim)
+            enc.commit_async().wait()
+            raw_y = ctypes.string_at(b_y.ptr, out_rows * 128)
+            raw_s = ctypes.string_at(b_s.ptr, 6 * 4)
+        finally:
+            b_x.close(); b_y.close(); b_s.close()
+        y_t = torch.tensor(list(struct.unpack(f"<{out_rows * 128}b", raw_y)), dtype=torch.int8).reshape(out_rows, 128)
+        s_t = torch.tensor(list(struct.unpack("<6f", raw_s)), dtype=torch.float32)
+        return y_t, s_t
+
+    # Case 1: row_pack=3, base_a=4, q_a_max=1 -> 6 rows pack into 2 rows of int8 where y_pk = q0 + 4*q1 + 16*q2!
+    _base_rc = lift_repr_convert_to_tile_ir(6, 128, src_codomain="bf16", dst_codomain="i8")
+    prog_rp3 = dc_replace(_base_rc, metadata=_base_rc.metadata + (("radix_pack", (3, 4)), ("q_a_max", 1), ("scale_mode", "per_row")))
+    y_pk3, sx3 = _run_air_rc(prog_rp3, "rc_mr3x3_test", 2)
+    assert (sx3 > 0).all()
+    xf3 = x_rp.float()
+    for g_i in range(2):
+        # Decode base-4 balanced ternary digits from packed int8 and verify cosine similarity > 0.75 on every packed row!
+        pk_i = y_pk3[g_i].to(torch.int32)
+        rem = pk_i.clone()
+        for u in range(3):
+            row_i = g_i * 3 + u
+            q_u = ((rem + 1 + 64) % 4) - 1
+            rem = (rem - q_u) // 4
+            recon_u = q_u.float() * sx3[row_i]
+            cos_u = float(torch.nn.functional.cosine_similarity(recon_u.unsqueeze(0), xf3[row_i].unsqueeze(0)).item())
+            assert cos_u > 0.75, f"row_pack=3 row {row_i} cosine={cos_u:.3f} too low"
+
+    # Case 2: row_pack=1, q_a_max=3 (default scale_mode omitted -> MUST force per_row and clamp to [-3, 3]!)
+    prog_qa3 = dc_replace(_base_rc, metadata=_base_rc.metadata + (("radix_pack", (1, 1)), ("q_a_max", 3)))
+    y_qa3, sx_qa3 = _run_air_rc(prog_qa3, "rc_qa3_test", 6)
+    assert int(y_qa3.abs().max().item()) <= 3, f"q_a_max=3 must clamp output to [-3, 3], got max={int(y_qa3.abs().max().item())}"
+    recon_qa3 = y_qa3.float() * sx_qa3.unsqueeze(1)
+    cos_qa3 = float(torch.nn.functional.cosine_similarity(recon_qa3.reshape(1, -1), xf3.reshape(1, -1)).item())
+    assert cos_qa3 > 0.96, f"row_pack=1 q_a_max=3 cosine={cos_qa3:.3f} too low"
+
+    # (c2) SM120 Mode D MixedRadixPack(carry_free_mma=False): row_idx signature & call-site order match 100%.
+    mr_dense = ca.MixedRadixPack(ca.ATOM_INT8, row_pack=1, col_pack=5, base_a=1, base_w=3, q_a_max=127, q_w_max=1, k_window=64, carry_free_mma=False, lane_radices=(3, 3, 3, 3, 3), hw_w_bits=8)
+    g_mr = MeshIRGraph(
+        values={"x": IRValue("x", (64, 128), 0, 64 * 128 * 2, buf_kind=1), "w": IRValue("w", (64, 128), 0, 64 * 128 * 2, buf_kind=0, codec_expr=mr_dense), "y": IRValue("y", (64, 64), 0, 64 * 64 * 2, buf_kind=1)},
+        nodes=[IRNode(kind=MG_OP_LINEAR, mg_dtype=0, inputs=["x", "w"], outputs=["y"], u=[64, 64, 128, 0, 0, 0, 0, 0], attrs={"node_id": "mr_lin"}, op=ContractOp())],
+    )
+    mr_op = next(op for op in compile_to_solved_tile_graph(g_mr, RTX_5090_NODE, output_names=("y",)).ops if op.tile_program is not None and isinstance(op.tile_program.op, ContractOp))
+    mr_k = lower_tc_gemm_to_sm120_cuda(mr_op.tile_program, plan=mr_op.plan, weight_codec=mr_dense, kernel_name="mr_dense_d_test")
+    assert "uint32_t row_idx,\n    uint32_t lane," in mr_k.cuda_source
+    assert "static_cast<uint32_t>(n_row), lane, w0, w1" in mr_k.cuda_source
+    assert "(n_row / 5)" in mr_k.cuda_source
+
+
+def test_sm120_nvfp4_non_4096_output_view_03_l27() -> None:
+    """SM120 nvfp4 non-4096 N output layout, sub-byte packed OutputEdgeLayout, and fail-closed page-table bounds."""
+    from mesh_compiler.hardware_model import RTX_5090_NODE
+    from mesh_compiler.sm120_backend import CompiledSM120MeshGraph
+    from mesh_compiler.solved_graph_executor import prepare_graph_memory_layout
+
+    # 1. Non-4096 N (M=4096, N=3840, K=4096 and M=128, N=3776, K=256) with NVFP4 weights: exact BF16 output view & bounds.
+    for m_dim, n_dim, k_dim in ((128, 3776, 256), (4096, 3840, 4096)):
+        g = MeshIRGraph(
+            values={
+                "x": IRValue("x", (m_dim, k_dim), 0, m_dim * k_dim * 2, buf_kind=1),
+                "w": IRValue("w", (n_dim, k_dim), 0, n_dim * k_dim * 2, buf_kind=0, codec_expr=ca.ATOM_FP4_E2M1),
+                "y": IRValue("y", (m_dim, n_dim), 0, m_dim * n_dim * 2, buf_kind=1),
+            },
+            nodes=[
+                IRNode(kind=MG_OP_LINEAR, mg_dtype=0, inputs=["x", "w"], outputs=["y"], u=[m_dim, n_dim, k_dim, 0, 0, 0, 0, 0], attrs={"node_id": f"lin_{m_dim}_{n_dim}"}, op=ContractOp()),
+            ],
+        )
+        solved = compile_to_solved_tile_graph(g, RTX_5090_NODE, output_names=("y",))
+        mem = prepare_graph_memory_layout(solved, param_tensors={})
+        assert len(mem.output_layouts) == 1
+        ol = mem.output_layouts[0]
+        assert ol.shape == (m_dim, n_dim) and ol.dtype == torch.bfloat16 and ol.nbytes == m_dim * n_dim * 2
+        if "y" in mem.prog_offsets:
+            off_y = mem.prog_offsets["y"]
+            assert off_y >= 0 and off_y + ol.nbytes <= mem.total_bytes
+        if m_dim == 128:
+            w_t = torch.randn(n_dim, k_dim, dtype=torch.bfloat16) * 0.05
+            sm_exe = CompiledSM120MeshGraph(solved, param_tensors={"w": w_t}, node=RTX_5090_NODE)
+            out_sid, out_nm, out_sh, out_dt = sm_exe._io_output_specs[0]
+            assert out_nm == "y" and out_sh == (m_dim, n_dim) and out_dt == torch.bfloat16
+            if sm_exe.slot_alias_base[out_sid] >= 0:
+                pt_bytes = sm_exe.slot_bytes[sm_exe.slot_alias_base[out_sid]]
+                assert sm_exe.slot_alias_offset[out_sid] + m_dim * n_dim * 2 <= pt_bytes
+
+    # 2. Sub-byte packed nvfp4 output edge must produce packed byte shape (e_nbytes,) with uint8 dtype, NOT logical (M, N)!
+    g_pk = MeshIRGraph(
+        values={
+            "x": IRValue("x", (64, 256), 0, 64 * 256 * 2, buf_kind=1),
+            "w": IRValue("w", (192, 256), 0, 192 * 256 * 2, buf_kind=0, codec_expr=ca.ATOM_FP4_E2M1),
+            "y": IRValue("y", (64, 192), 0, 64 * 192 * 2, buf_kind=1),
+        },
+        nodes=[
+            IRNode(kind=MG_OP_LINEAR, mg_dtype=0, inputs=["x", "w"], outputs=["y"], u=[64, 192, 256, 0, 0, 0, 0, 0], attrs={"node_id": "lin_pk"}, op=ContractOp()),
+        ],
+    )
+    solved_pk = compile_to_solved_tile_graph(
+        g_pk, RTX_5090_NODE, output_names=("y",),
+        pinned_edge_states={"y": PhysicalEdgeRepr.from_codec(ca.ATOM_FP4_E2M1)},
+    )
+    mem_pk = prepare_graph_memory_layout(solved_pk, param_tensors={})
+    ol_pk = mem_pk.output_layouts[0]
+    assert ol_pk.dtype == torch.uint8
+    assert ol_pk.shape == (ol_pk.nbytes,)
+    assert ol_pk.nbytes < 64 * 192  # strictly sub-byte packed (4-bit payload + block16 scale tail < 1 byte/elem)
+    if "y" in mem_pk.prog_offsets:
+        assert mem_pk.prog_offsets["y"] + ol_pk.nbytes <= mem_pk.total_bytes

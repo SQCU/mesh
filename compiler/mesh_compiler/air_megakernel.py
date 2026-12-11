@@ -1733,16 +1733,31 @@ def compile_persistent_megakernel(
     # 7. Phase 2: Call each lifted dispatch helper inside a persistent grid/domain loop
     op_irs: list[str] = []
     written_since_bar: set[tuple[int, int]] = set()
+    read_since_bar: set[tuple[int, int]] = set()
     pending_dom_pulls: set[tuple[int, int]] = set()
     pending_wctrs: list[str] = []
     pending_dom_wctrs: list[str] = []
+
+    def _keys_overlap(ks_a: set[tuple[int, int]], ks_b: set[tuple[int, int]]) -> bool:
+        if ks_a & ks_b:
+            return True
+        for h1, o1 in ks_a:
+            n1 = max(1, int(buf_key_nbytes.get((h1, o1), 0) or 1))
+            e1 = o1 + n1
+            for h2, o2 in ks_b:
+                if h1 == h2:
+                    n2 = max(1, int(buf_key_nbytes.get((h2, o2), 0) or 1))
+                    if o1 < o2 + n2 and o2 < e1:
+                        return True
+        return False
+
     for di, (d, lk, d_specs, dr_keys, dw_keys, ind_k, is_sub_wg, need_sys) in enumerate(
         zip(dispatches, disp_lifted, disp_arg_specs, disp_read_keys, disp_write_keys, disp_ind_keys, disp_is_sub_wg, disp_needs_sys)
     ):
         pre_bar_ir = ""
-        dep_hit = written_since_bar & (dr_keys | dw_keys)
+        dep_hit = _keys_overlap(written_since_bar, dr_keys | dw_keys) or _keys_overlap(read_since_bar, dw_keys)
         pull_needed = sorted(pending_dom_pulls & dr_keys) if need_slc_stores else []
-        if dep_hit or (need_sys and (written_since_bar or pending_wctrs or pending_dom_wctrs)):
+        if dep_hit or (need_sys and (written_since_bar or read_since_bar or pending_wctrs or pending_dom_wctrs)):
             if dom_part and eff_split == "row_local" and (not need_sys):
                 pre_ds = f"%dsense_pre_{di}"
                 pre_bar_ir = _emit_grid_barrier(
@@ -1751,6 +1766,7 @@ def compile_persistent_megakernel(
                 )
                 cur_dsense = pre_ds
                 written_since_bar.clear()
+                read_since_bar.clear()
                 pending_dom_wctrs.clear()
             else:
                 dom_rst_ir = ""
@@ -1769,6 +1785,7 @@ def compile_persistent_megakernel(
                 )
                 cur_sense = pre_sense
                 written_since_bar.clear()
+                read_since_bar.clear()
                 pending_wctrs.clear()
         if pull_needed:
             pull_prev = f"bar_pre_{di}_cont" if pre_bar_ir else f"op_{di}"
@@ -2099,6 +2116,7 @@ def compile_persistent_megakernel(
                     f"  %d{di}_tn = add nuw i32 %d{di}_t, {t_step}\n  br label %d{di}_hdr, !llvm.loop !98\n"
                 )
         written_since_bar.update(dw_keys)
+        read_since_bar.update(dr_keys)
         if need_slc_stores:
             pending_dom_pulls.update(wk for wk in dw_keys if wk in key_to_dom_rep)
         post_bar_ir = ""
@@ -2111,6 +2129,7 @@ def compile_persistent_megakernel(
                 )
                 cur_dsense = nxt_ds
                 written_since_bar.clear()
+                read_since_bar.clear()
                 pending_dom_wctrs.clear()
             else:
                 dom_rst_p = ""
@@ -2129,6 +2148,7 @@ def compile_persistent_megakernel(
                 )
                 cur_sense = nxt_sense
                 written_since_bar.clear()
+                read_since_bar.clear()
                 pending_wctrs.clear()
         wg_tg_bar = "  call void @air.wg.barrier(i32 2, i32 1) #15\n" if wg_size > 32 else ""
         op_tg_life_s = (
@@ -2166,6 +2186,7 @@ def compile_persistent_megakernel(
                 phase3_parts.append(_emit_grid_barrier(f"bar_wb_{wi}", cur_sense, nxt_s, n_tgs, sys_flush=(need_slc_stores or any_wb_overlap), cross_die=cross_die))
                 cur_sense = nxt_s
             wb_written_keys.clear()
+        wb_decls: tuple[int, ...]
         if wb_disjoint:
             wb_s_md, wb_d_md, wb_decls = _alloc_pair_scopes(f"wb_{wi}")
         else:
@@ -2225,6 +2246,7 @@ def compile_persistent_megakernel(
         pub_s_al = 256 if ok in key_to_mirror else buf_key_align.get(ok, 1)
         pub_d_al = min(buf_key_align.get(ok, 1), _proven_ptr_align(out_slot_stride), _proven_ptr_align(o_roff))
         # Note: in direct mode (%is_direct=true) without mirror, ssym == dsym so only tag noalias when mirrored!
+        pub_decls: tuple[int, ...]
         if ok in key_to_mirror:
             pub_s_md, pub_d_md, pub_decls = _alloc_pair_scopes(f"pub_{oi}")
         else:

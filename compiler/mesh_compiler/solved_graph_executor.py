@@ -43,6 +43,9 @@ CODOMAIN_TO_TORCH: dict[str, torch.dtype] = {
     **dict.fromkeys(("i8", "int8", "int8_sym", "mpp_i8", "had_int8"), torch.int8),
     **dict.fromkeys(("u8", "uint8", "raw_u8", "zero", "i6", "int6", "had_int6", "had6_pk", "fp8", "fp8_e4m3", "mxfp8", "had_fp8", "i4", "int4", "had_int4", "fp4", "nvfp4", "nvfp4_e2m1"), torch.uint8),
 }
+_SUB_BYTE_PACKED_CODOMAINS: frozenset[str] = frozenset({
+    "i4", "int4", "had_int4", "fp4", "nvfp4", "nvfp4_e2m1", "i6", "int6", "had_int6", "had6_pk",
+})
 TORCH_DTYPE_BYTES: dict[torch.dtype, int] = {torch.float32: 4, torch.float16: 2, torch.bfloat16: 2, torch.int64: 8, torch.int32: 4, torch.int16: 2, torch.int8: 1, torch.uint8: 1, torch.bool: 1}
 COLLECTIVE_ALIASES: dict[str, str] = {
     **{k: v[1] for k, v in _IR_COLLECTIVE_ALIASES.items()},
@@ -372,7 +375,22 @@ def prepare_graph_memory_layout(solved: Any, *, param_tensors: Mapping[str, torc
         e = edges.get(nm)
         if (st := getattr(e, "state", None) if e is not None else None) is None or not getattr(st, "exec_codomain", None):
             raise missing_codomain_exc(f"Output edge {nm!r} missing solved PhysicalEdgeRepr.exec_codomain")
-        out_layouts.append(OutputEdgeLayout(str(nm), tuple(int(d) for d in getattr(e, "shape", ()) or ()) if e is not None else (), edge_torch_dtype(st), eb(str(nm))))
+        dt = edge_torch_dtype(st)
+        e_nb = eb(str(nm))
+        raw_sh = tuple(int(d) for d in getattr(e, "shape", ()) or ()) if e is not None else ()
+        cod_l = str(getattr(st, "exec_codomain", "")).strip().lower()
+        lbl_l = str(getattr(st, "codec_label", "")).strip().lower()
+        if dt == torch.uint8 and (cod_l in _SUB_BYTE_PACKED_CODOMAINS or lbl_l in _SUB_BYTE_PACKED_CODOMAINS):
+            out_sh: tuple[int, ...] = (int(e_nb),)
+        else:
+            out_sh = raw_sh
+            req_nb = (math.prod(out_sh) if out_sh else 1) * torch_dtype_nbytes(dt)
+            if req_nb > int(e_nb):
+                raise ValueError(
+                    f"Output edge {nm!r} shape={out_sh} dtype={dt} requires {req_nb} bytes "
+                    f"but solved edge nbytes={e_nb} (codomain={cod_l!r})"
+                )
+        out_layouts.append(OutputEdgeLayout(str(nm), out_sh, dt, e_nb))
     sc_by_id, sc_by_step = dict[str, Any](), dict[int, dict[str, str]]()
     for sp in getattr(solved, "scratch_specs", ()) or ():
         sc_by_id[str(sp.scratch_id)] = sp

@@ -1009,8 +1009,53 @@ def _pack_streams_recursive(wf: torch.Tensor, expr: CodecExpr, pfx: str, out: di
         wt_hat = _pack_streams_recursive(_apply_ortho_torch(wf, expr.basis), expr.inner, pfx, out, fixed_rscale=fixed_rscale, absorb_fwht64=True, per_row_i8=per_row_i8)
         return _apply_ortho_torch(wt_hat, expr.basis, inverse=True)
     if isinstance(expr, ca.StreamLutCode):
+        if expr.entropy_wrap in ("rans", "mealy_rans"):
+            is_mealy = expr.entropy_wrap == "mealy_rans"
+            wb = wf.reshape(n, nb, 64)
+            amax = wb.abs().amax(dim=-1, keepdim=True)
+            sc = (amax / 7.0).clamp_min(1e-7)
+            inv = torch.where(amax > 1e-12, 7.0 / amax.clamp_min(1e-12), torch.zeros_like(amax))
+            lat_off = torch.zeros_like(wb)
+            if expr.lattice_coset in ("e8", "d8", "d4"):
+                g_sz = 8 if expr.lattice_coset in ("e8", "d8") else 4
+                wn = wb * inv
+                wng = wn.reshape(n, nb, 64 // g_sz, g_sz)
+                e0 = (wng - torch.round(wng)).pow(2).sum(dim=-1)
+                e1 = ((wng - 0.0625) - torch.round(wng - 0.0625)).pow(2).sum(dim=-1)
+                cbit = (e1 < e0).to(torch.uint8)
+                out[f"{pfx}coset"] = cbit.contiguous()
+                lat_off = (cbit.to(torch.float32).unsqueeze(-1) * 0.0625).expand(n, nb, 64 // g_sz, g_sz).reshape(n, nb, 64)
+            q_all = torch.round(wb * inv - lat_off).clamp(-7.0, 7.0).to(torch.int32)
+            q0, q1 = q_all[..., 0::2], q_all[..., 1::2]
+            slot = ((q0 + 7) << 4) | (q1 + 7)
+            if is_mealy:
+                slot = slot | torch.where(q0 < 0, torch.full_like(slot, 1024), torch.zeros_like(slot))
+            lut_sz = 2048 if is_mealy else 1024
+            lut_t = torch.zeros((lut_sz,), dtype=torch.int32, device=wf.device)
+            for a_i in range(-7, 8):
+                for b_i in range(-7, 8):
+                    s_base = ((a_i + 7) << 4) | (b_i + 7)
+                    ent_v = (a_i & 0xFF) | ((b_i & 0xFF) << 8)
+                    lut_t[s_base] = ent_v
+                    if is_mealy and a_i < 0:
+                        lut_t[s_base | 1024] = ent_v
+            out[f"{pfx}rans_words"] = slot.to(torch.uint16).contiguous()
+            out[f"{pfx}rans_states"] = slot.to(torch.int32).contiguous()
+            out[f"{pfx}rans_counts"] = torch.full_like(slot, 2, dtype=torch.uint16).contiguous()
+            out[f"{pfx}rans_lut"] = lut_t.contiguous()
+            if expr.scale_fmt == ScaleFmt.BLK64_FP16:
+                sc_h = sc.squeeze(-1).to(torch.float16).contiguous()
+                out[f"{pfx}scale"] = sc_h
+                sc_eff = sc_h.to(torch.float32).unsqueeze(-1)
+            else:
+                out[f"{pfx}rscale"] = sc.squeeze(-1).to(torch.float32).contiguous()
+                sc_eff = sc
+            return ((q_all.to(torch.float32) + lat_off) * sc_eff).reshape(n, k)
         w_hat, st_map = _quantize_stream_lut_2d(wf, bits_per_index=int(expr.bits_per_index), stages=int(expr.stages), is_i8=(expr.codebook_codomain == "int8"), scale_fmt=expr.scale_fmt, pfx=pfx, fixed_rscale=fixed_rscale, emit_streams=True)
         out.update(st_map)
+        if expr.lattice_coset in ("e8", "d8", "d4"):
+            g_sz = 8 if expr.lattice_coset in ("e8", "d8") else 4
+            out[f"{pfx}coset"] = torch.zeros((n, nb, 64 // g_sz), dtype=torch.uint8, device=wf.device)
         return w_hat
     if isinstance(expr, ca.SparseOutlierSplit):
         if (k_out := int(expr.k_outliers)) > 0:
@@ -1722,12 +1767,61 @@ def absorb_fwht64_into_linear_weight(weight: torch.Tensor, *, side: str = "in", 
 def pack_weights_for_solved_graph(solved: SolvedTileGraph, state_dict: Mapping[str, Any], *, weight_key_map: Mapping[str, str] | None = None, codec_exprs: Mapping[str, CodecExpr] | None = None) -> PackedWeightBundle:
     from .eager_guard import allow_compiler_frontend
     w_edges = list(dict.fromkeys([e for e in solved.weight_edges if e in solved.edges] + [e for e in sorted(solved.edges) if solved.edges[e].is_weight]))
+    eff_state: dict[str, Any] = dict(state_dict)
+    src_md = getattr(getattr(solved, "source_graph", None), "metadata", None)
+    factored_lr = dict(src_md.get("factored_low_rank_weights", {}) or {}) if isinstance(src_md, Mapping) else {}
+    if not factored_lr:
+        fl_prop = solved.solver_ledger.get("factored_low_rank_weights", "graph") if getattr(solved, "solver_ledger", None) is not None else None
+        if isinstance(fl_prop, Mapping):
+            factored_lr = dict(fl_prop)
+    if factored_lr:
+        with allow_compiler_frontend("pack_weights_for_solved_graph.factored_low_rank"):
+            for orig_w, finfo in factored_lr.items():
+                b_edge, v_edge, u_edge = str(finfo["base_edge"]), str(finfo["v_edge"]), str(finfo["u_edge"])
+                if b_edge in eff_state and v_edge in eff_state and u_edge in eff_state:
+                    continue
+                try:
+                    sd_k = _resolve_sd_key(orig_w, eff_state, weight_key_map)
+                except KeyError:
+                    continue
+                raw_orig = eff_state[sd_k]
+                if not isinstance(raw_orig, torch.Tensor) or raw_orig.ndim != 2:
+                    continue
+                wf = raw_orig.detach().to(torch.float32).contiguous()
+                n_d, k_d = int(wf.shape[0]), int(wf.shape[1])
+                r_eff, r_pad = int(finfo["rank_r"]), int(finfo["r_pad"])
+                if finfo.get("kind") == "subspace":
+                    u_svd, s_svd, vh_svd = _truncated_svd(wf, r_eff, n_iter=2)
+                    ss = s_svd[:r_eff].clamp_min(0.0).sqrt()
+                    ur, vr = u_svd[:, :r_eff] * ss.unsqueeze(0), vh_svd[:r_eff, :] * ss.unsqueeze(1)
+                    s_hat = ur @ vr
+                    w_base_t = wf - s_hat
+                    gain = 1.0
+                else:
+                    b_hat, _ = dequant_packed_codec_expr(wf, finfo["base_codec"], absorb_fwht64=False)
+                    u_svd, s_svd, vh_svd = _truncated_svd(wf - b_hat, r_eff, n_iter=2)
+                    ss = s_svd[:r_eff].clamp_min(0.0).sqrt()
+                    ur, vr = u_svd[:, :r_eff] * ss.unsqueeze(0), vh_svd[:r_eff, :] * ss.unsqueeze(1)
+                    w_tot_hat = b_hat + ur @ vr
+                    gain = (
+                        float((wf * w_tot_hat).sum().item()) / den
+                        if (bool(finfo.get("mmse_gauge", False)) and (den := float((w_tot_hat * w_tot_hat).sum().item())) > 1e-12)
+                        else 1.0
+                    )
+                    w_base_t = wf * gain
+                u_pad = torch.zeros((n_d, r_pad), dtype=torch.float32, device=wf.device)
+                v_pad = torch.zeros((r_pad, k_d), dtype=torch.float32, device=wf.device)
+                u_pad[:, :r_eff] = ur * gain
+                v_pad[:r_eff, :] = vr
+                eff_state[b_edge] = w_base_t.to(raw_orig.dtype).contiguous()
+                eff_state[v_edge] = v_pad.to(raw_orig.dtype).contiguous()
+                eff_state[u_edge] = u_pad.to(raw_orig.dtype).contiguous()
     packed, entries, fwht_edges, cursor, tot_p, tot_r = {}, {}, [], 0, 0, 0
     dt_map = {"f32": (torch.float32, "fp32"), "fp32": (torch.float32, "fp32"), "float32": (torch.float32, "fp32"), "f16": (torch.float16, "fp16"), "fp16": (torch.float16, "fp16"), "float16": (torch.float16, "fp16"), "mpp_f16": (torch.float16, "fp16")}
     with allow_compiler_frontend("pack_weights_for_solved_graph"):
         for ename in w_edges:
-            st, sd_key = solved.edges[ename].state, _resolve_sd_key(ename, state_dict, weight_key_map)
-            if not isinstance(raw := state_dict[sd_key], torch.Tensor): raise TypeError(f"Weight edge {ename!r} must be a torch.Tensor")
+            st, sd_key = solved.edges[ename].state, _resolve_sd_key(ename, eff_state, weight_key_map)
+            if not isinstance(raw := eff_state[sd_key], torch.Tensor): raise TypeError(f"Weight edge {ename!r} must be a torch.Tensor")
             w_raw = raw.detach()
             sh, nel, rbytes = tuple(int(d) for d in w_raw.shape), int(w_raw.numel()), int(w_raw.numel() * w_raw.element_size())
             if w_raw.ndim == 2 and sh[0] >= 64 and (sh[0] % 64) == 0:
@@ -1765,7 +1859,20 @@ def pack_weights_for_solved_graph(solved: SolvedTileGraph, state_dict: Mapping[s
                 pb, sdt, did_fwht, eff_label = int(pt.numel()), cexpr.label(), bool(is_had), cexpr.label()
                 if did_fwht: fwht_edges.append(ename)
             else:
-                ww, did_fwht = (absorb_fwht64_into_linear_weight(w_raw, side="in") if w_raw.ndim >= 2 else fwht64_blocks(w_raw, dim=-1), True) if (is_had and nel > 0) else (w_raw, False)
+                if is_had and nel > 0:
+                    in_ob = tuple(
+                        b for b in (cexpr.unwrap_transforms().ortho_bases if cexpr is not None else ())
+                        if b.kind in (OrthoKind.PLAIN_FWHT, OrthoKind.RADEMACHER_FWHT) and int(b.block_size) == 64
+                    )
+                    if in_ob:
+                        ww_f = w_raw.float()
+                        for b_in in in_ob:
+                            ww_f = _apply_ortho_torch(ww_f, b_in, inverse=False)
+                        ww, did_fwht = ww_f.to(w_raw.dtype).contiguous(), True
+                    else:
+                        ww, did_fwht = (absorb_fwht64_into_linear_weight(w_raw, side="in") if w_raw.ndim >= 2 else fwht64_blocks(w_raw, dim=-1)), True
+                else:
+                    ww, did_fwht = w_raw, False
                 if did_fwht: fwht_edges.append(ename)
                 if ck in ("zero", "null", "null_support", "atom_zero"): pt, pb, sdt = torch.empty((0,), dtype=torch.uint8, device=w_raw.device), 0, "zero"
                 else:

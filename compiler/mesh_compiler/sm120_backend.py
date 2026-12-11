@@ -802,7 +802,14 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                     self._out_bufs.append(torch.empty((0,), dtype=torch.uint8, device=device)); self._out_views.append(None); continue
                 nb = (math.prod(sh) if sh else 1) * torch_dtype_nbytes(dt)
                 if self.slot_alias_base[sid] >= 0 and self.shared_page_table_buf is not None:
-                    raw = self.shared_page_table_buf.view(torch.uint8).reshape(-1)[self.slot_alias_offset[sid] : self.slot_alias_offset[sid] + nb].view(dt)
+                    off_b = int(self.slot_alias_offset[sid])
+                    flat_pt = self.shared_page_table_buf.view(torch.uint8).reshape(-1)
+                    if off_b < 0 or off_b + nb > int(flat_pt.numel()):
+                        raise ValueError(
+                            f"SM120 output edge {_nm!r} (slot={sid}, shape={sh}, dtype={dt}, nbytes={nb}) "
+                            f"exceeds shared_page_table_buf bounds (offset={off_b}, total={int(flat_pt.numel())})"
+                        )
+                    raw = flat_pt[off_b : off_b + nb].view(dt)
                     self._out_bufs.append(torch.empty((0,), dtype=torch.uint8, device=device)); self._out_views.append(raw.view(sh) if sh else raw.reshape(()))
                 else:
                     buf = torch.empty((max(self.slot_bytes[sid], nb),), dtype=torch.uint8, device=device)

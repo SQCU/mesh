@@ -41,6 +41,7 @@ from .sm120_nvrtc_runtime import (
     SM120_QUAD_XOR_MASKS,
     TC_NVRTC_PRELUDE,
     cuda_codec_params_and_call_args,
+    cuda_codec_spec_type,
     emit_scalar_epilogue_ops as _emit_scalar_epilogue_stmts,
     emit_smem_swizzle_fn,
     emit_xor_reduce_stmts,
@@ -221,11 +222,22 @@ def _warp_layout(bm: int, bn: int, num_subgroups: int, warp_grid: tuple[int, int
 
 def _emit_tc_raw_b_cp_async(*, smem_braw_v4: int, raw_v4: int, threads: int, raw_ptr: str, nkb_expr: str, block_bytes: int, zfill_ptr: str, bk_sub: int = 1, indent: str = "            ") -> list[str]:
     rv_tile = raw_v4 * bk_sub
+    if (int(block_bytes) % 16) == 0:
+        return [
+            f"{indent}#pragma unroll\n{indent}for (int idx = tid; idx < {smem_braw_v4}; idx += {threads}) {{",
+            f"{indent}    const int r = idx / {rv_tile}, c16 = idx - r * {rv_tile}, kb_s = c16 / {raw_v4}, cb = c16 - kb_s * {raw_v4}, gr = bn0 + r, gkb = k_tile * {bk_sub} + kb_s; u128_t* dst_p = sB_raw + r * {rv_tile} + c16;",
+            f"{indent}    const uint8_t* src_p = reinterpret_cast<const uint8_t*>({raw_ptr}) + ((int64_t)gr * {nkb_expr} + gkb) * {block_bytes}LL + cb * 16;",
+            f"{indent}    if (gr < N && gkb < {nkb_expr}) {{\n{indent}        if ((reinterpret_cast<uintptr_t>(src_p) & 15ULL) == 0ULL) cp_async_16B(dst_p, src_p);\n{indent}        else {{\n{indent}            uint8_t* d8 = reinterpret_cast<uint8_t*>(dst_p);\n{indent}            #pragma unroll\n{indent}            for (int _bi = 0; _bi < 16; ++_bi) d8[_bi] = src_p[_bi];\n{indent}        }}\n{indent}    }}",
+            f"{indent}    else cp_async_16B_zfill_u32(cvta_shared_u32(dst_p), reinterpret_cast<const uint8_t*>({zfill_ptr}), 0);",
+            f"{indent}}}",
+        ]
+    # Non-16B block_bytes (e.g. SparseOutlierSplit or 3-bit 24B blocks): safe byte copy avoids misaligned cp.async.16B faults.
     return [
         f"{indent}#pragma unroll\n{indent}for (int idx = tid; idx < {smem_braw_v4}; idx += {threads}) {{",
-        f"{indent}    const int r = idx / {rv_tile}, c16 = idx - r * {rv_tile}, kb_s = c16 / {raw_v4}, cb = c16 - kb_s * {raw_v4}, gr = bn0 + r, gkb = k_tile * {bk_sub} + kb_s; u128_t* dst_p = sB_raw + r * {rv_tile} + c16;",
-        f"{indent}    if (gr < N && gkb < {nkb_expr}) cp_async_16B(dst_p, reinterpret_cast<const uint8_t*>({raw_ptr}) + ((int64_t)gr * {nkb_expr} + gkb) * {block_bytes}LL + cb * 16);",
-        f"{indent}    else cp_async_16B_zfill_u32(cvta_shared_u32(dst_p), reinterpret_cast<const uint8_t*>({zfill_ptr}), 0);",
+        f"{indent}    const int r = idx / {rv_tile}, c16 = idx - r * {rv_tile}, kb_s = c16 / {raw_v4}, cb = c16 - kb_s * {raw_v4}, gr = bn0 + r, gkb = k_tile * {bk_sub} + kb_s; uint8_t* d8 = reinterpret_cast<uint8_t*>(sB_raw + r * {rv_tile} + c16);",
+        f"{indent}    const int rem_b = (gr < N && gkb < {nkb_expr}) ? min(16, max(0, {int(block_bytes)} - cb * 16)) : 0;",
+        f"{indent}    const uint8_t* src_p = reinterpret_cast<const uint8_t*>({raw_ptr}) + ((int64_t)gr * {nkb_expr} + gkb) * {int(block_bytes)}LL + cb * 16;",
+        f"{indent}    #pragma unroll\n{indent}    for (int _bi = 0; _bi < 16; ++_bi) d8[_bi] = (_bi < rem_b) ? src_p[_bi] : 0U;",
         f"{indent}}}",
     ]
 
@@ -827,11 +839,12 @@ def _emit_unified_tc_gemm(
         )
 
     # Mode B: Single or multi-stratum MixedRadix s8 (+ optional BF16/NVFP4 aux K-strata)
-    mr_entries: list[tuple[int, TransducerStratum, MixedRadixPack]] = [
-        (si, st, st.codec.unwrap_transforms().core)
-        for si, st in enumerate(tspec.strata)
-        if st.radix_spec is not None and isinstance(st.codec.unwrap_transforms().core, MixedRadixPack)
-    ] if tspec is not None else []
+    mr_entries: list[tuple[int, TransducerStratum, MixedRadixPack]] = []
+    if tspec is not None:
+        for si, st in enumerate(tspec.strata):
+            _st_core = st.codec.unwrap_transforms().core
+            if st.radix_spec is not None and isinstance(_st_core, MixedRadixPack):
+                mr_entries.append((si, st, _st_core))
     if mr_entries:
         assert tspec is not None
         if eff_bk < 32 or (eff_bk % 32) != 0:
@@ -1180,9 +1193,13 @@ def _emit_unified_tc_gemm(
     swz_fn_src, swz_tag = emit_smem_swizzle_fn("tc_swz", _build_smem_layout(max(eff_bm, eff_bn), row_bytes, 1, **swz_kw))
     helpers = [TC_NVRTC_PRELUDE, swz_fn_src, *([_NVFP4_MMA_HELPER] if use_nvfp4_mma else []), *([_MXFP8_MMA_HELPER] if use_any_mxfp8_mma else [])]
     w_dec_fn = ""
+    wc_core_d = weight_codec.unwrap_transforms().core if isinstance(weight_codec, CodecExpr) else None
+    mr_dense_cp = max(1, int(wc_core_d.col_pack)) if (isinstance(wc_core_d, MixedRadixPack) and not wc_core_d.carry_free_mma) else 1
+    if mr_dense_cp > 1:
+        stage_raw_b = False
     if weight_micro is not None and not use_w4a4_nvfp4_tc and not use_w8a8_mxfp8_tc:
         w_dec_fn = sanitize_ident(f"{kernel_name or 'tc'}_dec_w")
-        helpers.append(emit_codec_cuda(weight_micro, w_dec_fn))
+        helpers.append(emit_codec_cuda(weight_micro, w_dec_fn, row_var="row_idx" if mr_dense_cp > 1 else None))
     a_ty = "uint8_t" if (is_fp8 or eff_nvfp4 or (use_w4a4_nvfp4_tc and eff_act == "nvfp4") or eff_act == "fp8") else ("int8_t" if eff_act == "i8" else "uint16_t")
     o_ty = "uint16_t" if eff_out_bf16 else "float"
     need_act_scale = (not is_fp8) and (not eff_nvfp4) and (not use_any_mxfp8_mma) and (eff_act in ("i8", "fp8"))
@@ -1192,7 +1209,9 @@ def _emit_unified_tc_gemm(
         else [(f"const {a_ty}* __restrict__ A", "A", "ptr"), *([("const float* __restrict__ A_sc", "A_sc", "ptr")] if need_act_scale else [])]
     )
     lut_lines: list[str] = []
-    lut_smem, lut_feats, b_dec_args, uniform_sc_expr = 0, [], "", ""
+    lut_smem = 0
+    lut_feats: list[str] = []
+    b_dec_args, uniform_sc_expr = "", ""
     if use_w4a4_nvfp4_tc:
         w_pfx = "w_bulk_" if sp_nvfp4 is not None else "w_"
         params.extend([(f"const uint8_t* __restrict__ {w_pfx}data", f"{w_pfx}data", "ptr"), (f"const uint8_t* __restrict__ {w_pfx}scale", f"{w_pfx}scale", "ptr"), (f"const float* __restrict__ {w_pfx}gscale", f"{w_pfx}gscale", "ptr")])
@@ -1222,8 +1241,16 @@ def _emit_unified_tc_gemm(
             raw_off = f"(r * {bk_sub} + kb_s) * {raw_b_v4}" if bk_sub > 1 else f"r * {raw_b_v4}"
             ptr_ov = {**ptr_ov, raw_b_spec.name: f"reinterpret_cast<const {_RAW_CTY_MAP.get(raw_b_spec.dtype, 'uint8_t')}*>(sB_raw + {raw_off})"}
         k_blk_expr = "k_blk" if bk_sub > 1 else "k_tile"
+        if mr_dense_cp > 1:
+            for sp_mr in weight_micro.inputs:
+                if sp_mr.role == "payload" and sp_mr.name not in ptr_ov:
+                    _ct_mr, eb_mr = cuda_codec_spec_type(sp_mr)
+                    epb_mr = max(1, int(sp_mr.block_bytes) // eb_mr)
+                    ptr_ov = {**ptr_ov, sp_mr.name: f"w_{sp_mr.name} + ((int64_t)(n_row / {mr_dense_cp}) * num_k_blks + {k_blk_expr}) * {epb_mr}LL"}
         w_p, w_call = cuda_codec_params_and_call_args(weight_micro, "w_", f"(int64_t)n_row * num_k_blks + {k_blk_expr}", k_blk_expr, row_idx_expr="n_row", ptr_overrides=ptr_ov)
         params.extend(w_p); b_dec_args = ", ".join(w_call)
+        if mr_dense_cp > 1:
+            b_dec_args = f"{b_dec_args}, static_cast<uint32_t>(n_row)" if b_dec_args else "static_cast<uint32_t>(n_row)"
     else:
         b_param_nm = "w_data" if is_direct_w_bf16 else "B_mat"
         params.append((f"const {'uint8_t' if (is_fp8 or eff_nvfp4) else 'uint16_t'}* __restrict__ {b_param_nm}", b_param_nm, "ptr"))
@@ -1295,7 +1322,7 @@ def _emit_unified_tc_gemm(
         total_smem = max(total_smem, (sp_sa_v4 + sp_i_v4 + sp_v_v4) * 16)
         sp_ld_a = (
             _emit_tc_nvfp4_dequant_a(bm=eff_bm, threads=threads, a_nv_ptr="A", k_off_expr="k_base", dst_stmt="sA_sp[r * 64 + c] = bv;") if eff_act == "nvfp4"
-            else [f"            #pragma unroll\n            for (int idx = tid; idx < {sp_sa_v4}; idx += {threads}) {{ const int r = idx >> 3, c8 = idx & 7, gr = bm0 + r, gc = k_base + (c8 << 3); u128_t* dst_p = smem + r * 8 + c8; if (gr < M && gc + 7 < K) cp_async_16B(dst_p, A + a_batch + (int64_t)gr * K + gc); else cp_async_16B_zfill_u32(cvta_shared_u32(dst_p), A + a_batch, 0); }}\n            cp_async_commit();"]
+            else [f"            #pragma unroll\n            for (int idx = tid; idx < {sp_sa_v4}; idx += {threads}) {{ const int r = idx >> 3, c8 = idx & 7, gr = bm0 + r, gc = k_base + (c8 << 3); u128_t* dst_p = smem + r * 8 + c8; const uint16_t* sp_g = A + a_batch + (int64_t)gr * K + gc; if (gr < M && gc + 7 < K && ((reinterpret_cast<uintptr_t>(sp_g) & 15ULL) == 0ULL)) cp_async_16B(dst_p, sp_g); else cp_async_16B_zfill_u32(cvta_shared_u32(dst_p), sp_g, (gr < M && gc < K) ? min(16, (K - gc) * 2) : 0); }}\n            cp_async_commit();"]
         )
         sparse_tail_lines = [
             f"    {{ const float gs_bulk = w_bulk_gscale[0];\n        #pragma unroll\n        for (int mi = 0; mi < {tm}; ++mi) for (int ni = 0; ni < {tn}; ++ni) for (int c = 0; c < 4; ++c) acc[mi][ni][c] *= gs_bulk;\n        cp_async_wait<0>(); __syncthreads();",

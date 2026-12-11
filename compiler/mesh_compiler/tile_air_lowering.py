@@ -1985,6 +1985,7 @@ def _emit_row_transform_kernel(
     eval_col_fn: Callable[[_AirFuncEmitter, str, str, str], str] | None = None,
     eval_pair_fn: Callable[[_AirFuncEmitter, str, str, str], tuple[str, str]] | None = None,
     radix_pack2_cfg: tuple[int, bool, tuple[float, bool, TensorAtom, TensorAtom] | None] | None = None,
+    radix_pack_gen_cfg: tuple[int, int, int, tuple[float, bool, TensorAtom, TensorAtom] | None] | None = None,
     ozaki_cfg: tuple[tuple[int, ...], int, int, bool, int, int] | None = None,
     deadzone_thresh: float = 0.0, deadzone_scale: float = 1.0, skip_mask_block: int = 0, skip_mask_bm: int = 32,
     coherent_in_va: bool = False,
@@ -1995,6 +1996,148 @@ def _emit_row_transform_kernel(
     em = _AirFuncEmitter(kernel_name)
     if coherent_in_va:
         _emit_va_deref_bf16(em, "%X", "%X_raw")
+    if radix_pack_gen_cfg is not None:
+        ra, ba, qa, rms_cfg_g = radix_pack_gen_cfg
+        ra, ba, qa = max(2, int(ra)), max(2, int(ba)), max(1, min(127, int(qa)))
+        is_tern_g = qa == 1
+        use_rms_qg = (not is_tern_g) and (2 <= qa <= 15)
+        rms_alpha_g = 2.4 if qa <= 3 else (2.9 if qa <= 5 else (3.1 if qa <= 7 else 3.5))
+        R_pk_g = (rows + ra - 1) // ra
+        t_init, t_step = ("%tid", max_wg) if nsg > 1 else ("%lane", 32)
+        sm_g0 = em.add_tg_array(f"{tg_pfx}_rpg0", nsg, "float") if nsg > 1 else ""
+        sm_g1 = em.add_tg_array(f"{tg_pfx}_rpg1", nsg, "float") if nsg > 1 else ""
+        ret_blk = em.extract_group_and_guard(2, (("grp_idx", R_pk_g), ("b_idx", batch) if rms_cfg_g is not None else ("dummy_y", 1)), do_pfx=f"do_{tg_pfx}rpg")
+        if nsg > 1:
+            em.emit("  %sg = lshr i32 %tid, 5\n  %lane = and i32 %tid, 31")
+        b_tg = [("%b_idx", rows * cols)] if rms_cfg_g is not None else []
+        pbase_g = em.linear_offset_i64(([("%b_idx", R_pk_g * cols)] if rms_cfg_g is not None else []) + [("%grp_idx", cols)], "pbg")
+        flat_grp = "%grp_idx" if (rms_cfg_g is None or batch <= 1) else em.i32_add(em.op("bgp_m", f"mul i32 %b_idx, {R_pk_g}"), "%grp_idx", "fgrp")
+        km_row64_g = _emit_km_row_offset(em, flat_grp, cols, skip_mask_block, skip_mask_bm, f"{tg_pfx}rpg")
+        grp_base_row = em.op("g_r0", f"mul nuw i32 %grp_idx, {ra}")
+        row_vars: list[str] = []
+        has_vars: list[str] = []
+        rbase_vars: list[str] = []
+        sb_vars: list[str] = []
+        inv_rms_vars: list[str] = []
+        inv_sc_vars: list[str] = []
+        inv_d_hex = _f32_llvm_hex(1.0 / float(cols))
+        thr_mul_hex = _f32_llvm_hex(deadzone_scale / float(cols))
+        qa_lo_h, qa_hi_h = _f32_llvm_hex(-float(qa)), _f32_llvm_hex(float(qa))
+        is_t0 = em.i32_cmp("eq", "%tid" if nsg > 1 else "%lane", 0, "rpg_t0")
+        for u in range(ra):
+            ru = grp_base_row if u == 0 else em.i32_add(grp_base_row, u, f"ru{u}")
+            hu = em.i32_cmp("ult", ru, rows, f"hu{u}")
+            rbu = em.linear_offset_i64([*b_tg, (ru, cols)], f"rbu{u}")
+            sbu = em.linear_offset_i64([("%b_idx", rows), (ru, 1)], f"sbu{u}") if rms_cfg_g is not None else em.zext32(ru, f"sbu{u}")
+            row_vars.append(ru); has_vars.append(hu); rbase_vars.append(rbu); sb_vars.append(sbu)
+            if rms_cfg_g is not None:
+                eps_g, gemma_g, x_atom_g, w_atom_g = rms_cfg_g
+                def _p1_rms_u(k: str, c: tuple[str, ...], _rbu: str = rbu, _hu: str = hu, _u: int = u) -> tuple[str, str]:
+                    wv = em.load_elem_f32("%W", em.zext32(k, f"wi{_u}"), w_atom_g, f"w{_u}")
+                    we = em.f32_add(wv, _F32_ONE, f"wg{_u}") if gemma_g else wv
+                    xv = em.emit_if_val(_hu, lambda: em.load_elem_f32("%X", em.i64_offset(_rbu, k, 1, f"xi{_u}"), x_atom_g, f"x{_u}"), _F32_ZERO, pfx=f"lx{_u}")
+                    vw = em.f32_mul(xv, we, f"vw{_u}")
+                    if is_tern_g:
+                        st_n = em.f32_add(c[1], em.air_f32("fast_fabs", vw, pfx=f"av{_u}"), f"st{_u}")
+                    elif use_rms_qg:
+                        st_n = em.f32_fma(c[1], vw, vw, f"st{_u}")
+                    else:
+                        st_n = em.air_fmax(c[1], em.air_f32("fast_fabs", vw, pfx=f"av{_u}"), f"st{_u}")
+                    return em.f32_fma(c[0], xv, xv, f"sq{_u}"), st_n
+                sq_u, st_u = em.emit_for_loop(t_init, cols, t_step, _p1_rms_u, carried=((f"sq{u}", "float", _F32_ZERO), (f"st{u}", "float", _F32_ZERO)), pfx=f"rpg1_{u}")
+                tot_sq = _emit_wg_sum_f32(em, sq_u, nsg, sm_g0, f"gsq{u}")
+                tot_st = _emit_wg_sum_f32(em, st_u, nsg, sm_g1, f"gst{u}") if (is_tern_g or use_rms_qg) else _emit_wg_max_f32(em, st_u, nsg, sm_g1, f"gmx{u}")
+                if nsg > 1:
+                    em.barrier()
+                ir_u = em.air_f32("fast_rsqrt", em.f32_add(em.f32_mul(tot_sq, inv_d_hex, f"ms{u}"), _f32_llvm_hex(eps_g), f"me{u}"), pfx=f"ir{u}")
+                inv_rms_vars.append(ir_u)
+                if is_tern_g:
+                    sc_u = em.air_fmax(em.f32_mul(em.f32_mul(tot_st, thr_mul_hex, f"ma{u}"), ir_u, f"tu{u}"), _EPS_SAFE_F32, f"ts{u}")
+                elif use_rms_qg:
+                    msq_w = em.f32_mul(em.f32_mul(tot_st, em.f32_mul(ir_u, ir_u, f"ir2_{u}"), f"sw{u}"), inv_d_hex, f"mw{u}")
+                    rms_w = em.f32_mul(msq_w, em.air_f32("fast_rsqrt", em.air_fmax(msq_w, _f32_llvm_hex(1e-20), f"msw{u}"), pfx=f"rsw{u}"), f"rmw{u}")
+                    sc_u = em.air_fmax(em.f32_mul(rms_w, _f32_llvm_hex(rms_alpha_g / float(qa)), f"rsc{u}"), _EPS_SAFE_F32, f"rscs{u}")
+                else:
+                    sc_u = em.air_fmax(em.f32_mul(em.f32_mul(tot_st, ir_u, f"mxw{u}"), _f32_llvm_hex(1.0 / float(qa)), f"rsc{u}"), _EPS_SAFE_F32, f"rscs{u}")
+            else:
+                assert eval_col_fn is not None
+                inv_rms_vars.append(_F32_ONE)
+                def _p1_gen_u(k: str, c: tuple[str, ...], _rbu: str = rbu, _hu: str = hu, _u: int = u) -> tuple[str]:
+                    yv = _emit_deadzone_f32(em, em.emit_if_val(_hu, lambda: eval_col_fn(em, _rbu, k, f"gp1_{_u}"), _F32_ZERO, pfx=f"ly{_u}"), deadzone_thresh, f"gdz{_u}")
+                    if is_tern_g:
+                        return (em.f32_add(c[0], em.air_f32("fast_fabs", yv, pfx=f"ay{_u}"), f"st{_u}"),)
+                    if use_rms_qg:
+                        return (em.f32_fma(c[0], yv, yv, f"st{_u}"),)
+                    return (em.air_fmax(c[0], em.air_f32("fast_fabs", yv, pfx=f"ay{_u}"), f"st{_u}"),)
+                (st_u,) = em.emit_for_loop(t_init, cols, t_step, _p1_gen_u, carried=((f"st{u}", "float", _F32_ZERO),), pfx=f"rpg1_{u}")
+                tot_st = _emit_wg_sum_f32(em, st_u, nsg, sm_g0, f"gst{u}") if (is_tern_g or use_rms_qg) else _emit_wg_max_f32(em, st_u, nsg, sm_g0, f"gmx{u}")
+                if nsg > 1:
+                    em.barrier()
+                if is_tern_g:
+                    sc_u = em.air_fmax(em.f32_mul(tot_st, thr_mul_hex, f"tu{u}"), _EPS_SAFE_F32, f"ts{u}")
+                elif use_rms_qg:
+                    msq_y = em.f32_mul(tot_st, inv_d_hex, f"my{u}")
+                    rms_y = em.f32_mul(msq_y, em.air_f32("fast_rsqrt", em.air_fmax(msq_y, _f32_llvm_hex(1e-20), f"msy{u}"), pfx=f"rsy{u}"), f"rmy{u}")
+                    sc_u = em.air_fmax(em.f32_mul(rms_y, _f32_llvm_hex(rms_alpha_g / float(qa)), f"rsc{u}"), _EPS_SAFE_F32, f"rscs{u}")
+                else:
+                    sc_u = em.air_fmax(em.f32_mul(tot_st, _f32_llvm_hex(1.0 / float(qa)), f"rsc{u}"), _EPS_SAFE_F32, f"rscs{u}")
+            if not is_tern_g:
+                def _st_sc_u(_sbu: str = sbu, _scu: str = sc_u, _u: int = u) -> None:
+                    em.store_elem_f32(scale_buf, _sbu, _scu, TensorAtom.FP32, f"stsc{_u}")
+                em.emit_if(em.op(f"wst_{u}", f"and i1 {is_t0}, {hu}"), _st_sc_u, pfx=f"ws{u}")
+            inv_sc_vars.append(em.f32_div(_F32_ONE, sc_u, f"isc{u}"))
+
+        def _eval_u_p2(u_idx: int, k: str) -> str:
+            if rms_cfg_g is not None:
+                _, gemma_g, x_atom_g, w_atom_g = rms_cfg_g
+                wv = em.load_elem_f32("%W", em.zext32(k, f"w2i{u_idx}"), w_atom_g, f"w2_{u_idx}")
+                we = em.f32_add(wv, _F32_ONE, f"wg2_{u_idx}") if gemma_g else wv
+                xv = em.emit_if_val(has_vars[u_idx], lambda: em.load_elem_f32("%X", em.i64_offset(rbase_vars[u_idx], k, 1, f"x2i{u_idx}"), x_atom_g, f"x2_{u_idx}"), _F32_ZERO, pfx=f"lx2_{u_idx}")
+                yv = em.f32_mul(em.f32_mul(xv, inv_rms_vars[u_idx], f"yn{u_idx}"), we, f"y2_{u_idx}")
+            else:
+                assert eval_col_fn is not None
+                yv = em.emit_if_val(has_vars[u_idx], lambda: eval_col_fn(em, rbase_vars[u_idx], k, f"gp2_{u_idx}"), _F32_ZERO, pfx=f"ly2_{u_idx}")
+            return _emit_deadzone_f32(em, yv, deadzone_thresh, f"dz2_{u_idx}")
+
+        carried_p2 = tuple((f"d{u}", "float", _F32_ZERO) for u in range(ra)) + tuple((f"c{u}", "float", _F32_ZERO) for u in range(ra)) if is_tern_g else ()
+        def _p2_gen(k: str, c: tuple[str, ...]) -> tuple[str, ...]:
+            pk32 = "0"
+            rad = 1
+            dots_n: list[str] = []
+            cnts_n: list[str] = []
+            for u in range(ra):
+                yv = _eval_u_p2(u, k)
+                qf_r = em.air_fclamp(em.air_f32("fast_rint", em.f32_mul(yv, inv_sc_vars[u], f"qs{u}"), pfx=f"qr{u}"), qa_lo_h, qa_hi_h, f"qfr{u}")
+                qf = em.f32_sel(has_vars[u], qf_r, _F32_ZERO, f"qf{u}")
+                qi8 = em.op(f"qi8_{u}", f"call i8 @air.convert.s.i8.f.f32(float {qf}) #11")
+                qi32 = em.op(f"qi32_{u}", f"sext i8 {qi8} to i32")
+                term = qi32 if rad == 1 else em.op(f"qtm_{u}", f"mul i32 {qi32}, {rad}")
+                pk32 = term if u == 0 else em.op(f"pka_{u}", f"add i32 {pk32}, {term}")
+                if is_tern_g:
+                    dots_n.append(em.f32_fma(c[u], yv, qf, f"dt{u}"))
+                    cnts_n.append(em.f32_add(c[ra + u], em.air_f32("fast_fabs", qf, pfx=f"aq{u}"), f"cn{u}"))
+                rad *= ba
+            cl_lo = em.op("pkl", f"select i1 {em.op('pklt', f'icmp slt i32 {pk32}, -128')}, i32 -128, i32 {pk32}")
+            cl_hi = em.op("pkh", f"select i1 {em.op('pkgt', f'icmp sgt i32 {cl_lo}, 127')}, i32 127, i32 {cl_lo}")
+            pk8 = em.op("pk8", f"trunc i32 {cl_hi} to i8")
+            yp = em.op("ypg", f"getelementptr inbounds i8, i8 addrspace(1)* {out_buf}, i64 {em.i64_offset(pbase_g, k, 1, 'pig')}")
+            em.emit(f"  store i8 {pk8}, i8 addrspace(1)* {yp}, align 1")
+            if skip_mask_block > 0:
+                _emit_warp_skip_mask_or(em, col=k, active_i1=em.op("rpg_a", f"icmp ne i8 {pk8}, 0"), km_row64=km_row64_g, k_span=cols, skip_mask_block=skip_mask_block, pfx="rpgk")
+            return tuple(dots_n + cnts_n) if is_tern_g else ()
+        p2_out = em.emit_for_loop(t_init, cols, t_step, _p2_gen, carried=carried_p2, pfx="rpg2", done_lbl=None if is_tern_g else ret_blk)
+        if is_tern_g:
+            for u in range(ra):
+                td = _emit_wg_sum_f32(em, p2_out[u], nsg, sm_g0, f"rdg{u}")
+                tc = _emit_wg_sum_f32(em, p2_out[ra + u], nsg, sm_g1, f"rcg{u}")
+                if nsg > 1:
+                    em.barrier()
+                sc_fin = em.air_fmax(em.f32_div(td, em.air_fmax(tc, _F32_ONE, f"cng{u}"), f"scg{u}"), _EPS_SAFE_F32, f"scgs{u}")
+                def _st_sc_fin(_sbu: str = sb_vars[u], _sc: str = sc_fin, _u: int = u) -> None:
+                    em.store_elem_f32(scale_buf, _sbu, _sc, TensorAtom.FP32, f"stsg{_u}")
+                em.emit_if(em.op(f"stf_{u}", f"and i1 {is_t0}, {has_vars[u]}"), _st_sc_fin, pfx=f"srg{u}", done_lbl=ret_blk if u == ra - 1 else None)
+        return em.finish_kernel(args, ret_blk, max_wg=max_wg)
+
     if radix_pack2_cfg is not None:
         base_a, vec2, rms_cfg = radix_pack2_cfg
         R_pk = (rows + 1) // 2
@@ -2174,12 +2317,14 @@ def _lower_rms_norm_kernel(prog: TileMonoidProgram, kernel_name: str, plan: Cano
     t_init, t_step = ("%tid", max_wg) if nsg > 1 else ("%lane", 32)
     inv_d_hex = _f32_llvm_hex(1.0 / float(D))
 
-    if radix_pack[0] == 2:
-        vec2 = (x_atom == TensorAtom.BF16) and (w_atom == TensorAtom.BF16) and ((D % (64 if smb > 0 else 2)) == 0) and ((R % 2) == 0)
+    if radix_pack[0] >= 2:
+        vec2 = (radix_pack[0] == 2) and (q_a_max == 1) and (x_atom == TensorAtom.BF16) and (w_atom == TensorAtom.BF16) and ((D % (64 if smb > 0 else 2)) == 0) and ((R % 2) == 0)
         args_rp = tuple([("buf_r", _atom_llvm_ty(x_atom)[1], "X"), ("buf_r", _atom_llvm_ty(w_atom)[1], "W"), ("buf_w", "i8", "Y"), ("buf_w", "float", "SX")] + ([("buf_rw", "i32", "K_MASK")] if smb > 0 else []) + ([("tid", "", "tid"), ("group_u2", "", "group")] if nsg > 1 else [("lane", "", "lane"), ("group_u2", "", "group")]))
         return _emit_row_transform_kernel(
             kernel_name, batch=B, rows=R, cols=D, nsg=nsg, args=args_rp, out_buf="%Y", scale_buf="%SX",
-            tg_pfx="rms", radix_pack2_cfg=(radix_pack[1], vec2, (eps, gemma, x_atom, w_atom)),
+            tg_pfx="rms",
+            radix_pack2_cfg=(radix_pack[1], vec2, (eps, gemma, x_atom, w_atom)) if (radix_pack[0] == 2 and q_a_max == 1) else None,
+            radix_pack_gen_cfg=(radix_pack[0], radix_pack[1], q_a_max, (eps, gemma, x_atom, w_atom)) if not (radix_pack[0] == 2 and q_a_max == 1) else None,
             deadzone_thresh=dz_thr, deadzone_scale=dz_sc, skip_mask_block=smb, skip_mask_bm=sm_bm,
         )
 
@@ -2202,7 +2347,9 @@ def _lower_rms_norm_kernel(prog: TileMonoidProgram, kernel_name: str, plan: Cano
 
     if outlier_split_k > 0 or do_fwht or do_qi8 or smb > 0:
         assert tile_plan is not None
-        scale_mode = str(meta.get("scale_mode", "block64")).strip().lower()
+        scale_mode = str(meta.get("scale_mode", "per_row" if (do_qi8 and q_a_max < 127) else "block64")).strip().lower()
+        if do_qi8 and q_a_max < 127 and scale_mode == "block64":
+            scale_mode = "per_row"
         n_blks = (D + 63) // 64
         flat_row = "%row_idx" if B <= 1 else em.i32_add(em.op("br_m", f"mul i32 %b_idx, {R}"), "%row_idx", "frow")
         km_row64 = _emit_km_row_offset(em, flat_row, D - outlier_split_k, smb, sm_bm, "rms")
@@ -2298,10 +2445,16 @@ def _lower_pointwise_kernel(prog: TileMonoidProgram, kernel_name: str, plan: Can
         return _eval_pw(em, [p[0] for p in pairs], f"{pfx}a"), _eval_pw(em, [p[1] for p in pairs], f"{pfx}b")
 
     pw_nsg = max(1, min(8, int(tile_plan.num_subgroups))) if (tile_plan is not None and int(tile_plan.num_subgroups) > 0) else 4
-    if radix_pack[0] == 2:
-        vec2_pw = all_bf16 and ((C_pw % (64 if smb > 0 else 2)) == 0) and ((R_pw % 2) == 0)
+    if radix_pack[0] >= 2:
+        vec2_pw = (radix_pack[0] == 2) and (q_a_max == 1) and all_bf16 and ((C_pw % (64 if smb > 0 else 2)) == 0) and ((R_pw % 2) == 0)
         args_rp = tuple(in_args + [("buf_w", "i8", "Z"), ("buf_w", "float", "SX")] + ([("buf_rw", "i32", "K_MASK")] if smb > 0 else []) + ([("tid", "", "tid"), ("group_u2", "", "group")] if pw_nsg > 1 else [("lane", "", "lane"), ("group_u2", "", "group")]))
-        return _emit_row_transform_kernel(kernel_name, rows=R_pw, cols=C_pw, nsg=pw_nsg, args=args_rp, out_buf="%Z", scale_buf="%SX", tg_pfx="pw", eval_pair_fn=_pw_pair_bf16 if vec2_pw else None, eval_col_fn=_pw_one, radix_pack2_cfg=(radix_pack[1], vec2_pw, None), deadzone_thresh=dz_thr, deadzone_scale=dz_sc, skip_mask_block=smb, skip_mask_bm=sm_bm)
+        return _emit_row_transform_kernel(
+            kernel_name, rows=R_pw, cols=C_pw, nsg=pw_nsg, args=args_rp, out_buf="%Z", scale_buf="%SX", tg_pfx="pw",
+            eval_pair_fn=_pw_pair_bf16 if vec2_pw else None, eval_col_fn=_pw_one,
+            radix_pack2_cfg=(radix_pack[1], vec2_pw, None) if (radix_pack[0] == 2 and q_a_max == 1) else None,
+            radix_pack_gen_cfg=(radix_pack[0], radix_pack[1], q_a_max, None) if not (radix_pack[0] == 2 and q_a_max == 1) else None,
+            deadzone_thresh=dz_thr, deadzone_scale=dz_sc, skip_mask_block=smb, skip_mask_bm=sm_bm,
+        )
 
     if do_fwht or do_qi8 or outlier_split_k > 0 or smb > 0:
         scale_mode = str(meta.get("scale_mode", "per_row" if do_qi8 else "block64")).strip().lower()
@@ -2418,13 +2571,17 @@ def _lower_repr_convert_kernel(prog: TileMonoidProgram, kernel_name: str, plan: 
         )
     radix_pack, _ = _parse_streaming_ext_meta(meta, C, f"repr_convert ({prog.name!r})")
     q_a_max = max(1, min(127, int(meta.get("q_a_max", 127) or 127)))
-    if dst_a == TensorAtom.INT8_SYM and not src_q and not needs_gauge and radix_pack[0] == 2:
-        vec2_rc = (src_a == TensorAtom.BF16) and ((C % (64 if smb > 0 else 2)) == 0) and ((R % 2) == 0)
+    if dst_a == TensorAtom.INT8_SYM and q_a_max < 127 and scale_mode == "block64":
+        scale_mode = "per_row"
+    if dst_a == TensorAtom.INT8_SYM and not src_q and not needs_gauge and radix_pack[0] >= 2:
+        vec2_rc = (radix_pack[0] == 2) and (q_a_max == 1) and (src_a == TensorAtom.BF16) and ((C % (64 if smb > 0 else 2)) == 0) and ((R % 2) == 0)
         args_rp = tuple([("buf_r", x_in_ty, "X"), ("buf_w", "i8", "Y"), ("buf_w", "float", "SY_OUT")] + ([("buf_rw", "i32", "K_MASK")] if smb > 0 else []) + rc_sys)
         return _emit_row_transform_kernel(
             kernel_name, rows=R, cols=C, nsg=rc_nsg, args=args_rp, out_buf="%Y", scale_buf="%SY_OUT", tg_pfx="rc",
             eval_pair_fn=(lambda e, rb, col, p: _load_bf16_pair_f32(e, x_buf_v, e.i64_offset(rb, col, 1, f"{p}_i"), p, coherent=coh_in_va)) if vec2_rc else None,
-            eval_col_fn=rc_eval_one, radix_pack2_cfg=(radix_pack[1], vec2_rc, None),
+            eval_col_fn=rc_eval_one,
+            radix_pack2_cfg=(radix_pack[1], vec2_rc, None) if (radix_pack[0] == 2 and q_a_max == 1) else None,
+            radix_pack_gen_cfg=(radix_pack[0], radix_pack[1], q_a_max, None) if not (radix_pack[0] == 2 and q_a_max == 1) else None,
             deadzone_thresh=dz_thr, deadzone_scale=dz_sc, skip_mask_block=smb, skip_mask_bm=sm_bm,
             coherent_in_va=coh_in_va,
         )
@@ -2680,7 +2837,8 @@ def _compute_tile_air_launch_contract(
     elif isinstance(prog.op, FrameCastOp) and not prog.op.is_rope:
         is_v4 = bool(eff_plan.use_vec_4sg) if eff_plan is not None else (wg == 128)
         has_km = any(anm == "K_MASK" for _, _, anm in arg_schema)
-        grid = (cdiv(b * m, rp_rows), 1, 1) if (rp_rows > 1 or has_km or str(p_meta.get("scale_mode", "")).strip().lower() == "per_row") else (cdiv(cdiv(n, 64), 4) if is_v4 else cdiv(n, 64), b * m, 1)
+        qa_m = max(1, min(127, int(p_meta.get("q_a_max", 127) or 127)))
+        grid = (cdiv(b * m, rp_rows), 1, 1) if (rp_rows > 1 or has_km or qa_m < 127 or str(p_meta.get("scale_mode", "")).strip().lower() == "per_row") else (cdiv(cdiv(n, 64), 4) if is_v4 else cdiv(n, 64), b * m, 1)
     elif any(ak == "gid_u1" for ak, _, _ in arg_schema):
         grid = (cdiv(b * m * n, wg), 1, 1)
     elif any(ak == "group_u2" for ak, _, _ in arg_schema) and any(ak == "tid" for ak, _, _ in arg_schema):

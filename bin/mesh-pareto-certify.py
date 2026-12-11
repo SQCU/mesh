@@ -1230,11 +1230,17 @@ def _launch_sm120_direct_cufuncs(
                 if pidx != 0xFF and sid >= 0:
                     cf.arg_storage[pidx].value = slot_ptrs[sid]
 
-        # Build output view (respecting any slot_alias_offset!)
-        out_sid, _out_nm, out_sh, out_dt = exe._io_output_specs[0]
+        # Build output view (respecting any slot_alias_offset!) with fail-closed bounds check
+        out_sid, out_nm, out_sh, out_dt = exe._io_output_specs[0]
         nb_out = (math.prod(out_sh) if out_sh else 1) * torch_dtype_nbytes(out_dt)
         out_off = int(exe.slot_alias_offset[out_sid]) if (out_sid < len(exe.slot_alias_base) and int(exe.slot_alias_base[out_sid]) >= 0) else 0
-        out_view = slot_bufs[out_sid].view(torch.uint8).reshape(-1)[out_off : out_off + nb_out].view(out_dt).view(out_sh)
+        flat_out = slot_bufs[out_sid].view(torch.uint8).reshape(-1)
+        if out_off < 0 or out_off + nb_out > int(flat_out.numel()):
+            raise ValueError(
+                f"SM120 direct output {out_nm!r} (slot={out_sid}, shape={out_sh}, dtype={out_dt}, nbytes={nb_out}) "
+                f"exceeds backing buffer bounds (offset={out_off}, total={int(flat_out.numel())})"
+            )
+        out_view = flat_out[out_off : out_off + nb_out].view(out_dt).view(out_sh)
 
     def _run_once(stream_ptr: int) -> Any:
         for cf in exe._cu_func_entries:

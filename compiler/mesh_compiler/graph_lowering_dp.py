@@ -22,7 +22,7 @@ from .abi_schema import (
 )
 from .algebra import (
     RED_SUM_F32, REGISTRY as ALGEBRA_REGISTRY, ContractOp, FrameCastOp, IndexMapOp,
-    PointwiseOp, RowFoldOp, ScanOp, Stream2COp, TileOp, TransferOp, tile_op_label,
+    PointwiseOp, RowFoldOp, ScalarBinary, ScalarVar, ScanOp, Stream2COp, TileOp, TransferOp, tile_op_label,
 )
 from .basis_gauge_types import (
     FWHT64_BASIS_TYPE, IDENTITY_BASIS_TYPE, UNIT_GAUGE_TYPE, AlgebraicFrame, BasisGaugeTypeError,
@@ -57,8 +57,8 @@ from .codec_micro_ir import CodecTransducerSpec, lift_domain_to_codec_expr, lowe
 from .contract_ir import EpilogueSpec, MixedTensorDomain, StreamingSoftmaxContract, TensorAtom, TensorContract, row_major_strides
 from .numerics_ir import (
     COLLECTIVE_ALIASES as _COLL_KIND_MAP,
-    IRNode, IRValue, MG_BUF_WEIGHT, MG_DTYPE_BF16, MG_DTYPE_F16, MG_DTYPE_F32, MG_DTYPE_I32,
-    MG_DTYPE_U32, MeshIRGraph,
+    IRNode, IRValue, MG_BUF_ARENA, MG_BUF_WEIGHT, MG_DTYPE_BF16, MG_DTYPE_F16, MG_DTYPE_F32, MG_DTYPE_I32,
+    MG_DTYPE_U32, MG_EW_ADD, MG_OP_ELEMENTWISE, MG_OP_LINEAR, MeshIRGraph,
 )
 from .solver_ledger import EMPTY_SOLVER_LEDGER, SCOPE_EXECUTION_BACKEND, SCOPE_LOWERING, SCOPE_VERIFICATION, SolverLedger, require_solver_ledger
 from .tile_monoid_ir import (
@@ -2567,6 +2567,7 @@ def solve_dag_execution_schedule(
     ledger: SolverLedger, node: NodeArch, *, output_edges: Sequence[str] = (), world_size: int = 1,
     writeback_pairs: Sequence[tuple[str, str, int]] = (),
     persistent_in_edges: Sequence[str] = (),
+    page_table_plan: CooperativePageTablePlan | None = None,
 ) -> DagExecutionSchedule:
     """Universal backend-agnostic DAG concurrency, crossing epilogue absorption, and outer-axis fission schedule."""
     out_set = set(output_edges)
@@ -2652,6 +2653,36 @@ def solve_dag_execution_schedule(
     prev_live_op: dict[int, str] = {}
     overlaps = 0
     tx_lane_rr = 0
+    # Map every edge/scratch buffer to its physical page-table byte interval [lo, hi) so
+    # aliased transient/slab reuse enforces WAR/WAW/RAW memory barriers on concurrent encoders!
+    edge_phys_range: dict[str, tuple[int, int]] = {}
+    if page_table_plan is not None:
+        pt_offs: dict[str, int] = {}
+        for _pid, pmap in (page_table_plan.program_buffer_offsets or {}).items():
+            for _nm, _off in pmap.items():
+                pt_offs[str(_nm)] = int(_off)
+        for _nm, _off in (page_table_plan.persistent_offsets or {}).items():
+            pt_offs.setdefault(str(_nm), int(_off))
+        for _nm, _off in (page_table_plan.slab_offsets or {}).items():
+            pt_offs.setdefault(str(_nm), int(_off))
+        for _nm, _off in pt_offs.items():
+            _se = final_edges.get(_nm)
+            _nb = max(1, int(getattr(_se, "nbytes", 0) or 0)) if _se is not None else 256
+            edge_phys_range[_nm] = (_off, _off + _nb)
+
+    def _ranges_for(names: Sequence[str]) -> list[tuple[int, int]]:
+        return [edge_phys_range[nm] for nm in names if nm in edge_phys_range]
+
+    def _ranges_overlap(a: Sequence[tuple[int, int]], b: Sequence[tuple[int, int]]) -> bool:
+        for lo1, hi1 in a:
+            for lo2, hi2 in b:
+                if lo1 < hi2 and lo2 < hi1:
+                    return True
+        return False
+
+    active_r_rng: dict[int, list[tuple[int, int]]] = {}
+    active_w_rng: dict[int, list[tuple[int, int]]] = {}
+    stream_last_rng_access: list[tuple[int, int, int]] = []  # (lo, hi, stream_id)
     for op in final_ops:
         if op.op_id in absorbed:
             host_id = absorbed[op.op_id]
@@ -2698,21 +2729,34 @@ def solve_dag_execution_schedule(
                     waits.remove(ps_f)
         ar = active_r.setdefault(sid, set())
         aw = active_w.setdefault(sid, set())
+        ar_r = active_r_rng.setdefault(sid, [])
+        aw_r = active_w_rng.setdefault(sid, [])
         er_s, ew_s = set(op_r), set(op_w)
+        er_r, ew_r = _ranges_for(op_r), _ranges_for(op_w)
+        for lo_w, hi_w in ew_r:
+            for lo_p, hi_p, ps_p in stream_last_rng_access:
+                if ps_p != sid and lo_w < hi_p and lo_p < hi_w and ps_p not in waits:
+                    waits.append(ps_p)
         if self_sync:
             bar = False
             overlaps += 1
             ar.update(er_s); aw.update(ew_s)
+            ar_r.extend(er_r); aw_r.extend(ew_r)
         else:
-            hazard = cross_eng or bool((er_s & aw) or (ew_s & ar) or (ew_s & aw))
+            phys_hazard = _ranges_overlap(er_r, aw_r) or _ranges_overlap(ew_r, ar_r) or _ranges_overlap(ew_r, aw_r)
+            hazard = cross_eng or phys_hazard or bool((er_s & aw) or (ew_s & ar) or (ew_s & aw))
             if hazard and sid in stream_has_prev:
                 bar = True
                 ar.clear(); aw.clear()
+                ar_r.clear(); aw_r.clear()
             else:
                 bar = False
                 if sid in stream_has_prev:
                     overlaps += 1
             ar.update(er_s); aw.update(ew_s)
+            ar_r.extend(er_r); aw_r.extend(ew_r)
+        for lo_a, hi_a in (*er_r, *ew_r):
+            stream_last_rng_access.append((lo_a, hi_a, sid))
         stream_has_prev.add(sid)
         prev_live_op[sid] = op.op_id
         op_stream[op.op_id] = sid
@@ -3326,6 +3370,149 @@ def _lookup_weight_codec(edge_name: str, weight_codecs: Mapping[str, CodecExpr],
     return next((weight_codecs[edge_name[len(p):]] for p in ("p_", "b_", "c_", "l__self___") if edge_name.startswith(p) and edge_name[len(p):] in weight_codecs), None)
 
 
+def _rewrap_codec_transforms(core: CodecExpr, *, ortho_bases: tuple[OrthoBasis, ...], gauges: tuple[DiagonalGauge, ...]) -> CodecExpr:
+    out: CodecExpr = core
+    for g in reversed(gauges):
+        out = DiagonalGauge(out, alpha=float(g.alpha), folded_into_norm=bool(g.folded_into_norm), norm_codec=g.norm_codec, fused_inline=bool(g.fused_inline))
+    for ob in reversed(ortho_bases):
+        out = OrthoWrap(ob, out)
+    return out
+
+
+def _rewrite_factored_low_rank_contracts(
+    ir_graph: MeshIRGraph,
+    *,
+    edge_codec_constraints: Mapping[str, Sequence[CodecExpr]] | None,
+) -> tuple[MeshIRGraph, dict[str, tuple[CodecExpr, ...]] | None, dict[str, dict[str, Any]]]:
+    """Lower ``SubspaceSplitSum`` & ``ResidualCode(rank_r > 0)`` contracts via ``to_bilinear_terms`` into two-stage factored contractions.
+
+    Rewrites ``Y = Contract(X, W)`` where ``W = W_base + U @ V`` into:
+      1. ``Y_base = Contract(X, W_base)``
+      2. ``Z      = Contract(X, V)``        (shape ``[..., M, r_pad]``)
+      3. ``Y_lr   = Contract(Z, U)``        (shape ``[..., M, N]``)
+      4. ``Y      = Y_base + Y_lr``
+    preserving outer ``OrthoWrap`` / ``DiagonalGauge`` frames on ``W_base`` and ``V`` so ``X`` shares one basis.
+    """
+    eff_c: dict[str, tuple[CodecExpr, ...]] | None = (
+        {k: tuple(v) for k, v in edge_codec_constraints.items()} if edge_codec_constraints is not None else None
+    )
+    new_vals = dict(ir_graph.values)
+    new_nodes: list[IRNode] = []
+    factored_map: dict[str, dict[str, Any]] = dict(ir_graph.metadata.get("factored_low_rank_weights", {}) or {})
+    changed = False
+
+    for idx, nd in enumerate(ir_graph.nodes):
+        if not (isinstance(nd.op, ContractOp) and len(nd.inputs) >= 2 and len(nd.outputs) == 1 and nd.inputs[0] is not None and nd.inputs[1] is not None and nd.outputs[0] is not None):
+            new_nodes.append(nd)
+            continue
+        x_nm, w_nm, y_nm = nd.inputs[0], nd.inputs[1], nd.outputs[0]
+        w_iv, x_iv, y_iv = new_vals.get(w_nm), new_vals.get(x_nm), new_vals.get(y_nm)
+        if w_iv is None or x_iv is None or y_iv is None or len(w_iv.shape) != 2 or len(x_iv.shape) < 2:
+            new_nodes.append(nd)
+            continue
+        wc_raw: Any = w_iv.codec_expr or nd.attrs.get("weight_codec") or nd.attrs.get("codec_expr")
+        if wc_raw is None and eff_c and w_nm in eff_c and len(eff_c[w_nm]) == 1:
+            wc_raw = eff_c[w_nm][0]
+        if not isinstance(wc_raw, CodecExpr):
+            new_nodes.append(nd)
+            continue
+        n_dim, k_dim = int(w_iv.shape[0]), int(w_iv.shape[1])
+        if n_dim < 2 or k_dim < 64:
+            new_nodes.append(nd)
+            continue
+        bterms = to_bilinear_terms(wc_raw, total_width=k_dim)
+        if not any(t.support_kind == "low_rank" and int(t.rank_r) > 0 for t in bterms.terms):
+            new_nodes.append(nd)
+            continue
+        unw = unwrap_codec_transforms(wc_raw)
+        core = unw.core
+        if not isinstance(core, (SubspaceSplitSum, ResidualCode)) or int(core.rank_r) <= 0:
+            new_nodes.append(nd)
+            continue
+
+        changed = True
+        r_eff = max(1, min(int(core.rank_r), min(n_dim, k_dim) - 1))
+        r_pad = ((r_eff + 63) // 64) * 64
+        base_inner = core.complement if isinstance(core, SubspaceSplitSum) else core.base
+        lr_inner = core.subspace if isinstance(core, SubspaceSplitSum) else core.residual
+        from .codec_algebra import is_forbidden_dense_int8_codec
+        if is_forbidden_dense_int8_codec(base_inner):
+            base_inner = ATOM_WIRE_BF16
+        if is_forbidden_dense_int8_codec(lr_inner):
+            lr_inner = ATOM_WIRE_BF16
+        base_codec = _rewrap_codec_transforms(base_inner, ortho_bases=unw.ortho_bases, gauges=unw.gauges)
+        v_codec = _rewrap_codec_transforms(lr_inner, ortho_bases=unw.ortho_bases, gauges=unw.gauges)
+        u_codec = lr_inner
+        nid = str(nd.attrs.get("node_id") or f"lr_{idx}")
+        w_base_nm, w_v_nm, w_u_nm = f"{w_nm}__lr_base", f"{w_nm}__lr_v", f"{w_nm}__lr_u"
+        y_base_nm, z_lr_nm, y_lr_nm = f"{y_nm}__lr_base", f"{y_nm}__lr_z", f"{y_nm}__lr_uv"
+
+        elem_b = 4 if int(y_iv.mg_dtype) == MG_DTYPE_F32 else 2
+        batch_dims = tuple(int(d) for d in x_iv.shape[:-2])
+        m_dim = int(x_iv.shape[-2])
+        b_prod = math.prod(batch_dims) if batch_dims else 1
+        z_sh = (*batch_dims, m_dim, r_pad)
+        y_sh = tuple(int(d) for d in y_iv.shape)
+        if w_nm not in factored_map:
+            new_vals[w_base_nm] = IRValue(w_base_nm, (n_dim, k_dim), w_iv.mg_dtype, n_dim * k_dim * 2, buf_kind=MG_BUF_WEIGHT, codec_expr=base_codec)
+            new_vals[w_v_nm] = IRValue(w_v_nm, (r_pad, k_dim), w_iv.mg_dtype, r_pad * k_dim * 2, buf_kind=MG_BUF_WEIGHT, codec_expr=v_codec)
+            new_vals[w_u_nm] = IRValue(w_u_nm, (n_dim, r_pad), w_iv.mg_dtype, n_dim * r_pad * 2, buf_kind=MG_BUF_WEIGHT, codec_expr=u_codec)
+        new_vals[y_base_nm] = IRValue(y_base_nm, y_sh, y_iv.mg_dtype, b_prod * m_dim * n_dim * elem_b, buf_kind=MG_BUF_ARENA)
+        new_vals[z_lr_nm] = IRValue(z_lr_nm, z_sh, y_iv.mg_dtype, b_prod * m_dim * r_pad * elem_b, buf_kind=MG_BUF_ARENA)
+        new_vals[y_lr_nm] = IRValue(y_lr_nm, y_sh, y_iv.mg_dtype, b_prod * m_dim * n_dim * elem_b, buf_kind=MG_BUF_ARENA)
+
+        extra_in = [inp for inp in nd.inputs[2:] if inp is not None]
+        base_attrs = {k: v for k, v in nd.attrs.items() if k not in ("weight_codec", "codec_expr", "epilogue_ops", "activation")}
+        base_attrs["node_id"] = f"{nid}__lr_base"
+        base_attrs["weight_codec"] = base_codec
+        v_attrs = {k: v for k, v in base_attrs.items() if k != "weight_codec"}
+        v_attrs["node_id"] = f"{nid}__lr_v"
+        v_attrs["weight_codec"] = v_codec
+        u_attrs = {k: v for k, v in base_attrs.items() if k != "weight_codec"}
+        u_attrs["node_id"] = f"{nid}__lr_u"
+        u_attrs["weight_codec"] = u_codec
+        add_attrs: dict[str, Any] = {"node_id": f"{nid}__lr_add"}
+        for ek in ("epilogue_ops", "activation"):
+            if ek in nd.attrs:
+                add_attrs[ek] = nd.attrs[ek]
+
+        m_tot = b_prod * m_dim
+        new_nodes.extend([
+            IRNode(MG_OP_LINEAR, nd.mg_dtype, [x_nm, w_base_nm, *extra_in], [y_base_nm], u=[m_tot, n_dim, k_dim, 0, 0, 0, 0, 0], attrs=base_attrs, op=nd.op),
+            IRNode(MG_OP_LINEAR, nd.mg_dtype, [x_nm, w_v_nm], [z_lr_nm], u=[m_tot, r_pad, k_dim, 0, 0, 0, 0, 0], attrs=v_attrs, op=ContractOp()),
+            IRNode(MG_OP_LINEAR, nd.mg_dtype, [z_lr_nm, w_u_nm], [y_lr_nm], u=[m_tot, n_dim, r_pad, 0, 0, 0, 0, 0], attrs=u_attrs, op=ContractOp()),
+            IRNode(MG_OP_ELEMENTWISE, nd.mg_dtype, [y_base_nm, y_lr_nm], [y_nm], u=[b_prod * m_dim * n_dim, MG_EW_ADD, 0, 0, 0, 0, 0, 0], attrs=add_attrs, op=PointwiseOp(ScalarBinary("add", ScalarVar("x"), ScalarVar("y")))),
+        ])
+        factored_map[w_nm] = {
+            "orig_edge": w_nm,
+            "base_edge": w_base_nm,
+            "v_edge": w_v_nm,
+            "u_edge": w_u_nm,
+            "rank_r": r_eff,
+            "r_pad": r_pad,
+            "expr": wc_raw,
+            "base_codec": base_codec,
+            "v_codec": v_codec,
+            "u_codec": u_codec,
+            "kind": "subspace" if isinstance(core, SubspaceSplitSum) else "residual",
+            "mmse_gauge": bool(getattr(core, "mmse_gauge", False)),
+        }
+        if eff_c is not None:
+            eff_c.pop(w_nm, None)
+            eff_c[w_base_nm] = (base_codec,)
+            eff_c[w_v_nm] = (v_codec,)
+            eff_c[w_u_nm] = (u_codec,)
+
+    if not changed:
+        return ir_graph, eff_c, factored_map
+    still_used = {inp for n_cur in new_nodes for inp in n_cur.inputs if inp is not None}
+    for orig_w in list(factored_map):
+        if orig_w not in still_used:
+            new_vals.pop(orig_w, None)
+    new_md = {**ir_graph.metadata, "factored_low_rank_weights": factored_map}
+    return ir_graph.derive(values=new_vals, nodes=new_nodes, metadata=new_md, pass_name="compile_to_solved_tile_graph.rewrite_factored_low_rank"), eff_c, factored_map
+
+
 def _bind_weight_codecs_to_graph(ir_graph: MeshIRGraph, weight_codecs: Mapping[str, CodecExpr], *, pinned_edge_states: Mapping[str, PhysicalEdgeRepr] | None = None) -> MeshIRGraph:
     if not weight_codecs: return ir_graph
     new_values, updated_weights, new_nodes, changed = dict(ir_graph.values), {}, [], False
@@ -3462,10 +3649,11 @@ def compile_to_solved_tile_graph(
             output_names = stripped_sentinels
         ir_graph = ir_graph.derive(nodes=[nd for nd in ir_graph.nodes if not (nd.attrs.get("is_graph_output") and not nd.outputs)], pass_name="compile_to_solved_tile_graph.strip_output_sentinels")
     if eff_weight_codecs: ir_graph = _bind_weight_codecs_to_graph(ir_graph, eff_weight_codecs, pinned_edge_states=eff_pinned)
+    ir_graph, eff_edge_constraints, factored_lr_map = _rewrite_factored_low_rank_contracts(ir_graph, edge_codec_constraints=edge_codec_constraints)
     egraph_rep = canonicalize_graph_via_egraph(ir_graph, node=node, fabric=eff_fabric or eff_cluster, transport_profile=transport_profile) if ir_graph.nodes else None
     if egraph_rep is not None and isinstance(egraph_rep.graph, MeshIRGraph): ir_graph = egraph_rep.graph
     mg: MeshIRGraph = fuse_epilogue_and_transfer_ops(ir_graph, node=node, output_names=output_names) if ir_graph.nodes else ir_graph
-    dp_plan = solve_graph_lowering_plan(mg, node, candidate_states=candidate_states, output_names=output_names, pinned_edge_states=eff_pinned, cluster=eff_cluster, dma_caps=eff_dma_caps, fabric=eff_fabric, transport_profile=transport_profile, error_budget=error_budget, edge_codec_constraints=edge_codec_constraints)
+    dp_plan = solve_graph_lowering_plan(mg, node, candidate_states=candidate_states, output_names=output_names, pinned_edge_states=eff_pinned, cluster=eff_cluster, dma_caps=eff_dma_caps, fabric=eff_fabric, transport_profile=transport_profile, error_budget=error_budget, edge_codec_constraints=eff_edge_constraints)
     eff_budget = error_budget if error_budget is not None else ErrorBudget()
 
     if not mg.nodes:
@@ -3950,12 +4138,15 @@ def compile_to_solved_tile_graph(
         final_ops, final_edges, sync_edges, ledger, node,
         output_edges=out_list, world_size=world_size,
         writeback_pairs=wb_pairs, persistent_in_edges=pers_in_edges,
+        page_table_plan=pt_plan,
     )
     ledger = ledger.with_property("dag_execution_schedule", "graph", exec_sched, producer="graph_lowering_dp.solve_dag_execution_schedule", consumer_scope=SCOPE_EXECUTION_BACKEND, allow_refine=True)
     if exec_sched.lowering_plan is not None:
         ledger = ledger.with_property("execution_lowering_plan", "graph", exec_sched.lowering_plan, producer="graph_lowering_dp.solve_execution_lowering_plan", consumer_scope=SCOPE_EXECUTION_BACKEND, allow_refine=True)
     if exec_sched.fission_plan is not None:
         ledger = ledger.with_property("outer_fission_plan", "graph", exec_sched.fission_plan, producer="graph_lowering_dp.solve_cache_bounded_outer_fission", consumer_scope=SCOPE_EXECUTION_BACKEND, allow_refine=True)
+    if factored_lr_map:
+        ledger = ledger.with_property("factored_low_rank_weights", "graph", factored_lr_map, producer="graph_lowering_dp._rewrite_factored_low_rank_contracts", consumer_scope=SCOPE_VERIFICATION, allow_refine=True)
     ledger.assert_preserves(parent_ledger, pass_name="compile_to_solved_tile_graph")
     residual = LoweringResidual(
         inserted_seam_op_ids=tuple(o.op_id for o in final_ops if o.is_inserted_seam),
