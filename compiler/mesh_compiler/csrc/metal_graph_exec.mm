@@ -69,11 +69,20 @@ enum MeshMetalTransport {
 
 struct FeedbackState {
     int gen_slots;
-    std::vector<std::atomic<uint32_t>> seq;
+    std::vector<std::atomic<uint64_t>> token;
+    std::mutex feedback_mu;
     std::vector<double> start_sec;
     std::vector<double> end_sec;
-    explicit FeedbackState(int n) : gen_slots(n), seq(n), start_sec(n, 0.0), end_sec(n, 0.0) {
-        for (int i = 0; i < n; i++) seq[i].store(0, std::memory_order_relaxed);
+    explicit FeedbackState(int n) : gen_slots(n), token(n), start_sec(n, 0.0), end_sec(n, 0.0) {
+        for (int i = 0; i < n; i++) token[i].store(0, std::memory_order_relaxed);
+    }
+
+    void publish(int slot, uint64_t completed_token, double start, double end) {
+        std::lock_guard<std::mutex> lock(feedback_mu);
+        if (token[slot].load(std::memory_order_relaxed) >= completed_token) return;
+        start_sec[slot] = start;
+        end_sec[slot] = end;
+        token[slot].store(completed_token, std::memory_order_release);
     }
 };
 
@@ -100,7 +109,7 @@ struct ExecOps {
     uint32_t _seq;
     bool _is_icb;
     bool _is_mtl4;
-    bool _has_fb;
+    uint64_t _fb_token;
 }
 - (double)GPUStartTime;
 - (double)GPUEndTime;
@@ -295,6 +304,8 @@ struct MeshMetalGraph {
     std::vector<uint64_t> stream_done_offs;
 
     std::shared_ptr<FeedbackState> fb_state;
+    uint64_t next_fb_token = 1;
+    std::vector<uint64_t> slot_fb_token;
     std::vector<__strong MeshMetalTimestampHandle *> slot_handles;
     std::vector<__strong id<MTLCommandBuffer>> slot_last_cb3;
     std::vector<uint32_t> slot_seq;
@@ -397,13 +408,18 @@ static inline uint32_t next_live_seq(uint32_t s) {
 
 static inline uint64_t align256(uint64_t x) { return (x + 255ull) & ~255ull; }
 
-static inline void wait_slot_feedback(const std::shared_ptr<FeedbackState> &fb, int slot, uint32_t seq) {
-    if (!fb || slot < 0 || slot >= fb->gen_slots || seq == 0) return;
+static inline double wait_slot_feedback(
+    FeedbackState &fb, int slot, uint64_t target_token, const std::vector<double> &timestamps
+) {
+    if (target_token == 0) return 0.0;
     for (int spins = 0; spins < 2000000; spins++) {
-        uint32_t done = fb->seq[slot].load(std::memory_order_acquire);
-        if (done && seq_reached(done, seq)) return;
+        if (fb.token[slot].load(std::memory_order_acquire) == target_token) {
+            std::lock_guard<std::mutex> lock(fb.feedback_mu);
+            return fb.token[slot].load(std::memory_order_relaxed) == target_token ? timestamps[slot] : 0.0;
+        }
         __asm__ volatile("yield");
     }
+    return 0.0;
 }
 
 static inline void refresh_mtl3_timing(MeshMetalGraph *g, int slot) {
@@ -415,7 +431,6 @@ static inline void refresh_mtl3_timing(MeshMetalGraph *g, int slot) {
         if (e > s && s > 0.0) {
             g->fb_state->start_sec[slot] = s;
             g->fb_state->end_sec[slot] = e;
-            g->fb_state->seq[slot].store(g->slot_seq[slot], std::memory_order_release);
         }
     }
 }
@@ -474,8 +489,7 @@ static inline double patch_ring_step(MeshMetalGraph *g, uint64_t step_gen) {
     if (_is_icb) {
         if (_graph) refresh_icb_timing(_graph, _g_slot);
     } else if (_is_mtl4) {
-        if (!_has_fb) return 0.0;
-        wait_slot_feedback(_fb, _g_slot, _seq);
+        return wait_slot_feedback(*_fb, _g_slot, _fb_token, _fb->start_sec);
     } else if (_graph) {
         refresh_mtl3_timing(_graph, _g_slot);
     }
@@ -486,8 +500,7 @@ static inline double patch_ring_step(MeshMetalGraph *g, uint64_t step_gen) {
     if (_is_icb) {
         if (_graph) refresh_icb_timing(_graph, _g_slot);
     } else if (_is_mtl4) {
-        if (!_has_fb) return 0.0;
-        wait_slot_feedback(_fb, _g_slot, _seq);
+        return wait_slot_feedback(*_fb, _g_slot, _fb_token, _fb->end_sec);
     } else if (_graph) {
         refresh_mtl3_timing(_graph, _g_slot);
     }
@@ -749,7 +762,7 @@ static int icb_submit_with_inputs_core(
     int use_input_blits,
     int use_output_blits,
     int serialize_with_prev,
-    int want_feedback,
+    int,
     int allow_nocopy,
     uint32_t *out_seq,
     void **out_timing_handle
@@ -803,7 +816,6 @@ static int icb_submit_with_inputs_core(
     g->slot_seq[g_slot] = seq;
     MeshMetalTimestampHandle *th = g->slot_handles[g_slot];
     th->_seq = seq;
-    th->_has_fb = (want_feedback != 0);
 
     uint32_t loc = (uint32_t)g_slot * g->icb_slot_stride;
     uint32_t len = g->icb_slot_stride;
@@ -1082,7 +1094,7 @@ static int mega_wait_impl(MeshMetalGraph *g, uint32_t seq, int g_slot) {
 static int mega_submit_with_inputs_impl(
     MeshMetalGraph *g, int g_slot, uint64_t step_gen, int n_inputs,
     const void *const *in_cpu_ptrs, const uint64_t *in_nbytes,
-    int use_input_blits, int use_output_blits, int serialize_with_prev, int want_feedback,
+    int use_input_blits, int use_output_blits, int serialize_with_prev, int,
     uint32_t *out_seq, void **out_timing_handle
 ) {
     (void)step_gen; (void)use_input_blits; (void)use_output_blits; (void)serialize_with_prev;
@@ -1101,7 +1113,6 @@ static int mega_submit_with_inputs_impl(
     g->slot_seq[g_slot] = seq;
     MeshMetalTimestampHandle *th = g->slot_handles[g_slot];
     th->_seq = seq;
-    th->_has_fb = (want_feedback != 0);
     if (out_seq) *out_seq = seq;
     if (out_timing_handle) *out_timing_handle = (__bridge void *)th;
     return 0;
@@ -1240,7 +1251,9 @@ static int mtl4_single_submit_impl(
     g->slot_seq[g_slot] = seq;
     MeshMetalTimestampHandle *th = g->slot_handles[g_slot];
     th->_seq = seq;
-    th->_has_fb = (want_feedback != 0);
+    g->slot_fb_token[g_slot] = want_feedback ? g->next_fb_token++ : 0;
+    const uint64_t fb_token = g->slot_fb_token[g_slot];
+    th->_fb_token = fb_token;
 
     if (@available(macOS 26.0, *)) {
         id<MTL4CommandQueue> q = (id<MTL4CommandQueue>)g->q4[0];
@@ -1313,14 +1326,12 @@ static int mtl4_single_submit_impl(
         [ce dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
         [ce endEncoding];
         [cb endCommandBuffer];
-        if (want_feedback) {
+        if (fb_token) {
             @autoreleasepool {
                 std::shared_ptr<FeedbackState> fb_ref = g->fb_state;
                 MTL4CommitOptions *opts = [MTL4CommitOptions new];
                 [opts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
-                    fb_ref->start_sec[g_slot] = fb.GPUStartTime;
-                    fb_ref->end_sec[g_slot] = fb.GPUEndTime;
-                    fb_ref->seq[g_slot].store(seq, std::memory_order_release);
+                    fb_ref->publish(g_slot, fb_token, fb.GPUStartTime, fb.GPUEndTime);
                 }];
                 [q commit:&cb count:1 options:opts];
             }
@@ -1355,7 +1366,9 @@ static int mtl4_multi_submit_impl(
     g->slot_seq[g_slot] = seq;
     MeshMetalTimestampHandle *th = g->slot_handles[g_slot];
     th->_seq = seq;
-    th->_has_fb = (want_feedback != 0);
+    g->slot_fb_token[g_slot] = want_feedback ? g->next_fb_token++ : 0;
+    const uint64_t fb_token = g->slot_fb_token[g_slot];
+    th->_fb_token = fb_token;
 
     if (@available(macOS 26.0, *)) {
         id<MTLResidencySet> rset = (id<MTLResidencySet>)g->rset4;
@@ -1459,14 +1472,12 @@ static int mtl4_multi_submit_impl(
         [ce dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
         [ce endEncoding];
         [c0 endCommandBuffer];
-        if (want_feedback) {
+        if (fb_token) {
             @autoreleasepool {
                 std::shared_ptr<FeedbackState> fb_ref = g->fb_state;
                 MTL4CommitOptions *opts = [MTL4CommitOptions new];
                 [opts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
-                    fb_ref->start_sec[g_slot] = fb.GPUStartTime;
-                    fb_ref->end_sec[g_slot] = fb.GPUEndTime;
-                    fb_ref->seq[g_slot].store(seq, std::memory_order_release);
+                    fb_ref->publish(g_slot, fb_token, fb.GPUStartTime, fb.GPUEndTime);
                 }];
                 [q0 commit:&c0 count:1 options:opts];
             }
@@ -1495,7 +1506,7 @@ static const ExecOps kExecOpsDirectMtl4Multi = {
 static int mtl3_single_submit_impl(
     MeshMetalGraph *g, int g_slot, uint64_t step_gen, int n_inputs,
     const void *const *in_cpu_ptrs, const uint64_t *in_nbytes,
-    int use_input_blits, int use_output_blits, int serialize_with_prev, int want_feedback,
+    int use_input_blits, int use_output_blits, int serialize_with_prev, int,
     uint32_t *out_seq, void **out_timing_handle
 ) {
     if (int rc = copy_host_inputs(g, g_slot, n_inputs, in_cpu_ptrs, in_nbytes, use_input_blits); rc != 0) return rc;
@@ -1504,7 +1515,6 @@ static int mtl3_single_submit_impl(
     g->slot_seq[g_slot] = seq;
     MeshMetalTimestampHandle *th = g->slot_handles[g_slot];
     th->_seq = seq;
-    th->_has_fb = (want_feedback != 0);
 
     @autoreleasepool {
         id<MTLCommandBuffer> cb = [g->q3[0] commandBufferWithUnretainedReferences];
@@ -1586,7 +1596,7 @@ static const ExecOps kExecOpsDirectMtl3Single = {
 static int mtl3_multi_submit_impl(
     MeshMetalGraph *g, int g_slot, uint64_t step_gen, int n_inputs,
     const void *const *in_cpu_ptrs, const uint64_t *in_nbytes,
-    int use_input_blits, int use_output_blits, int serialize_with_prev, int want_feedback,
+    int use_input_blits, int use_output_blits, int serialize_with_prev, int,
     uint32_t *out_seq, void **out_timing_handle
 ) {
     if (int rc = copy_host_inputs(g, g_slot, n_inputs, in_cpu_ptrs, in_nbytes, use_input_blits); rc != 0) return rc;
@@ -1595,7 +1605,6 @@ static int mtl3_multi_submit_impl(
     g->slot_seq[g_slot] = seq;
     MeshMetalTimestampHandle *th = g->slot_handles[g_slot];
     th->_seq = seq;
-    th->_has_fb = (want_feedback != 0);
 
     @autoreleasepool {
         const int ns = g->num_streams;
@@ -1809,6 +1818,7 @@ MeshMetalGraph *mesh_metal_graph_create(
         g->slot_handles.resize(gen_slots);
         g->slot_last_cb3.resize(gen_slots);
         g->slot_seq.assign(gen_slots, 0);
+        g->slot_fb_token.assign(gen_slots, 0);
         for (int s = 0; s < gen_slots; s++) {
             MeshMetalTimestampHandle *h = [MeshMetalTimestampHandle new];
             h->_fb = g->fb_state;
@@ -1817,7 +1827,7 @@ MeshMetalGraph *mesh_metal_graph_create(
             h->_seq = 0;
             h->_is_icb = false;
             h->_is_mtl4 = g->use_mtl4;
-            h->_has_fb = false;
+            h->_fb_token = 0;
             g->slot_handles[s] = h;
         }
         return g;
