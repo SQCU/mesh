@@ -654,6 +654,7 @@ def _slice_split_stage_artifact(art: LoweredDispatchArtifact, split_stage: int) 
         launch_contracts=(art.launch_contracts[idx],) if idx < len(art.launch_contracts) else art.launch_contracts,
         cuda_sources=(art.cuda_sources[idx],) if idx < len(art.cuda_sources) else (),
         air_reports=(art.air_reports[idx],) if idx < len(art.air_reports) else (),
+        air_ir_bodies=(art.air_ir_bodies[idx],) if idx < len(art.air_ir_bodies) else (),
     )
 
 

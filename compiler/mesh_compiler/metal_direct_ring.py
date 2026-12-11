@@ -120,6 +120,7 @@ class DirectRingCrossing:
     quotient_plan: Any = None
     page_table_slab_offset: int | None = None
     group_expected_counts: tuple[int, ...] = ()
+    group_row_ends: tuple[int, ...] = ()
 
 
 def compute_metal_group_expected_counts(
@@ -132,7 +133,32 @@ def compute_metal_group_expected_counts(
     fused_producer: bool = False,
 ) -> tuple[tuple[int, ...], int, int]:
     """Compute exact per-group completion thresholds ``(group_counts, fallback_exp, row_tiles_per_strip)``."""
+    counts, exp0, rps, _ends = compute_metal_group_partition(
+        eff_gx, eff_gy, strip_count=strip_count, strip_axis=strip_axis,
+        q_plan=q_plan, fused_producer=fused_producer,
+    )
+    return counts, exp0, rps
+
+
+def compute_metal_group_partition(
+    eff_gx: int,
+    eff_gy: int,
+    *,
+    strip_count: int,
+    strip_axis: str = "row",
+    q_plan: Any = None,
+    fused_producer: bool = False,
+) -> tuple[tuple[int, ...], int, int, tuple[int, ...]]:
+    """Compute exact ``(group_counts, fallback_exp, row_tiles_per_strip, group_row_ends)`` for ``pub_cfg``."""
     from .tile_morphism_ir import _balanced_bounds
+
+    def _prefix(vals: Sequence[int]) -> tuple[int, ...]:
+        out: list[int] = []
+        acc = 0
+        for v in vals:
+            acc += int(v)
+            out.append(acc)
+        return tuple(out)
 
     gx = max(1, int(eff_gx))
     gy = max(1, int(eff_gy))
@@ -147,34 +173,35 @@ def compute_metal_group_expected_counts(
         if ax == "ragged" and raw_rag:
             if sum(raw_rag) == gx:
                 counts = tuple(e * gy for e in raw_rag)
-                return counts, counts[0], max(1, raw_rag[0])
+                return counts, counts[0], max(1, raw_rag[0]), _prefix(raw_rag)
             if raw_gtc and sum(raw_gtc) == tot:
-                return raw_gtc, raw_gtc[0], max(1, raw_gtc[0] // gy)
+                return raw_gtc, raw_gtc[0], max(1, raw_gtc[0] // gy), _prefix(tuple(max(1, c // gy) for c in raw_gtc))
             r_bnds = _balanced_bounds(gx, min(gx, len(raw_rag)))
             counts = tuple((r1 - r0) * gy for r0, r1 in r_bnds)
-            return counts, counts[0], max(1, r_bnds[0][1] - r_bnds[0][0])
+            return counts, counts[0], max(1, r_bnds[0][1] - r_bnds[0][0]), tuple(r1 for _r0, r1 in r_bnds)
         if raw_gtc and sum(raw_gtc) == tot:
             rps = max(1, gy // q_cg) if ax == "col" else max(1, gx // q_rg)
-            return raw_gtc, raw_gtc[0], rps
+            div = gx if ax == "col" else gy
+            return raw_gtc, raw_gtc[0], rps, _prefix(tuple(max(1, c // max(1, div)) for c in raw_gtc))
         if ax == "2d":
             r_bnds = _balanced_bounds(gx, min(gx, q_rg))
             c_bnds = _balanced_bounds(gy, min(gy, q_cg))
             counts = tuple((r1 - r0) * (c1 - c0) for r0, r1 in r_bnds for c0, c1 in c_bnds)
-            return counts, counts[0], max(1, r_bnds[0][1] - r_bnds[0][0])
+            return counts, counts[0], max(1, r_bnds[0][1] - r_bnds[0][0]), tuple(r1 for _r0, r1 in r_bnds for _c0, _c1 in c_bnds)
         if ax == "col":
             c_bnds = _balanced_bounds(gy, min(gy, q_cg))
             counts = tuple(gx * (c1 - c0) for c0, c1 in c_bnds)
-            return counts, counts[0], max(1, c_bnds[0][1] - c_bnds[0][0])
+            return counts, counts[0], max(1, c_bnds[0][1] - c_bnds[0][0]), tuple(c1 for _c0, c1 in c_bnds)
         r_bnds = _balanced_bounds(gx, min(gx, q_rg))
         counts = tuple((r1 - r0) * gy for r0, r1 in r_bnds)
-        return counts, counts[0], max(1, r_bnds[0][1] - r_bnds[0][0])
+        return counts, counts[0], max(1, r_bnds[0][1] - r_bnds[0][0]), tuple(r1 for _r0, r1 in r_bnds)
     if ax == "col" and fused_producer:
         c_bnds = _balanced_bounds(gy, min(gy, sc))
         counts = tuple(gx * (c1 - c0) for c0, c1 in c_bnds)
-        return counts, counts[0], max(1, c_bnds[0][1] - c_bnds[0][0])
+        return counts, counts[0], max(1, c_bnds[0][1] - c_bnds[0][0]), tuple(c1 for _c0, c1 in c_bnds)
     r_bnds = _balanced_bounds(gx, min(gx, sc))
     counts = tuple((r1 - r0) * gy for r0, r1 in r_bnds)
-    return counts, counts[0], max(1, r_bnds[0][1] - r_bnds[0][0])
+    return counts, counts[0], max(1, r_bnds[0][1] - r_bnds[0][0]), tuple(r1 for _r0, r1 in r_bnds)
 
 
 def pack_pub_cfg_words(
@@ -189,18 +216,26 @@ def pack_pub_cfg_words(
     sharded_tx: bool = False,
     pages_per_frame: int = 0,
     shard_bytes: int = 0,
+    group_row_ends: Sequence[int] = (),
 ) -> tuple[list[int], list[tuple[int, int, int]]]:
-    """Serialize ``pub_cfg`` with 3-word per-group entries ``(push_off, push_cnt, group_expected_tgs)``."""
+    """Serialize ``pub_cfg`` with 4-word per-group entries ``(push_off, push_cnt, group_expected_tgs, group_row_end)``."""
     sc = max(1, int(strip_count))
-    words = [sc, int(expected_tgs_per_strip), int(row_tiles_per_strip), int(total_qwords)] + [0] * (3 * sc)
+    words = [sc, int(expected_tgs_per_strip), int(row_tiles_per_strip), int(total_qwords)] + [0] * (4 * sc)
     w_off = len(words)
     kick_meta: list[tuple[int, int, int]] = []
+    acc_end = 0
     for s in range(sc):
         pushes = strip_pushes[s] if s < len(strip_pushes) else ()
         g_exp = int(group_expected_counts[s]) if s < len(group_expected_counts) else int(expected_tgs_per_strip)
-        words[4 + 3 * s] = w_off
-        words[5 + 3 * s] = len(pushes)
-        words[6 + 3 * s] = max(0, g_exp)
+        if s < len(group_row_ends) and int(group_row_ends[s]) > 0:
+            g_end = int(group_row_ends[s])
+        else:
+            acc_end += max(0, g_exp)
+            g_end = acc_end
+        words[4 + 4 * s] = w_off
+        words[5 + 4 * s] = len(pushes)
+        words[6 + 4 * s] = max(0, g_exp)
+        words[7 + 4 * s] = max(0, g_end)
         for port_idx, tx_op_idx in pushes:
             p_off = int(port_u64_off[port_idx])
             kick_meta.append((int(port_idx), w_off, p_off))
@@ -546,7 +581,7 @@ class Mesh0AotSession:
         cr_cols = max(1, int(total_elems) // cr_rows)
         eff_gx = int(grid_x) if fused_producer_op_id is not None else tx_pages
         eff_gy = int(grid_y) if fused_producer_op_id is not None else 1
-        group_expected_counts, expected_tgs_per_strip, row_tiles_per_strip = compute_metal_group_expected_counts(
+        group_expected_counts, expected_tgs_per_strip, row_tiles_per_strip, group_row_ends = compute_metal_group_partition(
             eff_gx, eff_gy,
             strip_count=strip_count, strip_axis=strip_axis, q_plan=q_plan,
             fused_producer=(fused_producer_op_id is not None),
@@ -590,7 +625,7 @@ class Mesh0AotSession:
         page_slot_sz = max(256, len(page_slot_map) * 4)
         total_rx_trailer_bytes = max(_MESH_PAGE_BYTES, ((max(1, n_rx_peers) * slots_per_peer * _AOT_TRAILER_BYTES + _MESH_PAGE_BYTES - 1) // _MESH_PAGE_BYTES) * _MESH_PAGE_BYTES)
         n_non_relay_tx = sum(1 for e in tx_events if not e[10])
-        pub_cfg_sz = max(256, (6 + 3 * strip_count + 3 * n_non_relay_tx) * 4)
+        pub_cfg_sz = max(256, (6 + 4 * strip_count + 3 * n_non_relay_tx) * 4)
         pub_done_sz = max(256, strip_count * 64)
         await_cfg_sz = max(256, (16 + 4 * total_gather_pages) * 4)
         va_sz = max(256, n_rx_peers * 8)
@@ -740,6 +775,7 @@ class Mesh0AotSession:
             rank_shard_pages=rank_sh_pages, rank_page_offsets=rank_page_offs, total_gather_pages=total_gather_pages,
             quotient_plan=q_plan, page_table_slab_offset=bound_slab_off,
             group_expected_counts=group_expected_counts,
+            group_row_ends=group_row_ends,
         )
         self.crossings.append(crossing)
         return crossing
@@ -797,6 +833,7 @@ class Mesh0AotSession:
                     sharded_tx=bool(cr.sharded_tx),
                     pages_per_frame=cr.pages_per_frame,
                     shard_bytes=cr.shard_bytes,
+                    group_row_ends=cr.group_row_ends,
                 )
                 cr.pub_cfg_bufs[g].copy_from_bytes(struct.pack(f"<{len(words)}I", *words))
                 pps_aw = max(1, cr.pages_per_frame // max(1, cr.strip_count))

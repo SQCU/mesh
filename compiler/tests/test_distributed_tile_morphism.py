@@ -823,9 +823,14 @@ def test_sm120_transfer_quotient_col_2d_and_routing_hypergraph() -> None:
     # Rank 0 publishes to peer rank 1 (relay), NOT peer rank 2!
     r0_pub_slots = [cmg_r0.slot_names[int(d.out_slots[1])] for d in cmg_r0.op_descs if int(d.op_kind) == int(Sm120GraphOpKind.TILE_PUBLISH)]
     assert any("_r1_" in nm or "r1" in nm for nm in r0_pub_slots) and not any("r2" in nm for nm in r0_pub_slots), f"Rank 0 bypassed relay: {r0_pub_slots}"
-    # Relay rank 1 must BOTH receive (from 0) AND transmit (to 2)!
-    assert any(int(d.op_kind) == int(Sm120GraphOpKind.TILE_AWAIT_FOLD) for d in cmg_r1.op_descs)
-    assert any(int(d.op_kind) == int(Sm120GraphOpKind.TILE_PUBLISH) for d in cmg_r1.op_descs)
+    # Relay rank 1 must receive (from 0) BEFORE transmitting (to 2), and forward from the awaited output slot!
+    r1_await_idx = next((i for i, d in enumerate(cmg_r1.op_descs) if int(d.op_kind) == int(Sm120GraphOpKind.TILE_AWAIT_FOLD)), -1)
+    r1_pub_idx = next((i for i, d in enumerate(cmg_r1.op_descs) if int(d.op_kind) == int(Sm120GraphOpKind.TILE_PUBLISH)), -1)
+    assert r1_await_idx >= 0 and r1_pub_idx >= 0, f"Relay rank 1 missing await/publish: await={r1_await_idx}, pub={r1_pub_idx}"
+    assert r1_await_idx < r1_pub_idx, f"Relay rank 1 published before awaiting upstream payload: await={r1_await_idx}, pub={r1_pub_idx}"
+    assert int(cmg_r1.op_descs[r1_pub_idx].in_slots[0]) == int(cmg_r1.op_descs[r1_await_idx].out_slots[0]), (
+        f"Relay rank 1 publish in_slot {cmg_r1.op_descs[r1_pub_idx].in_slots[0]} != await out_slot {cmg_r1.op_descs[r1_await_idx].out_slots[0]}"
+    )
 
 
 def test_lowering_plan_allows_multi_stream_persistent_transport() -> None:
@@ -991,9 +996,14 @@ def test_live_sm120_invert_sigma_gemm_and_group_doorbell() -> None:
         assert cmg.shared_page_table_buf is not None
         out_sid = cmg.slot_index("y")
         out_off = int(cmg.slot_alias_offset[out_sid])
+        out_nb = int(cmg.slot_bytes[out_sid])
         with allow_compiler_frontend():
-            # Reset doorbell to 0, launch waiting fold kernel on 2nd stream BEFORE producer, then launch producer!
+            # Poison BOTH doorbell and y_out buffer AND switch to a brand-new input x_gpu_2 so stale run-1 data can never pass!
             cmg.shared_page_table_buf[db_off : db_off + 16].zero_()
+            cmg.shared_page_table_buf[out_off : out_off + out_nb].zero_()
+            x_2 = (-1.75 * x + 0.35).to(torch.bfloat16)
+            x_gpu_2 = x_2.cuda()
+            ref_2 = x_2.float() @ w.float().T
             torch.cuda.synchronize()
             fold_stream = torch.cuda.Stream()
             woke_gpu = torch.zeros(4, dtype=torch.int32, device="cuda")
@@ -1025,7 +1035,7 @@ def test_live_sm120_invert_sigma_gemm_and_group_doorbell() -> None:
             y_ptr = int(cmg.shared_page_table_buf.data_ptr()) + out_off
             fw_args = pack_kernel_args(("ptr", "ptr", "ptr", "ptr", "u32", "i32"), [db_ptr, y_ptr, woke_gpu.data_ptr(), grp_sum_gpu.data_ptr(), 7, 256])
             drv.launch_kernel(fw_fn, (4, 1, 1), (32, 1, 1), fw_args, stream=int(fold_stream.cuda_stream))
-            _ = cmg(x_gpu)
+            _ = cmg(x_gpu_2)
             with allow_compiler_frontend():
                 fold_stream.synchronize()
                 torch.cuda.synchronize()
@@ -1033,11 +1043,18 @@ def test_live_sm120_invert_sigma_gemm_and_group_doorbell() -> None:
                 woke_vals = woke_gpu.cpu().tolist()
                 got_sums = grp_sum_gpu.cpu().tolist()
                 exp_sums = [
+                    float(ref_2[0:128, 0].sum().item()),
+                    float(ref_2[128:192, 0].sum().item()),
+                    float(ref_2[192:256, 0].sum().item()),
+                    float(ref_2[256:320, 0].sum().item()),
+                ]
+                old_sums = [
                     float(ref[0:128, 0].sum().item()),
                     float(ref[128:192, 0].sum().item()),
                     float(ref[192:256, 0].sum().item()),
                     float(ref[256:320, 0].sum().item()),
                 ]
+            assert max(abs(a - b) for a, b in zip(exp_sums, old_sums)) > 2.0, "Fresh input did not diverge from run 1"
             assert db_vals == [7, 7, 7, 7], f"Live SM120 fused group doorbells did not wake all 4 groups with pub_epoch=7: {db_vals}"
             assert woke_vals == [1, 1, 1, 1], f"Concurrent waiting fold kernel failed to wake on all 4 groups: {woke_vals}"
             for gi, (gs, es) in enumerate(zip(got_sums, exp_sums)):
@@ -1125,7 +1142,8 @@ def test_codex_round2_counterexamples_closed() -> None:
         strip_count=4, expected_tgs_per_strip=fallback_e, row_tiles_per_strip=_rps, total_qwords=128,
         group_expected_counts=g_cnts, strip_pushes=((), (), (), ()), port_u64_off={},
     )
-    assert [words[4 + 3 * s + 2] for s in range(4)] == [2, 1, 1, 1]
+    assert [words[4 + 4 * s + 2] for s in range(4)] == [2, 1, 1, 1]
+    assert [words[4 + 4 * s + 3] for s in range(4)] == [2, 3, 4, 5]
     q_rag = solve_sync_group_quotient(10, 2, target_groups=3, prefer_axis="ragged", ragged_group_extents=(3, 5, 2))
     rag_cnts, _, _ = compute_metal_group_expected_counts(10, 2, strip_count=3, strip_axis="ragged", q_plan=q_rag, fused_producer=True)
     assert rag_cnts == (6, 10, 4)
@@ -1159,7 +1177,7 @@ def test_codex_round2_counterexamples_closed() -> None:
         sram_budget_bytes=32768, quotient_gm=2,
     )
     assert "%nc_wc_pub_s = add nuw i32 0, %sigma_qgrp" in sp_coded.air_ir
-    assert "%nc_wc_pub_gei = add nuw i64 %nc_wc_pub_s3, 6" in sp_coded.air_ir
+    assert "%nc_wc_pub_gei = add nuw i64 %nc_wc_pub_s4, 6" in sp_coded.air_ir
 
     # L49: fail-closed M6 cluster discovery raises RuntimeError on missing roster (zero silent fallback)
     import sys as _sys
@@ -1169,3 +1187,272 @@ def test_codex_round2_counterexamples_closed() -> None:
     import mesh_pareto_dist as mpd  # type: ignore[import-not-found]
     with pytest.raises(RuntimeError, match="M6 cluster roster missing"):
         mpd._discover_m6_cluster_tcp_nodes(Path("/nonexistent/mesh_root_check"))
+
+
+def test_codex_round3_counterexamples_closed(tmp_path: Any) -> None:
+    """Exact regressions for all Round-3 counterexamples: L26 unfused 5-page group scan, L27 downstream bm isolation, L28 oz3 no double-swizzle, L41 Metal discharged wire_codec override, L42 cross-stratum VC parity, L45 physical relay fan-in slab sizing, L49 blank ssh fail-loud."""
+    import json
+    from pathlib import Path
+    from types import SimpleNamespace
+    from mesh_compiler.abi_schema import unpack_sm120_tile_fold_op_flags, unpack_sm120_tile_publish_op_flags
+    from mesh_compiler.fabric_flow_ir import (
+        CollectiveStagePlan,
+        StageFlowSlice,
+        StratumPlacementPlan,
+        StratumRankAssignment,
+    )
+    from mesh_compiler.graph_lowering_dp import compute_transfer_slab_bytes, solve_cache_bounded_outer_fission
+    from mesh_compiler.metal_direct_ring import compute_metal_group_partition, pack_pub_cfg_words
+    from mesh_compiler.metal_solved_exec import CompiledMetalSolvedGraph, _BufBinding
+    from mesh_compiler.page_table_ir import ProgramPageTableEntry, WaveSlabLifetime, pack_cooperative_page_table
+    from mesh_compiler.sm120_backend import CompiledSM120MeshGraph
+    from mesh_compiler.solved_graph_executor import align_up, apply_discharged_transfer_plans
+
+    # L26: unfused 5-page kick with G=4 serializes thresholds (2,1,1,1) AND row ends (2,3,4,5) scanned by AIR epilogue
+    g_cnts, exp0, rps, g_ends = compute_metal_group_partition(5, 1, strip_count=4, strip_axis="row", fused_producer=False)
+    assert g_cnts == (2, 1, 1, 1) and g_ends == (2, 3, 4, 5)
+    words, _ = pack_pub_cfg_words(
+        strip_count=4, expected_tgs_per_strip=exp0, row_tiles_per_strip=rps, total_qwords=128,
+        group_expected_counts=g_cnts, group_row_ends=g_ends, strip_pushes=((), (), (), ()), port_u64_off={},
+    )
+    assigned = [next((s for s in range(4) if pg < words[7 + 4 * s]), 3) for pg in range(5)]
+    assert assigned == [0, 0, 1, 2, 3]
+    assert tuple(assigned.count(s) for s in range(4)) == g_cnts
+    ep_ir = _emit_air_pub_epilogue_ir("%group", pfx="akpub")
+    assert "akpub_gscan_h:" in ep_ir and "add nuw i64 %akpub_gi4, 7" in ep_ir
+
+    # L27: appending an independent bm=128 op AFTER a transfer does not collapse a 128-row bm=32 producer to 1 epoch
+    node = get_node_arch("m5_max")
+    g_base = MeshIRGraph(
+        values={
+            "x": IRValue("x", (128, 256), nir.MG_DTYPE_BF16, 128 * 256 * 2, buf_kind=1),
+            "w1": IRValue("w1", (256, 256), nir.MG_DTYPE_BF16, 256 * 256 * 2, buf_kind=0),
+            "h1": IRValue("h1", (128, 256), nir.MG_DTYPE_BF16, 128 * 256 * 2, buf_kind=1),
+            "y": IRValue("y", (128, 256), nir.MG_DTYPE_BF16, 128 * 256 * 2, buf_kind=1),
+        },
+        nodes=[
+            IRNode(nir.MG_OP_LINEAR, nir.MG_DTYPE_BF16, ["x", "w1"], ["h1"], [128, 256, 256, 0, 0, 0, 0, 0], op=ContractOp(trans_a=False, trans_b=True), attrs={"node_id": "mm_prod"}),
+            IRNode(nir.MG_OP_ALLREDUCE, nir.MG_DTYPE_BF16, ["h1"], ["y"], [128, 256, 0, 0, 0, 0, 0, 0], op=TransferOp(collective_kind="allreduce", combine=SUM_COMBINE_IR), attrs={"node_id": "ar0"}),
+        ],
+    )
+    fab4 = InterconnectFabric(
+        fabric_id="ring4_test",
+        links=tuple(
+            InterconnectLink(f"l{i}_{(i + 1) % 4}", "tb5_rdma", 10.0, 2.0, src_node=i, dst_node=(i + 1) % 4)
+            for i in range(4)
+        ) + tuple(
+            InterconnectLink(f"l{(i + 1) % 4}_{i}", "tb5_rdma", 10.0, 2.0, src_node=(i + 1) % 4, dst_node=i)
+            for i in range(4)
+        ),
+    )
+    solved_b = compile_to_solved_tile_graph(g_base, node, input_names=["x"], output_names=["y"], world_size=4, fabric=fab4)
+    prod_op = next(o for o in solved_b.ops if o.op_id == "mm_prod")
+    xfer_op = next(o for o in solved_b.ops if o.op_id == "ar0")
+    assert prod_op.plan is not None
+    prod_bm32 = replace(prod_op, plan=replace(prod_op.plan, bm=32), est_us=50.0)
+    xfer_slow = replace(xfer_op, est_us=40.0)
+    post_bm128 = replace(prod_op, op_id="mm_post", in_edges=("y",), out_edges=("z",), plan=replace(prod_op.plan, bm=128))
+    cex_b0 = solved_b.solver_ledger.get("collective_execution", "ar0")
+    assert cex_b0 is not None
+    ld_slow = solved_b.solver_ledger.with_property(
+        "collective_execution", "ar0", replace(cex_b0, est_us=45.0),
+        producer="test_l27", consumer_scope=SCOPE_EXECUTION_BACKEND, allow_refine=True,
+    )
+    fp_without = solve_cache_bounded_outer_fission(
+        [prod_bm32, xfer_slow], solved_b.edges, ld_slow, node, world_size=4,
+    )
+    fp_with_post = solve_cache_bounded_outer_fission(
+        [prod_bm32, xfer_slow, post_bm128], solved_b.edges, ld_slow, node, world_size=4,
+    )
+    assert fp_without.fission_factor >= 2 and fp_without.speedup > 1.0, f"Expected fission enabled without post op: {fp_without}"
+    assert fp_with_post.fission_factor == fp_without.fission_factor and abs(fp_with_post.speedup - fp_without.speedup) < 1e-9
+
+    # L28: air_megakernel skips outer swizzle on _oz3_ kernels EVEN when op_traversals has a matching precomputed traversal
+    src_mk = Path(__file__).resolve().parents[1] / "mesh_compiler" / "air_megakernel.py"
+    mk_txt = src_mk.read_text(encoding="utf-8")
+    idx_oz_skip = mk_txt.find('if "seam" in base_oid.lower() or "_oz3_" in k_nm_l')
+    idx_pre_trav = mk_txt.find("pre_trav = (op_traversals.get(d_oid)")
+    assert 0 < idx_oz_skip < idx_pre_trav, "air_megakernel must check _oz3_ skip BEFORE op_traversals lookup"
+
+    # L41: Metal discharged wire_codec="had8" overrides stage wire_codec="bf16" on BOTH single-stage and multi-stage paths
+    captured_wcs: list[tuple[str, str]] = []
+    class _MockSession:
+        gpu_ring_buf: Any = object()
+        gpu_ring_bias = 0
+        def register_crossing(self, *, op_id: str, stage_plan: Any, **kw: Any) -> Any:
+            captured_wcs.append(("register", str(getattr(stage_plan, "wire_codec", ""))))
+            return SimpleNamespace(
+                await_mode="reduce", has_tx=True, sharded_tx=False, strip_count=1,
+                pages_per_frame=1, total_gather_pages=1, shard_bytes=4096,
+                rank_byte_offsets=(0, 0), tx_bufs=(object(), object()),
+                pub_done_bufs=(object(), object()), pub_cfg_bufs=(object(), object()),
+            )
+    def _mock_emit_aot(sess: Any, cr: Any, **kw: Any) -> list[Any]:
+        captured_wcs.append(("emit", str(kw.get("wire_codec", ""))))
+        return []
+    fake_self: Any = SimpleNamespace(
+        rank=0, world_size=2, _gen_slots=2, _fused_producer_map={}, _chained_transfer_map={}, _chain_pub_ops=set(),
+        _ensure_direct_ring_session=lambda: _MockSession(),
+        _emit_aot_crossing=_mock_emit_aot,
+    )
+    fake_mbuf: Any = object()
+    fake_buf = _BufBinding(fake_mbuf, 0, 4096)
+    fake_ctx: Any = SimpleNamespace(
+        solved=SimpleNamespace(edges={"h1": SimpleNamespace(num_elems=2048), "y": SimpleNamespace(num_elems=2048)}),
+        edge_binding=lambda nm: fake_buf,
+    )
+    dx_had8 = SimpleNamespace(wire_codec="had8", transport_kind="direct_ring")
+    cex_b = solved_b.solver_ledger.get("collective_execution", "ar0")
+    assert cex_b is not None
+    st_bf16_0 = replace(cex_b.stages[0], stage_idx=0, role="all_reduce", peer_mask=0b11, shard_bytes=4096, shard_pages=1, tx_pages=1, row_offset=0, tx_row_offset=0, row_count=16, strip_count=1, wire_codec="bf16")
+    st_bf16_1 = replace(st_bf16_0, stage_idx=1, role="all_gather")
+    cex_1st = replace(cex_b, stages=(st_bf16_0,), participants=(0, 1), world_size=2, discharged_crossing_transport=dx_had8)
+    cex_2st = replace(cex_1st, stages=(st_bf16_0, st_bf16_1))
+    for cex_t in (cex_1st, cex_2st):
+        ld_m = SolverLedger.empty()
+        ld_m = ld_m.with_property("collective_execution", "ar0", cex_t, producer="test_l41", consumer_scope=SCOPE_EXECUTION_BACKEND)
+        ld_m = ld_m.with_property("wire_codec", "ar0", "bf16", producer="test_l41", consumer_scope=SCOPE_EXECUTION_BACKEND)
+        ld_m = ld_m.with_property("crossing_transport", "ar0", dx_had8, producer="test_l41", consumer_scope=SCOPE_EXECUTION_BACKEND)
+        with ld_m.discharge_scope(scope=SCOPE_EXECUTION_BACKEND, consumer_name="test_l41_metal") as rec_m:
+            CompiledMetalSolvedGraph._compile_transfer_op(fake_self, xfer_op, fake_ctx, [], {}, rec_m)
+    assert captured_wcs == [
+        ("register", "had8"), ("emit", "had8"),
+        ("register", "had8"), ("register", "had8"), ("emit", "had8"), ("emit", "had8"),
+    ], f"Metal failed to override stage bf16 with discharged had8: {captured_wcs}"
+
+    # L42: stratum_leader_merge emits IDENTICAL SM120 vc_eff on multi-rank leader rank 0 and singleton leader rank 2
+    sm_node = get_node_arch("sm120_rtx5090")
+    g_sm = MeshIRGraph(
+        values={
+            "x": IRValue("x", (32, 128), nir.MG_DTYPE_BF16, 32 * 128 * 2, buf_kind=1),
+            "y": IRValue("y", (32, 128), nir.MG_DTYPE_BF16, 32 * 128 * 2, buf_kind=1),
+        },
+        nodes=[
+            IRNode(nir.MG_OP_ALLREDUCE, nir.MG_DTYPE_BF16, ["x"], ["y"], [32 * 128, 32, 128, 0, 0, 0, 0, 0], op=TransferOp(collective_kind="allreduce", combine=SUM_COMBINE_IR), attrs={"node_id": "ar0", "collective_kind": "allreduce", "wire_codec": "bf16"}),
+        ],
+    )
+    fab3 = InterconnectFabric(
+        fabric_id="sm3_test",
+        links=tuple(
+            InterconnectLink(f"p{u}_{v}", "pcie_p2p", 50.0, 2.0, src_node=u, dst_node=v)
+            for u in range(3) for v in range(3) if u != v
+        ),
+    )
+    solved_sm = compile_to_solved_tile_graph(g_sm, sm_node, input_names=["x"], output_names=["y"], world_size=3, fabric=fab3)
+    cex_base = solved_sm.solver_ledger.get("collective_execution", "ar0")
+    assert cex_base is not None
+    sub_st = replace(
+        cex_base.stages[0], stage_idx=0, role="reduce_scatter", peer_mask=0b11, shard_bytes=32 * 128 * 2,
+        shard_pages=1, tx_pages=1, row_offset=0, tx_row_offset=0, row_count=32, strip_count=1, wire_codec="bf16",
+        flow_slices=(
+            StageFlowSlice(0, 1, 0, 0, (0, 1), (0,), 0, 1, 0, 50.0),
+            StageFlowSlice(1, 0, 0, 0, (1, 0), (0,), 0, 1, 0, 50.0),
+        ),
+    )
+    sub_cex = replace(cex_base, stages=(sub_st,), world_size=2, participants=(0, 1))
+    lead_st = replace(
+        cex_base.stages[0], stage_idx=0, role="all_reduce", peer_mask=0b101, shard_bytes=32 * 128 * 2,
+        shard_pages=1, tx_pages=1, row_offset=0, tx_row_offset=0, row_count=32, strip_count=1, wire_codec="bf16",
+        flow_slices=(
+            StageFlowSlice(0, 2, 0, 0, (0, 2), (0,), 0, 1, 0, 50.0),
+            StageFlowSlice(2, 0, 0, 0, (2, 0), (0,), 0, 1, 0, 50.0),
+        ),
+    )
+    stratum_pl = StratumPlacementPlan(
+        assignments=(
+            StratumRankAssignment("hi", 800, "bf16", True, (0, 1), "bf16", 50.0, 2.0, 52.0, collective_plan=sub_cex),
+            StratumRankAssignment("lo", 200, "bf16", True, (2,), "bf16", 20.0, 0.0, 20.0, collective_plan=None),
+        ),
+        merge_comm_us=5.0, partitioned_est_us=55.0, uniform_est_us=80.0,
+        use_partitioned=True, speedup=1.45, total_ranks=3,
+    )
+    cex_het = replace(cex_base, stages=(lead_st,), world_size=3, participants=(0, 1, 2), discharged_mixed_stratum_tp_plan=stratum_pl)
+    r0_cex, _ = apply_discharged_transfer_plans(cex_het, rank=0, world_size=3, total_rows=32, row_bytes=256)
+    r2_cex, _ = apply_discharged_transfer_plans(cex_het, rank=2, world_size=3, total_rows=32, row_bytes=256)
+    assert r0_cex.stages[-1].role == "stratum_leader_merge" and r2_cex.stages[-1].role == "stratum_leader_merge"
+    assert r0_cex.stages[-1].stage_idx == r2_cex.stages[-1].stage_idx
+    assert r0_cex.stages[-1].src_stage_idx == 0 and r2_cex.stages[-1].src_stage_idx == -1
+    ld_het = solved_sm.solver_ledger.with_property("collective_execution", "ar0", cex_het, producer="test_het", consumer_scope=SCOPE_EXECUTION_BACKEND, allow_refine=True)
+    solved_het = replace(solved_sm, solver_ledger=ld_het)
+    cmg_l0 = CompiledSM120MeshGraph(solved_het, world_size=3, rank=0, node=sm_node)
+    cmg_l2 = CompiledSM120MeshGraph(solved_het, world_size=3, rank=2, node=sm_node)
+    r0_merge_pub_vcs = [unpack_sm120_tile_publish_op_flags(int(d.flags))["vc_id"] for d in cmg_l0.op_descs if int(d.op_kind) == int(Sm120GraphOpKind.TILE_PUBLISH)]
+    r2_merge_rx_vcs = [unpack_sm120_tile_fold_op_flags(int(d.flags))["vc_id"] for d in cmg_l2.op_descs if int(d.op_kind) == int(Sm120GraphOpKind.TILE_AWAIT_FOLD)]
+    r2_merge_pub_vcs = [unpack_sm120_tile_publish_op_flags(int(d.flags))["vc_id"] for d in cmg_l2.op_descs if int(d.op_kind) == int(Sm120GraphOpKind.TILE_PUBLISH)]
+    r0_merge_rx_vcs = [unpack_sm120_tile_fold_op_flags(int(d.flags))["vc_id"] for d in cmg_l0.op_descs if int(d.op_kind) == int(Sm120GraphOpKind.TILE_AWAIT_FOLD)]
+    assert r0_merge_pub_vcs[-1] == r2_merge_rx_vcs[0], f"Leader merge VC mismatch 0->2: {r0_merge_pub_vcs[-1]} vs {r2_merge_rx_vcs[0]}"
+    assert r2_merge_pub_vcs[0] == r0_merge_rx_vcs[-1], f"Leader merge VC mismatch 2->0: {r2_merge_pub_vcs[0]} vs {r0_merge_rx_vcs[-1]}"
+
+    # L45: 8 disjoint 1 MiB logical flows routed through 1 physical relay size slab >= 8 MiB + flags/seqs AND fit inside slab!
+    one_mb = 1024 * 1024
+    relay_loc = Locus(8, 0, "COMPUTE_CU", "HBM_UNIFIED")
+    fanin_hops = tuple(
+        Hop(Locus(r, 0, "COMPUTE_CU", "HBM_UNIFIED"), relay_loc, "pcie_p2p", vc_id=0)
+        for r in range(8)
+    ) + tuple(
+        Hop(relay_loc, Locus(9 + r, 0, "COMPUTE_CU", "HBM_UNIFIED"), "pcie_p2p", vc_id=0)
+        for r in range(8)
+    )
+    rhg_fanin = RoutingHypergraph(sources=(), sinks=(), hops=fanin_hops, fold_vertices=())
+    disjoint_slices = tuple(
+        StageFlowSlice(r, 9 + r, 0, 0, (r, 8, 9 + r), (0, 0), 0, 1, 0, 50.0)
+        for r in range(8)
+    )
+    st_fanin = replace(
+        cex_base.stages[0], stage_idx=0, role="all_to_all", peer_mask=(1 << 17) - 1, shard_bytes=one_mb,
+        shard_pages=1, tx_pages=1, row_offset=0, tx_row_offset=0, row_count=512,
+        strip_count=1, wire_codec="bf16", flow_slices=disjoint_slices, routing_hypergraph=rhg_fanin,
+    )
+    cex_fanin = replace(cex_base, stages=(st_fanin,), world_size=17, participants=tuple(range(17)), routing_hypergraph=rhg_fanin)
+    g_1mb = MeshIRGraph(
+        values={
+            "x": IRValue("x", (512, 1024), nir.MG_DTYPE_BF16, one_mb, buf_kind=1),
+            "y": IRValue("y", (512, 1024), nir.MG_DTYPE_BF16, one_mb, buf_kind=1),
+        },
+        nodes=[IRNode(nir.MG_OP_ALLREDUCE, nir.MG_DTYPE_BF16, ["x"], ["y"], [512 * 1024, 512, 1024, 0, 0, 0, 0, 0], op=TransferOp(collective_kind="allreduce", combine=SUM_COMBINE_IR), attrs={"node_id": "ar0", "collective_kind": "allreduce", "wire_codec": "bf16"})],
+    )
+    solved_1mb = compile_to_solved_tile_graph(g_1mb, sm_node, input_names=["x"], output_names=["y"], world_size=2)
+    slab_b = compute_transfer_slab_bytes(
+        solved_1mb.ops[0], cex_fanin, enbytes={"x": one_mb, "y": one_mb}, node=sm_node, world_size=17,
+    )
+    assert slab_b >= 16 * one_mb, f"Production compute_transfer_slab_bytes under-sized 8-fanin 1 MiB relay: {slab_b}"
+    slab_lt = (WaveSlabLifetime("__slab_ar0", slab_b, 0, 1, vc_id=0),)
+    pt_fan = pack_cooperative_page_table(
+        (ProgramPageTableEntry("main", 0, (), slab_lt, ()),),
+        page_bytes=4096,
+    )
+    ld_fan = solved_1mb.solver_ledger.with_property("collective_execution", "ar0", cex_fanin, producer="test_fan", consumer_scope=SCOPE_EXECUTION_BACKEND, allow_refine=True).with_property("wire_codec", "ar0", "bf16", producer="test_fan", consumer_scope=SCOPE_EXECUTION_BACKEND, allow_refine=True)
+    solved_fan = replace(solved_1mb, solver_ledger=ld_fan, page_table_plan=pt_fan, slab_lifetimes=slab_lt)
+    cmg_fan = CompiledSM120MeshGraph(solved_fan, world_size=17, rank=8, node=sm_node)
+    rx_slot_bytes = sum(int(cmg_fan.slot_bytes[i]) for i, nm in enumerate(cmg_fan.slot_names) if "ar0__st0" in nm and "rx" in nm)
+    assert rx_slot_bytes >= 8 * one_mb, f"Expected >= 8 MiB RX slots on relay rank 8, got {rx_slot_bytes}"
+    slab_key_fan = next(k for k in cmg_fan.page_table_slab_offsets if k.endswith("__slab_ar0"))
+    slab_off_fan = int(cmg_fan.page_table_slab_offsets[slab_key_fan])
+    expected_pt_fan = align_up(max(64, int(pt_fan.total_page_table_bytes)))
+    assert int(cmg_fan.slot_bytes[cmg_fan._shared_pt_slot]) == expected_pt_fan, (
+        f"SM120 relay rank 8 escaped colored slab: arena={cmg_fan.slot_bytes[cmg_fan._shared_pt_slot]}B > planned={expected_pt_fan}B"
+    )
+    pt_sid_fan = int(cmg_fan._shared_pt_slot)
+    max_carved_end = max(
+        align_up(int(cmg_fan.slot_alias_offset[i]) + int(cmg_fan.slot_bytes[i]), 256)
+        for i, nm in enumerate(cmg_fan.slot_names)
+        if nm.startswith("ar0__") and int(cmg_fan.slot_alias_base[i]) == pt_sid_fan
+    )
+    assert max_carved_end <= slab_off_fan + slab_b, (
+        f"SM120 relay rank 8 overflowed sized slab: {max_carved_end} > {slab_off_fan + slab_b}"
+    )
+
+    # L49: named M6 host with blank ssh target must raise RuntimeError (never silently omitted)
+    import sys as _sys
+    bin_dir = str(Path(__file__).resolve().parents[2] / "bin")
+    if bin_dir not in _sys.path:
+        _sys.path.insert(0, bin_dir)
+    import mesh_pareto_dist as mpd
+    etc_dir = Path(tmp_path) / "etc"
+    etc_dir.mkdir(parents=True, exist_ok=True)
+    (etc_dir / "fleet-ops-roster.json").write_text(
+        json.dumps({"nodes": [{"id": "m6v1", "ssh": "m6v1"}, {"id": "m6v2", "ssh": ""}]}),
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match="missing required 'ssh' target"):
+        mpd._discover_m6_cluster_tcp_nodes(Path(tmp_path))

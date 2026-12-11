@@ -3336,12 +3336,21 @@ def solve_cache_bounded_outer_fission(
 
     from .tile_morphism_ir import solve_fission_traversal_epochs
     stage_ids = tuple(tid for tid, _, _, _ in stages)
-    fission_tile_m = max(
-        (
-            int(getattr(op.plan, "bm", 0) or getattr(op.plan, "tile_m", 0) or 1)
-            for op in final_ops
+    edge_prod = {e: op for op in final_ops for e in op.out_edges}
+    xfer_prod_ops = [
+        edge_prod[e]
+        for x in xfers
+        for e in x.in_edges
+        if e in edge_prod and not isinstance(_solved_op_tile_op(edge_prod[e]), TransferOp) and edge_prod[e].plan is not None
+    ]
+    if not xfer_prod_ops:
+        first_x_idx = next((idx for idx, op in enumerate(final_ops) if isinstance(_solved_op_tile_op(op), TransferOp)), len(final_ops))
+        xfer_prod_ops = [
+            op for op in final_ops[:first_x_idx]
             if not isinstance(_solved_op_tile_op(op), TransferOp) and op.plan is not None
-        ),
+        ]
+    fission_tile_m = max(
+        (int(getattr(op.plan, "bm", 0) or getattr(op.plan, "tile_m", 0) or 1) for op in xfer_prod_ops),
         default=1,
     )
     f_sched = solve_fission_traversal_epochs(
@@ -3958,27 +3967,35 @@ def solve_persistent_kernel_plan(
             assert prog is not None
             top = prog.op
             cands_i: list[tuple[int, int, int, int, int, float, int, int, Any]] = []
-            if isinstance(top, ContractOp):
+            if isinstance(top, ContractOp) and not str(op.op_kind).endswith("_split_s2"):
                 M, N, K = int(prog.m), int(prog.n), int(prog.k)
                 op_cd = str(op.plan.exec_codomain) if op.plan is not None else "bf16"
                 op_bk = int(op.plan.bk) if (op.plan is not None and int(op.plan.bk) > 0) else 64
                 op_mode = str(op.plan.exec_mode) if op.plan is not None else "mma"
+                op_sf = max(1, int(getattr(op.plan, "split_factor", 1) or 1)) if op.plan is not None else 1
+                s1_share = 0.85 if str(op.op_kind).endswith("_split_s1") else 1.0
                 max_bm = min(128, max(min_tile, 1 << (max(1, M) - 1).bit_length()))
                 max_bn = min(128, max(min_tile, 1 << (max(1, N) - 1).bit_length()))
                 for bm in _pow2_up_to(min_tile, max_bm):
                     for bn in _pow2_up_to(min_tile, max_bn):
                         p0 = _evaluate_candidate_plan(
                             prog, node, bm, bn, op_bk, 2, nsg, False,
-                            split_override=1, exec_mode=op_mode,
+                            split_override=op_sf, exec_mode=op_mode,
                             lowering_isa=LoweringISA.APPLE_NAX, exec_codomain_override=op_cd,
                             extra_regs=mega_extra_regs,
                         )
                         if p0 is None:
                             continue
                         safe_occ = max(1, min(int(p0.active_tgs_per_cu), coop_occ_cap))
-                        n_tiles = max(1, int(prog.batch)) * math.ceil(M / bm) * math.ceil(N / bn)
-                        body_us = max(0.05, float(p0.est_us) - float(node.launch_alpha_us))
-                        cands_i.append((bm, bn, op_bk, n_tiles, safe_occ, body_us, safe_occ, int(p0.sram_bytes), (prog, op_mode, op_cd)))
+                        n_tiles = max(1, int(prog.batch)) * math.ceil(M / bm) * math.ceil(N / bn) * op_sf
+                        body_us = max(0.05, (float(p0.est_us) - float(node.launch_alpha_us)) * s1_share)
+                        cands_i.append((bm, bn, op_bk, n_tiles, safe_occ, body_us, safe_occ, int(p0.sram_bytes), (prog, op_mode, op_cd, op_sf, s1_share)))
+            elif str(op.op_kind).endswith("_split_s2"):
+                numel = max(1, int(prog.batch) * int(prog.m) * int(prog.n))
+                body_us = max(0.05, float(op.est_us) - float(node.launch_alpha_us))
+                safe_occ = max(1, min(max(1, int(cu.max_warps_per_cu) // nsg), coop_occ_cap))
+                n_tiles = max(1, math.ceil(numel / max(1, threads)))
+                cands_i.append((0, 0, 0, n_tiles, safe_occ, body_us, safe_occ, 0, None))
             else:
                 numel = int(dict(prog.metadata).get("numel", max(1, int(prog.batch) * int(prog.m) * int(prog.n))))
                 p = _evaluate_candidate_plan(
@@ -4090,14 +4107,14 @@ def solve_persistent_kernel_plan(
                                 ck = (op_idx, bm, bn, bk, min(occ_g_cap, safe_occ), active_doms)
                                 cached_b = occ_body_cache.get(ck)
                                 if cached_b is None:
-                                    c_prog, c_mode, c_cd = eval_ctx
+                                    c_prog, c_mode, c_cd, c_sf, c_s1_sh = eval_ctx
                                     p_g = _evaluate_candidate_plan(
                                         c_prog, eval_node, bm, bn, bk, 2, nsg, False,
-                                        split_override=1, exec_mode=c_mode,
+                                        split_override=c_sf, exec_mode=c_mode,
                                         lowering_isa=LoweringISA.APPLE_NAX, exec_codomain_override=c_cd,
                                         extra_regs=mega_extra_regs, max_occ_per_cu=min(occ_g_cap, safe_occ),
                                     )
-                                    cached_b = max(0.05, float(p_g.est_us) - float(eval_node.launch_alpha_us)) if p_g is not None else body_us
+                                    cached_b = max(0.05, (float(p_g.est_us) - float(eval_node.launch_alpha_us)) * c_s1_sh) if p_g is not None else body_us
                                     occ_body_cache[ck] = cached_b
                                 eff_body = cached_b
                             elif eval_node is not node:
@@ -4280,6 +4297,79 @@ def solve_execution_lowering_plan(
         has_host_coprocessor=has_host_copro, num_streams=num_streams,
         persistent_kernel_plan=(mega_plan if transport is ExecutionTransport.PERSISTENT_MEGAKERNEL else None),
     )
+
+
+def compute_transfer_slab_bytes(
+    sop: SolvedTileOp,
+    cex: Any,
+    *,
+    enbytes: Mapping[str, int],
+    node: NodeArch,
+    world_size: int,
+    eff_dma_caps: Any = None,
+) -> int:
+    """Compute exact full transport slab footprint (payloads + per-peer RX + gens + flags + relays)."""
+    edge_b = max((int(enbytes.get(e, 0)) for e in (*sop.in_edges, *sop.out_edges)), default=0)
+    if edge_b <= 0:
+        return 0
+    is_apple = node.supports_isa(LoweringISA.APPLE_NAX) or node.memory_model == "unified_zero_copy"
+    stages_c = tuple(getattr(cex, "stages", ()) or ()) if cex is not None else ()
+    if is_apple:
+        # Matches Mesh0AotSession.register_crossing exact page-table layout (16 KiB pages, gen_slots)
+        pg = 16384
+        gens = int(getattr(eff_dma_caps, "gen_slots", 2) or 2)
+        tot_b = 0
+        for st_c in (stages_c or (None,)):
+            tx_p = max(1, int(getattr(st_c, "tx_pages", 0) or ((edge_b + pg - 1) // pg)))
+            sh_p = max(1, int(getattr(st_c, "shard_pages", 0) or tx_p))
+            sc_c = max(1, int(getattr(st_c, "strip_count", 1) or 1))
+            n_rx = max(1, world_size - 1)
+            n_relays = len(tuple(getattr(st_c, "route_edges", ()) or ())) if st_c is not None else 0
+            per_gen = (
+                (tx_p + 1 + max(1, n_rx) + n_rx * sh_p + n_relays * (sh_p + 1)) * pg
+                + 4 * pg
+                + sc_c * 4096
+            )
+            tot_b += pg + gens * per_gen
+        return ((tot_b + pg - 1) // pg) * pg
+    # SM120 IPC/NIC page-table footprint: per-stage tx_seq, tx_done, max_in_deg * (rx_buf + flag + aux + aux_flag + rx_seq)
+    def _a256(x: int) -> int:
+        return ((int(x) + 255) // 256) * 256
+    tot_sm = 0
+    for st_c in (stages_c or (None,)):
+        st_b = max(edge_b, int(getattr(st_c, "shard_bytes", 0) or 0))
+        fls = tuple(getattr(st_c, "flow_slices", ()) or ()) if st_c is not None else ()
+        deg_map: dict[int, set[int]] = {}
+        for fl in fls:
+            if int(fl.src_rank) != int(fl.dst_rank):
+                deg_map.setdefault(int(fl.dst_rank), set()).add(int(fl.src_rank))
+        rhg_c = (getattr(st_c, "routing_hypergraph", None) if st_c is not None else None) or (getattr(cex, "routing_hypergraph", None) if cex is not None else None)
+        phys_in_set: dict[int, set[int]] = {}
+        phys_in_cnt: dict[int, int] = {}
+        if rhg_c is not None:
+            for hop_c in (getattr(rhg_c, "hops", ()) or ()):
+                u_c = int(hop_c.src.node_id)
+                v_c = int(hop_c.dst.node_id)
+                if u_c != v_c:
+                    phys_in_set.setdefault(v_c, set()).add(u_c)
+                    phys_in_cnt[v_c] = phys_in_cnt.get(v_c, 0) + 1
+        max_in_d = max(
+            max((len(v) for v in deg_map.values()), default=0),
+            max((len(v) for v in phys_in_set.values()), default=0),
+            max(phys_in_cnt.values(), default=0),
+            max(1, world_size - 1) if (not deg_map and not phys_in_set) else 1,
+        )
+        q_p_c = getattr(st_c, "quotient_plan", None) if st_c is not None else None
+        n_qb_c = max(1, int(getattr(q_p_c, "total_groups", 0) or getattr(st_c, "strip_count", 1) or 1))
+        st_b_eff = _a256(st_b + n_qb_c * 16)
+        sub2d_b = 2 * (_a256(st_b) + n_qb_c * 256)
+        monoid_unp_b = max_in_d * (_a256(st_b * 2) + n_qb_c * 256)
+        tot_sm += (
+            _a256(1024) + _a256(1024)
+            + max_in_d * (st_b_eff + _a256(1024) + st_b_eff + _a256(1024) + _a256(1024))
+            + sub2d_b + monoid_unp_b
+        )
+    return _a256(tot_sm)
 
 
 def _lookup_weight_codec(edge_name: str, weight_codecs: Mapping[str, CodecExpr], *, val: IRValue | None = None, node_attrs: Mapping[str, Any] | None = None) -> CodecExpr | None:
@@ -5254,55 +5344,9 @@ def compile_to_solved_tile_graph(
             sz = lambda en: enbytes[en] if en in enbytes else (int(mg.values[en].nbytes) if (en in mg.values and mg.values[en].nbytes > 0) else _compute_edge_nbytes(_infer_edge_shape_and_elems(en, mg.values)[1], _infer_external_value_state(mg.values[en]) if en in mg.values else STD_BF16_STATE))
             rports.append(PersistentStatePort(f"state_{ie}", ie, oe, max(sz(ie), sz(oe)))); seen_sp.add((ie, oe))
     def _compute_transfer_slab_bytes(sop: SolvedTileOp, cex: Any) -> int:
-        """Compute exact full transport slab footprint (payloads + per-peer RX + gens + flags + relays)."""
-        edge_b = max((int(enbytes.get(e, 0)) for e in (*sop.in_edges, *sop.out_edges)), default=0)
-        if edge_b <= 0:
-            return 0
-        is_apple = node.supports_isa(LoweringISA.APPLE_NAX) or node.memory_model == "unified_zero_copy"
-        stages_c = tuple(getattr(cex, "stages", ()) or ()) if cex is not None else ()
-        if is_apple:
-            # Matches Mesh0AotSession.register_crossing exact page-table layout (16 KiB pages, gen_slots)
-            pg = 16384
-            gens = int(getattr(eff_dma_caps, "gen_slots", 2) or 2)
-            tot_b = 0
-            for st_c in (stages_c or (None,)):
-                tx_p = max(1, int(getattr(st_c, "tx_pages", 0) or ((edge_b + pg - 1) // pg)))
-                sh_p = max(1, int(getattr(st_c, "shard_pages", 0) or tx_p))
-                sc_c = max(1, int(getattr(st_c, "strip_count", 1) or 1))
-                n_rx = max(1, world_size - 1)
-                n_relays = len(tuple(getattr(st_c, "route_edges", ()) or ())) if st_c is not None else 0
-                # page_slot + gens * (tx + tx_tr + rx_tr + n_rx * rx_peer + va + relays + pub_cfg/pub_done/await_cfg)
-                per_gen = (
-                    (tx_p + 1 + max(1, n_rx) + n_rx * sh_p + n_relays * (sh_p + 1)) * pg
-                    + 4 * pg  # aligned control/config/flag/va tables (with generous 16 KiB rounding)
-                    + sc_c * 4096
-                )
-                tot_b += pg + gens * per_gen
-            return ((tot_b + pg - 1) // pg) * pg
-        # SM120 IPC/NIC page-table footprint: per-stage tx_seq, tx_done, max_in_deg * (rx_buf + flag + aux + aux_flag + rx_seq)
-        def _a256(x: int) -> int:
-            return ((int(x) + 255) // 256) * 256
-        tot_sm = 0
-        for st_c in (stages_c or (None,)):
-            st_b = max(edge_b, int(getattr(st_c, "shard_bytes", 0) or 0))
-            fls = tuple(getattr(st_c, "flow_slices", ()) or ()) if st_c is not None else ()
-            deg_map: dict[int, set[int]] = {}
-            for fl in fls:
-                if int(fl.src_rank) != int(fl.dst_rank):
-                    deg_map.setdefault(int(fl.dst_rank), set()).add(int(fl.src_rank))
-            max_in_d = max((len(v) for v in deg_map.values()), default=max(1, world_size - 1))
-            q_p_c = getattr(st_c, "quotient_plan", None) if st_c is not None else None
-            n_qb_c = max(1, int(getattr(q_p_c, "total_groups", 0) or getattr(st_c, "strip_count", 1) or 1))
-            st_b_eff = _a256(st_b + n_qb_c * 16)
-            # tx_seq + tx_done + max_in_d * (rx_buf + flag + aux + aux_flag + rx_seq) + 2D TX/RX pack staging + monoid unpacked staging
-            sub2d_b = 2 * (_a256(st_b) + n_qb_c * 256)
-            monoid_unp_b = max_in_d * (_a256(st_b * 2) + n_qb_c * 256)
-            tot_sm += (
-                _a256(1024) + _a256(1024)
-                + max_in_d * (st_b_eff + _a256(1024) + st_b_eff + _a256(1024) + _a256(1024))
-                + sub2d_b + monoid_unp_b
-            )
-        return _a256(tot_sm)
+        return compute_transfer_slab_bytes(
+            sop, cex, enbytes=enbytes, node=node, world_size=world_size, eff_dma_caps=eff_dma_caps,
+        )
 
     def _pack_page_table_with_workspaces(*, strict_budget: bool = False, cex_ledger: Any = None) -> tuple[list[OpScratchSpec], tuple[BufferLifetime, ...], tuple[WaveSlabLifetime, ...], CooperativePageTablePlan]:
         sc_l: list[OpScratchSpec] = []

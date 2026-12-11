@@ -1308,7 +1308,7 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
             if requested is ExecutionTransport.PERSISTENT_MEGAKERNEL and (mtl_ver >= 4 or can_bound_mtl3_mega):
                 live_ops = tuple(op for op in self.solved_tile_graph.ops if op.op_id not in self._execution_schedule.absorbed_ops)
                 if kplan is not None and kplan.execution_mode in ("single_domain", "die_partitioned", "multi_dispatch_domain"):
-                    from .solver_dispatch import EMITTERS
+                    from .solver_dispatch import _emit_with_split_stage
                     tile_by_op = {oid: (bm, bn, bk) for oid, bm, bn, bk in kplan.op_tile_shapes}
                     mega_dispatches: list[_MetalKernelDispatch] = []
                     disp_by_op: dict[str, list[_MetalKernelDispatch]] = {}
@@ -1343,6 +1343,7 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
                             has_non_gid
                             and op_m.plan is not None
                             and int(op_m.plan.split_factor) > 1
+                            and not str(op_m.op_kind).endswith("_split_s1")
                             and int(kplan.grid_tgs) < int(op_m.plan.total_tgs)
                         )
                         need_coh_op = need_coh_out_all and (op_m.lowering_isa is LoweringISA.APPLE_NAX) and bool(set(op_m.out_edges) & coh_out_edges)
@@ -1371,7 +1372,7 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
                                 md_d["coherent_out_volatile"] = bool(kplan.coherent_access_volatile)
                                 eff_prog = replace(eff_prog, metadata=tuple(md_d.items()))
                             try:
-                                r_art = EMITTERS[op_m.lowering_isa](eff_prog, new_pl, self.node_arch)
+                                r_art = _emit_with_split_stage(eff_prog, new_pl, self.node_arch)
                                 r_pmap: dict[str, Any] = {kn: None for kn in r_art.kernel_names}
                                 cur_ds = _APPLE_DISPATCH_BUILDERS.get(op_m.lowering_isa, _build_contract_dispatches)(
                                     op_m, r_art, eff_prog, r_pmap, self._mega_dispatch_ctx
@@ -2090,17 +2091,18 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
             for st_i, st in enumerate(cexec.stages):
                 st_id, sh_bytes = f"{op.op_id}__s{st.stage_idx}_{st.role}", max(elem_b, int(st.shard_bytes))
                 rx_off_b, tx_off_b = int(st.row_offset) * row_bytes, int(st.tx_row_offset) * row_bytes
-                st_wc = str(getattr(st, "wire_codec", wire_codec) or "bf16").strip().lower()
-                use_f0 = bool(st_i == 0 and getattr(st, "producer_fused", False) and fused0_id is not None and fused0_id in op_pos and tx_off_b == 0 and sh_bytes == in_b.nbytes)
+                st_wc = str(dx_wc or getattr(st, "wire_codec", None) or wire_codec or "bf16").strip().lower()
+                st_eff = replace(st, wire_codec=st_wc) if (dx_wc and str(getattr(st, "wire_codec", "") or "").strip().lower() != st_wc) else st
+                use_f0 = bool(st_i == 0 and getattr(st_eff, "producer_fused", False) and fused0_id is not None and fused0_id in op_pos and tx_off_b == 0 and sh_bytes == in_b.nbytes)
                 if use_f0 and fused0_id is not None:
                     p_idx0, p_op0 = op_pos[fused0_id]
                     p_d0 = dispatches[p_idx0]
                     rm0 = p_d0.isa in (LoweringISA.APPLE_NAX, LoweringISA.APPLE_SIMT)
                     gx0, gy0 = (int(p_d0.grid[0]), int(p_d0.grid[1])) if rm0 else (int(p_d0.grid[1]), int(p_d0.grid[0]))
-                    cr = session.register_crossing(op_id=st_id, stage_plan=st, fused_producer_op_id=fused0_id, total_elems=max(1, sh_bytes // elem_b), dtype_str=dtype_str, monoid_kind=mk, grid_x=gx0, grid_y=gy0, in_bytes=sh_bytes, out_bytes=sh_bytes, participants=cexec.participants)
+                    cr = session.register_crossing(op_id=st_id, stage_plan=st_eff, fused_producer_op_id=fused0_id, total_elems=max(1, sh_bytes // elem_b), dtype_str=dtype_str, monoid_kind=mk, grid_x=gx0, grid_y=gy0, in_bytes=sh_bytes, out_bytes=sh_bytes, participants=cexec.participants)
                     self._patch_producer_publish(dispatches, p_idx0, p_op0, ctx, session, cr, is_chained=False)
                 else:
-                    cr = session.register_crossing(op_id=st_id, stage_plan=st, fused_producer_op_id=None, total_elems=max(1, sh_bytes // elem_b), dtype_str=dtype_str, monoid_kind=mk, grid_x=int(st.shard_pages), grid_y=1, in_bytes=sh_bytes, out_bytes=sh_bytes, participants=cexec.participants)
+                    cr = session.register_crossing(op_id=st_id, stage_plan=st_eff, fused_producer_op_id=None, total_elems=max(1, sh_bytes // elem_b), dtype_str=dtype_str, monoid_kind=mk, grid_x=int(st_eff.shard_pages), grid_y=1, in_bytes=sh_bytes, out_bytes=sh_bytes, participants=cexec.participants)
                 st_crossings.append(cr)
                 st_meta.append((st, st_id, sh_bytes, rx_off_b, tx_off_b, st_wc, use_f0))
             chain_next = {st_i: int(st.chain_to_stage) for st_i, st in enumerate(cexec.stages) if 0 <= int(getattr(st, "chain_to_stage", -1)) < n_st}
@@ -2177,7 +2179,9 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
             gx, gy, patch_info = int(dispatches[p_idx].grid[0]), 1, (p_idx, p_op, True)
         else:
             fused_id, gx, gy = None, max(1, int(st0.shard_pages)), 1
-        crossing = session.register_crossing(op_id=op.op_id, stage_plan=st0, fused_producer_op_id=fused_id, total_elems=total_elems, dtype_str=dtype_str, monoid_kind=mk, grid_x=gx, grid_y=gy, in_bytes=in_b.nbytes, out_bytes=reg_out_bytes, participants=cexec.participants)
+        st0_wc, chain_pub = str(dx_wc or getattr(st0, "wire_codec", None) or wire_codec or "bf16").strip().lower(), op.op_id in self._chain_pub_ops
+        st0_eff = replace(st0, wire_codec=st0_wc) if (dx_wc and str(getattr(st0, "wire_codec", "") or "").strip().lower() != st0_wc) else st0
+        crossing = session.register_crossing(op_id=op.op_id, stage_plan=st0_eff, fused_producer_op_id=fused_id, total_elems=total_elems, dtype_str=dtype_str, monoid_kind=mk, grid_x=gx, grid_y=gy, in_bytes=in_b.nbytes, out_bytes=reg_out_bytes, participants=cexec.participants)
         if patch_info is not None:
             self._patch_producer_publish(dispatches, patch_info[0], patch_info[1], ctx, session, crossing, is_chained=patch_info[2])
         local_in_off = (
@@ -2185,7 +2189,6 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
             if (ck in ("reducescatter", "all_to_all") and self.rank < len(getattr(crossing, "rank_byte_offsets", ())))
             else ((self.rank * crossing.shard_bytes) if ck in ("reducescatter", "all_to_all") else 0)
         )
-        st0_wc, chain_pub = str(getattr(st0, "wire_codec", wire_codec) or "bf16").strip().lower(), op.op_id in self._chain_pub_ops
         st0_comp, out_b_mode, use_fwht_i8 = _fwht_exit(st0_wc, not chain_pub)
         local_cached = False if st0_comp else ((fused_id is None) and (((in_b.offset + local_in_off) % 8) == 0))
         skip_copy = crossing.await_mode == "copy_local" and not chain_pub and fused_id is None and in_b.buf is out_b.buf and in_b.offset == out_b.offset

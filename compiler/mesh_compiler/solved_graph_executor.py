@@ -351,7 +351,8 @@ def apply_discharged_transfer_plans(
             )
             remapped_sg.append(replace(
                 stages[-1],
-                stage_idx=len(remapped_sg),
+                stage_idx=max(1, len(stages)),
+                src_stage_idx=(len(remapped_sg) - 1) if remapped_sg else -1,
                 role="stratum_leader_merge",
                 peer_mask=lead_mask,
                 flow_slices=lead_flows,

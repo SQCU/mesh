@@ -1684,7 +1684,9 @@ def _discover_m6_cluster_tcp_nodes(repo_root: Path | None) -> list[tuple[str, st
     for nd in roster.get("nodes") or ():
         nid_s = str(nd.get("id", "")).strip()
         ssh_s = str(nd.get("ssh", "")).strip()
-        if nid_s.startswith("m6v") and ssh_s:
+        if nid_s.startswith("m6v"):
+            if not ssh_s:
+                raise RuntimeError(f"M6 cluster host {nid_s!r} in roster {rp} is missing required 'ssh' target")
             hosts.append((nid_s, ssh_s))
     if not hosts:
         raise RuntimeError(f"M6 cluster roster {rp} contains zero m6v* nodes")

@@ -43,7 +43,7 @@ _TG_GLOBAL_RE = re.compile(
 _INTERNAL_GLOBAL_RE = re.compile(r"^@([A-Za-z0-9_.$]+)\s*=\s*internal\b", re.MULTILINE)
 _INTERNAL_FN_RE = re.compile(r"^define\s+internal\s+[^@\n]*@([A-Za-z0-9_.$]+)\(", re.MULTILINE)
 _DEF_RE = re.compile(
-    r"^define\s+void\s+@([A-Za-z0-9_.$]+)\((.+)\)\s*local_unnamed_addr\s*#(\d+)\s*\{",
+    r"^define\s+void\s+@([A-Za-z0-9_.$]+)\((.+)\)\s*(?:local_unnamed_addr\s*)?#(\d+)\s*\{",
     re.MULTILINE,
 )
 _SZ_CALL_RE = re.compile(r"^\s*(%[A-Za-z0-9_.]+)\s*=\s*tail\s+call\s+i64\s+(@[A-Za-z0-9_.$]+)\(\)\s*#(?:9|11)\s*$", re.MULTILINE)
@@ -807,18 +807,36 @@ def _infer_sys_kind(llvm_ty: str, pname: str, schema_sys: Sequence[str], sys_idx
     return "tid"
 
 
-def _lift_kernel_ir(air_ir: str, arg_schema: Sequence[tuple[str, str, str]], helper_name: str) -> _LiftedKernel:
-    m_def = _DEF_RE.search(air_ir)
-    if not m_def:
+def _lift_kernel_ir(
+    air_ir: str,
+    arg_schema: Sequence[tuple[str, str, str]],
+    helper_name: str,
+    *,
+    kernel_name: str = "",
+) -> _LiftedKernel:
+    def_matches = list(_DEF_RE.finditer(air_ir))
+    if not def_matches:
         raise ValueError(f"Cannot locate AIR kernel definition in IR for {helper_name!r}")
-    prefix = air_ir[: m_def.start()]
-    params_raw = m_def.group(2)
+    m_def = next((m for m in def_matches if kernel_name and m.group(1) == kernel_name), def_matches[0])
+    # Extract exact balanced body of the selected kernel (supports multi-kernel AIR modules like Split-K + sk_reduce)
     body_start = m_def.end()
-    fn_tail = air_ir[body_start:]
-    close_idx = fn_tail.rfind("}")
-    if close_idx < 0:
+    depth = 1
+    close_pos = -1
+    for ci in range(body_start, len(air_ir)):
+        ch = air_ir[ci]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                close_pos = ci
+                break
+    if close_pos < 0:
         raise ValueError(f"Unterminated AIR kernel body for {helper_name!r}")
-    fn_body = fn_tail[:close_idx]
+    fn_body = air_ir[body_start:close_pos]
+    # Keep only module-level globals/helpers before the first kernel definition in prefix
+    prefix = air_ir[: def_matches[0].start()]
+    params_raw = m_def.group(2)
 
     tg_arrays: list[tuple[str, int, str, int]] = []
     tg_off = 0
@@ -1063,7 +1081,7 @@ def compile_persistent_megakernel(
         lkey = (kname, air_ir)
         if lkey not in lifted_by_key:
             try:
-                lk = _lift_kernel_ir(air_ir, getattr(d, "arg_schema", ()), f"__mfn_{len(lifted_by_key)}_{kname}")
+                lk = _lift_kernel_ir(air_ir, getattr(d, "arg_schema", ()), f"__mfn_{len(lifted_by_key)}_{kname}", kernel_name=kname)
             except ValueError:
                 return None
             lifted_by_key[lkey] = lk
@@ -2023,14 +2041,14 @@ def compile_persistent_megakernel(
                         from .tile_morphism_ir import CtaTraversalSpec, solve_cta_swizzle_traversal
                         d_oid = str(getattr(d, "op_id", "") or "")
                         base_oid = d_oid.split("__", 1)[0]
-                        pre_trav = (op_traversals.get(d_oid) or op_traversals.get(base_oid)) if op_traversals else None
-                        if isinstance(pre_trav, CtaTraversalSpec) and pre_trav.m_tiles == gx and pre_trav.n_tiles == gy:
-                            mk_trav = pre_trav
+                        k_nm_l = str(getattr(d, "kernel_name", "") or "").lower()
+                        # Never double-swizzle kernels that already embed invert_sigma (oz3) or 1D streaming seams
+                        if "seam" in base_oid.lower() or "_oz3_" in k_nm_l or "_oz3" in k_nm_l:
+                            mk_trav = CtaTraversalSpec(m_tiles=gx, n_tiles=gy, quotient_gm=1, quotient_gn=1, swizzle_width=1)
                         else:
-                            k_nm_l = str(getattr(d, "kernel_name", "") or "").lower()
-                            # Never double-swizzle kernels that already embed invert_sigma (oz3) or 1D streaming seams
-                            if "seam" in base_oid.lower() or "_oz3_" in k_nm_l:
-                                mk_trav = CtaTraversalSpec(m_tiles=gx, n_tiles=gy, quotient_gm=1, quotient_gn=1, swizzle_width=1)
+                            pre_trav = (op_traversals.get(d_oid) or op_traversals.get(base_oid)) if op_traversals else None
+                            if isinstance(pre_trav, CtaTraversalSpec) and pre_trav.m_tiles == gx and pre_trav.n_tiles == gy:
+                                mk_trav = pre_trav
                             else:
                                 # Use real tile geometry (bm, bn, k) from kernel_plan.op_tile_shapes when available
                                 tile_sh = next(
