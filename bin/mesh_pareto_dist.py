@@ -133,6 +133,7 @@ def run_metal_dist_worker(
             timeout_ms=timeout_ms,
         )
         fab, live_caps, rank_nodes = session.build_live_fabric(node)
+        t_compile = time.perf_counter()
         parts = tuple(Placement(int(nid), 0) for nid in rank_nodes)
         elem_b = 2
         row_b = int(cols) * elem_b
@@ -273,8 +274,8 @@ def run_metal_dist_worker(
                 "f_gen": f_gen,
             })
 
+        compile_ms = (time.perf_counter() - t_compile) * 1e3
         session.finalize()
-        compile_ms = (time.perf_counter() - t0) * 1e3
 
         rt = _ObjCRuntime.get()
         msg_f64 = ctypes.CFUNCTYPE(ctypes.c_double, ctypes.c_void_p, ctypes.c_void_p)(ctypes.cast(rt.msg_ptr, ctypes.c_void_p).value)
