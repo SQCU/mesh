@@ -62,7 +62,7 @@ from mesh_pareto_stats import (  # noqa: E402
     pareto_frontier_indices,
 )
 
-DOMAIN_SPEC_VERSION = 5
+DOMAIN_SPEC_VERSION = 6
 DEFAULT_ROLLING_SEED = 0x20261208
 DEFAULT_LEDGER_REL = Path("etc/pareto-certificates/ledger.jsonl")
 REMOTE_STAGE_REL = "mesh-pareto-stage"
@@ -298,11 +298,15 @@ def generate_certified_domain(
         # 2. Homomorphic chains (interior edges UNPINNED to catch disguised repr_convert seams)
         ProgramSpec("ref_chain2_had", True, "chain", 64, 1024, 1024, 1024, 2, ("lut4_16_had", "lut4_16_had"), pin_interior_bf16=False),
         ProgramSpec("ref_chain4_had", True, "chain", 64, 1024, 1024, 1024, 4, ("lut4_16_had", "lut4_16_had", "lut4_16_had", "lut4_16_had"), pin_interior_bf16=False),
+        ProgramSpec("ref_chain8_had", True, "chain", 64, 512, 512, 512, 8, ("lut4_16_had",) * 8, pin_interior_bf16=False),
         ProgramSpec("ref_chain2_bf16", True, "chain", 64, 1024, 1024, 1024, 2, ("bf16", "bf16"), pin_interior_bf16=True),
-        # 3. Multi-op linear-algebraic DAGs
+        # 3. Multi-op linear-algebraic DAGs (including zero-copy LayoutMorphism pullbacks & shared-weight coherence)
         ProgramSpec("ref_rms_linear", True, "rms_linear", 64, 1024, 1024, 1024, 2, ("fp8_e4m3",)),
         ProgramSpec("ref_swiglu_mlp", True, "swiglu_mlp", 64, 1024, 1024, 2048, 3, ("fp8_e4m3", "fp8_e4m3", "bf16"), activation="silu"),
         ProgramSpec("ref_res_diamond", True, "res_diamond", 64, 1024, 1024, 1024, 2, ("fp8_e4m3", "fp8_e4m3")),
+        ProgramSpec("ref_slice_linear", True, "slice_linear", 64, 2048, 1024, 1024, 2, ("bf16",), pin_interior_bf16=False),
+        ProgramSpec("ref_transpose_linear", True, "transpose_linear", 64, 1024, 1024, 1024, 2, ("bf16",), pin_interior_bf16=False),
+        ProgramSpec("ref_shared_w_dual", True, "shared_w_dual", 64, 1024, 1024, 1024, 2, ("bf16", "lut4_16_had"), pin_interior_bf16=False),
     ]
 
     # 4. Full-cluster TP scaling ladder (K=3840 is divisible by 1,2,3,4,5,6,8,10,12,64!)
@@ -710,6 +714,82 @@ def _build_ir_and_reference(
             xf = x.float()
             xn_r = xf * torch.rsqrt((xf * xf).mean(dim=-1, keepdim=True) + 1e-6) * g0.float()
             ref = _apply_act_f32(xn_r @ w0.float().T, spec.activation) @ w1.float().T
+
+        elif spec.topology == "slice_linear":
+            k_sub = D_hid
+            x = _mk_x(M, D_in)
+            w0 = _mk_w(D_out, k_sub)
+            _add_val("x", (M, D_in))
+            _add_val("xs", (M, k_sub))
+            nodes.append(
+                nir.IRNode(
+                    kind=nir.MG_OP_ELEMENTWISE,
+                    mg_dtype=dt,
+                    inputs=["x"],
+                    outputs=["xs"],
+                    u=[M * k_sub, 0, 0, 0, 0, 0, 0, 0],
+                    attrs={"node_id": "slice0", "slice_dim": 1, "slice_offset": 64},
+                    op=alg.IndexMapOp(kind="slice", concat_dim=1),
+                )
+            )
+            _add_lin("lin0", "xs", "w0", "y", M, D_out, k_sub, spec.codecs[0], w0)
+            ref = x[:, 64 : 64 + k_sub].float() @ w0.float().T
+
+        elif spec.topology == "transpose_linear":
+            x = _mk_x(D_in, M)
+            w0 = _mk_w(D_out, D_in)
+            _add_val("x", (D_in, M))
+            _add_val("xt", (M, D_in))
+            nodes.append(
+                nir.IRNode(
+                    kind=nir.MG_OP_TRANSPOSE,
+                    mg_dtype=dt,
+                    inputs=["x"],
+                    outputs=["xt"],
+                    u=[M * D_in, 0, 0, 0, 0, 0, 0, 0],
+                    attrs={"node_id": "tr0", "perm": (1, 0)},
+                    op=alg.IndexMapOp(kind="transpose", perm=(1, 0)),
+                )
+            )
+            _add_lin("lin0", "xt", "w0", "y", M, D_out, D_in, spec.codecs[0], w0)
+            ref = x.transpose(0, 1).contiguous().float() @ w0.float().T
+
+        elif spec.topology == "shared_w_dual":
+            x = _mk_x(M, D_in)
+            w0 = _mk_w(D_out, D_in)
+            _add_val("x", (M, D_in))
+            _add_val("w0", (D_out, D_in))
+            _add_val("y_id", (M, D_out))
+            _add_val("y_had", (M, D_out))
+            params["w0"] = w0
+            c_id = _resolve_codec_expr(spec.codecs[0])
+            c_had = _resolve_codec_expr(spec.codecs[1 % len(spec.codecs)])
+            nodes.append(
+                nir.IRNode(
+                    kind=nir.MG_OP_LINEAR,
+                    mg_dtype=dt,
+                    inputs=["x", "w0"],
+                    outputs=["y_id"],
+                    u=[M, D_out, D_in, 0, 0, 0, 0, 0],
+                    attrs={"node_id": "lin_id", "weight_codec": c_id},
+                    op=alg.ContractOp(),
+                )
+            )
+            nodes.append(
+                nir.IRNode(
+                    kind=nir.MG_OP_WCODEC_LINEAR,
+                    mg_dtype=dt,
+                    inputs=["x", "w0"],
+                    outputs=["y_had"],
+                    u=[M, D_out, D_in, 0, 0, 0, 0, 0],
+                    attrs={"node_id": "lin_had", "weight_codec": c_had},
+                    op=alg.ContractOp(),
+                )
+            )
+            _add_ew("add0", nir.MG_EW_ADD, ["y_id", "y_had"], "y", (M, D_out))
+            total_flops += 4.0 * float(M) * float(D_out) * float(D_in)
+            weight_bytes += float(D_out) * float(D_in) * ((_codec_bpe(c_id) + _codec_bpe(c_had)) / 8.0)
+            ref = 2.0 * (x.float() @ w0.float().T)
 
         else:
             raise ValueError(f"Unsupported topology {spec.topology!r}")
@@ -1703,6 +1783,8 @@ def _certify_single_program(
                 "effective_bpe": round(effective_bpe, 3),
                 "total_flops": eff_flops,
                 "total_bytes": round(eff_bytes, 1),
+                "dram_traffic_bytes": round(eff_bytes + 2.0 * float(transient_bytes), 1),
+                "solved_op_count": int(len(getattr(compute_solved, "ops", ()) or ())),
                 "est_comm_us": round(est_comm_us, 3),
                 "wire_codec": wire_codec_str,
                 "comm_stages": comm_stages,
