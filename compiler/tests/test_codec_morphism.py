@@ -386,6 +386,12 @@ def test_multi_role_sideband_streams_no_collision_03_l18() -> None:
     assert nv4_in == [(0, 0), (slots_seen["h__row_scale"], 1), (slots_seen["h__s1_data"], 2), (slots_seen["h__s1_scale"], 3)]
     assert nv4_out == [(1, 4)]
 
+    # Fail-closed: requesting act_nv4_scale when no NVFP4 stratum exists must NOT misbind row_scale!
+    from mesh_compiler.sm120_backend import UnsupportedMeshIROpError
+
+    with pytest.raises(UnsupportedMeshIROpError, match="act_nv4_data|act_nv4_scale"):
+        sm_graph._bind_stage_ptr_slots(_Nv4KSrc(), cons_oz, [0], [1], [], _ensure_slot, slot_bytes_list)
+
 
 def test_compute_edge_nbytes_matches_page_offsets_and_unpacked_floor_03_l19() -> None:
     """Verify _compute_edge_nbytes covers every codec_page_layout (off + rem_blks*bb) AND unpacked codomain floor."""
@@ -528,6 +534,11 @@ def test_ozaki_crt_forward_encode_live_gpu_real_and_complex_03_l24() -> None:
     gpu_sc_c5 = torch.tensor(struct.unpack("<1f", pb_c5[sm_c5["s0_rscale"][2] : sm_c5["s0_rscale"][2] + 4]), dtype=torch.float32)
     assert torch.allclose(gpu_sc_c5, host_sc_c5, rtol=1e-4, atol=1e-4)
     assert int((gpu_sl_c5.int() - host_sl_c5.int()).abs().max()) == 0
+    # Recursive host BlockSplitSum packer must ALSO match direct pack_ozaki_iii_2d and live GPU with 0 max diff!
+    rec_streams_c5: dict[str, torch.Tensor] = {}
+    co._pack_streams_recursive(x_5.reshape(1, 64), oz_c_5, "", rec_streams_c5, absorb_fwht64=True)
+    assert int((rec_streams_c5["s0_data"].reshape(4, 1, 3).int() - host_sl_c5.int()).abs().max()) == 0
+    assert torch.allclose(rec_streams_c5["s0_rscale"].reshape(1), host_sc_c5, rtol=1e-4, atol=1e-4)
 
 
 def test_block_split_sum_compact_packing_and_live_gpu_roundtrip_03_l31() -> None:
@@ -646,7 +657,7 @@ def test_block_split_sum_compact_packing_and_live_gpu_roundtrip_03_l31() -> None
     w_hat_mr, pb_mr = co.dequant_packed_codec_expr(w_intra, mr_child)
     assert torch.isfinite(w_hat_mr).all() and pb_mr > 0
 
-    # 7. Codex counterexample: 6-wide phase-2 complex Ozaki child + 58-wide INT4 on 16x64 must reconstruct (16, 64) cleanly!
+    # 7. Codex counterexample: 6-wide phase-2 complex Ozaki child + 58-wide INT4 on 16x64 must reconstruct (16, 64) AND match encode/decode block_bytes!
     cplx_oz_child = ca.BlockSplitSum(
         (
             ca.BlockStratum("oz", 6, ca.OzakiCrtCode(moduli=(241, 233), mantissa_bits=12, phase_bits=2, is_complex=True, unsigned_intra_block=False)),
@@ -655,6 +666,12 @@ def test_block_split_sum_compact_packing_and_live_gpu_roundtrip_03_l31() -> None
     )
     w_hat_coz, pb_coz = co.dequant_packed_codec_expr(w_intra, cplx_oz_child)
     assert tuple(w_hat_coz.shape) == (16, 64) and torch.isfinite(w_hat_coz).all() and pb_coz > 0
+    enc_coz = lower_codec_expr(cplx_oz_child, direction="encode", skip_fwht=True)
+    dec_coz = lower_codec_expr(cplx_oz_child, direction="decode", skip_fwht=True)
+    enc_bb_coz = {sp.name: sp.block_bytes for sp in enc_coz.outputs}
+    dec_bb_coz = {sp.name: sp.block_bytes for sp in dec_coz.inputs}
+    assert enc_bb_coz["s0_data"] == dec_bb_coz["s0_data"] == 12
+    assert enc_bb_coz["s0_rscale"] == dec_bb_coz["s0_rscale"] == 4
 
 
 def test_pbt_abi_rate_invariant_across_compositional_trees_03_l32() -> None:
@@ -692,6 +709,13 @@ def test_pbt_abi_rate_invariant_across_compositional_trees_03_l32() -> None:
     _, pb_16i4 = co.dequant_packed_codec_expr(w64, sixteen_i4)
     assert math.isclose((pb_16i4 * 8.0) / float(w64.numel()), 8.0, abs_tol=1e-6)
     assert math.isclose(ca.effective_bpe(sixteen_i4), 8.0, abs_tol=1e-6)
+
+    # Codex's explicit counterexample #4: sixteen 4-wide phase-2 two-modulus Ozaki strata on 16x64 (8B payload + 4B rscale per stratum -> 24.0 bpe exact)!
+    oz2_cplx = ca.OzakiCrtCode(moduli=(241, 233), mantissa_bits=12, phase_bits=2, is_complex=True, unsigned_intra_block=False)
+    sixteen_oz = ca.BlockSplitSum(tuple(ca.BlockStratum(f"s{j}", 4, oz2_cplx) for j in range(16)))
+    _, pb_16oz = co.dequant_packed_codec_expr(w64, sixteen_oz)
+    assert math.isclose((pb_16oz * 8.0) / float(w64.numel()), 24.0, abs_tol=1e-6)
+    assert math.isclose(ca.effective_bpe(sixteen_oz), 24.0, abs_tol=1e-6)
 
     leaf_pool: tuple[ca.CodecExpr, ...] = (
         ca.ATOM_INT8,

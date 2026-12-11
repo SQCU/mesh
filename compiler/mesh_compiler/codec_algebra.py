@@ -817,9 +817,14 @@ def _stratum_compact_block_bits(expr: CodecExpr, w_s: int) -> float:
         meta = 16 if core.scale_fmt == ScaleFmt.BLK64_FP16 else 0
         return float(pay + meta)
     if isinstance(core, OzakiCrtCode):
-        active_cp = int(core.active_phase_channels) if core.is_complex else 1
-        k_ws = max(1, (w_s + active_cp - 1) // active_cp) if core.is_complex else w_s
-        return float(k_ws * active_cp * len(core.moduli) * 8)
+        from .ozaki_cyclotomic import ozaki_effective_block_size
+        is_cplx = bool(core.is_complex and int(core.active_phase_channels) > 1)
+        active_cp = int(core.active_phase_channels) if is_cplx else 1
+        k_ws = max(1, (w_s + active_cp - 1) // active_cp) if is_cplx else w_s
+        eff_bk = ozaki_effective_block_size(k_ws, int(core.block_size))
+        n_oz_blks = max(1, k_ws // eff_bk)
+        n_planes = 3 if (bool(core.unsigned_intra_block) and not is_cplx) else 1
+        return float(k_ws * active_cp * len(core.moduli) * 8 + n_planes * n_oz_blks * 32)
     return float(w_s) * _bpe_of(expr, False)
 
 

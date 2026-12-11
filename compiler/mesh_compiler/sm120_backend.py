@@ -348,10 +348,6 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                             sa_e = op_attrs.get("act_scale_edge") or sb_map.get("row_scale") or sb_map.get("blk64_scale")
                         elif key in ("act_hi_edge", "hi_data"):
                             sa_e = op_attrs.get("act_hi_edge") or sb_map.get("hi_data")
-                        elif key == "act_nv4_data":
-                            sa_e = next((v for k, v in sb_map.items() if k.endswith("_data") and k != "hi_data"), None)
-                        elif key == "act_nv4_scale":
-                            sa_e = next((v for k, v in sb_map.items() if k.endswith("_scale")), None) or sb_map.get("blk64_scale")
                     if not isinstance(sa_e, str) or not sa_e:
                         raise UnsupportedMeshIROpError(f"Op {sop.op_id!r} ptr_binding {pnm!r} missing required sideband {key!r}")
                     in_sp_b.append((ensure_slot(sa_e), pi))

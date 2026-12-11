@@ -49,6 +49,7 @@ class DequantAtomOp:
     coset_buf: str | None = None; entropy_wrap: str | None = None; rans_words_buf: str | None = None
     rans_lut_buf: str | None = None; rans_state_buf: str | None = None; rans_count_buf: str | None = None; mealy_alpha_idx: int = 4
     group_dim: int = 1; mr_col_pack: int = 1; mr_base_w: int = 1; mr_radices: tuple[int, ...] = (); mr_unsigned_dense: bool = False
+    ozaki_moduli: tuple[int, ...] = (); ozaki_unsigned: bool = False; ozaki_phase_bits: int = 1; ozaki_is_complex: bool = False; ozaki_block_size: int = 64
 
 @dataclass(frozen=True)
 class ScaleApplyOp:
@@ -204,6 +205,8 @@ class _LowerBuilder:
         from .ozaki_cyclotomic import ozaki_effective_block_size
         oz_scale_bb: dict[str, int] = {}
         oz_data_bb: dict[str, int] = {}
+        load_buf_by_ssa = {op.out: op.buf_name for op in self.ops[op_start:] if isinstance(op, LoadBitsOp)}
+        rscale_by_src = {op.src: op.row_scale_buf for op in self.ops[op_start:] if isinstance(op, ScaleApplyOp) and op.row_scale_buf}
         for idx in range(op_start, len(self.ops)):
             op = self.ops[idx]
             if isinstance(op, QuantEncodeOp) and op.atom_kind == "OZAKI_CRT_I8":
@@ -217,6 +220,18 @@ class _LowerBuilder:
                     oz_scale_bb[op.scale_buf] = 4 * n_planes * n_oz_blks
                 n_mod = len(op.ozaki_moduli) if op.ozaki_moduli else 3
                 oz_data_bb[op.out_buf] = k_eff * active_cp * n_mod
+            elif isinstance(op, DequantAtomOp) and op.atom_kind == "OZAKI_CRT_I8":
+                is_cplx = bool(op.ozaki_is_complex and int(op.ozaki_phase_bits) > 1)
+                active_cp = (1 << max(0, int(op.ozaki_phase_bits) - 1)) if is_cplx else 1
+                k_eff = max(1, (int(w_s) + active_cp - 1) // active_cp) if is_cplx else int(w_s)
+                eff_bk = ozaki_effective_block_size(k_eff, int(op.ozaki_block_size))
+                n_oz_blks = max(1, k_eff // eff_bk)
+                n_planes = 3 if (bool(op.ozaki_unsigned) and not is_cplx) else 1
+                if (rb_nm := rscale_by_src.get(op.out)) is not None:
+                    oz_scale_bb[rb_nm] = 4 * n_planes * n_oz_blks
+                if (db_nm := load_buf_by_ssa.get(op.src)) is not None:
+                    n_mod = len(op.ozaki_moduli) if op.ozaki_moduli else 3
+                    oz_data_bb[db_nm] = k_eff * active_cp * n_mod
         for idx in range(spec_start, len(spec_list)):
             sp = spec_list[idx]
             if sp.is_scalar or sp.block_bytes <= 0:
@@ -337,12 +352,26 @@ class _LowerBuilder:
             ])
             return sv_lr
         if isinstance(expr, OzakiCrtCode):
+            from .ozaki_cyclotomic import ozaki_effective_block_size
             dn, rb, rv, dv, sv = f"{pfx}data", f"{pfx}rscale", self.next_ssa("oz_bits"), self.next_ssa("oz_deq"), self.next_ssa("oz_sc")
-            self.add_input(BufferSpec(dn, "i8", "payload", 64 * expr.total_slices))
-            self.add_input(BufferSpec(rb, "f32", "row_scale", 4))
+            is_cplx = bool(expr.is_complex and int(expr.active_phase_channels) > 1)
+            active_cp = int(expr.active_phase_channels) if is_cplx else 1
+            k_tile = max(1, 64 // active_cp) if is_cplx else 64
+            eff_bk_tile = ozaki_effective_block_size(k_tile, int(expr.block_size))
+            n_oz_blks_tile = max(1, k_tile // eff_bk_tile)
+            n_sc_planes = 3 if (bool(expr.unsigned_intra_block) and not is_cplx) else 1
+            self.add_input(BufferSpec(dn, "i8", "payload", 64 * len(expr.moduli)))
+            self.add_input(BufferSpec(rb, "f32", "row_scale", 4 * n_sc_planes * n_oz_blks_tile))
             self.ops.extend([
                 LoadBitsOp(rv, dn, 8, "byte", 64, signed=True, stratum=pfx.rstrip("_")),
-                DequantAtomOp(dv, rv, "OZAKI_CRT_I8", None, 0, 0, "i8"),
+                DequantAtomOp(
+                    dv, rv, "OZAKI_CRT_I8", None, 0, 0, "i8",
+                    ozaki_moduli=tuple(int(m) for m in expr.moduli),
+                    ozaki_unsigned=bool(expr.unsigned_intra_block and not is_cplx),
+                    ozaki_phase_bits=int(expr.phase_bits),
+                    ozaki_is_complex=is_cplx,
+                    ozaki_block_size=max(1, int(expr.block_size) or 64),
+                ),
                 ScaleApplyOp(sv, dv, None, "none", 64, rb, "row_f32"),
             ])
             return sv

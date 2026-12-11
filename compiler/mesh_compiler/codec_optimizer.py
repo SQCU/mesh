@@ -1075,6 +1075,23 @@ def _pack_streams_recursive(wf: torch.Tensor, expr: CodecExpr, pfx: str, out: di
             inner_bases = tuple(b for b in unw_b.ortho_bases if b != ca.IDENTITY_BASIS and b.kind != OrthoKind.NONE)
             if inner_bases and w_s < 64 and ((w_s & (w_s - 1)) != 0 or w_s < 2):
                 raise ValueError(f"BlockSplitSum inner Hadamard OrthoWrap requires power-of-two stratum width >= 2, got width={w_s}")
+            if isinstance(unw_b.core, ca.OzakiCrtCode) and w_s < 64:
+                # Pack compact Ozaki strata directly at exact width w_s so q_max, sub-blocks, and block means match GPU encode bit-for-bit.
+                oz_in = slice_w
+                if absorb_fwht64 and inner_bases:
+                    for b_in in inner_bases:
+                        oz_in = _apply_ortho_torch(oz_in, b_in, inverse=False)
+                oz_hat_flat, oz_sl_flat, oz_sc_flat = pack_ozaki_iii_2d(oz_in.reshape(n * nb, w_s).contiguous(), unw_b.core)
+                oz_hat = oz_hat_flat.reshape(n, nb, w_s)
+                if absorb_fwht64 and inner_bases:
+                    for b_in in reversed(inner_bases):
+                        oz_hat = _apply_ortho_torch(oz_hat, b_in, inverse=True)
+                hat[..., pos : pos + w_s] = oz_hat
+                n_sl_oz, k_ws_oz = int(oz_sl_flat.shape[0]), int(oz_sl_flat.shape[-1])
+                out[f"{spfx}data"] = oz_sl_flat.reshape(n_sl_oz, n, nb, k_ws_oz).contiguous()
+                out[f"{spfx}rscale"] = oz_sc_flat.contiguous()
+                pos += w_s
+                continue
             if absorb_fwht64 and inner_bases:
                 for b_in in inner_bases:
                     slice_w = _apply_ortho_torch(slice_w, b_in, inverse=False)
