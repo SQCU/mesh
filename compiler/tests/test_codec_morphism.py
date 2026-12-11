@@ -540,6 +540,23 @@ def test_ozaki_crt_forward_encode_live_gpu_real_and_complex_03_l24() -> None:
     assert int((rec_streams_c5["s0_data"].reshape(4, 1, 3).int() - host_sl_c5.int()).abs().max()) == 0
     assert torch.allclose(rec_streams_c5["s0_rscale"].reshape(1), host_sc_c5, rtol=1e-4, atol=1e-4)
 
+    # Codex counterexample: unfolded DiagonalGauge wrapping compact 5-lane Ozaki stratum must emit s0_diag, s0_dg_data, s0_dg_rscale!
+    oz_dg_5 = ca.BlockSplitSum(
+        (
+            ca.BlockStratum("oz", 5, ca.DiagonalGauge(ca.OzakiCrtCode(moduli=(241, 233), mantissa_bits=12, phase_bits=2, is_complex=True, unsigned_intra_block=False), alpha=0.5, folded_into_norm=False)),
+            ca.BlockStratum("rest", 59, ca.ATOM_INT8),
+        )
+    )
+    dg_streams_c5: dict[str, torch.Tensor] = {}
+    co._pack_streams_recursive(x_5.reshape(1, 64), oz_dg_5, "", dg_streams_c5, absorb_fwht64=True)
+    dec_dg_5 = lower_codec_expr(oz_dg_5, direction="decode", skip_fwht=True)
+    enc_dg_5 = lower_codec_expr(oz_dg_5, direction="encode", skip_fwht=True)
+    assert {"s0_diag", "s0_dg_data", "s0_dg_rscale"}.issubset(dg_streams_c5.keys())
+    assert int(dg_streams_c5["s0_dg_data"].numel()) == 12
+    assert int(dg_streams_c5["s0_diag"].numel()) == 64
+    assert {sp.name for sp in dec_dg_5.inputs if sp.name.startswith("s0_")} == {"s0_diag", "s0_dg_data", "s0_dg_rscale"}
+    assert {sp.name for sp in enc_dg_5.outputs if sp.name.startswith("s0_")} == {"s0_dg_data", "s0_dg_rscale"}
+
 
 def test_block_split_sum_compact_packing_and_live_gpu_roundtrip_03_l31() -> None:
     """Verify BlockSplitSum compact packing, CUDA byte-pointer safety, odd/partial offsets, and live GPU execution."""

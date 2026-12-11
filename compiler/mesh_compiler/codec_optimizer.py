@@ -1076,20 +1076,39 @@ def _pack_streams_recursive(wf: torch.Tensor, expr: CodecExpr, pfx: str, out: di
             if inner_bases and w_s < 64 and ((w_s & (w_s - 1)) != 0 or w_s < 2):
                 raise ValueError(f"BlockSplitSum inner Hadamard OrthoWrap requires power-of-two stratum width >= 2, got width={w_s}")
             if isinstance(unw_b.core, ca.OzakiCrtCode) and w_s < 64:
-                # Pack compact Ozaki strata directly at exact width w_s so q_max, sub-blocks, and block means match GPU encode bit-for-bit.
-                oz_in = slice_w
-                if absorb_fwht64 and inner_bases:
-                    for b_in in inner_bases:
-                        oz_in = _apply_ortho_torch(oz_in, b_in, inverse=False)
+                # Pack compact Ozaki strata directly at exact width w_s while preserving outer DiagonalGauge & OrthoWrap streams.
+                oz_in = slice_w.clone()
+                cur_pfx = spfx
+                inv_steps: list[tuple[str, Any]] = []
+                for tr in unw_b.outer_to_inner:
+                    if isinstance(tr, ca.DiagonalGauge):
+                        if not tr.folded_into_norm:
+                            oz_2d = oz_in.reshape(n, nb * w_s)
+                            chan_rms = oz_2d.pow(2).mean(dim=0).sqrt().clamp_min(1e-6)
+                            geo = torch.exp(chan_rms.log().mean())
+                            alpha_g = max(0.0, min(1.0, float(tr.alpha)))
+                            d_w = (geo / chan_rms).pow(alpha_g).clamp(0.125, 8.0).to(torch.float32).reshape(nb, w_s)
+                            d_full = torch.ones((nb, 64), dtype=torch.float32, device=wf.device)
+                            d_full[:, pos : pos + w_s] = d_w
+                            out[f"{cur_pfx}diag"] = d_full.reshape(nb * 64).contiguous()
+                            oz_in = (oz_in * d_w.unsqueeze(0)).contiguous()
+                            inv_steps.append(("diag", d_w))
+                            cur_pfx = f"{cur_pfx}dg_"
+                    elif isinstance(tr, ca.OrthoWrap) and absorb_fwht64:
+                        if tr.basis != ca.IDENTITY_BASIS and tr.basis.kind != OrthoKind.NONE:
+                            oz_in = _apply_ortho_torch(oz_in, tr.basis, inverse=False)
+                            inv_steps.append(("ortho", tr.basis))
                 oz_hat_flat, oz_sl_flat, oz_sc_flat = pack_ozaki_iii_2d(oz_in.reshape(n * nb, w_s).contiguous(), unw_b.core)
                 oz_hat = oz_hat_flat.reshape(n, nb, w_s)
-                if absorb_fwht64 and inner_bases:
-                    for b_in in reversed(inner_bases):
-                        oz_hat = _apply_ortho_torch(oz_hat, b_in, inverse=True)
+                for kind_inv, obj_inv in reversed(inv_steps):
+                    if kind_inv == "ortho":
+                        oz_hat = _apply_ortho_torch(oz_hat, obj_inv, inverse=True)
+                    else:
+                        oz_hat = (oz_hat / obj_inv.unsqueeze(0)).contiguous()
                 hat[..., pos : pos + w_s] = oz_hat
                 n_sl_oz, k_ws_oz = int(oz_sl_flat.shape[0]), int(oz_sl_flat.shape[-1])
-                out[f"{spfx}data"] = oz_sl_flat.reshape(n_sl_oz, n, nb, k_ws_oz).contiguous()
-                out[f"{spfx}rscale"] = oz_sc_flat.contiguous()
+                out[f"{cur_pfx}data"] = oz_sl_flat.reshape(n_sl_oz, n, nb, k_ws_oz).contiguous()
+                out[f"{cur_pfx}rscale"] = oz_sc_flat.contiguous()
                 pos += w_s
                 continue
             if absorb_fwht64 and inner_bases:
