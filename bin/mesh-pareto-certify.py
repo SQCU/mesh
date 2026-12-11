@@ -62,7 +62,7 @@ from mesh_pareto_stats import (  # noqa: E402
     pareto_frontier_indices,
 )
 
-DOMAIN_SPEC_VERSION = 8
+DOMAIN_SPEC_VERSION = 9
 DEFAULT_ROLLING_SEED = 0x20261208
 DEFAULT_LEDGER_REL = Path("etc/pareto-certificates/ledger.jsonl")
 REMOTE_STAGE_REL = "mesh-pareto-stage"
@@ -839,7 +839,20 @@ def _build_ir_and_reference(
             ref = (x.float() @ w0.float().T) @ w1.float().T
 
         elif spec.topology in ("ad_linear_bwd", "ad_gate_up_bwd"):
+            from mesh_compiler.codec_algebra import RAD_FWHT64_BASIS
             from mesh_compiler.tile_graph_ad import differentiate_mesh_ir_graph
+
+            def _apply_rad_fwht64(t_in: Any) -> Any:
+                mask = int(RAD_FWHT64_BASIS.rad_sign_mask)
+                signs = torch.tensor([-1.0 if ((mask >> i) & 1) else 1.0 for i in range(64)], dtype=torch.float32)
+                x0 = t_in.reshape(-1, 64).float() * signs
+                h = 1
+                while h < 64:
+                    x0 = x0.reshape(-1, 64 // (2 * h), 2, h)
+                    a_h, b_h = x0[:, :, 0, :], x0[:, :, 1, :]
+                    x0 = torch.stack([a_h + b_h, a_h - b_h], dim=2).reshape(-1, 64)
+                    h *= 2
+                return (x0 * (64.0 ** -0.5)).reshape(t_in.shape)
 
             x = _mk_x(M, D_in)
             if spec.topology == "ad_linear_bwd":
@@ -873,14 +886,17 @@ def _build_ir_and_reference(
                     nd.inputs = ["y_fwd" if i == cot_nm else i for i in nd.inputs]
                     nodes.append(nd)
                 output_names = [gx_nm, gw_nm]
-                pin_edges = ["x", gx_nm, gw_nm]
+                # Keep coded dW natively in its RAD_FWHT64 weight frame (zero inverse-FWHT64 seam; verified independently against RAD_FWHT64(dW))
+                pin_edges = ["x", gx_nm] if use_had else ["x", gx_nm, gw_nm]
                 total_flops += 6.0 * float(M) * float(D_out) * float(D_in)
                 weight_bytes += float(D_out) * float(D_in) * (_codec_bpe(c0) / 8.0)
                 xf, wf = x.float(), w0.float()
                 yf = xf @ wf.T
-                ref_outputs = {gx_nm: (yf @ wf), gw_nm: (yf.T @ xf)}
+                dw_ref = yf.T @ xf
+                ref_outputs = {gx_nm: (yf @ wf), gw_nm: (_apply_rad_fwht64(dw_ref) if use_had else dw_ref)}
                 build_meta["remat_checkpoint_count"] = int(ad_res.remat_node_count)
                 build_meta["ad_grad_names"] = [gx_nm, gw_nm]
+                build_meta["ad_dw_native_hadamard"] = bool(use_had)
                 ref = ref_outputs[gx_nm]
             else:
                 wg = _mk_w(D_out, D_in)
@@ -921,7 +937,7 @@ def _build_ir_and_reference(
                     nd.inputs = ["y_fwd" if i == cot_nm else i for i in nd.inputs]
                     nodes.append(nd)
                 output_names = [gx_nm, gwg_nm, gwu_nm]
-                pin_edges = ["x", gx_nm, gwg_nm, gwu_nm]
+                pin_edges = ["x", gx_nm] if use_had else ["x", gx_nm, gwg_nm, gwu_nm]
                 total_flops += 12.0 * float(M) * float(D_out) * float(D_in)
                 weight_bytes += float(D_out) * float(D_in) * ((_codec_bpe(cg) + _codec_bpe(cu)) / 8.0)
                 xf_t = x.float().detach().requires_grad_(True)
@@ -930,9 +946,14 @@ def _build_ir_and_reference(
                 yf_t = _apply_act_f32(xf_t @ wg_t.T, spec.activation) * (xf_t @ wu_t.T)
                 (0.5 * (yf_t * yf_t).sum()).backward()
                 assert xf_t.grad is not None and wg_t.grad is not None and wu_t.grad is not None
-                ref_outputs = {gx_nm: xf_t.grad.detach(), gwg_nm: wg_t.grad.detach(), gwu_nm: wu_t.grad.detach()}
+                ref_outputs = {
+                    gx_nm: xf_t.grad.detach(),
+                    gwg_nm: (_apply_rad_fwht64(wg_t.grad.detach()) if use_had else wg_t.grad.detach()),
+                    gwu_nm: (_apply_rad_fwht64(wu_t.grad.detach()) if use_had else wu_t.grad.detach()),
+                }
                 build_meta["remat_checkpoint_count"] = int(ad_res.remat_node_count)
                 build_meta["ad_grad_names"] = [gx_nm, gwg_nm, gwu_nm]
+                build_meta["ad_dw_native_hadamard"] = bool(use_had)
                 ref = ref_outputs[gx_nm]
 
         else:
@@ -971,7 +992,7 @@ def _probe_apple_node_live(ssh_host: str, host_id: str, *, probe_tb_ip: bool) ->
             "ll=$(echo \"$out\" | awk '/inet6 fe80::/{print $2; exit}' | cut -d% -f1); "
             "[ -n \"$ll\" ] || continue; "
             "echo \"IFACE:$i:$mtu:$ll\"; "
-            "ping6 -c 3 -i 0.05 \"ff02::1%$i\" 2>/dev/null | grep 'bytes from' | head -n 12 | sed \"s/^/PING:$i:/\"; "
+            "ping6 -c 5 -i 0.03 \"ff02::1%$i\" 2>/dev/null | grep 'bytes from' | head -n 20 | sed \"s/^/PING:$i:/\"; "
             "done"
         )
     res = subprocess.run(

@@ -1270,48 +1270,43 @@ def run_metal_tcp_dist_worker(
                     _tcp_recv_into(socks[parent_of[my_r]], bcast_buf)
                     out_t = _bytes_to_bf16(bcast_buf, tot_r)
             elif mode == "vcoll_allgatherv":
-                # 12-node ring allgatherv
+                # 12-node full-duplex ring allgatherv (concurrent send/recv threads)
                 nxt_r, prv_r = (my_r + 1) % ws, (my_r - 1) % ws
                 chunks: list[bytes | None] = [None] * ws
                 chunks[my_r] = _tensor_to_bytes(x_local)
                 cur_send_idx = my_r
-                for _step in range(ws - 1):
-                    recv_idx = (cur_send_idx - 1) % ws
-                    send_b = chunks[cur_send_idx]
-                    assert send_b is not None
-                    rx_b = bytearray(sh_rows[recv_idx] * row_b)
-                    # Alternate send/recv order by rank parity to prevent socket buffer deadlock
-                    if (my_r & 1) == 0:
-                        _tcp_send_all(socks[nxt_r], send_b)
+                with ThreadPoolExecutor(max_workers=1) as tx_ex:
+                    for _step in range(ws - 1):
+                        recv_idx = (cur_send_idx - 1) % ws
+                        send_b = chunks[cur_send_idx]
+                        assert send_b is not None
+                        rx_b = bytearray(sh_rows[recv_idx] * row_b)
+                        tx_f = tx_ex.submit(_tcp_send_all, socks[nxt_r], send_b)
                         _tcp_recv_into(socks[prv_r], rx_b)
-                    else:
-                        _tcp_recv_into(socks[prv_r], rx_b)
-                        _tcp_send_all(socks[nxt_r], send_b)
-                    chunks[recv_idx] = bytes(rx_b)
-                    cur_send_idx = recv_idx
+                        tx_f.result()
+                        chunks[recv_idx] = bytes(rx_b)
+                        cur_send_idx = recv_idx
                 joined = b"".join(c for c in chunks if c is not None)
                 out_t = _bytes_to_bf16(joined, tot_r)
             else:
-                # 12-node ring reduce-scatterv with real Apple M6 Metal GPU AIR add folds!
+                # 12-node full-duplex ring reduce-scatterv with real Apple M6 Metal GPU AIR add folds!
                 nxt_r, prv_r = (my_r + 1) % ws, (my_r - 1) % ws
                 cur_idx = (my_r - 1) % ws
                 with allow_compiler_frontend():
                     cur_t = x_local[offs[cur_idx] : offs[cur_idx] + sh_rows[cur_idx]].contiguous()
-                for _step in range(ws - 1):
-                    recv_idx = (cur_idx - 1) % ws
-                    send_b = _tensor_to_bytes(cur_t)
-                    rx_b = bytearray(sh_rows[recv_idx] * row_b)
-                    if (my_r & 1) == 0:
-                        _tcp_send_all(socks[nxt_r], send_b)
+                with ThreadPoolExecutor(max_workers=1) as tx_ex:
+                    for _step in range(ws - 1):
+                        recv_idx = (cur_idx - 1) % ws
+                        send_b = _tensor_to_bytes(cur_t)
+                        rx_b = bytearray(sh_rows[recv_idx] * row_b)
+                        tx_f = tx_ex.submit(_tcp_send_all, socks[nxt_r], send_b)
                         _tcp_recv_into(socks[prv_r], rx_b)
-                    else:
-                        _tcp_recv_into(socks[prv_r], rx_b)
-                        _tcp_send_all(socks[nxt_r], send_b)
-                    rx_t = _bytes_to_bf16(rx_b, sh_rows[recv_idx])
-                    with allow_compiler_frontend():
-                        loc_sl = x_local[offs[recv_idx] : offs[recv_idx] + sh_rows[recv_idx]].contiguous()
-                    cur_t = add_execs[sh_rows[recv_idx]].run(loc_sl, rx_t)
-                    cur_idx = recv_idx
+                        tx_f.result()
+                        rx_t = _bytes_to_bf16(rx_b, sh_rows[recv_idx])
+                        with allow_compiler_frontend():
+                            loc_sl = x_local[offs[recv_idx] : offs[recv_idx] + sh_rows[recv_idx]].contiguous()
+                        cur_t = add_execs[sh_rows[recv_idx]].run(loc_sl, rx_t)
+                        cur_idx = recv_idx
                 out_t = cur_t
             dt_us = (time.perf_counter() - tw0) * 1e6
             return dt_us, dt_us
