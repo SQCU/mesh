@@ -246,8 +246,10 @@ class FabricCodecCostModel:
         caps = self.dma_caps if self.dma_caps is not None else DmaDriverCaps()
         pg_b = max(1, int(caps.page_bytes))
         p, rf = max(1, p), (float(max(1, p) - 1) / float(max(1, p)) if p > 1 else 0.0)
+        raw_eb = float(pd.get("elem_bytes", 2.0) or 2.0)
+        raw_bpe = 8.0 * raw_eb
         ce, inh = self.resolve_codec_expr(nd, child_nodes=child_nodes)
-        bpe, kl_pen = 16.0, 0.0
+        bpe, kl_pen = raw_bpe, 0.0
         if ce is not None:
             bpe, kl_v, ok = self.evaluate_codec(ce)
             if not ok: return math.inf
@@ -255,14 +257,13 @@ class FabricCodecCostModel:
         elif op in _QUANT_CODEC_OPS: bpe = float(pd.get("bpe", 4.5 if op == "quant_nvfp4" else 8.0))
         elif op in _COLLECTIVE_OPS:
             qc = next((c for c in child_nodes if c.op in _QUANT_CODEC_OPS), None)
-            bpe = float(_payload_to_dict(qc.payload).get("bpe", 4.5 if qc.op == "quant_nvfp4" else 8.0)) if qc else float(pd.get("unquant_bpe", pd.get("bpe", 16.0)))
+            bpe = float(_payload_to_dict(qc.payload).get("bpe", 4.5 if qc.op == "quant_nvfp4" else 8.0)) if qc else float(pd.get("unquant_bpe", pd.get("bpe", raw_bpe)))
         tk = float(max(1, int(pd.get("top_k", 1)))) if op == "ep_dispatch" else (float(max(1, int(_payload_to_dict(dc.payload).get("top_k", 1)))) if (op in _QUANT_CODEC_OPS and (dc := next((c for c in child_nodes if c.op == "ep_dispatch"), None))) else 1.0)
-        raw_eb = float(pd.get("elem_bytes", 2.0) or 2.0)
-        eff_b, wire_b = n_b * tk, n_b * tk * (bpe / (8.0 * raw_eb))
+        eff_b, wire_b = n_b * tk, n_b * tk * (bpe / raw_bpe)
         dram_bytes_per_us = max(1e-6, dbw * 1e3)
         dram_2x = lu + (2.0 * n_b / dram_bytes_per_us)
         skip_fwht = bool(pd.get("skip_fwht", False)) or any(c.op in _FWHT_OPS for c in child_nodes)
-        no_enc = bpe >= (8.0 * raw_eb) or inh
+        no_enc = bpe >= raw_bpe or inh
         wire_tag = ""
         if ce is not None:
             from .codec_algebra import codec_expr_tag
@@ -499,7 +500,8 @@ class EGraph:
                                     if q_aux or k_aux:
                                         rp_d["n_q_aux"] = len(q_aux)
                                         rp_d["n_k_aux"] = len(k_aux)
-                                        rp_d["same_pos"] = bool(q_aux == k_aux)
+                                        # Shared runtime (cos, sin) tables still have distinct row angles for off-diagonal (i != j) scores.
+                                        rp_d["same_pos"] = False
                                     elif "rope_angle_rad" in pq and "rope_angle_rad" in pk:
                                         rel_a = float(pq["rope_angle_rad"]) - float(pk["rope_angle_rad"])
                                         rp_d["rel_angle_rad"] = rel_a
@@ -782,7 +784,8 @@ def mesh_ir_to_egraph(
                 en_op = "reducescatter_sum"
             else:
                 en_op = ck.replace("_", "")
-            pay_d: dict[str, Any] = {"monoid_kind": mk, "group": str(ad.get("group", ad.get("group_name", "tp")))}
+            ceff_grp = getattr(getattr(getattr(nd, "effects", None), "collective", None), "group_name", None)
+            pay_d: dict[str, Any] = {"monoid_kind": mk, "group": str(ad.get("group", ad.get("group_name", ceff_grp or "tp")))}
             if nb > 0:
                 pay_d["logical_bytes"] = nb
             in_dt = int(getattr(values.get(inps[0]), "mg_dtype", getattr(nd, "mg_dtype", 0)) or 0) if inps else int(getattr(nd, "mg_dtype", 0) or 0)

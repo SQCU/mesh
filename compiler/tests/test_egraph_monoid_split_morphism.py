@@ -1538,3 +1538,71 @@ def test_codex_round2_counterexamples_04() -> None:
     st_f32 = PhysicalEdgeRepr(basis=IdentityBasis(), gauge=UnitGauge(), codec=_ca.ATOM_FP32)
     tp_max_dp = _build_transfer_tile_program(sp_max, st_f32, st_f32)
     assert tp_max_dp.monoid.resolved_combine_ir == MAX_COMBINE_IR and tp_max_dp.monoid.carrier_shapes == ((2, 3),)
+
+    # --- Codex Round-4 counterexample probes ---
+    # (L17d) CollectiveEffect(group_name="experts", payload_count=2) with no redundant `group` attr preserves group_name="experts"
+    g_exp = MeshIRGraph(
+        values={"x": IRValue("x", (16, 64), 0, 16 * 64 * 2, buf_kind=1), "y": IRValue("y", (16, 64), 0, 16 * 64 * 2, buf_kind=1)},
+        nodes=[
+            IRNode(
+                kind=MG_OP_ALLREDUCE, mg_dtype=0, inputs=["x"], outputs=["y"], u=[16 * 64, 0, 0, 0, 0, 0, 0, 0],
+                attrs={"node_id": "ar_exp", "collective_kind": "allreduce"},
+                effects=EffectSpec(reads=("x",), writes=("y",), collective=CollectiveEffect(kind="allreduce", group_name="experts", payload_count=2, group_ranks=(0, 1))),
+                op=TransferOp(collective_kind="allreduce"),
+            )
+        ],
+    )
+    eg_ex, ve_ex, nm_ex = mesh_ir_to_egraph(g_exp)
+    _c_ex, ext_ex, _w_ex = eg_ex.extract_with_model(ve_ex["y"], FabricCodecCostModel(default_world_size=2, node_arch=M5_MAX_NODE))
+    g_ex_out = extracted_expr_to_mesh_ir(ext_ex, g_exp, root_outputs=("y",), node_map=nm_ex, world_size=2)
+    assert g_ex_out.nodes[0].effects.collective is not None
+    assert g_ex_out.nodes[0].effects.collective.group_name == "experts"
+    assert g_ex_out.nodes[0].effects.collective.payload_count == 2
+
+    # (L21c) Shared runtime (cos, sin) tables on multi-row Q and K must NOT cancel off-diagonal dot scores!
+    g_sh_rope = MeshIRGraph(
+        values={
+            nm: IRValue(nm, (2, 2), 2, 16, buf_kind=1)
+            for nm in ("q", "k", "cos", "sin", "rq", "rk", "s")
+        },
+        nodes=[
+            IRNode(kind=MG_OP_HEAD_NORM_ROPE, mg_dtype=2, inputs=["q", "cos", "sin"], outputs=["rq"], u=[2, 2, 0, 0, 0, 0, 0, 0], attrs={"node_id": "rq_sh"}, op=FrameCastOp(src_basis="id", dst_basis="rope")),
+            IRNode(kind=MG_OP_HEAD_NORM_ROPE, mg_dtype=2, inputs=["k", "cos", "sin"], outputs=["rk"], u=[2, 2, 0, 0, 0, 0, 0, 0], attrs={"node_id": "rk_sh"}, op=FrameCastOp(src_basis="id", dst_basis="rope")),
+            IRNode(kind=MG_OP_LINEAR, mg_dtype=2, inputs=["rq", "rk"], outputs=["s"], u=[2, 2, 2, 0, 0, 0, 0, 0], attrs={"node_id": "dk_sh", "op": "dot_qk"}, op=ContractOp()),
+        ],
+    )
+    rep_sh = canonicalize_graph_via_egraph(g_sh_rope, node=M5_MAX_NODE, cost_model=FabricCodecCostModel(default_world_size=1, node_arch=M5_MAX_NODE))
+    dot_sh = next(n for n in rep_sh.graph.nodes if "s" in n.outputs)
+    assert not bool(dot_sh.attrs.get("same_pos_cancelled", False))
+    assert {"cos", "sin"}.issubset({i for nd in rep_sh.graph.nodes for i in nd.inputs if i is not None})
+
+    # (L22c) Uncompressed 1 MiB FP32 (elem_bytes=4) P2P transfer matches compute_physical_wire_transfer_cost bit-for-bit
+    c_raw_f32 = cm_p2p.node_cost(ENode("p2p", (0,), (("elem_bytes", 4), ("logical_bytes", 1_048_576))))
+    _, _, _, ref_raw_f32 = compute_physical_wire_transfer_cost(
+        1_048_576 // 4, "fp32", codec_expr=None, raw_bytes_per_elem=4.0,
+        node=M5_MAX_NODE, bw_gbs=bw_p, latency_us=alpha_p, caps=DmaDriverCaps(),
+        basis_hoisted=False, dram_bytes_per_us=max(1e-6, dbw_p * 1e3), launch_alpha_us=lu_p,
+    )
+    assert abs(c_raw_f32 - ref_raw_f32) < 1e-4, f"Uncompressed FP32 p2p mismatch: {c_raw_f32} vs {ref_raw_f32}"
+
+    # (L27c) Named monoid_kind="max" with explicit carrier_shapes preserves ((2, 3),)
+    tp_named_max = lift_transfer_to_tile_ir("allreduce", 2, 3, 2, monoid_kind="max", carrier_shapes=((2, 3),))
+    assert tp_named_max.monoid.carrier_shapes == ((2, 3),), f"Expected ((2, 3),), got {tp_named_max.monoid.carrier_shapes}"
+
+    # (L29b) Every non-IO slot in cg_ms2 aliases _shared_pt_slot (>= 0) so sm120_graph_create succeeds
+    for s_idx in range(cg_ms2.num_io, cg_ms2.num_slots):
+        assert cg_ms2.slot_alias_base[s_idx] >= 0, f"Non-IO slot {s_idx} ({cg_ms2.slot_names[s_idx]}) has alias_base=-1"
+    if torch.cuda.is_available():
+        cg_ms2._ensure_native_handle(torch.device("cuda"))
+        assert cg_ms2._handle != 0, "sm120_graph_create returned null handle for 2-rank matrix_scan graph"
+        cg_ms2.close()
+
+    # (L30b) Rank 3 in 4-rank 8x65536 broadcast skips idle stage 0 (peer_mask=0b1000) and only emits active stage 1 (peer rank 1)
+    solved_bc4_r3 = compile_to_solved_tile_graph(g_bc4, SM120_NODE, input_names=["x"], output_names=["y"], fabric=fab4_bc, world_size=4, rank=3, participants=parts4)
+    cg_bc4_r3 = CompiledSM120MeshGraph(solved_bc4_r3, node=SM120_NODE, world_size=4, rank=3)
+    pub_r3 = [d for d in cg_bc4_r3.op_descs if int(d.op_kind) == SM120_GRAPH_OP_TILE_PUBLISH]
+    await_r3 = [d for d in cg_bc4_r3.op_descs if int(d.op_kind) == SM120_GRAPH_OP_TILE_AWAIT_FOLD]
+    assert len(pub_r3) == 1 and len(await_r3) == 1, f"Rank 3 emitted idle broadcast stage: pub={len(pub_r3)}, await={len(await_r3)}"
+    assert not any("__peer_tx_st0_" in nm for nm in cg_bc4_r3.slot_names), f"Rank 3 allocated idle stage-0 peer slot: {cg_bc4_r3.slot_names}"
+    for s_idx in range(cg_bc4_r3.num_io, cg_bc4_r3.num_slots):
+        assert cg_bc4_r3.slot_alias_base[s_idx] >= 0
