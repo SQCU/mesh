@@ -211,6 +211,9 @@ struct MeshMetalGraph {
     std::vector<__strong id> cbs4;
     int cbs_per_slot;
     __strong id rset4;
+    __strong id<MTLFence> in_fence4;
+    std::vector<__strong id<MTLFence>> stream_prev_fences4;
+    std::vector<__strong id<MTLFence>> step_sig_fences4;
 
     __strong id<MTLComputePipelineState> pso_done_inc;
     __strong id<MTLBuffer> done_flag_buf;
@@ -1184,78 +1187,47 @@ static int mtl4_multi_submit_impl(
         if (serialize_with_prev && g->step_event && step_gen > 0) {
             [q0 waitForEvent:g->step_event value:step_gen];
         }
-        {
-            auto [a0, c0] = next_cb();
-            id<MTL4ComputeCommandEncoder> ce = [c0 computeCommandEncoder];
-            if (use_input_blits) {
-                for (const auto &ib : g->inputs) {
-                    if (ib.nbytes > 0) {
-                        [ce copyFromBuffer:ib.ring_bufs[g_slot] sourceOffset:ib.ring_offs[g_slot] toBuffer:ib.dst_buf destinationOffset:ib.dst_off size:ib.nbytes];
+        // Single-CB Metal 4 multi-stream execution via per-stream MTLFence (zero CB splits!).
+        auto [a0, c0] = next_cb();
+        id<MTL4ComputeCommandEncoder> ce = [c0 computeCommandEncoder];
+        [ce barrierAfterQueueStages:(MTLStageDispatch | MTLStageBlit) beforeStages:(MTLStageDispatch | MTLStageBlit) visibilityOptions:MTL4VisibilityOptionDevice];
+        bool did_in_blit = false;
+        if (use_input_blits) {
+            for (const auto &ib : g->inputs) {
+                if (ib.nbytes > 0) {
+                    [ce copyFromBuffer:ib.ring_bufs[g_slot] sourceOffset:ib.ring_offs[g_slot] toBuffer:ib.dst_buf destinationOffset:ib.dst_off size:ib.nbytes];
+                    did_in_blit = true;
+                }
+            }
+            if (did_in_blit && g->in_fence4) {
+                [ce updateFence:g->in_fence4 afterEncoderStages:MTLStageBlit];
+            }
+        }
+        std::vector<bool> s_waited_in(g->num_streams, false), s_has_prev(g->num_streams, false), s_last_blit(g->num_streams, false);
+        for (size_t st_i = 0; st_i < g->steps.size(); st_i++) {
+            const auto &st = g->steps[st_i];
+            int sid = st.stream_id;
+            if (did_in_blit && !s_waited_in[sid] && g->in_fence4) {
+                [ce waitForFence:g->in_fence4 beforeEncoderStages:(MTLStageDispatch | MTLStageBlit)];
+                s_waited_in[sid] = true;
+            }
+            if (s_has_prev[sid] && (st.needs_barrier_before || st.kind == 2 || s_last_blit[sid]) && sid < (int)g->stream_prev_fences4.size() && g->stream_prev_fences4[sid]) {
+                [ce waitForFence:g->stream_prev_fences4[sid] beforeEncoderStages:(MTLStageDispatch | MTLStageBlit)];
+            }
+            for (const auto &w : st.stream_waits) {
+                for (size_t pj = 0; pj < st_i; pj++) {
+                    if (g->steps[pj].stream_id == w.first && g->steps[pj].has_stream_signal && g->steps[pj].stream_signal_off == w.second) {
+                        if (pj < g->step_sig_fences4.size() && g->step_sig_fences4[pj]) {
+                            [ce waitForFence:g->step_sig_fences4[pj] beforeEncoderStages:(MTLStageDispatch | MTLStageBlit)];
+                        }
+                        break;
                     }
                 }
             }
-            [ce endEncoding];
-            [c0 endCommandBuffer];
-            if (want_feedback) {
-                @autoreleasepool {
-                    std::shared_ptr<FeedbackState> fb_ref = g->fb_state;
-                    MTL4CommitOptions *opts = [MTL4CommitOptions new];
-                    [opts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) { fb_ref->start_sec[g_slot] = fb.GPUStartTime; }];
-                    [q0 commit:&c0 count:1 options:opts];
-                }
-            } else {
-                [q0 commit:&c0 count:1];
-            }
-            [q0 signalEvent:g->stream_events[0] value:(ev_base[0] + 1)];
-        }
-        for (int s = 1; s < g->num_streams; s++) {
-            [(id<MTL4CommandQueue>)g->q4[s] waitForEvent:g->stream_events[0] value:(ev_base[0] + 1)];
-        }
-        std::vector<id<MTL4CommandBuffer>> cur_cb(g->num_streams, nil);
-        std::vector<id<MTL4ComputeCommandEncoder>> cur_ce(g->num_streams, nil);
-        std::vector<bool> cur_has_disp(g->num_streams, false), cur_last_blit(g->num_streams, false);
-        auto flush_stream = [&](int sid) {
-            if (cur_ce[sid]) { [cur_ce[sid] endEncoding]; cur_ce[sid] = nil; }
-            if (cur_cb[sid]) {
-                [cur_cb[sid] endCommandBuffer];
-                id<MTL4CommandBuffer> c = cur_cb[sid];
-                [(id<MTL4CommandQueue>)g->q4[sid] commit:&c count:1];
-                cur_cb[sid] = nil; cur_has_disp[sid] = false; cur_last_blit[sid] = false;
-            }
-        };
-        auto ensure_stream_ce = [&](int sid) -> id<MTL4ComputeCommandEncoder> {
-            if (!cur_ce[sid]) {
-                auto [a, c] = next_cb();
-                cur_cb[sid] = c;
-                id<MTL4ComputeCommandEncoder> ce = [c computeCommandEncoder];
-                [ce barrierAfterQueueStages:(MTLStageDispatch | MTLStageBlit) beforeStages:(MTLStageDispatch | MTLStageBlit) visibilityOptions:MTL4VisibilityOptionDevice];
-                cur_ce[sid] = ce;
-            }
-            return cur_ce[sid];
-        };
-        for (const auto &st : g->steps) {
-            int sid = st.stream_id;
-            if (!st.stream_waits.empty()) {
-                flush_stream(sid);
-                id<MTL4CommandQueue> qs = (id<MTL4CommandQueue>)g->q4[sid];
-                for (const auto &w : st.stream_waits) {
-                    [qs waitForEvent:g->stream_events[w.first] value:(ev_base[w.first] + w.second)];
-                }
-            }
-            id<MTL4ComputeCommandEncoder> ce = ensure_stream_ce(sid);
             if (st.kind == 2) {
-                if (cur_has_disp[sid] && !cur_last_blit[sid]) {
-                    [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
-                }
                 [ce copyFromBuffer:st.blit_src sourceOffset:st.blit_src_off toBuffer:st.blit_dst destinationOffset:st.blit_dst_off size:st.blit_size];
-                cur_last_blit[sid] = true;
+                s_last_blit[sid] = true;
             } else {
-                if (cur_last_blit[sid]) {
-                    [ce barrierAfterEncoderStages:MTLStageBlit beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
-                    cur_last_blit[sid] = false;
-                } else if (st.needs_barrier_before && cur_has_disp[sid]) {
-                    [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
-                }
                 [ce setComputePipelineState:st.pso];
                 [ce setArgumentTable:(id<MTL4ArgumentTable>)st.slot_arg_tables[g_slot]];
                 if (st.kind == 1) {
@@ -1263,62 +1235,58 @@ static int mtl4_multi_submit_impl(
                 } else {
                     [ce dispatchThreadgroups:st.grid threadsPerThreadgroup:st.tg];
                 }
-                cur_has_disp[sid] = true;
+                s_last_blit[sid] = false;
             }
-            if (st.has_stream_signal) {
-                flush_stream(sid);
-                [(id<MTL4CommandQueue>)g->q4[sid] signalEvent:g->stream_events[sid] value:(ev_base[sid] + st.stream_signal_off)];
+            s_has_prev[sid] = true;
+            if (sid < (int)g->stream_prev_fences4.size() && g->stream_prev_fences4[sid]) {
+                [ce updateFence:g->stream_prev_fences4[sid] afterEncoderStages:(MTLStageDispatch | MTLStageBlit)];
+            }
+            if (st.has_stream_signal && st_i < g->step_sig_fences4.size() && g->step_sig_fences4[st_i]) {
+                [ce updateFence:g->step_sig_fences4[st_i] afterEncoderStages:(MTLStageDispatch | MTLStageBlit)];
             }
         }
-        for (int s = 1; s < g->num_streams; s++) {
-            flush_stream(s);
-            [(id<MTL4CommandQueue>)g->q4[s] signalEvent:g->stream_events[s] value:(ev_base[s] + g->stream_done_offs[s])];
-        }
-        flush_stream(0);
-        for (int s = 1; s < g->num_streams; s++) {
-            [q0 waitForEvent:g->stream_events[s] value:(ev_base[s] + g->stream_done_offs[s])];
-        }
-        {
-            auto [af, cf] = next_cb();
-            id<MTL4ComputeCommandEncoder> ce = [cf computeCommandEncoder];
-            [ce barrierAfterQueueStages:(MTLStageDispatch | MTLStageBlit) beforeStages:(MTLStageDispatch | MTLStageBlit) visibilityOptions:MTL4VisibilityOptionDevice];
-            bool did_blit = false;
-            for (const auto &wb : g->writebacks) {
-                [ce copyFromBuffer:wb.src_buf sourceOffset:wb.src_off toBuffer:wb.dst_buf destinationOffset:wb.dst_off size:wb.nbytes];
-                did_blit = true;
+        for (int s = 0; s < g->num_streams; s++) {
+            if (s_has_prev[s] && s < (int)g->stream_prev_fences4.size() && g->stream_prev_fences4[s]) {
+                [ce waitForFence:g->stream_prev_fences4[s] beforeEncoderStages:(MTLStageDispatch | MTLStageBlit)];
             }
-            if (use_output_blits) {
-                for (const auto &ob : g->outputs) {
-                    if (ob.nbytes > 0) {
-                        [ce copyFromBuffer:ob.src_buf sourceOffset:ob.src_off toBuffer:ob.ring_bufs[g_slot] destinationOffset:ob.ring_offs[g_slot] size:ob.nbytes];
-                        did_blit = true;
-                    }
+        }
+        bool did_blit = false;
+        for (const auto &wb : g->writebacks) {
+            [ce copyFromBuffer:wb.src_buf sourceOffset:wb.src_off toBuffer:wb.dst_buf destinationOffset:wb.dst_off size:wb.nbytes];
+            did_blit = true;
+        }
+        if (use_output_blits) {
+            for (const auto &ob : g->outputs) {
+                if (ob.nbytes > 0) {
+                    [ce copyFromBuffer:ob.src_buf sourceOffset:ob.src_off toBuffer:ob.ring_bufs[g_slot] destinationOffset:ob.ring_offs[g_slot] size:ob.nbytes];
+                    did_blit = true;
                 }
             }
-            if (did_blit) {
-                [ce barrierAfterEncoderStages:MTLStageBlit beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
+        }
+        if (did_blit) {
+            [ce barrierAfterEncoderStages:MTLStageBlit beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
+        }
+        [ce setComputePipelineState:g->pso_done_inc];
+        [ce setArgumentTable:(id<MTL4ArgumentTable>)g->done_arg_table4];
+        [ce dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+        [ce endEncoding];
+        [c0 endCommandBuffer];
+        if (want_feedback) {
+            @autoreleasepool {
+                std::shared_ptr<FeedbackState> fb_ref = g->fb_state;
+                MTL4CommitOptions *opts = [MTL4CommitOptions new];
+                [opts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
+                    fb_ref->start_sec[g_slot] = fb.GPUStartTime;
+                    fb_ref->end_sec[g_slot] = fb.GPUEndTime;
+                    fb_ref->seq[g_slot].store(seq, std::memory_order_release);
+                }];
+                [q0 commit:&c0 count:1 options:opts];
             }
-            [ce setComputePipelineState:g->pso_done_inc];
-            [ce setArgumentTable:(id<MTL4ArgumentTable>)g->done_arg_table4];
-            [ce dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
-            [ce endEncoding];
-            [cf endCommandBuffer];
-            if (want_feedback) {
-                @autoreleasepool {
-                    std::shared_ptr<FeedbackState> fb_ref = g->fb_state;
-                    MTL4CommitOptions *opts = [MTL4CommitOptions new];
-                    [opts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
-                        fb_ref->end_sec[g_slot] = fb.GPUEndTime;
-                        fb_ref->seq[g_slot].store(seq, std::memory_order_release);
-                    }];
-                    [q0 commit:&cf count:1 options:opts];
-                }
-            } else {
-                [q0 commit:&cf count:1];
-            }
-            if (g->step_event) {
-                [q0 signalEvent:g->step_event value:(step_gen + 1)];
-            }
+        } else {
+            [q0 commit:&c0 count:1];
+        }
+        if (g->step_event) {
+            [q0 signalEvent:g->step_event value:(step_gen + 1)];
         }
     }
     if (out_seq) *out_seq = seq;
@@ -1935,7 +1903,7 @@ int mesh_metal_graph_set_stream_strides(MeshMetalGraph *g, const uint64_t *ev_st
 }
 
 static bool can_build_persistent_icb(MeshMetalGraph *g) {
-    if (!g->use_mtl4 || g->num_streams != 1 || g->steps.empty()) return false;
+    if (!g->use_mtl4 || g->steps.empty()) return false;
     if (!g->pso_icb_wait || !g->pso_icb_sig || !g->pso_icb_cb_fin || !g->pso_icb_copy || !g->pso_icb_ingest || !g->pso_icb_publish) return false;
     for (const auto &st : g->steps) {
         if (st.kind == 1) return false;
@@ -2264,7 +2232,7 @@ int mesh_metal_graph_finalize_with_plan(MeshMetalGraph *g, int requested_transpo
                                     [c setKernelBuffer:b_use offset:o_use atIndex:bb.slot];
                                 }
                                 for (const auto &cb : st.consts) [c setKernelBuffer:g->const_slab offset:cb.slab_off atIndex:cb.slot];
-                                bool need_b = prev_was_copy || (st.needs_barrier_before && had_prev);
+                                bool need_b = prev_was_copy || ((st.needs_barrier_before || !st.stream_waits.empty()) && had_prev);
                                 if (need_b) [c setBarrier]; else [c clearBarrier];
                                 [c concurrentDispatchThreadgroups:st.grid threadsPerThreadgroup:st.tg];
                                 had_prev = true; prev_was_copy = false;
@@ -2413,18 +2381,22 @@ int mesh_metal_graph_finalize_with_plan(MeshMetalGraph *g, int requested_transpo
                 g->q4[s] = q;
             }
 
-            int signal_splits = 0;
-            for (const auto &st : g->steps) {
-                if (st.has_stream_signal) signal_splits++;
-                if (!st.stream_waits.empty()) signal_splits++;
-            }
-            g->cbs_per_slot = (g->num_streams == 1) ? 1 : (2 + g->num_streams + signal_splits + 2);
+            g->cbs_per_slot = 1;
             int total_cbs = g->gen_slots * g->cbs_per_slot;
             g->allocs4.resize(total_cbs);
             g->cbs4.resize(total_cbs);
             for (int i = 0; i < total_cbs; i++) {
                 g->allocs4[i] = [g->dev newCommandAllocator];
                 g->cbs4[i] = [g->dev newCommandBuffer];
+            }
+            if (g->num_streams > 1) {
+                g->in_fence4 = [g->dev newFence];
+                g->stream_prev_fences4.resize(g->num_streams);
+                for (int s = 0; s < g->num_streams; s++) g->stream_prev_fences4[s] = [g->dev newFence];
+                g->step_sig_fences4.resize(g->steps.size(), nil);
+                for (size_t si = 0; si < g->steps.size(); si++) {
+                    if (g->steps[si].has_stream_signal) g->step_sig_fences4[si] = [g->dev newFence];
+                }
             }
 
             uint64_t slab_gpu = g->const_slab ? g->const_slab.gpuAddress : 0;

@@ -175,20 +175,17 @@ def discharge_transfer_receipt(receipt: Any, op_id: str, *, world_size: int, loc
     sp_plan = receipt.consume_optional("mixed_stratum_tp_plan", op_id)
     sub_plan = receipt.consume_optional("stage_participant_subset", op_id)
     if cex is not None:
-        # Attach all discharged solver properties directly onto collective execution metadata
-        # so zero discharged receipts are silently dropped before backend lowering.
-        for attr_nm, val in (
-            ("_discharged_crossing_transport", xport),
-            ("_discharged_direct_ring_publish", dr_pub),
-            ("_discharged_chained_transfer", ch_tx),
-            ("_discharged_mixed_stratum_tp_plan", sp_plan),
-            ("_discharged_stage_participant_subset", sub_plan),
-        ):
-            if val is not None:
-                try:
-                    object.__setattr__(cex, attr_nm, val)
-                except Exception:
-                    pass
+        # Attach all discharged solver properties via typed dataclass fields on
+        # CollectiveExecutionPlan so zero discharged receipts are silently dropped.
+        if hasattr(cex, "discharged_crossing_transport"):
+            cex = replace(
+                cex,
+                discharged_crossing_transport=xport if xport is not None else cex.discharged_crossing_transport,
+                discharged_direct_ring_publish=dr_pub if dr_pub is not None else cex.discharged_direct_ring_publish,
+                discharged_chained_transfer=ch_tx if ch_tx is not None else cex.discharged_chained_transfer,
+                discharged_mixed_stratum_tp_plan=sp_plan if sp_plan is not None else cex.discharged_mixed_stratum_tp_plan,
+                discharged_stage_participant_subset=sub_plan if sub_plan is not None else cex.discharged_stage_participant_subset,
+            )
     return cex, wc
 
 
@@ -197,14 +194,25 @@ def apply_discharged_transfer_plans(
 ) -> tuple[Any, frozenset[int] | None]:
     """Apply discharged `mixed_stratum_tp_plan` and `stage_participant_subset` onto `cex`.
 
-    Returns ``(updated_cex, active_participant_ranks_or_None)``. When ``active_ranks`` is not
-    ``None`` and ``rank not in active_ranks``, the calling backend must skip peer TX/RX cleanly
-    without stalling on non-participating peers.
+    Maps participant node IDs explicitly via ``cex.participants`` (never assuming node_id == rank),
+    preserves per-stratum subgroup collective plans & wire codecs, and returns
+    ``(updated_cex, active_participant_ranks_or_None)`` so inactive ranks skip peer TX/RX cleanly.
     """
     if cex is None:
         return None, None
-    sp_plan = getattr(cex, "_discharged_mixed_stratum_tp_plan", None)
-    sub_plan = getattr(cex, "_discharged_stage_participant_subset", None)
+    sp_plan = getattr(cex, "discharged_mixed_stratum_tp_plan", None)
+    sub_plan = getattr(cex, "discharged_stage_participant_subset", None)
+    cex_parts = tuple(int(x) for x in (getattr(cex, "participants", None) or ()))
+    node_to_rank: dict[int, int] = {nid: idx for idx, nid in enumerate(cex_parts)}
+
+    def _resolve_participant_rank(pid: int) -> int:
+        p = int(pid)
+        if cex_parts:
+            if p in node_to_rank:
+                return node_to_rank[p]
+            return -1
+        return p if 0 <= p < world_size else -1
+
     active_ranks: frozenset[int] | None = None
     if sub_plan is not None:
         if hasattr(sub_plan, "contributors_mask") and int(getattr(sub_plan, "contributors_mask", 0) or 0) > 0:
@@ -212,11 +220,8 @@ def apply_discharged_transfer_plans(
             active_ranks = frozenset(r for r in range(max(1, world_size)) if (cmask & (1 << r)) != 0)
         elif hasattr(sub_plan, "active_participants") and tuple(getattr(sub_plan, "active_participants", None) or ()):
             ap = tuple(int(x) for x in getattr(sub_plan, "active_participants"))
-            cex_parts = tuple(int(x) for x in (getattr(cex, "participants", None) or ()))
-            if cex_parts and all(x in cex_parts for x in ap) and not all(0 <= x < world_size for x in ap):
-                active_ranks = frozenset(cex_parts.index(x) for x in ap)
-            else:
-                active_ranks = frozenset(x for x in ap if 0 <= x < world_size)
+            mapped = tuple(_resolve_participant_rank(x) for x in ap)
+            active_ranks = frozenset(r for r in mapped if 0 <= r < world_size)
         elif isinstance(sub_plan, Mapping):
             raw_r = sub_plan.get("ranks") or sub_plan.get("participants") or sub_plan.get("active_ranks")
             if raw_r is None and sub_plan:
@@ -232,30 +237,44 @@ def apply_discharged_transfer_plans(
             active_ranks = frozenset(int(x) for x in getattr(sub_plan, "ranks"))
         elif isinstance(sub_plan, (tuple, list, set, frozenset)):
             active_ranks = frozenset(int(x) for x in sub_plan)
+
     stages = tuple(getattr(cex, "stages", ()) or ())
     if not stages or (sp_plan is None and active_ranks is None):
         return cex, active_ranks
     eff_row_b = max(1, int(row_bytes or getattr(cex, "row_bytes", 0) or 1))
-    # Derive per-rank row counts / shard bytes from StratumPlacementPlan or StageParticipantSubsetPlan
+    # Derive per-rank row counts / shard bytes AND subgroup collective plan from StratumPlacementPlan
     sp_row_counts: tuple[int, ...] = ()
     sp_row_offsets: tuple[int, ...] = ()
     sp_shard_bytes: tuple[int, ...] = ()
+    subgroup_ranks: frozenset[int] | None = None
+    subgroup_wire_codec: str | None = None
+    subgroup_cex: Any = None
+    stratum_leader_ranks: tuple[int, ...] = ()
     if sp_plan is not None and world_size > 0:
-        if hasattr(sp_plan, "assignments") and tuple(getattr(sp_plan, "assignments", None) or ()) and bool(getattr(sp_plan, "use_partitioned", True)) and total_rows > 0:
-            cex_parts = tuple(int(x) for x in (getattr(cex, "participants", None) or ()))
+        asgns = tuple(getattr(sp_plan, "assignments", None) or ())
+        if asgns and bool(getattr(sp_plan, "use_partitioned", True)):
             r_w = [0.0] * world_size
-            for asgn in getattr(sp_plan, "assignments"):
+            leaders: list[int] = []
+            for asgn in asgns:
                 kw = float(max(1, int(getattr(asgn, "k_width", 1) or 1)))
                 ps = tuple(int(p) for p in (getattr(asgn, "participants", None) or ()))
-                if not ps:
+                resolved_rs = tuple(r for r in (_resolve_participant_rank(p) for p in ps) if 0 <= r < world_size)
+                if not resolved_rs:
                     continue
-                per_r = kw / float(len(ps))
-                for p in ps:
-                    ri = cex_parts.index(p) if (cex_parts and p in cex_parts and p >= world_size) else p
-                    if 0 <= ri < world_size:
-                        r_w[ri] += per_r
+                leaders.append(resolved_rs[0])
+                if rank in resolved_rs:
+                    subgroup_ranks = frozenset(resolved_rs)
+                    wc_a = getattr(asgn, "wire_codec", None)
+                    if isinstance(wc_a, str) and wc_a.strip():
+                        subgroup_wire_codec = wc_a.strip().lower()
+                    if getattr(asgn, "collective_plan", None) is not None:
+                        subgroup_cex = getattr(asgn, "collective_plan")
+                per_r = kw / float(len(resolved_rs))
+                for ri in resolved_rs:
+                    r_w[ri] += per_r
+            stratum_leader_ranks = tuple(dict.fromkeys(leaders))
             wsum = sum(r_w)
-            if wsum > 0.0:
+            if total_rows > 0 and wsum > 0.0:
                 cnts = [int(round(total_rows * (w / wsum))) for w in r_w]
                 diff = int(total_rows) - sum(cnts)
                 if diff != 0:
@@ -286,9 +305,58 @@ def apply_discharged_transfer_plans(
             acc += c
         sp_row_offsets = tuple(offs)
         sp_shard_bytes = tuple(c * eff_row_b for c in sp_row_counts)
+
+    # Effective per-rank participant set: intersect active_ranks with stratum subgroup_ranks when partitioned
+    eff_stage_ranks: frozenset[int] | None = active_ranks
+    if subgroup_ranks is not None:
+        eff_stage_ranks = (subgroup_ranks & active_ranks) if active_ranks is not None else subgroup_ranks
+    # If subgroup_cex has solved stages for this stratum, remap its local ranks -> global ranks
+    base_stages = stages
+    if subgroup_cex is not None and tuple(getattr(subgroup_cex, "stages", ()) or ()):
+        sg_parts = tuple(int(x) for x in (getattr(subgroup_cex, "participants", None) or ()))
+        sg_local_to_global = [_resolve_participant_rank(nid) for nid in sg_parts]
+        if sg_local_to_global and all(0 <= gr < world_size for gr in sg_local_to_global):
+            remapped_sg: list[Any] = []
+            for st_s in subgroup_cex.stages:
+                raw_fs = tuple(getattr(st_s, "flow_slices", ()) or ())
+                new_fs = tuple(
+                    replace(
+                        fl,
+                        src_rank=sg_local_to_global[int(fl.src_rank)],
+                        dst_rank=sg_local_to_global[int(fl.dst_rank)],
+                        path_ranks=tuple(sg_local_to_global[int(pr)] for pr in fl.path_ranks if 0 <= int(pr) < len(sg_local_to_global)),
+                    )
+                    for fl in raw_fs
+                    if 0 <= int(fl.src_rank) < len(sg_local_to_global) and 0 <= int(fl.dst_rank) < len(sg_local_to_global)
+                )
+                sg_pm = sum(1 << gr for gr in sg_local_to_global)
+                remapped_sg.append(replace(
+                    st_s,
+                    peer_mask=sg_pm,
+                    flow_slices=new_fs,
+                    wire_codec=subgroup_wire_codec or st_s.wire_codec,
+                    dst_is_final=(len(stratum_leader_ranks) <= 1),
+                ))
+            # Append cross-stratum leader merge stage when multiple strata exist and this rank is a leader
+            if len(stratum_leader_ranks) > 1 and rank in stratum_leader_ranks and stages:
+                lead_mask = sum(1 << r for r in stratum_leader_ranks if active_ranks is None or r in active_ranks)
+                lead_flows = tuple(
+                    fl for fl in (getattr(stages[-1], "flow_slices", ()) or ())
+                    if int(fl.src_rank) in stratum_leader_ranks and int(fl.dst_rank) in stratum_leader_ranks
+                )
+                remapped_sg.append(replace(
+                    stages[-1],
+                    stage_idx=len(remapped_sg),
+                    role="stratum_leader_merge",
+                    peer_mask=lead_mask,
+                    flow_slices=lead_flows,
+                    dst_is_final=True,
+                ))
+            base_stages = tuple(remapped_sg)
+
     new_stages = []
-    changed = False
-    for st in stages:
+    changed = base_stages is not stages
+    for st in base_stages:
         upd: dict[str, Any] = {}
         existing_rc = tuple(int(c) for c in (getattr(st, "rank_row_counts", None) or ()))
         if sp_row_counts and (not existing_rc or (len(set(existing_rc)) <= 1 and len(set(sp_row_counts)) > 1)):
@@ -297,17 +365,20 @@ def apply_discharged_transfer_plans(
             existing_sb = tuple(int(b) for b in (getattr(st, "rank_shard_bytes", None) or ()))
             if not existing_sb or (len(set(existing_sb)) <= 1 and len(set(sp_shard_bytes)) > 1):
                 upd["rank_shard_bytes"] = sp_shard_bytes
-        if active_ranks is not None:
+        if subgroup_wire_codec and getattr(st, "role", "") != "stratum_leader_merge" and getattr(st, "wire_codec", "") != subgroup_wire_codec:
+            upd["wire_codec"] = subgroup_wire_codec
+        filter_ranks = active_ranks if getattr(st, "role", "") == "stratum_leader_merge" else eff_stage_ranks
+        if filter_ranks is not None:
             raw_flows = tuple(getattr(st, "flow_slices", ()) or ())
             if raw_flows:
                 filt_flows = tuple(
                     fl for fl in raw_flows
-                    if int(getattr(fl, "src_rank", -1)) in active_ranks and int(getattr(fl, "dst_rank", -1)) in active_ranks
+                    if int(getattr(fl, "src_rank", -1)) in filter_ranks and int(getattr(fl, "dst_rank", -1)) in filter_ranks
                 )
                 if len(filt_flows) != len(raw_flows):
                     upd["flow_slices"] = filt_flows
             pm = int(getattr(st, "peer_mask", 0) or 0)
-            active_mask = sum(1 << r for r in active_ranks if 0 <= r < 64)
+            active_mask = sum(1 << r for r in filter_ranks if 0 <= r < 64)
             if pm and (pm & ~active_mask):
                 upd["peer_mask"] = pm & active_mask
         if upd:
@@ -317,59 +388,153 @@ def apply_discharged_transfer_plans(
             new_stages.append(st)
     if not changed:
         return cex, active_ranks
-    new_cex = replace(cex, stages=tuple(new_stages))
-    for attr_nm in (
-        "_discharged_crossing_transport", "_discharged_direct_ring_publish",
-        "_discharged_chained_transfer", "_discharged_mixed_stratum_tp_plan",
-        "_discharged_stage_participant_subset",
-    ):
-        if (v := getattr(cex, attr_nm, None)) is not None:
-            try:
-                object.__setattr__(new_cex, attr_nm, v)
-            except Exception:
-                pass
-    return new_cex, active_ranks
+    upd_cex_kw: dict[str, Any] = {"stages": tuple(new_stages)}
+    if subgroup_wire_codec and len(stratum_leader_ranks) <= 1:
+        upd_cex_kw["wire_codec"] = subgroup_wire_codec
+    if sp_row_counts:
+        upd_cex_kw["rank_row_counts"] = sp_row_counts
+    return replace(cex, **upd_cex_kw), active_ranks
 
 
 def inject_outer_fission_metadata(solved: SolvedTileGraph) -> SolvedTileGraph:
-    """Propagate solved `OuterAxisFissionPlan` (`epoch_bounds`) into op `TileMonoidProgram.metadata`.
+    """Propagate solved `OuterAxisFissionPlan` (`stage_transfer_ids`, `epoch_bounds`) AND consumer
+    transfer `quotient_plan` / `direct_ring_publish` metadata directly onto producer/consumer
+    `TileMonoidProgram.metadata`.
 
-    Ensures outer-axis cache-bounded fission epochs solved by `solve_fission_traversal_epochs`
-    actually drive emitted CTA/threadgroup `invert_sigma` traversals in AIR and CUDA silicon.
+    Ensures outer-axis cache-bounded fission epochs (translated into exact tile-space
+    `fission_m_bounds`), consumer release quotients (`quotient_gm`, `quotient_gn`), and fused
+    group-publish doorbells actually drive emitted AIR/CUDA `invert_sigma` traversals.
     """
     sched = getattr(solved, "execution_schedule", None)
     fp = getattr(sched, "fission_plan", None) if sched is not None else None
-    if fp is None and getattr(solved, "solver_ledger", None) is not None:
-        fp = solved.solver_ledger.get("outer_fission_plan", "graph")
-    if fp is None or not bool(getattr(fp, "enabled", False)):
-        return solved
-    n_ep = max(1, int(getattr(fp, "fission_factor", None) or getattr(fp, "num_chunks", 1) or 1))
-    ep_bounds = tuple(tuple(int(x) for x in b) for b in (getattr(fp, "epoch_bounds", ()) or ()))
-    if not ep_bounds and n_ep > 1 and tuple(getattr(fp, "slice_extents", None) or ()):
+    ledger = getattr(solved, "solver_ledger", None)
+    if fp is None and ledger is not None:
+        fp = ledger.get("outer_fission_plan", "graph")
+
+    # Map edge -> producer op_id and op_id -> consumer op_ids
+    edge_prod: dict[str, str] = {}
+    for op in solved.ops:
+        for oe in op.out_edges:
+            edge_prod[oe] = op.op_id
+
+    # 1. Determine exact fission target ops from fp.stage_transfer_ids (producers + consumers of those transfers)
+    fission_enabled = fp is not None and bool(getattr(fp, "enabled", False))
+    n_ep = max(1, int(getattr(fp, "fission_factor", None) or getattr(fp, "num_chunks", 1) or 1)) if fission_enabled else 1
+    raw_eb_attr = getattr(fp, "epoch_bounds", None) if fission_enabled else None
+    raw_row_bounds: tuple[tuple[int, int], ...] = (
+        tuple((int(b[0]), int(b[1])) for b in raw_eb_attr if len(b) >= 2)
+        if raw_eb_attr else ()
+    )
+    if fission_enabled and not raw_row_bounds and n_ep > 1 and tuple(getattr(fp, "slice_extents", None) or ()):
         cur_e = 0
         bnds_tmp: list[tuple[int, int]] = []
         for sz_e in getattr(fp, "slice_extents"):
             bnds_tmp.append((cur_e, cur_e + int(sz_e)))
             cur_e += int(sz_e)
-        ep_bounds = tuple(bnds_tmp)
-    target_ops = frozenset(str(oid) for oid in (getattr(fp, "op_ids", ()) or ()))
-    if n_ep <= 1 and not ep_bounds:
+        raw_row_bounds = tuple(bnds_tmp)
+    fission_outer_ext = int(getattr(fp, "outer_extent", 0) or 0) if fission_enabled else 0
+    stage_tx_raw = getattr(fp, "stage_transfer_ids", None) if fission_enabled else None
+    stage_tx_ids = frozenset(str(tid) for tid in stage_tx_raw) if stage_tx_raw else frozenset()
+    fission_targets: set[str] = set()
+    if fission_enabled and (n_ep > 1 or raw_row_bounds):
+        if stage_tx_ids:
+            tx_out_edges: set[str] = set()
+            for op in solved.ops:
+                if op.op_id in stage_tx_ids:
+                    fission_targets.add(op.op_id)
+                    tx_out_edges.update(op.out_edges)
+                    for ie in op.in_edges:
+                        if ie in edge_prod:
+                            fission_targets.add(edge_prod[ie])
+                    if ledger is not None and isinstance(dr_pid := ledger.get("direct_ring_publish", op.op_id), str):
+                        fission_targets.add(dr_pid)
+            for op in solved.ops:
+                if any(ie in tx_out_edges for ie in op.in_edges):
+                    fission_targets.add(op.op_id)
+        else:
+            # When no stage_transfer_ids are specified, match only ops sharing fp.outer_extent
+            for op in solved.ops:
+                if op.tile_program is not None and (fission_outer_ext <= 0 or int(op.tile_program.m) == fission_outer_ext):
+                    fission_targets.add(op.op_id)
+
+    # 2. Propagate transfer quotient_plan (gm, gn) & direct_ring_publish doorbell flag to producer ops
+    prod_quotient_meta: dict[str, dict[str, Any]] = {}
+    if ledger is not None:
+        for op in solved.ops:
+            if not is_transfer_solved_op(op):
+                continue
+            cex = ledger.get("collective_execution", op.op_id)
+            qp = getattr(cex, "quotient_plan", None) if cex is not None else None
+            cex_sts = getattr(cex, "stages", None) if cex is not None else None
+            if qp is None and cex_sts:
+                qp = getattr(cex_sts[0], "quotient_plan", None)
+            dr_pid = ledger.get("direct_ring_publish", op.op_id)
+            prod_id: str | None = dr_pid if isinstance(dr_pid, str) else None
+            if prod_id is None and op.in_edges:
+                prod_id = edge_prod.get(op.in_edges[0])
+            if prod_id is not None and qp is not None:
+                pm = prod_quotient_meta.setdefault(prod_id, {})
+                pm["quotient_gm"] = max(1, int(getattr(qp, "gm", 1) or 1))
+                pm["quotient_gn"] = max(1, int(getattr(qp, "gn", 1) or 1))
+                pm["quotient_total_groups"] = max(1, int(getattr(qp, "total_groups", 1) or 1))
+                pm["quotient_axis_mode"] = str(getattr(qp, "axis_mode", "row"))
+                if isinstance(dr_pid, str) and dr_pid == prod_id and int(getattr(qp, "total_groups", 1) or 1) > 1:
+                    pm["emit_group_publish_doorbell"] = True
+
+    if not fission_targets and not prod_quotient_meta:
         return solved
+
+    def _rows_to_tile_bounds(row_bnds: tuple[tuple[int, int], ...], bm: int, m_tiles: int) -> tuple[tuple[int, int], ...]:
+        if not row_bnds:
+            return ()
+        eff_bm = max(1, int(bm))
+        mt = max(1, int(m_tiles))
+        # If bounds are already in tile space (last hi == mt and mt < raw extent), preserve directly
+        if row_bnds[-1][1] == mt:
+            return tuple((max(0, lo), min(mt, hi)) for lo, hi in row_bnds if hi > lo)
+        out_tb: list[tuple[int, int]] = []
+        prev_hi = 0
+        for idx, (rlo, rhi) in enumerate(row_bnds):
+            t_lo = prev_hi
+            t_hi = mt if (idx + 1 == len(row_bnds)) else min(mt, max(t_lo + 1, (int(rhi) + eff_bm - 1) // eff_bm))
+            if t_hi > t_lo:
+                out_tb.append((t_lo, t_hi))
+                prev_hi = t_hi
+        if prev_hi < mt and out_tb:
+            out_tb[-1] = (out_tb[-1][0], mt)
+        return tuple(out_tb)
+
     changed = False
     new_ops: list[SolvedTileOp] = []
     for op in solved.ops:
-        if op.tile_program is None or (target_ops and op.op_id not in target_ops):
+        if op.tile_program is None:
             new_ops.append(op)
             continue
         md = dict(op.tile_program.metadata)
-        if int(md.get("fission_epochs", 1) or 1) == n_ep and tuple(md.get("fission_m_bounds", ()) or ()) == ep_bounds:
+        op_changed = False
+        if op.op_id in fission_targets:
+            bm_op = max(1, int(getattr(op.plan, "bm", 0) or getattr(op.plan, "tile_m", 0) or getattr(op.tile_program, "tile_m", 0) or 64))
+            mt_op = max(1, (max(1, int(op.tile_program.m)) + bm_op - 1) // bm_op)
+            tile_bnds = _rows_to_tile_bounds(raw_row_bounds, bm_op, mt_op)
+            if int(md.get("fission_epochs", 1) or 1) != n_ep:
+                md["fission_epochs"] = n_ep
+                op_changed = True
+            if raw_row_bounds and tuple(md.get("fission_row_bounds", ()) or ()) != raw_row_bounds:
+                md["fission_row_bounds"] = raw_row_bounds
+                op_changed = True
+            if tile_bnds and tuple(md.get("fission_m_bounds", ()) or ()) != tile_bnds:
+                md["fission_m_bounds"] = tile_bnds
+                op_changed = True
+        if op.op_id in prod_quotient_meta:
+            for k_q, v_q in prod_quotient_meta[op.op_id].items():
+                if md.get(k_q) != v_q:
+                    md[k_q] = v_q
+                    op_changed = True
+        if op_changed:
+            new_ops.append(replace(op, tile_program=replace(op.tile_program, metadata=tuple(md.items()))))
+            changed = True
+        else:
             new_ops.append(op)
-            continue
-        md["fission_epochs"] = n_ep
-        if ep_bounds:
-            md["fission_m_bounds"] = ep_bounds
-        new_ops.append(replace(op, tile_program=replace(op.tile_program, metadata=tuple(md.items()))))
-        changed = True
     return replace(solved, ops=tuple(new_ops)) if changed else solved
 
 def resolve_op_prog(op: SolvedTileOp) -> TileMonoidProgram:
@@ -487,7 +652,17 @@ def resolve_compiled_schedule(solved: SolvedTileGraph, receipt: Any = None, *, n
         if receipt.has("dag_execution_schedule", "graph"):
             sched = receipt.consume("dag_execution_schedule", "graph")
             if isinstance(sched, DagExecutionSchedule):
-                # Reconcile discharged fission & lowering plans so they are never silently dropped
+                # Reconcile discharged fission & lowering plans fail-closed: conflicting plans raise
+                if fission_p is not None and sched.fission_plan is not None and fission_p != sched.fission_plan:
+                    raise ValueError(
+                        f"Conflicting discharged outer_fission_plan vs execution_schedule.fission_plan: "
+                        f"{fission_p!r} != {sched.fission_plan!r}"
+                    )
+                if lower_p is not None and sched.lowering_plan is not None and lower_p != sched.lowering_plan:
+                    raise ValueError(
+                        f"Conflicting discharged execution_lowering_plan vs execution_schedule.lowering_plan: "
+                        f"{lower_p!r} != {sched.lowering_plan!r}"
+                    )
                 upd_f = fission_p if (fission_p is not None and sched.fission_plan is None) else sched.fission_plan
                 upd_l = lower_p if (lower_p is not None and sched.lowering_plan is None) else sched.lowering_plan
                 if upd_f is not sched.fission_plan or upd_l is not sched.lowering_plan:

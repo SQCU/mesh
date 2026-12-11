@@ -175,6 +175,7 @@ class Mesh0AotSession:
         total_crossings: int = 1,
         timeout_ms: int = 30000,
         slab_offsets: Mapping[str, int] | None = None,
+        slab_sizes: Mapping[str, int] | None = None,
         page_table_buf: Any | None = None,
     ) -> None:
         if device._mesh0 is None or not device._mesh0._attached:
@@ -184,8 +185,10 @@ class Mesh0AotSession:
         self.rank, self.world_size = int(rank), int(world_size)
         self.gen_slots, self.total_crossings, self.timeout_ms = max(2, int(gen_slots)), max(1, int(total_crossings)), int(timeout_ms)
         self.slab_offsets: dict[str, int] = {str(k): int(v) for k, v in (slab_offsets or {}).items()}
+        self.slab_sizes: dict[str, int] = {str(k): int(v) for k, v in (slab_sizes or {}).items()}
         self.page_table_buf: Any | None = page_table_buf
         self._bound_slab_keys: set[str] = set()
+        self._slab_cursors: dict[str, int] = {}
         self._closed = self._aot_acquired = self._aot_armed = False
         self._coord, self.aot_nhi = 0, True
         self._port_prod = [0] * _MESH_PORTS
@@ -556,19 +559,34 @@ class Mesh0AotSession:
             return None
         slab_key = _find_slab_key(op_id) or _find_slab_key(base_op_id)
         bound_slab_off: int | None = int(self.slab_offsets[slab_key]) if slab_key is not None else None
+        alloc_slab_sz: int = int(self.slab_sizes.get(slab_key, 0)) if slab_key is not None else 0
+        req_bytes = int(pt_plan.total_page_table_bytes)
         if (
             slab_key is not None
-            and slab_key not in self._bound_slab_keys
             and bound_slab_off is not None
             and self.page_table_buf is not None
             and getattr(self.page_table_buf, "mesh0_base_page", None) is not None
             and (bound_slab_off % _MESH_PAGE_BYTES) == 0
-            and bound_slab_off + pt_plan.total_page_table_bytes <= int(self.page_table_buf.nbytes)
         ):
-            slab_buf = self.page_table_buf.slice(bound_slab_off, pt_plan.total_page_table_bytes)
+            cur_off = int(self._slab_cursors.get(slab_key, bound_slab_off))
+            cur_off = ((cur_off + _MESH_PAGE_BYTES - 1) // _MESH_PAGE_BYTES) * _MESH_PAGE_BYTES
+            slab_end = bound_slab_off + alloc_slab_sz
+            if alloc_slab_sz <= 0 or (cur_off + req_bytes) > slab_end:
+                raise RuntimeError(
+                    f"Mesh0AotSession slab {slab_key!r} overflow for {op_id!r}: "
+                    f"need [{cur_off}, {cur_off + req_bytes}) ({req_bytes}B) exceeds colored slab "
+                    f"[{bound_slab_off}, {slab_end}) ({alloc_slab_sz}B)"
+                )
+            if (cur_off + req_bytes) > int(self.page_table_buf.nbytes):
+                raise RuntimeError(
+                    f"Mesh0AotSession slab {slab_key!r} [{cur_off}, {cur_off + req_bytes}) "
+                    f"exceeds page_table_buf size {int(self.page_table_buf.nbytes)}B"
+                )
+            slab_buf = self.page_table_buf.slice(cur_off, req_bytes)
+            self._slab_cursors[slab_key] = cur_off + req_bytes
             self._bound_slab_keys.add(slab_key)
         else:
-            slab_buf = self._device.alloc_buffer(pt_plan.total_page_table_bytes)
+            slab_buf = self._device.alloc_buffer(req_bytes)
         po = pt_plan.persistent_offsets
 
         def _slice(pid: str, sz: int) -> Any:

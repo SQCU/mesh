@@ -3237,7 +3237,8 @@ def _solve_collective_plans_into_ledger(
                 c_packed, c_fused = (not c_is_float_unpacked), (p_can_fused_had if c_is_comp else has_fused_prod)
                 c_use_strips = c_fused and ((not c_is_comp) or ((cols % 64) == 0 and (p_grow >= 2 or p_gcol >= 2)))
                 eff_in_b = in_b if (c_is_comp or not c_packed) else max(1, int(round(rows * cols * c_ratio)))
-                cand_plan = solve_collective_execution_plan(rows=rows, cols=cols, elem_bytes=elem_b, wire_ratio=c_ratio, is_packed_wire=c_packed, grid_row=(p_grow if c_use_strips else 1), grid_col=(p_gcol if c_use_strips else 1), producer_compute_us=p_us, fabric=eff_fab, participants=active_parts, rank=min(int(rank), max(0, len(active_parts) - 1)), node_arches=peer_arches, dma_caps=eff_caps, remaining_ring_slots=rem_slots, collective_kind=ck, root_rank=root_r, src_rank=src_r, dst_rank=dst_r, in_bytes=eff_in_b, out_bytes=eff_out_b, wire_codec=cand_wc, producer_fused_stage0=c_fused)
+                op_comb_ir = getattr(getattr(getattr(op.tile_program, "fold", None), "monoid", None), "combine_ir", None) if op.tile_program is not None else None
+                cand_plan = solve_collective_execution_plan(rows=rows, cols=cols, elem_bytes=elem_b, wire_ratio=c_ratio, is_packed_wire=c_packed, grid_row=(p_grow if c_use_strips else 1), grid_col=(p_gcol if c_use_strips else 1), producer_compute_us=p_us, fabric=eff_fab, participants=active_parts, rank=min(int(rank), max(0, len(active_parts) - 1)), node_arches=peer_arches, dma_caps=eff_caps, remaining_ring_slots=rem_slots, collective_kind=ck, root_rank=root_r, src_rank=src_r, dst_rank=dst_r, in_bytes=eff_in_b, out_bytes=eff_out_b, wire_codec=cand_wc, producer_fused_stage0=c_fused, monoid_kind=mk_str, combine_ir=op_comb_ir, wire_codec_expr=c_wce)
                 if stage_sub_plan is not None:
                     cand_plan = dc_replace(cand_plan, active_participants=stage_sub_plan.active_participants, contributors_mask=stage_sub_plan.contributors_mask, rank_shard_counts=stage_sub_plan.rank_shard_counts)
                 t_codec_us, c_kl = 0.0, 0.0
@@ -3617,30 +3618,44 @@ def solve_dag_execution_schedule(
     from .tile_morphism_ir import price_quotient_epoch_makespan
     mk_specs: list[tuple[str, str, float, int, tuple[str, ...]]] = []
     q_ov_pairs: dict[str, tuple[str, int]] = {}
+    op_utils: dict[str, float] = {}
     edge_prod_op: dict[str, str] = {}
+    total_cus = max(1, int(node.total_cus))
     for op in final_ops:
         if op.op_id in absorbed:
             continue
         is_tx_op = isinstance(_solved_op_tile_op(op), TransferOp)
-        base_eng = "dma_nhi" if (world_size > 1 and is_tx_op) else isa_engine_id(op.lowering_isa)
-        op_sid_m = int(op_stream.get(op.op_id, 0))
-        eng_id = f"{base_eng}_s{op_sid_m}" if op_sid_m > 0 else base_eng
+        eng_id = "dma_nhi" if (world_size > 1 and is_tx_op) else isa_engine_id(op.lowering_isa)
         cex_m = ledger.get("collective_execution", op.op_id) if (world_size > 1 and is_tx_op) else None
-        ng_op = max(1, int(getattr(cex_m, "strip_count", 1) or 1)) if cex_m is not None else 1
+        qp_m = getattr(cex_m, "quotient_plan", None) if cex_m is not None else None
+        ng_op = max(1, int(getattr(qp_m, "total_groups", 0) or getattr(cex_m, "strip_count", 1) or 1)) if cex_m is not None else 1
         dur_op = (
             float(cex_m.est_us)
             if (cex_m is not None and float(cex_m.est_us) > 0.0)
             else max(0.05, float(op.est_us) - float(node.launch_alpha_us))
         )
+        # Charge real physical engine capacity (fraction of CUs occupied by this op's grid):
+        # low-occupancy independent streams overlap on shared CUs, while full-GPU ops serialize.
+        if is_tx_op:
+            op_utils[op.op_id] = 1.0
+        elif op.tile_program is not None and op.plan is not None:
+            bm_u = max(1, int(op.plan.bm))
+            bn_u = max(1, int(op.plan.bn))
+            g_tgs = max(1, ((max(1, int(op.tile_program.m)) + bm_u - 1) // bm_u) * ((max(1, int(op.tile_program.n)) + bn_u - 1) // bn_u) * max(1, int(op.plan.split_factor)))
+            op_utils[op.op_id] = min(1.0, max(0.05, float(g_tgs) / float(total_cus)))
+        else:
+            op_utils[op.op_id] = 1.0
         deps_op = tuple(dict.fromkeys(edge_prod_op[e] for e in op.in_edges if e in edge_prod_op and edge_prod_op[e] != op.op_id))
-        if world_size > 1 and is_tx_op and ng_op > 1:
+        op_pl = op_plans.get(op.op_id)
+        if world_size > 1 and is_tx_op and ng_op > 1 and op_pl is not None and op_pl.self_sync_prev:
             fp_id = ledger.get("direct_ring_publish", op.op_id)
             if isinstance(fp_id, str) and fp_id in deps_op:
                 q_ov_pairs[op.op_id] = (fp_id, ng_op)
         mk_specs.append((op.op_id, eng_id, dur_op, ng_op, deps_op))
         for oe in op.out_edges:
             edge_prod_op[oe] = op.op_id
-    mk_res = price_quotient_epoch_makespan(mk_specs, quotient_overlap_pairs=q_ov_pairs)
+    mk_res = price_quotient_epoch_makespan(mk_specs, quotient_overlap_pairs=q_ov_pairs, op_utilizations=op_utils)
+    q_rel_deps = tuple((dst, src, g) for dst, (src, g) in q_ov_pairs.items())
 
     fission = solve_cache_bounded_outer_fission(final_ops, final_edges, ledger, node, world_size=world_size)
     lower_plan = solve_execution_lowering_plan(
@@ -3652,6 +3667,7 @@ def solve_dag_execution_schedule(
     return DagExecutionSchedule(
         op_plans, fusions, absorbed, overlaps, fission, round(total_saved, 4), lower_plan,
         est_makespan_us=mk_res.makespan_us, quotient_overlap_us=mk_res.overlapped_us,
+        quotient_release_deps=q_rel_deps,
     )
 
 
@@ -4229,14 +4245,10 @@ def solve_execution_lowering_plan(
     n_icb_stages = len(live_ops) + (1 if in_b > 0 else 0) + (1 if out_b > 0 else 0) + (1 if wb_b > 0 else 0) + 1
     icb_disp_us = icb_stage_alpha * float(n_icb_stages)
     t_icb_est = 0.65 + est_comp + wb_icb_us + icb_disp_us
-    # Persistent megakernel executes live ops sequentially behind device barriers, so its cost
-    # naturally competes against the true multi-stream concurrent makespan `est_comp`:
-    # when concurrent branch overlap saves more than dispatch overhead, multi-stream DIRECT_CB wins.
+    # Persistent megakernel vs persistent ICB vs direct CB selected strictly by modeled cost
+    # (zero num_streams > 1 transport gates!).
     use_mega = mega_plan is not None and float(mega_plan.est_total_us) <= t_icb_est
-    if num_streams > 1 and not use_mega and not has_host_copro:
-        transport = ExecutionTransport.DIRECT_CB
-    else:
-        transport = _EXEC_TRANSPORT_TABLE[(has_host_copro, supports_apple_mega, can_persistent, use_mega)]
+    transport = _EXEC_TRANSPORT_TABLE[(has_host_copro, supports_apple_mega, can_persistent, use_mega)]
     first_is_xfer = bool(live_ops) and world_size > 1 and isinstance(_solved_op_tile_op(live_ops[0]), TransferOp)
     trigger = TriggerSource.RDMA_EPOCH if first_is_xfer else TriggerSource.CPU_SLC_DOORBELL
     watchdog_budget_us = 2_000_000.0
@@ -5201,21 +5213,69 @@ def compile_to_solved_tile_graph(
         if (ie, oe) not in seen_sp:
             sz = lambda en: enbytes[en] if en in enbytes else (int(mg.values[en].nbytes) if (en in mg.values and mg.values[en].nbytes > 0) else _compute_edge_nbytes(_infer_edge_shape_and_elems(en, mg.values)[1], _infer_external_value_state(mg.values[en]) if en in mg.values else STD_BF16_STATE))
             rports.append(PersistentStatePort(f"state_{ie}", ie, oe, max(sz(ie), sz(oe)))); seen_sp.add((ie, oe))
-    def _pack_page_table_with_workspaces(*, strict_budget: bool = False) -> tuple[list[OpScratchSpec], tuple[BufferLifetime, ...], tuple[WaveSlabLifetime, ...], CooperativePageTablePlan]:
+    def _compute_transfer_slab_bytes(sop: SolvedTileOp, cex: Any) -> int:
+        """Compute exact full transport slab footprint (payloads + per-peer RX + gens + flags + relays)."""
+        edge_b = max((int(enbytes.get(e, 0)) for e in (*sop.in_edges, *sop.out_edges)), default=0)
+        if edge_b <= 0:
+            return 0
+        is_apple = node.supports_isa(LoweringISA.APPLE_NAX) or node.memory_model == "unified_zero_copy"
+        stages_c = tuple(getattr(cex, "stages", ()) or ()) if cex is not None else ()
+        if is_apple:
+            # Matches Mesh0AotSession.register_crossing exact page-table layout (16 KiB pages, gen_slots)
+            pg = 16384
+            gens = int(getattr(eff_dma_caps, "gen_slots", 2) or 2)
+            tot_b = 0
+            for st_c in (stages_c or (None,)):
+                tx_p = max(1, int(getattr(st_c, "tx_pages", 0) or ((edge_b + pg - 1) // pg)))
+                sh_p = max(1, int(getattr(st_c, "shard_pages", 0) or tx_p))
+                sc_c = max(1, int(getattr(st_c, "strip_count", 1) or 1))
+                n_rx = max(1, world_size - 1)
+                n_relays = len(tuple(getattr(st_c, "route_edges", ()) or ())) if st_c is not None else 0
+                # page_slot + gens * (tx + tx_tr + rx_tr + n_rx * rx_peer + va + relays + pub_cfg/pub_done/await_cfg)
+                per_gen = (
+                    (tx_p + 1 + max(1, n_rx) + n_rx * sh_p + n_relays * (sh_p + 1)) * pg
+                    + 4 * pg  # aligned control/config/flag/va tables (with generous 16 KiB rounding)
+                    + sc_c * 4096
+                )
+                tot_b += pg + gens * per_gen
+            return ((tot_b + pg - 1) // pg) * pg
+        # SM120 IPC/NIC page-table footprint: per-stage tx_seq, tx_done, max_in_deg * (rx_buf + flag + aux + aux_flag + rx_seq)
+        def _a256(x: int) -> int:
+            return ((int(x) + 255) // 256) * 256
+        tot_sm = 0
+        for st_c in (stages_c or (None,)):
+            st_b = max(edge_b, int(getattr(st_c, "shard_bytes", 0) or 0))
+            fls = tuple(getattr(st_c, "flow_slices", ()) or ()) if st_c is not None else ()
+            deg_map: dict[int, set[int]] = {}
+            for fl in fls:
+                if int(fl.src_rank) != int(fl.dst_rank):
+                    deg_map.setdefault(int(fl.dst_rank), set()).add(int(fl.src_rank))
+            max_in_d = max((len(v) for v in deg_map.values()), default=max(1, world_size - 1))
+            # tx_seq (1024) + tx_done (1024) + max_in_d * (st_b + flag(1024) + aux(st_b) + aux_flag(1024) + rx_seq(1024))
+            tot_sm += _a256(1024) + _a256(1024) + max_in_d * (_a256(st_b) + _a256(1024) + _a256(st_b) + _a256(1024) + _a256(1024))
+        return _a256(tot_sm)
+
+    def _pack_page_table_with_workspaces(*, strict_budget: bool = False, cex_ledger: Any = None) -> tuple[list[OpScratchSpec], tuple[BufferLifetime, ...], tuple[WaveSlabLifetime, ...], CooperativePageTablePlan]:
         sc_l: list[OpScratchSpec] = []
         slabs_l: list[WaveSlabLifetime] = []
+        is_apple_pt = node.supports_isa(LoweringISA.APPLE_NAX) or node.memory_model == "unified_zero_copy"
         for si, sop in enumerate(final_ops):
             osp = _infer_solved_op_scratch_specs(si, sop, eshape)
             if osp: sc_l.extend(osp)
             new_sids = tuple(s.scratch_id for s in osp)
             if new_sids != sop.scratch_ids: final_ops[si] = dc_replace(sop, scratch_ids=new_sids)
             if world_size > 1 and isinstance(_solved_op_tile_op(sop), TransferOp):
-                tx_bytes = max((int(enbytes.get(e, 0)) for e in (*sop.in_edges, *sop.out_edges)), default=0)
+                cex_s = cex_ledger.get("collective_execution", sop.op_id) if cex_ledger is not None else None
+                tx_bytes = _compute_transfer_slab_bytes(sop, cex_s)
                 if tx_bytes > 0:
                     slabs_l.append(WaveSlabLifetime(f"__slab_{sop.op_id}", tx_bytes, si, si + 1, vc_id=len(slabs_l) & 0xFF))
         lt_t = tuple(lifetimes) + scratch_specs_to_lifetimes(sc_l)
         sl_t = tuple(slabs_l)
-        return sc_l, lt_t, sl_t, pack_cooperative_page_table((ProgramPageTableEntry("main", 0, lt_t, sl_t, tuple(rports)),), max_total_bytes=memory_budget_bytes, happens_before=dag_hb, strict_budget=strict_budget)
+        return sc_l, lt_t, sl_t, pack_cooperative_page_table(
+            (ProgramPageTableEntry("main", 0, lt_t, sl_t, tuple(rports)),),
+            page_bytes=(16384 if is_apple_pt else 4096),
+            max_total_bytes=memory_budget_bytes, happens_before=dag_hb, strict_budget=strict_budget,
+        )
 
     all_sc, all_lt, all_slabs, pt_plan = _pack_page_table_with_workspaces(strict_budget=False)
     if memory_budget_bytes is not None:
@@ -5363,6 +5423,15 @@ def compile_to_solved_tile_graph(
         if op.orig_ir_node is not None and isinstance(getattr(op.orig_ir_node, "attrs", None), Mapping) and isinstance((orig_nid := op.orig_ir_node.attrs.get("node_id")), str) and orig_nid and orig_nid != op.op_id:
             ledger = ledger.remap_target(orig_nid, op.op_id, reason="compile_to_solved_tile_graph.op_id")
     ledger = _solve_collective_plans_into_ledger(ledger, final_ops, final_edges, node, world_size=world_size, rank=rank, participants=participants, fabric=eff_fabric, cluster=eff_cluster, dma_caps=eff_dma_caps, output_edges=out_list, edge_shape=eshape)
+    # Re-pack cooperative page table with exact solved collective transport slab footprints so
+    # every simultaneously live stage/peer/generation/flag/relay span is colored within budget.
+    if world_size > 1 and any(isinstance(_solved_op_tile_op(sop), TransferOp) for sop in final_ops):
+        all_sc, all_lt, all_slabs, pt_plan = _pack_page_table_with_workspaces(strict_budget=(memory_budget_bytes is not None), cex_ledger=ledger)
+        main_offs = pt_plan.program_buffer_offsets.get("main", {})
+        sc_off = {sp.scratch_id: int(main_offs[sp.scratch_id]) for sp in all_sc if sp.scratch_id in main_offs}
+        for nm, ed in list(final_edges.items()):
+            if nm in main_offs and ed.arena_offset_bytes >= 0:
+                final_edges[nm] = dc_replace(ed, arena_offset_bytes=int(main_offs[nm]))
     wb_pairs = tuple(
         (str(p.out_edge), str(p.in_edge), min(int(final_edges[p.in_edge].nbytes), int(final_edges[p.out_edge].nbytes)))
         for p in rports

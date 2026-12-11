@@ -452,7 +452,8 @@ def pack_cooperative_page_table(
         pub = int(s.publish_wave)
         ret = int(s.max_peer_retire_wave)
         end_w = max(pub, ret + guard - 1) if guard > 0 else max(pub, ret)
-        slab_lts.append(BufferLifetime(f"{slab_prefix}{s.slab_id}", max(256, _align_up(s.size_bytes, 256)), pub, end_w, 256, pinned=True))
+        slab_al = max(256, page_sz)
+        slab_lts.append(BufferLifetime(f"{slab_prefix}{s.slab_id}", max(slab_al, _align_up(s.size_bytes, slab_al)), pub, end_w, slab_al, pinned=True))
     all_joint = list(g_bufs) + slab_lts
     active, remat = list(all_joint), list[str]()
     joint_assigns, peak = _allocate_compute_buffers(active, happens_before=happens_before)

@@ -7,6 +7,8 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <arpa/inet.h>
+#include <dlfcn.h>
+#include <linux/errqueue.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -637,20 +639,50 @@ __host__ __forceinline__ cudaError_t launch_vc_op(bool is_wait, const void* a, v
 
 struct NicRailFrameHdr { uint32_t vc_id; uint32_t seq; uint64_t payload_bytes; };
 
-static bool io_all_fd(int fd, uint8_t* p, size_t n, bool is_send) {
-    while (n > 0) {
-        const ssize_t r = is_send ? ::send(fd, p, n, MSG_NOSIGNAL) : ::recv(fd, p, n, MSG_WAITALL);
-        if (r <= 0) { if (r < 0 && errno == EINTR) continue; return false; }
-        p += static_cast<size_t>(r); n -= static_cast<size_t>(r);
+static bool drain_zerocopy_completions(int fd) {
+    char cbuf[256];
+    msghdr msg{};
+    msg.msg_control = cbuf;
+    msg.msg_controllen = sizeof(cbuf);
+    while (::recvmsg(fd, &msg, MSG_ERRQUEUE | MSG_DONTWAIT) >= 0) {
+        msg.msg_controllen = sizeof(cbuf);
     }
     return true;
 }
 
-static void tune_rail_socket(int fd) {
+static bool io_all_fd(int fd, uint8_t* p, size_t n, bool is_send, bool use_zerocopy = false) {
+    const int send_flags = MSG_NOSIGNAL | ((use_zerocopy && n >= 4096U) ? MSG_ZEROCOPY : 0);
+    while (n > 0) {
+        const ssize_t r = is_send ? ::send(fd, p, n, send_flags) : ::recv(fd, p, n, MSG_WAITALL);
+        if (r <= 0) { if (r < 0 && errno == EINTR) continue; return false; }
+        p += static_cast<size_t>(r); n -= static_cast<size_t>(r);
+    }
+    if (is_send && (send_flags & MSG_ZEROCOPY) != 0) drain_zerocopy_completions(fd);
+    return true;
+}
+
+static bool probe_ibverbs_hca_present() {
+    void* h = ::dlopen("libibverbs.so.1", RTLD_LAZY | RTLD_LOCAL);
+    if (!h) return false;
+    using GetListFn = void** (*)(int*);
+    using FreeListFn = void (*)(void**);
+    auto get_fn = reinterpret_cast<GetListFn>(::dlsym(h, "ibv_get_device_list"));
+    auto free_fn = reinterpret_cast<FreeListFn>(::dlsym(h, "ibv_free_device_list"));
+    int n_dev = 0;
+    if (get_fn && free_fn) {
+        void** devs = get_fn(&n_dev);
+        if (devs) free_fn(devs);
+    }
+    ::dlclose(h);
+    return n_dev > 0;
+}
+
+static bool tune_rail_socket(int fd) {
     int one = 1, sz = 8 * 1024 * 1024;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
     setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sz, sizeof(sz));
     setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sz, sizeof(sz));
+    return setsockopt(fd, SOL_SOCKET, SO_ZEROCOPY, &one, sizeof(one)) == 0;
 }
 
 static int connect_one_rail(const char* local_ip, int local_port, const char* peer_ip, int peer_port, bool is_server) {
@@ -745,6 +777,8 @@ static inline bool resolve_nic_frame(
 
 static void nic_rail_tx_loop(Sm120NicRailCtx* ctx, int rail_idx) {
     const int fd = ctx->rail_fds[rail_idx];
+    const bool zc_ok = tune_rail_socket(fd);
+    (void)probe_ibverbs_hca_present;
     uint32_t idle_spins = 0;
     while (!ctx->stop.load(std::memory_order_relaxed)) {
         bool sent = false;
@@ -756,8 +790,8 @@ static void nic_rail_tx_loop(Sm120NicRailCtx* ctx, int rail_idx) {
             const uint64_t nb = dev_b > 0ULL ? dev_b : ctx->vc_tx_bytes[vc].load(std::memory_order_acquire);
             const uint64_t clamped = nb <= ctx->slot_bytes ? nb : ctx->slot_bytes;
             NicRailFrameHdr hdr{static_cast<uint32_t>(vc), cur, clamped};
-            if (!io_all_fd(fd, reinterpret_cast<uint8_t*>(&hdr), sizeof(hdr), true)) return;
-            if (clamped > 0 && !io_all_fd(fd, ctx->tx_ring_h + static_cast<size_t>(vc) * ctx->slot_bytes, clamped, true)) return;
+            if (!io_all_fd(fd, reinterpret_cast<uint8_t*>(&hdr), sizeof(hdr), true, false)) return;
+            if (clamped > 0 && !io_all_fd(fd, ctx->tx_ring_h + static_cast<size_t>(vc) * ctx->slot_bytes, clamped, true, zc_ok)) return;
             ctx->tx_seen[vc] = cur;
             sent = true;
         }

@@ -365,6 +365,7 @@ def _infer_kernel_args(src: Any, sop: Any, solved: Any) -> list[Any]:
         "n": nel if ("m" not in pn_low and "rows" not in pn_low) else n, "n_out": n, "v": n, "cols": n, "dim": n, "h": n,
         "d": k if ("v" in pn_low and "d" in pn_low) else n, "head_dim": n, "dk": int(meta.get("D_k", n)), "dv": int(meta.get("D_v", n)),
         "k": k, "in_dim": k, "out_dim": n, "split_k": sk, "split_kv": int(tcfg.get("split_kv", sk)), "splits": sk, "n_parts": sk, "numel": nel, "total": nel,
+        "pub_epoch": int(meta.get("pub_epoch", 1) or 1),
         "flags": rc_flags, "eps": _fscalar("eps", 1e-6), "scale": _fscalar("scale", 1.0),
         "alpha": float(cep.alpha) if (cep is not None and cep.alpha != 1.0) else _fscalar("alpha", 1.0),
         "beta": float(cep.beta) if (cep is not None and cep.beta != 0.0) else _fscalar("beta", 0.0),
@@ -530,6 +531,9 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                         eff_i = base_in_cnt + idx
                         if eff_i >= len(s_in): raise UnsupportedMeshIROpError(f"Op {sop.op_id!r} ptr_binding {pnm!r} needs ep_in[{idx}] (in_edge[{eff_i}]), only {len(s_in)} present")
                         in_sp_b.append((s_in[eff_i], pi))
+                elif role in ("pub_group_done", "pub_doorbell"):
+                    pub_slot = ensure_slot(f"{sop.op_id}__{role}", nbytes=1024)
+                    out_sp_b.append((pub_slot, pi))
                 else:
                     raise UnsupportedMeshIROpError(f"Op {sop.op_id!r} unsupported ptr_binding role={role!r}")
             return in_sp_b[:8], out_sp_b[:4]
@@ -567,7 +571,7 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
         out_sp = [(s, rem[i]) for i, s in enumerate(s_out[: min(4, len(rem))])]
         return in_sp[:8], out_sp
 
-    def _emit_transfer_op(self, sop: Any, op_idx: int, tx: Any, solved: Any, receipt: Any, ensure_slot: Callable[..., int], alloc_staging_slot: Callable[[str, int], int], alloc_peer_ipc_slot: Callable[..., tuple[dict[int, tuple[int, int]], int, int]], active_lanes: dict[int, int], op_lane: dict[str, int], join_mask: int, emit_join: Callable[[int], None], descs: list[Any], colls: list[SM120CollectiveBinding], *, op_plan: Any = None, epilogue_fusion: CrossingEpilogueFusion | None = None) -> None:
+    def _emit_transfer_op(self, sop: Any, op_idx: int, tx: Any, solved: Any, receipt: Any, ensure_slot: Callable[..., int], alloc_staging_slot: Callable[..., int], alloc_peer_ipc_slot: Callable[..., tuple[dict[int, tuple[int, int]], int, int]], active_lanes: dict[int, int], op_lane: dict[str, int], join_mask: int, emit_join: Callable[[int], None], descs: list[Any], colls: list[SM120CollectiveBinding], *, op_plan: Any = None, epilogue_fusion: CrossingEpilogueFusion | None = None) -> None:
         attrs = dict(getattr(sop, "attrs", ()) or ())
         cex, solved_wc = discharge_transfer_receipt(receipt, sop.op_id, world_size=self.world_size)
         in_s = ensure_slot(sop.in_edges[0]) if sop.in_edges else 0
@@ -776,18 +780,82 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
             st_qplan = getattr(st_obj, "quotient_plan", None) if st_obj is not None else None
             # Reserve deterministic per-stage RX & flag offsets inside __sm120_page_table__ across ALL ranks
             # so rank u's peer_tx_s (aliasing peer v's IPC page table at rx_off) lands directly in rank v's peer_rx_s!
-            stage_buf_bytes = max(4, max(rows, st_eff_rows) * row_b_sm)
-            # Deduplicate while preserving deterministic flow order across ALL tx_peers and rx_peers.
-            # If flow_slices is empty, project directed hops directly from RoutingHypergraph.hops.
-            flow_edges: list[tuple[int, int]] = [
+            # Exact (node_id, device_id) -> rank lookup so multi-GPU nodes preserve device-level RoutingHypergraph hops.
+            locus_to_rank: dict[tuple[int, int], int] = {}
+            for p_idx, p_obj in enumerate(getattr(solved, "participants", ()) or ()):
+                if hasattr(p_obj, "node_id"):
+                    locus_to_rank[(int(p_obj.node_id), int(getattr(p_obj, "device_id", 0) or 0))] = p_idx
+            cex_parts_sm = tuple(int(x) for x in (getattr(cex, "participants", None) or ()))
+            if not locus_to_rank and cex_parts_sm:
+                for p_idx, nid_p in enumerate(cex_parts_sm):
+                    locus_to_rank[(nid_p, 0)] = p_idx
+            def _hop_locus_rank(loc_obj: Any) -> int:
+                key_l = (int(loc_obj.node_id), int(getattr(loc_obj, "device_id", 0) or 0))
+                if key_l in locus_to_rank:
+                    return locus_to_rank[key_l]
+                if not locus_to_rank and 0 <= key_l[0] < self.world_size:
+                    return key_l[0]
+                return -1
+            # Prefer ordered RoutingHypergraph physical hops when present and mappable, falling back to flow_slices
+            rhg_edges: list[tuple[int, int]] = []
+            if st_rhg is not None and tuple(getattr(st_rhg, "hops", None) or ()):
+                for hop in st_rhg.hops:
+                    su_h, dv_h = _hop_locus_rank(hop.src), _hop_locus_rank(hop.dst)
+                    if su_h >= 0 and dv_h >= 0 and su_h != dv_h and (active_ranks is None or (su_h in active_ranks and dv_h in active_ranks)):
+                        rhg_edges.append((su_h, dv_h))
+            slice_edges: list[tuple[int, int]] = [
                 (int(fs.src_rank), int(fs.dst_rank)) for fs in st_flows
                 if int(fs.src_rank) != int(fs.dst_rank)
             ]
-            if not flow_edges and st_rhg is not None and tuple(getattr(st_rhg, "hops", None) or ()):
-                for hop in st_rhg.hops:
-                    su_h, dv_h = int(hop.src.node_id), int(hop.dst.node_id)
-                    if su_h != dv_h and (active_ranks is None or (su_h in active_ranks and dv_h in active_ranks)):
-                        flow_edges.append((su_h, dv_h))
+            flow_edges: list[tuple[int, int]] = slice_edges if slice_edges else rhg_edges
+            # General SyncGroup quotient block emission (1D row, 1D col, 2D (gm, gn), and exact rank-local ragged)
+            # Computed BEFORE RX slot reservation so stage_buf_bytes covers disjoint 2D packed peer spans!
+            q_axis = str(getattr(st_qplan, "axis", None) or st_cur_axis or "row").strip().lower()
+            q_rg = max(1, int(getattr(st_qplan, "row_groups", 1) or 1)) if st_qplan is not None else 1
+            q_cg = max(1, int(getattr(st_qplan, "col_groups", 1) or 1)) if st_qplan is not None else 1
+            if monoid_fold_ksrc is not None and fold_row_f32 > 0:
+                if q_cg > 1 and (int(cols) % (q_cg * fold_row_f32)) != 0:
+                    q_cg = 1
+                    if q_axis in ("col", "2d"):
+                        q_axis = "row"
+            q_blocks: list[tuple[int, int, int, int]] = []  # element-space (r0, r_cnt, c0, c_cnt)
+            if st_qplan is not None and q_axis == "ragged" and tuple(getattr(st_qplan, "ragged_group_extents", None) or ()):
+                r_exts = tuple(int(e) for e in getattr(st_qplan, "ragged_group_extents") if int(e) > 0)
+                if sum(r_exts) == st_eff_rows:
+                    cur_r = 0
+                    for re_i in r_exts:
+                        q_blocks.append((cur_r, re_i, 0, int(cols)))
+                        cur_r += re_i
+                elif len(r_exts) == self.world_size and 0 <= self.rank < len(r_exts) and r_exts[self.rank] > 0:
+                    st_eff_rows = int(r_exts[self.rank])
+                    q_blocks.append((0, st_eff_rows, 0, int(cols)))
+            if not q_blocks:
+                from .tile_morphism_ir import _balanced_bounds
+                if q_axis == "2d" and (q_rg > 1 or q_cg > 1 or st_strip_cnt > 1) and st_eff_rows > 1 and int(cols) > 1:
+                    rg_q = min(st_eff_rows, q_rg if q_rg > 1 else 2)
+                    cg_q = min(int(cols), q_cg if q_cg > 1 else max(1, st_strip_cnt // rg_q))
+                    for r0_b, r1_b in _balanced_bounds(st_eff_rows, rg_q):
+                        for c0_b, c1_b in _balanced_bounds(int(cols), cg_q):
+                            q_blocks.append((r0_b, r1_b - r0_b, c0_b, c1_b - c0_b))
+                elif q_axis == "col" and max(q_cg, st_strip_cnt) > 1 and int(cols) >= max(q_cg, st_strip_cnt):
+                    n_c = min(max(q_cg, st_strip_cnt), max(1, int(cols)))
+                    for c0_b, c1_b in _balanced_bounds(int(cols), n_c):
+                        q_blocks.append((0, st_eff_rows, c0_b, c1_b - c0_b))
+                else:
+                    n_r_req = max(q_rg, st_strip_cnt)
+                    n_r = min(n_r_req, max(1, st_eff_rows)) if (n_r_req > 1 and st_eff_rows >= n_r_req) else 1
+                    for r0_b, r1_b in _balanced_bounds(st_eff_rows, n_r):
+                        q_blocks.append((r0_b, r1_b - r0_b, 0, int(cols)))
+            # Precompute disjoint 16B-aligned peer buffer offsets for strided 2D/multi-row-col sub-blocks!
+            blk_peer_offsets: list[int] = []
+            cur_2d_peer_off = 0
+            for _sr0, _srows, _sc0, _scols in q_blocks:
+                if _srows > 1 and _scols < int(cols):
+                    blk_peer_offsets.append(cur_2d_peer_off)
+                    cur_2d_peer_off += ((max(4, _srows * _scols * elem_b_sm) + 15) // 16) * 16
+                else:
+                    blk_peer_offsets.append(-1)
+            stage_buf_bytes = max(4, max(rows, st_eff_rows) * row_b_sm, cur_2d_peer_off)
             tx_peers = list(dict.fromkeys(dv for su, dv in flow_edges if su == self.rank))
             rx_peers = list(dict.fromkeys(su for su, dv in flow_edges if dv == self.rank))
             # Build deterministic per-receiver sender index table so every (src -> dst) pair lands in a non-colliding
@@ -816,35 +884,35 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                     tx_peers = [fallback_peer]
                 if not rx_peers:
                     rx_peers = [fallback_peer]
-            # Always reserve symmetric per-stage RX slots (0..max_in_deg-1) in shared page table on ALL ranks
+            # Always reserve symmetric per-stage RX slots (0..max_in_deg-1) in shared page table on ALL ranks,
+            # carving strictly inside this op's colored CooperativePageTablePlan slab when bound.
             tx_peer_slot_map: dict[int, tuple[int, int]] = {}
             rx_peer_slot_map: dict[int, tuple[int, int]] = {}
             tx_aux_slot_map: dict[int, int] = {}
             rx_aux_slot_map: dict[int, int] = {}
             rx_seq_slots: dict[int, int] = {}
-            tx_seq_slot = alloc_staging_slot(f"{sop.op_id}__st{st_idx}__tx_seq", 1024)
-            tx_done_slot = alloc_staging_slot(f"{sop.op_id}__st{st_idx}__tx_done", 1024)
+            tx_seq_slot = alloc_staging_slot(f"{sop.op_id}__st{st_idx}__tx_seq", 1024, slab_op_id=str(sop.op_id))
+            tx_done_slot = alloc_staging_slot(f"{sop.op_id}__st{st_idx}__tx_done", 1024, slab_op_id=str(sop.op_id))
             my_senders = senders_by_dst.get(self.rank, rx_peers)
             for k_rx in range(max_in_deg):
                 tx_peers_for_k = [tp for tp in tx_peers if (senders_by_dst.get(tp, [self.rank]).index(self.rank) if self.rank in senders_by_dst.get(tp, [self.rank]) else 0) == k_rx]
                 rx_peer_k = my_senders[k_rx] if k_rx < len(my_senders) else fallback_peer
                 tag_k = f"{sop.op_id}__st{st_idx}" if k_rx == 0 else f"{sop.op_id}__st{st_idx}__rx{k_rx}"
-                slab_bind_id = str(sop.op_id) if (st_idx == 0 and k_rx == 0) else None
-                tx_map_k, prx_k, lfg_k = alloc_peer_ipc_slot(tag_k, stage_buf_bytes, tx_peers_for_k, rx_peer_k, slab_op_id=slab_bind_id)
+                tx_map_k, prx_k, lfg_k = alloc_peer_ipc_slot(tag_k, stage_buf_bytes, tx_peers_for_k, rx_peer_k, slab_op_id=str(sop.op_id))
                 tx_peer_slot_map.update(tx_map_k)
                 if k_rx < len(my_senders):
                     rx_peer_slot_map[my_senders[k_rx]] = (prx_k, lfg_k)
                 if aux_in_s >= 0:
                     aux_stage_bytes = max(64, max(rows, st_eff_rows) * max(4, aux_row_bytes))
                     aux_tag_k = f"{sop.op_id}__st{st_idx}__aux" if k_rx == 0 else f"{sop.op_id}__st{st_idx}__rx{k_rx}__aux"
-                    tx_aux_k, aux_prx_k, _ = alloc_peer_ipc_slot(aux_tag_k, aux_stage_bytes, tx_peers_for_k, rx_peer_k)
+                    tx_aux_k, aux_prx_k, _ = alloc_peer_ipc_slot(aux_tag_k, aux_stage_bytes, tx_peers_for_k, rx_peer_k, slab_op_id=str(sop.op_id))
                     for tp_k, (aptx_k, _) in tx_aux_k.items():
                         tx_aux_slot_map[tp_k] = aptx_k
                     if k_rx < len(my_senders):
                         rx_aux_slot_map[my_senders[k_rx]] = aux_prx_k
             # Reserve rx_seq slots symmetrically across ALL ranks so subsequent stages keep identical page-table offsets
             for k_rx in range(max_in_deg):
-                rx_seq_k = alloc_staging_slot(f"{sop.op_id}__st{st_idx}__rx{k_rx}_seq", 1024)
+                rx_seq_k = alloc_staging_slot(f"{sop.op_id}__st{st_idx}__rx{k_rx}_seq", 1024, slab_op_id=str(sop.op_id))
                 if k_rx < len(my_senders):
                     rx_seq_slots[my_senders[k_rx]] = tx_seq_slot if (is_stage_sender and is_stage_receiver and len(tx_peers) == 1 and len(rx_peers) == 1) else rx_seq_k
             if not is_stage_sender and not is_stage_receiver:
@@ -883,57 +951,6 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
             st_src_stage = int(getattr(st_obj, "src_stage_idx", -1)) if st_obj is not None else (-1 if st_idx == 0 else st_idx - 1)
             st_in_s = in_s if (st_idx == 0 or st_src_stage < 0) else out_s
             st_aux_in_s = aux_in_s if (st_idx == 0 or st_src_stage < 0 or aux_out_s < 0) else aux_out_s
-            # General SyncGroup quotient block emission (1D row, 1D col even when st_eff_rows > 1, and 2D (gm, gn) blocks)
-            q_axis = str(getattr(st_qplan, "axis", None) or st_cur_axis or "row").strip().lower()
-            q_rg = max(1, int(getattr(st_qplan, "row_groups", 1) or 1)) if st_qplan is not None else 1
-            q_cg = max(1, int(getattr(st_qplan, "col_groups", 1) or 1)) if st_qplan is not None else 1
-            # For custom/matrix monoids, columns encode atomic carrier tuples of width fold_row_f32: never split mid-tuple.
-            if monoid_fold_ksrc is not None and fold_row_f32 > 0:
-                if q_cg > 1 and (int(cols) % (q_cg * fold_row_f32)) != 0:
-                    q_cg = 1
-                    if q_axis in ("col", "2d"):
-                        q_axis = "row"
-            q_blocks: list[tuple[int, int, int, int]] = []  # element-space (r0, r_cnt, c0, c_cnt)
-            if st_qplan is not None and q_axis == "ragged" and tuple(getattr(st_qplan, "ragged_group_extents", None) or ()):
-                r_exts = tuple(int(e) for e in getattr(st_qplan, "ragged_group_extents") if int(e) > 0)
-                if sum(r_exts) == st_eff_rows:
-                    cur_r = 0
-                    for re_i in r_exts:
-                        q_blocks.append((cur_r, re_i, 0, int(cols)))
-                        cur_r += re_i
-            if not q_blocks:
-                if q_axis == "2d" and (q_rg > 1 or q_cg > 1 or st_strip_cnt > 1) and st_eff_rows > 1 and int(cols) > 1:
-                    rg_q = min(st_eff_rows, q_rg if q_rg > 1 else 2)
-                    cg_q = min(int(cols), q_cg if q_cg > 1 else max(1, st_strip_cnt // rg_q))
-                    r_step = max(1, (st_eff_rows + rg_q - 1) // rg_q)
-                    c_step = max(1, (int(cols) + cg_q - 1) // cg_q)
-                    for rb_i in range(rg_q):
-                        r0_b = rb_i * r_step
-                        rc_b = min(r_step, max(0, st_eff_rows - r0_b))
-                        if rc_b <= 0:
-                            continue
-                        for cb_i in range(cg_q):
-                            c0_b = cb_i * c_step
-                            cc_b = min(c_step, max(0, int(cols) - c0_b))
-                            if cc_b > 0:
-                                q_blocks.append((r0_b, rc_b, c0_b, cc_b))
-                elif q_axis == "col" and max(q_cg, st_strip_cnt) > 1 and int(cols) >= max(q_cg, st_strip_cnt):
-                    n_c = min(max(q_cg, st_strip_cnt), max(1, int(cols)))
-                    c_step = max(1, (int(cols) + n_c - 1) // n_c)
-                    for cb_i in range(n_c):
-                        c0_b = cb_i * c_step
-                        cc_b = min(c_step, max(0, int(cols) - c0_b))
-                        if cc_b > 0:
-                            q_blocks.append((0, st_eff_rows, c0_b, cc_b))
-                else:
-                    n_r_req = max(q_rg, st_strip_cnt)
-                    n_r = min(n_r_req, max(1, st_eff_rows)) if (n_r_req > 1 and st_eff_rows >= n_r_req) else 1
-                    r_step = max(1, (st_eff_rows + n_r - 1) // n_r)
-                    for rb_i in range(n_r):
-                        r0_b = rb_i * r_step
-                        rc_b = min(r_step, max(0, st_eff_rows - r0_b))
-                        if rc_b > 0:
-                            q_blocks.append((r0_b, rc_b, 0, int(cols)))
             is_col_axis = (q_axis in ("col", "2d"))
             n_emit_strips = max(1, len(q_blocks))
             need_tx_seq_bump = is_stage_sender and not (is_stage_receiver and len(tx_peers) == 1 and len(rx_peers) == 1)
@@ -942,6 +959,7 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                 is_strided_subblock = (s_rows > 1 and s_cols < int(cols))
                 if is_strided_subblock:
                     # Non-contiguous 2D / multi-row-col sub-block: pack into contiguous [s_rows, s_cols] staging
+                    # and publish to a DISJOINT peer byte offset blk_peer_offsets[s_i] inside ptx_p / prx_p!
                     sub_row_b = s_cols * elem_b_sm
                     sub_nb = max(4, s_rows * sub_row_b)
                     blk_in_base_bo = (st_tx_roff + s_r0) * row_b_sm + elem_bo
@@ -958,7 +976,7 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                     eff_blk_in_s = blk_tx_stage_s
                     eff_blk_out_s = blk_rx_stage_s
                     src_bo = 0
-                    dst_bo = 0
+                    dst_bo = int(blk_peer_offsets[s_i])
                     aux_src_bo = (st_tx_roff + s_r0) * aux_row_bytes
                     aux_dst_bo = (st_rx_roff + s_r0) * aux_row_bytes
                 else:
@@ -1106,8 +1124,9 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                                 peer_bo = rx_r0 * row_b_sm
                             aux_peer_bo = 0
                         else:
-                            rx_rows, rx_src_bo, rx_dst_bo = s_rows, src_bo, dst_bo
-                            peer_bo = 0 if is_strided_subblock else ((st_peer_roff_p * row_b_sm + elem_bo) if is_col_axis else ((st_peer_roff_p + s_r0) * row_b_sm))
+                            rx_rows, rx_src_bo = s_rows, src_bo
+                            rx_dst_bo = 0 if is_strided_subblock else dst_bo
+                            peer_bo = int(blk_peer_offsets[s_i]) if is_strided_subblock else ((st_peer_roff_p * row_b_sm + elem_bo) if is_col_axis else ((st_peer_roff_p + s_r0) * row_b_sm))
                             aux_peer_bo = 0 if (s_cols < int(cols)) else ((st_peer_roff_p + s_r0) * aux_row_bytes)
                         local_is_left_rx = (self.rank < rx_p) if is_fwd_scan else (self.rank > rx_p)
                         tflags_rx = base_tile_flags | (int(TileFlags.C2_LOCAL_LEFT) if (st_mid == int(TileMonoidOp.C2_AFFINE_SCAN) and not local_is_left_rx) else 0)
@@ -1225,15 +1244,8 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                 if port.in_edge in edges and port.in_edge not in slot_of:
                     _ensure_slot(str(port.in_edge), alias_base=self._shared_pt_slot, alias_off=int(self._persistent_port_slots[str(port.port_id)][1]))
 
-        def _alloc_pt_staging_slot(name: str, nbytes: int) -> int:
-            if name in slot_of:
-                return slot_of[name]
-            sz = max(64, align_up(int(nbytes)))
-            off = align_up(slot_bytes[self._shared_pt_slot])
-            slot_bytes[self._shared_pt_slot] = off + sz
-            return _ensure_slot(name, alias_base=self._shared_pt_slot, alias_off=off, nbytes=sz)
-
         self._bound_ipc_slab_offsets: dict[str, int] = {}
+        self._op_slab_cursors: dict[str, int] = {}
         slab_sizes_by_key: dict[str, int] = {}
         for s in (getattr(solved, "slab_lifetimes", ()) or ()):
             if hasattr(s, "slab_id"):
@@ -1257,23 +1269,49 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                     return k
             return None
 
+        def _carve_from_op_slab(slab_op_id: str | None, nbytes: int) -> int | None:
+            slab_key = _find_sm120_slab_key(slab_op_id)
+            if slab_key is None or slab_key not in self.page_table_slab_offsets:
+                return None
+            base_off = int(self.page_table_slab_offsets[slab_key])
+            slab_sz = int(slab_sizes_by_key.get(slab_key, 0))
+            sz = max(64, align_up(int(nbytes)))
+            cur_off = align_up(self._op_slab_cursors.get(slab_key, base_off))
+            end_off = cur_off + sz
+            if slab_sz <= 0 or end_off > base_off + slab_sz:
+                raise RuntimeError(
+                    f"SM120 colored slab {slab_key!r} overflow for {slab_op_id!r}: "
+                    f"[{cur_off}, {end_off}) exceeds [{base_off}, {base_off + slab_sz}) ({slab_sz}B)"
+                )
+            self._op_slab_cursors[slab_key] = end_off
+            if slab_op_id is not None and slab_op_id not in self._bound_ipc_slab_offsets:
+                self._bound_ipc_slab_offsets[slab_op_id] = base_off
+            slot_bytes[self._shared_pt_slot] = max(slot_bytes[self._shared_pt_slot], end_off)
+            return cur_off
+
+        def _alloc_pt_staging_slot(name: str, nbytes: int, *, slab_op_id: str | None = None) -> int:
+            if name in slot_of:
+                return slot_of[name]
+            sz = max(64, align_up(int(nbytes)))
+            carved = _carve_from_op_slab(slab_op_id, sz)
+            if carved is not None:
+                off = carved
+            else:
+                off = align_up(slot_bytes[self._shared_pt_slot])
+                slot_bytes[self._shared_pt_slot] = off + sz
+            return _ensure_slot(name, alias_base=self._shared_pt_slot, alias_off=off, nbytes=sz)
+
         def _alloc_peer_ipc_slot(tag: str, nbytes: int, tx_peers_for_slot: Sequence[int], rx_peer: int, *, slab_op_id: str | None = None) -> tuple[dict[int, tuple[int, int]], int, int]:
-            # Reserve ONE symmetric (rx_off, flag_off) inside __sm120_page_table__ across ALL ranks,
-            # binding directly to CooperativePageTablePlan.slab_offsets when a pre-colored slab fits!
+            # Reserve symmetric (rx_off, flag_off) strictly inside the op's pre-colored
+            # CooperativePageTablePlan slab across ALL stages and RX peers (zero out-of-band extension).
             sz = max(64, align_up(int(nbytes)))
             flag_sz = 1024  # 256 VCs * sizeof(uint32_t)
-            slab_key = _find_sm120_slab_key(slab_op_id)
-            if (
-                slab_key is not None
-                and slab_key in self.page_table_slab_offsets
-                and slab_op_id not in self._bound_ipc_slab_offsets
-                and slab_sizes_by_key.get(slab_key, 0) >= sz
-            ):
-                rx_off = int(self.page_table_slab_offsets[slab_key])
-                flag_off = align_up(slot_bytes[self._shared_pt_slot])
-                slot_bytes[self._shared_pt_slot] = max(slot_bytes[self._shared_pt_slot], rx_off + sz, flag_off + flag_sz)
-                if slab_op_id is not None:
-                    self._bound_ipc_slab_offsets[slab_op_id] = rx_off
+            carved_rx = _carve_from_op_slab(slab_op_id, sz)
+            if carved_rx is not None:
+                rx_off = carved_rx
+                carved_fg = _carve_from_op_slab(slab_op_id, flag_sz)
+                assert carved_fg is not None
+                flag_off = carved_fg
             else:
                 rx_off = align_up(slot_bytes[self._shared_pt_slot])
                 flag_off = align_up(rx_off + sz)

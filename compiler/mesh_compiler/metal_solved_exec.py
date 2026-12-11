@@ -1382,11 +1382,34 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
                         mega_dispatches.extend(cur_ds)
                     if mega_ok:
                         eb_map = {nm: (b.buf, b.offset, b.nbytes) for nm, b in self._edge_bindings.items()}
+                        op_trav_map: dict[str, Any] = {}
+                        for sop_t in self.solved_tile_graph.ops:
+                            if sop_t.tile_program is None:
+                                continue
+                            md_t = dict(sop_t.tile_program.metadata)
+                            if md_t.get("cta_traversal") is not None:
+                                op_trav_map[sop_t.op_id] = md_t["cta_traversal"]
+                            elif int(md_t.get("quotient_gm", 1) or 1) > 1 or int(md_t.get("quotient_gn", 1) or 1) > 1 or int(md_t.get("fission_epochs", 1) or 1) > 1 or md_t.get("fission_m_bounds"):
+                                from .tile_morphism_ir import solve_cta_swizzle_traversal
+                                bm_t = max(1, int(getattr(sop_t.plan, "bm", 64) or 64))
+                                bn_t = max(1, int(getattr(sop_t.plan, "bn", 64) or 64))
+                                mt_t = max(1, (max(1, int(sop_t.tile_program.m)) + bm_t - 1) // bm_t)
+                                nt_t = max(1, (max(1, int(sop_t.tile_program.n)) + bn_t - 1) // bn_t)
+                                slc_t = sum(max(int(die.slc_bytes), int(die.l2_bytes)) for die in self.node_arch.dies) or (16 * 1024 * 1024)
+                                raw_fb = tuple((int(a), int(b)) for a, b in (md_t.get("fission_m_bounds") or ()))
+                                op_trav_map[sop_t.op_id] = solve_cta_swizzle_traversal(
+                                    mt_t, nt_t, bm=bm_t, bn=bn_t, k_dim=max(1, int(sop_t.tile_program.k)), l2_bytes=slc_t,
+                                    quotient_gm=max(1, int(md_t.get("quotient_gm", 1) or 1)),
+                                    quotient_gn=max(1, int(md_t.get("quotient_gn", 1) or 1)),
+                                    fission_epochs=max(1, int(md_t.get("fission_epochs", 1) or 1)),
+                                    fission_m_bounds=raw_fb,
+                                )
                         mega_art = compile_persistent_megakernel(
                             mega_dispatches, self.node_arch,
                             kernel_plan=kplan,
                             input_names=self.user_input_names, output_names=self.output_names,
                             writeback_pairs=self._layout_writeback_pairs, edge_bindings=eb_map,
+                            op_traversals=op_trav_map,
                             gen_slots=self._gen_slots,
                         )
                 if mega_art is not None:
@@ -1455,7 +1478,7 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
                         raise RuntimeError("mesh_metal_graph_set_megakernel_domains failed")
                 else:
                     requested = ExecutionTransport.PERSISTENT_ICB
-            if requested is ExecutionTransport.PERSISTENT_ICB and mtl_ver >= 4 and not self._has_multi_stream:
+            if requested is ExecutionTransport.PERSISTENT_ICB and mtl_ver >= 4:
                 icb_psos = self.device.icb_control_pipelines(air_capability_for_node(self.node_arch))
                 if lib.mesh_metal_graph_set_icb_control_psos(
                     g_ptr,
@@ -1481,7 +1504,6 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
             if (
                 requested is ExecutionTransport.PERSISTENT_ICB
                 and mtl_ver >= 4
-                and not self._has_multi_stream
                 and self._dispatches
                 and not any(d.indirect_buffer is not None for d in self._dispatches)
             ):
@@ -1849,9 +1871,14 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
                 if oid not in op_first:
                     op_first[oid] = i
                 op_last[oid] = i
+        q_rel_pairs = {(src_q, dst_q) for dst_q, src_q, _g in (getattr(self._execution_schedule, "quotient_release_deps", ()) or ())}
         cross_pairs: list[tuple[int, int]] = []
         seen_pairs: set[tuple[int, int]] = set()
         def _add_dep(src_op: str, dst_op: str) -> None:
+            if (src_op, dst_op) in q_rel_pairs:
+                # Quotient-epoch per-group doorbell release handles producer->consumer sync
+                # (matches price_quotient_epoch_makespan without blocking on producer's final dispatch).
+                return
             if src_op not in op_last or dst_op not in op_first:
                 return
             si, di = op_last[src_op], op_first[dst_op]
@@ -1889,11 +1916,18 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
 
     def _init_direct_ring(self, node: NodeArch, graph_sig: str, total_crossings: int) -> Any:
         from .metal_direct_ring import Mesh0AotSession
+        slab_sz_map: dict[str, int] = {}
+        for sl in (getattr(self.solved_tile_graph, "slab_lifetimes", ()) or ()):
+            if hasattr(sl, "slab_id"):
+                sid_m = str(sl.slab_id)
+                slab_sz_map[sid_m] = int(sl.size_bytes)
+                slab_sz_map[f"main::{sid_m}"] = int(sl.size_bytes)
         self._direct_ring = Mesh0AotSession(
             self.device, rank=self.rank, world_size=self.world_size, comm_id=self._comm_id,
             graph_sig=graph_sig, gpu_cores=max(8, int(node.total_cus)), gen_slots=self._gen_slots,
             total_crossings=total_crossings,
             slab_offsets=self._layout_slab_offsets,
+            slab_sizes=slab_sz_map,
             page_table_buf=self.shared_page_table_buf,
         )
         return self._direct_ring

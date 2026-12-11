@@ -1368,6 +1368,7 @@ def _emit_nax_publish_stage(
     out_buf: str, sm_pub_ptr: str, strided_f32: bool, row_base: str, col_base: str,
     use_coop_store: bool, ct_d: _CtCfg, tY_init: str, sync_contract: Any,
     strip_axis: str = "row", M_rows: int = 1, coherent_out: bool = False, coherent_out_volatile: bool = True,
+    qgrp_var: str | None = None,
 ) -> str:
     """Stage 6 helper: ``store_dv_b16`` | TG-coalesced ``i64`` ``system_coherent`` | ``publish_wire_codec`` hook."""
     strip_tg_var = "%gy" if strip_axis == "col" else "%gx"
@@ -1382,7 +1383,7 @@ def _emit_nax_publish_stage(
                 emit_pub_epilogue=True, strip_axis=strip_axis, M_rows=M_rows,
             )
         flush_ir = _emit_vec_pub_flush_ir(LM, LN, N, nsg * 32, ext_m, ext_n, pred, out_buf, sm_base_ptr=sm_pub_ptr, strided_f32=strided_f32, pfx="nc_vp", row_base=row_base, col_base=col_base, strip_axis=strip_axis, M_rows=M_rows) if vec_pub else ""
-        return flush_ir + _emit_air_pub_epilogue_ir(strip_tg_var, pfx="ncpub", sync_contract=sync_contract)
+        return flush_ir + _emit_air_pub_epilogue_ir(strip_tg_var, pfx="ncpub", sync_contract=sync_contract, qgrp_var=qgrp_var)
     if coherent_out and not accum_out:
         return _emit_vec_pub_flush_ir(LM, LN, N, nsg * 32, ext_m, ext_n, pred, out_buf, sm_base_ptr=sm_pub_ptr, strided_f32=strided_f32, pfx="nc_vp", row_base=row_base, col_base=col_base, strip_axis="row", M_rows=M_rows, coh_volatile=coherent_out_volatile) if vec_pub else ""
     return f"{tY_init}{ct_d.store_dv_b16('%d_raw', '%tY_raw', '%nt')}\n" if use_coop_store else ""
@@ -1462,6 +1463,9 @@ class AirModuleBuilder:
         layout_o: Any = None,
         cta_traversal: Any = None,
         fission_epochs: int = 1,
+        fission_m_bounds: Sequence[Tuple[int, int]] = (),
+        quotient_gm: int = 1,
+        quotient_gn: int = 1,
     ) -> AirKernelSpec:
         """Single parametric NAX GEMM transducer (direct HW MMA, CodecMicroIR TG, MR, codebook-space, & Ozaki CRT)."""
         from .codec_micro_ir import ScaleApplyOp, _micro_needs_i8_blk_scale, compute_apple_nax_sram_layout
@@ -1640,7 +1644,9 @@ class AirModuleBuilder:
                     else solve_cta_swizzle_traversal(
                         gm, gn, bm=BM, bn=BN, k_dim=max(1, k_eff), l2_bytes=oz_slc_b,
                         elem_bytes_a=1.0, elem_bytes_b=1.0,
+                        quotient_gm=max(1, int(quotient_gm)), quotient_gn=max(1, int(quotient_gn)),
                         fission_epochs=max(1, int(fission_epochs)),
+                        fission_m_bounds=tuple((int(a), int(b)) for a, b in fission_m_bounds) if fission_m_bounds else (),
                     )
                 )
                 swiz_ir = (
@@ -2252,8 +2258,15 @@ class AirModuleBuilder:
             use_nax_trav = (
                 (not is_sk)
                 and (M_exact is not None)
-                and (isinstance(cta_traversal, CtaTraversalSpec) or int(fission_epochs) > 1)
+                and (
+                    isinstance(cta_traversal, CtaTraversalSpec)
+                    or int(fission_epochs) > 1
+                    or bool(fission_m_bounds)
+                    or int(quotient_gm) > 1
+                    or int(quotient_gn) > 1
+                )
             )
+            nax_qgrp_var: str | None = None
             if use_nax_trav and M_exact is not None:
                 gm_nax = max(1, (int(M_exact) + LM - 1) // LM)
                 gn_nax = max(1, (int(N) - int(n_col_offset) + LN - 1) // LN)
@@ -2263,12 +2276,16 @@ class AirModuleBuilder:
                     slc_b_nax = max(4 * 1024 * 1024, int(getattr(self.cap, "slc_bytes", 32 * 1024 * 1024) or (32 * 1024 * 1024)))
                     nax_trav = solve_cta_swizzle_traversal(
                         gm_nax, gn_nax, bm=LM, bn=LN, k_dim=max(1, int(K)), l2_bytes=slc_b_nax,
+                        quotient_gm=max(1, int(quotient_gm)), quotient_gn=max(1, int(quotient_gn)),
                         fission_epochs=max(1, int(fission_epochs)),
+                        fission_m_bounds=tuple((int(a), int(b)) for a, b in fission_m_bounds) if fission_m_bounds else (),
                     )
+                if pub_mode and nax_trav.total_groups > 1:
+                    nax_qgrp_var = "%sigma_qgrp"
                 gx_gy_ir = (
                     f"  %gx0 = extractelement {grp_ty} %group, i64 0\n  %gy0 = extractelement {grp_ty} %group, i64 1\n"
                     f"  %sw_l0 = mul nuw i32 %gy0, {gm_nax}\n  %sw_lin = add nuw i32 %sw_l0, %gx0\n"
-                    + nax_trav.emit_air_invert_sigma("%sw_lin", tm_out="%gx", tn_out="%gy", pfx="naxsw")
+                    + nax_trav.emit_air_invert_sigma("%sw_lin", tm_out="%gx", tn_out="%gy", qgrp_out=nax_qgrp_var, pfx="naxsw")
                 )
             else:
                 gx_gy_ir = f"  %gx = extractelement {grp_ty} %group, i64 0\n  %gy = extractelement {grp_ty} %group, i64 1\n"
@@ -3021,6 +3038,7 @@ class AirModuleBuilder:
             out_buf=f"%{bnm['O']}", sm_pub_ptr=sm_pub_ptr, strided_f32=strided_f32,
             row_base=lrow_v, col_base=out_col_v, use_coop_store=eff_coop_store, ct_d=ct_d, tY_init=tY_init, sync_contract=eff_sc,
             strip_axis=str(publish_strip_axis or "row"), M_rows=max(1, int(M_exact or LM)), coherent_out=bool(coherent_out), coherent_out_volatile=bool(coherent_out_volatile),
+            qgrp_var=nax_qgrp_var,
         )
         lut_glob_ir = ("\n".join(tg_lut_globals) + "\n") if tg_lut_globals else ""
         lut_init_ir = ("".join(tg_lut_preload) + "  call void @air.wg.barrier(i32 2, i32 1) #15\n") if tg_lut_preload else ""

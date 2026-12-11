@@ -523,6 +523,11 @@ class CollectiveStagePlan:
     relay_ranks: tuple[int, ...] = ()
     routing_hypergraph: Any = None
     quotient_plan: Any = None
+    discharged_crossing_transport: Any = None
+    discharged_direct_ring_publish: Any = None
+    discharged_chained_transfer: Any = None
+    discharged_mixed_stratum_tp_plan: Any = None
+    discharged_stage_participant_subset: Any = None
 @dataclass(frozen=True)
 class CollectiveExecutionPlan:
     stages: tuple[CollectiveStagePlan, ...]; est_us: float; bottleneck_node_id: int; strip_count: int
@@ -535,6 +540,11 @@ class CollectiveExecutionPlan:
     rank_shard_counts: tuple[int, ...] = ()
     routing_hypergraph: Any = None
     quotient_plan: Any = None
+    discharged_crossing_transport: Any = None
+    discharged_direct_ring_publish: Any = None
+    discharged_chained_transfer: Any = None
+    discharged_mixed_stratum_tp_plan: Any = None
+    discharged_stage_participant_subset: Any = None
 
 @dataclass(frozen=True)
 class StageParticipantSubsetPlan:
@@ -626,6 +636,7 @@ class DagExecutionSchedule:
     lowering_plan: ExecutionLoweringPlan | None = None
     est_makespan_us: float = 0.0
     quotient_overlap_us: float = 0.0
+    quotient_release_deps: tuple[tuple[str, str, int], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -984,6 +995,9 @@ def solve_collective_execution_plan(
     wire_codec: str = "bf16", grid_col: int = 1, producer_fused_stage0: bool = False,
     rank_shard_rows: Optional[Sequence[int]] = None,
     relay_ranks: Sequence[int] = (),
+    monoid_kind: str = "",
+    combine_ir: Any = None,
+    wire_codec_expr: Any = None,
 ) -> CollectiveExecutionPlan:
     """Backend-agnostic AOT collective & streaming-tile polytope solver for any world size W >= 2."""
     ck, wc_norm = str(collective_kind or "allreduce").strip().lower(), str(wire_codec or "bf16").strip().lower()
@@ -1031,12 +1045,66 @@ def solve_collective_execution_plan(
         return tuple(out_l), round(max(0.0, base_us - saved), 4)
     my_arch = None
     _steiner_cache: dict[str, Any] = {}
-    def _plan(sts: tuple[CollectiveStagePlan, ...], eu: float, bn: int, sc: int, kind: str) -> CollectiveExecutionPlan:
+    def _resolve_steiner(kind: str) -> Any:
+        if ws < 1:
+            return None
+        cached = _steiner_cache.get(kind)
+        if cached is not None:
+            return cached
+        from .algebra import (
+            AFFINE_SCAN_COMBINE_IR,
+            MATRIX_SCAN_COMBINE_IR,
+            ONLINE_SOFTMAX_COMBINE_IR,
+            SUM_COMBINE_IR,
+            WELFORD_COMBINE_IR,
+            MonoidCombineIR as _MCIR,
+        )
+        from .codec_algebra import parse_codec_expr as _parse_ce
         from .tile_morphism_ir import (
             Locus as _TMLocus,
+            MonoidSpecLaw as _MonLaw,
             solve_steiner_placement_and_routing as _solve_steiner,
-            solve_sync_group_quotient as _solve_q,
         )
+        loci_p = tuple(_TMLocus(node_id=int(p.node_id), device_id=int(p.device_id)) for p in participants)
+        fab_links = tuple(
+            (
+                _TMLocus(node_id=int(lk.src_node), device_id=int(lk.src_device)),
+                _TMLocus(node_id=int(lk.dst_node), device_id=int(lk.dst_device)),
+                float(lk.effective_bw_gbs()),
+                float(lk.latency_us),
+                str(getattr(lk, "link_id", "") or f"{lk.transport}_n{lk.src_node}_to_n{lk.dst_node}"),
+            )
+            for lk in getattr(fabric, "links", ())
+        )
+        mk_l = str(monoid_kind or "").strip().lower()
+        k_l = str(kind or "").strip().lower()
+        c_ir: _MCIR | None = combine_ir if isinstance(combine_ir, _MCIR) else None
+        if c_ir is None:
+            if "matrix_scan" in mk_l or "matrix_scan" in k_l:
+                c_ir = MATRIX_SCAN_COMBINE_IR
+            elif "scan" in mk_l or k_l in ("prefix_scan", "c2_scan", "c2_prefix_scan", "suffix_scan", "affine_scan", "c2_affine_scan", "affine_scan_fwd", "affine_scan_rev"):
+                c_ir = AFFINE_SCAN_COMBINE_IR
+            elif "softmax" in mk_l or "softmax" in k_l:
+                c_ir = ONLINE_SOFTMAX_COMBINE_IR
+            elif "welford" in mk_l:
+                c_ir = WELFORD_COMBINE_IR
+            elif k_l in ("allreduce", "all_reduce", "reducescatter", "reduce_scatter", "rooted_reduce") or mk_l in ("c0_sum", "c0_add", "sum"):
+                c_ir = SUM_COMBINE_IR
+        mon_law: _MonLaw[Any] | None = _MonLaw.from_combine_ir(c_ir) if c_ir is not None else None
+        wc_ce = wire_codec_expr if isinstance(wire_codec_expr, CodecExpr) else _parse_ce(wc_norm)
+        rhg_sol = _solve_steiner(
+            loci_p, fab_links, demand_mode=kind, payload_bytes=max(1, tot_in_b),
+            wire_codec=wc_ce, monoid=mon_law,
+            root_rank=int(root_rank) % ws if ws > 0 else 0,
+            src_rank=int(src_rank) % ws if ws > 0 else 0,
+            dst_rank=int(dst_rank) % ws if ws > 0 else 0,
+            scan_direction="reverse" if kind in ("suffix_scan", "affine_scan_rev", "matrix_scan_rev") else "forward",
+        )
+        _steiner_cache[kind] = rhg_sol
+        return rhg_sol
+
+    def _plan(sts: tuple[CollectiveStagePlan, ...], eu: float, bn: int, sc: int, kind: str) -> CollectiveExecutionPlan:
+        from .tile_morphism_ir import solve_sync_group_quotient as _solve_q
         ann_sts, ann_us = _annotate_stages(sts, eu)
         s0_ax = str(ann_sts[0].strip_axis) if ann_sts else "row"
         pref_ax: Any = s0_ax if s0_ax in ("row", "col", "2d") else "auto"
@@ -1045,29 +1113,12 @@ def solve_collective_execution_plan(
             target_groups=max(1, int(sc)), prefer_axis=pref_ax,
             ragged_group_extents=rank_row_counts if (explicit_ragged and len(rank_row_counts) == ws) else None,
         )
-        rhg_sol = _steiner_cache.get(kind)
-        if rhg_sol is None and ws >= 1:
-            loci_p = tuple(_TMLocus(node_id=int(p.node_id), device_id=int(p.device_id)) for p in participants)
-            fab_links = tuple(
-                (
-                    _TMLocus(node_id=int(lk.src_node), device_id=int(lk.src_device)),
-                    _TMLocus(node_id=int(lk.dst_node), device_id=int(lk.dst_device)),
-                    float(lk.effective_bw_gbs()),
-                    float(lk.latency_us),
-                    f"{lk.transport}_n{lk.src_node}_to_n{lk.dst_node}",
-                )
-                for lk in getattr(fabric, "links", ())
-            )
-            rhg_sol = _solve_steiner(
-                loci_p, fab_links, demand_mode=kind, payload_bytes=max(1, tot_in_b),
-                root_rank=int(root_rank) % ws if ws > 0 else 0,
-                src_rank=int(src_rank) % ws if ws > 0 else 0,
-                dst_rank=int(dst_rank) % ws if ws > 0 else 0,
-                scan_direction="reverse" if kind in ("suffix_scan", "affine_scan_rev") else "forward",
-            )
-            _steiner_cache[kind] = rhg_sol
+        rhg_sol = _resolve_steiner(kind)
         rhg_obj = rhg_sol.hypergraph if rhg_sol is not None else None
-        ann_sts_q = tuple(replace(s, routing_hypergraph=rhg_obj, quotient_plan=q_plan) for s in ann_sts)
+        ann_sts_q = tuple(
+            replace(s, routing_hypergraph=(s.routing_hypergraph if s.routing_hypergraph is not None else rhg_obj), quotient_plan=q_plan)
+            for s in ann_sts
+        )
         return CollectiveExecutionPlan(
             ann_sts_q, ann_us, bn, sc, tuple(pn), kind, ws, tot_in_b, tot_out_b, eb, row_bytes_v,
             wire_codec=wc_norm, sync_contract=stage_sync, rank_row_counts=rank_row_counts,
@@ -1256,22 +1307,60 @@ def solve_collective_execution_plan(
         ep = (max(1, ppf_ov // max(1, div_rows)) if div_rows > 0 else ppf_ov) if ppf_ov is not None else _wire_codec_shard_pages(sh_b, eb, wc_norm, pbytes)
         return ep, (float(ep * pbytes) if is_comp_wc else float(sh_b))
     if ck in ("prefix_scan", "c2_scan", "c2_prefix_scan", "suffix_scan", "matrix_scan", "c2_matrix_scan", "affine_scan", "c2_affine_scan", "affine_scan_fwd", "affine_scan_rev"):
-        is_rev = ck in ("suffix_scan", "affine_scan_rev")
         sh_b_c2 = max(1, min(tot_in_b, tot_out_b)) if in_bytes is not None else max(1, int(rows * cols * eb))
         ep_c2, wfb_c2 = _sh_spec(sh_b_c2)
-        n_rnds = max(1, math.ceil(math.log2(ws)))
+        rhg_c2_sol = _resolve_steiner(ck)
+        rhg_c2 = rhg_c2_sol.hypergraph if rhg_c2_sol is not None else None
+        from .tile_morphism_ir import RoutingHypergraph as _RHG
+        locus_to_r = {(int(p.node_id), int(p.device_id)): r_i for r_i, p in enumerate(participants)}
+        # Group solved RoutingHypergraph physical hops by round (vc_id) preserving multi-hop relay chains!
+        hops_by_rnd: dict[int, list[Any]] = {}
+        for hp in (rhg_c2.hops if rhg_c2 is not None else ()):
+            hops_by_rnd.setdefault(int(hp.vc_id), []).append(hp)
+        rnd_keys = sorted(hops_by_rnd.keys())
         c2_st, c2_rsl, c2_cus, last_w = [], rem_sl0, 0.0, [-1] * ws
-        for rnd in range(n_rnds):
-            stride = 1 << rnd
+        for st_idx, rk in enumerate(rnd_keys):
+            rh_hops = tuple(hops_by_rnd[rk])
             pm_r, fp_r = [1 << u for u in range(ws)], []
-            for idx in range(ws - stride):
-                su, dv = (idx + stride, idx) if is_rev else (idx, idx + stride)
-                pm_r[su] |= 1 << dv; pm_r[dv] |= 1 << su; fp_r.append((su, dv, 0))
+            rx_ranks_rnd: set[int] = set()
+            # Reconstruct logical (src_rank, dst_rank) endpoints across any intermediate relay hops in this round
+            relay_chain_start: int | None = None
+            for hp in rh_hops:
+                sk = (int(hp.src.node_id), int(hp.src.device_id))
+                dk = (int(hp.dst.node_id), int(hp.dst.device_id))
+                su = locus_to_r.get(sk)
+                dv = locus_to_r.get(dk)
+                if su is not None and dv is not None:
+                    pm_r[su] |= 1 << dv; pm_r[dv] |= 1 << su
+                    fp_r.append((su, dv, 0))
+                    rx_ranks_rnd.add(dv)
+                    relay_chain_start = None
+                elif su is not None and dv is None:
+                    relay_chain_start = su
+                elif su is None and dv is not None and relay_chain_start is not None:
+                    pm_r[relay_chain_start] |= 1 << dv; pm_r[dv] |= 1 << relay_chain_start
+                    fp_r.append((relay_chain_start, dv, 0))
+                    rx_ranks_rnd.add(dv)
+                    relay_chain_start = None
             res_r = _solve_st(pm_r, rows, 1, 0.0, False, c2_rsl, ep_c2, wfb_c2)
             c2_rsl, c2_cus = max(0, c2_rsl - res_r[4]), c2_cus + res_r[3]
-            c2_st.append(_mk(rnd, "cut_exchange", pm_r, [0] * ws, [0] * ws, int(rows), 0, res_r, last_w[my_r], last_w[my_r], rnd + 1 == n_rnds, eppf=ep_c2, st_ck=ck, shard_b_ov=sh_b_c2, flow_pairs_ov=fp_r))
+            rnd_rhg = _RHG(
+                sources=rhg_c2.sources if rhg_c2 is not None else (),
+                sinks=rhg_c2.sinks if rhg_c2 is not None else (),
+                hops=rh_hops,
+                fold_vertices=tuple(
+                    fv for fv in (rhg_c2.fold_vertices if rhg_c2 is not None else ())
+                    if locus_to_r.get((int(fv.locus.node_id), int(fv.locus.device_id))) in rx_ranks_rnd
+                ),
+            )
+            st_c2 = replace(
+                _mk(st_idx, "cut_exchange", pm_r, [0] * ws, [0] * ws, int(rows), 0, res_r, last_w[my_r], last_w[my_r], st_idx + 1 == len(rnd_keys), eppf=ep_c2, st_ck=ck, shard_b_ov=sh_b_c2, flow_pairs_ov=fp_r),
+                routing_hypergraph=rnd_rhg,
+            )
+            c2_st.append(st_c2)
             for u in range(ws):
-                if last_w[u] < 0 or (u < ws - stride if is_rev else u >= stride): last_w[u] = rnd
+                if last_w[u] < 0 or u in rx_ranks_rnd:
+                    last_w[u] = st_idx
         return _plan(tuple(c2_st), round(comp_us + c2_cus, 4), int(bn_nid), 1, ck)
     if ck != "allreduce":
         rr, sr_p, dr_p = int(root_rank) % ws, int(src_rank) % ws, int(dst_rank) % ws

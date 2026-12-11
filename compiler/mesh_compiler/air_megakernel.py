@@ -999,6 +999,7 @@ def compile_persistent_megakernel(
     output_names: Sequence[str],
     writeback_pairs: Sequence[tuple[str, str, int]],
     edge_bindings: Mapping[str, tuple[Any, int, int]],
+    op_traversals: Mapping[str, Any] | None = None,
     gen_slots: int = 1,
     kernel_name: str = "air_mesh_persistent_megakernel",
 ) -> MegakernelArtifact | None:
@@ -2019,9 +2020,22 @@ def compile_persistent_megakernel(
                             f"  %d{di}_g2 = insertelement <2 x i32> %d{di}_g2a, i32 {t_glob}, i64 1\n"
                         )
                     else:
-                        from .tile_morphism_ir import solve_cta_swizzle_traversal
-                        mk_slc_b = sum(max(int(die.slc_bytes), int(die.l2_bytes)) for die in node.dies) or (16 * 1024 * 1024)
-                        mk_trav = solve_cta_swizzle_traversal(gx, gy, bm=64, bn=64, k_dim=1024, l2_bytes=mk_slc_b)
+                        from .tile_morphism_ir import CtaTraversalSpec, solve_cta_swizzle_traversal
+                        d_oid = str(getattr(d, "op_id", "") or "")
+                        base_oid = d_oid.split("__", 1)[0]
+                        pre_trav = (op_traversals.get(d_oid) or op_traversals.get(base_oid)) if op_traversals else None
+                        if isinstance(pre_trav, CtaTraversalSpec) and pre_trav.m_tiles == gx and pre_trav.n_tiles == gy:
+                            mk_trav = pre_trav
+                        else:
+                            # Use real tile geometry (bm, bn, k) from kernel_plan.op_tile_shapes when available
+                            tile_sh = next(
+                                ((int(bm_s), int(bn_s), int(k_s)) for oid_s, bm_s, bn_s, k_s in (kernel_plan.op_tile_shapes or ()) if oid_s in (d_oid, base_oid)),
+                                (64, 64, 1024),
+                            )
+                            mk_slc_b = sum(max(int(die.slc_bytes), int(die.l2_bytes)) for die in node.dies) or (16 * 1024 * 1024)
+                            mk_trav = solve_cta_swizzle_traversal(
+                                gx, gy, bm=max(1, tile_sh[0]), bn=max(1, tile_sh[1]), k_dim=max(1, tile_sh[2]), l2_bytes=mk_slc_b,
+                            )
                         decomp_lines.append(
                             mk_trav.emit_air_invert_sigma(t_glob, tm_out=f"%d{di}_gx", tn_out=f"%d{di}_gy", pfx=f"d{di}_sw")
                             + f"  %d{di}_g2a = insertelement <2 x i32> undef, i32 %d{di}_gx, i64 0\n"

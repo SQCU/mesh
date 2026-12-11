@@ -884,6 +884,20 @@ def build_collective_routing_hypergraph(
 # ---------------------------------------------------------------------------
 
 
+def _balanced_bounds(total: int, parts: int) -> tuple[tuple[int, int], ...]:
+    """Partition ``[0, total)`` into ``min(total, parts)`` nonempty balanced contiguous intervals."""
+    t = max(1, int(total))
+    p = max(1, min(int(parts), t))
+    base, rem = divmod(t, p)
+    out: list[tuple[int, int]] = []
+    cur = 0
+    for i in range(p):
+        sz = base + (1 if i < rem else 0)
+        out.append((cur, cur + sz))
+        cur += sz
+    return tuple(out)
+
+
 @dataclass(frozen=True)
 class QuotientBlockPlan:
     """Canonical ``SyncGroup`` quotient ``q: Occ ->> G`` over 2D/ND tile grids or ragged fibers."""
@@ -923,7 +937,7 @@ class QuotientBlockPlan:
 
     @property
     def blocks(self) -> tuple[tuple[int, int, int, int], ...]:
-        """Exact 2D quotient block bounds ``(r0, r1, c0, c1)`` covering ``[0, m_tiles) x [0, n_tiles)``."""
+        """Exact nonempty 2D quotient block bounds ``(r0, r1, c0, c1)`` covering ``[0, m_tiles) x [0, n_tiles)``."""
         if self.axis_mode == "ragged" and self.ragged_group_extents:
             out_r: list[tuple[int, int, int, int]] = []
             cur = 0
@@ -932,20 +946,9 @@ class QuotientBlockPlan:
                     out_r.append((cur, cur + ext, 0, self.n_tiles))
                     cur += ext
             return tuple(out_r)
-        sm = max(1, (self.m_tiles + self.gm - 1) // max(1, self.gm))
-        sn = max(1, (self.n_tiles + self.gn - 1) // max(1, self.gn))
-        out: list[tuple[int, int, int, int]] = []
-        for gi in range(self.gm):
-            r0 = gi * sm
-            r1 = min(self.m_tiles, (gi + 1) * sm)
-            if r1 <= r0:
-                continue
-            for gj in range(self.gn):
-                c0 = gj * sn
-                c1 = min(self.n_tiles, (gj + 1) * sn)
-                if c1 > c0:
-                    out.append((r0, r1, c0, c1))
-        return tuple(out)
+        r_bnds = _balanced_bounds(self.m_tiles, self.gm)
+        c_bnds = _balanced_bounds(self.n_tiles, self.gn)
+        return tuple((r0, r1, c0, c1) for r0, r1 in r_bnds for c0, c1 in c_bnds)
 
     def group_of_tile(self, tm: int, tn: int) -> int:
         if self.axis_mode == "ragged" and self.ragged_group_extents:
@@ -956,9 +959,13 @@ class QuotientBlockPlan:
                     return gi
                 acc += ext
             return max(0, len(self.ragged_group_extents) - 1)
-        sm = max(1, (self.m_tiles + self.gm - 1) // max(1, self.gm))
-        sn = max(1, (self.n_tiles + self.gn - 1) // max(1, self.gn))
-        return min(self.gm - 1, max(0, int(tm)) // sm) * self.gn + min(self.gn - 1, max(0, int(tn)) // sn)
+        r_bnds = _balanced_bounds(self.m_tiles, self.gm)
+        c_bnds = _balanced_bounds(self.n_tiles, self.gn)
+        tm_c = max(0, min(self.m_tiles - 1, int(tm)))
+        tn_c = max(0, min(self.n_tiles - 1, int(tn)))
+        gi = next((i for i, (r0, r1) in enumerate(r_bnds) if r0 <= tm_c < r1), len(r_bnds) - 1)
+        gj = next((j for j, (c0, c1) in enumerate(c_bnds) if c0 <= tn_c < c1), len(c_bnds) - 1)
+        return gi * len(c_bnds) + gj
 
 
 def solve_sync_group_quotient(
@@ -1013,19 +1020,14 @@ def solve_sync_group_quotient(
             mt, nt, target_groups=g_req, prefer_axis="2d" if prefer_axis == "ragged" else prefer_axis,
         )
         ax_mode = "col" if (gm == 1 and gn > 1) else ("row" if (gn == 1) else "2d")
-    sm = max(1, (mt + gm - 1) // gm)
-    sn = max(1, (nt + gn - 1) // gn)
-    counts: list[int] = []
-    for gi in range(gm):
-        r_lo = gi * sm
-        r_hi = min(mt, (gi + 1) * sm)
-        for gj in range(gn):
-            c_lo = gj * sn
-            c_hi = min(nt, (gj + 1) * sn)
-            counts.append(max(0, r_hi - r_lo) * max(0, c_hi - c_lo))
+    r_bnds = _balanced_bounds(mt, gm)
+    c_bnds = _balanced_bounds(nt, gn)
+    eff_gm, eff_gn = len(r_bnds), len(c_bnds)
+    ax_mode = "col" if (eff_gm == 1 and eff_gn > 1) else ("row" if (eff_gn == 1) else "2d")
+    counts = tuple((r1 - r0) * (c1 - c0) for r0, r1 in r_bnds for c0, c1 in c_bnds)
     return QuotientBlockPlan(
-        m_tiles=mt, n_tiles=nt, gm=gm, gn=gn, total_groups=gm * gn,
-        axis_mode=ax_mode, group_tile_counts=tuple(counts),
+        m_tiles=mt, n_tiles=nt, gm=eff_gm, gn=eff_gn, total_groups=len(counts),
+        axis_mode=ax_mode, group_tile_counts=counts,
     )
 
 
@@ -1051,113 +1053,128 @@ class CtaTraversalSpec:
     def total_tiles(self) -> int:
         return max(1, self.m_tiles * self.n_tiles)
 
-    @property
-    def total_groups(self) -> int:
-        return max(1, self.quotient_gm * self.quotient_gn)
-
     def _epoch_bounds(self) -> tuple[tuple[int, int], ...]:
         if self.fission_m_bounds:
-            return self.fission_m_bounds
-        ep_n = max(1, min(self.fission_epochs, self.m_tiles))
-        base, rem = divmod(self.m_tiles, ep_n)
-        out: list[tuple[int, int]] = []
-        cur = 0
-        for e in range(ep_n):
-            sz = base + (1 if e < rem else 0)
-            out.append((cur, cur + sz))
-            cur += sz
+            cleaned = tuple((int(lo), int(hi)) for lo, hi in self.fission_m_bounds if int(hi) > int(lo))
+            if cleaned:
+                if cleaned[0][0] != 0 or cleaned[-1][1] != int(self.m_tiles):
+                    raise ValueError(
+                        f"CtaTraversalSpec fission_m_bounds {cleaned} must cover [0, {self.m_tiles}) exactly"
+                    )
+                for (_, h0), (l1, _) in zip(cleaned, cleaned[1:]):
+                    if h0 != l1:
+                        raise ValueError(f"CtaTraversalSpec fission_m_bounds {cleaned} has gap/overlap at {h0} != {l1}")
+                return cleaned
+        return _balanced_bounds(self.m_tiles, self.fission_epochs)
+
+    def _fibers(self) -> tuple[tuple[int, int, int, int, int, int, int], ...]:
+        """Single source of truth for nonempty fibers ``(ep_idx, gid, step_off, m_lo, fm, n_lo, fn)``.
+
+        Shared identically by ``invert_sigma``, ``group_tile_count``, ``emit_cuda_invert_sigma``,
+        and ``emit_air_invert_sigma`` so Python, CUDA, and AIR agree bit-for-bit on uneven bounds.
+        """
+        bounds = self._epoch_bounds()
+        gm = max(1, int(self.quotient_gm))
+        gn = max(1, int(self.quotient_gn))
+        nt = max(1, int(self.n_tiles))
+        c_bnds = _balanced_bounds(nt, gn)
+        out: list[tuple[int, int, int, int, int, int, int]] = []
+        off = 0
+        gid = 0
+        for ep_idx, (ep_lo, ep_hi) in enumerate(bounds):
+            ep_m = ep_hi - ep_lo
+            if ep_m <= 0:
+                continue
+            r_local = _balanced_bounds(ep_m, gm)
+            for rl0, rl1 in r_local:
+                m_lo = ep_lo + rl0
+                fm = rl1 - rl0
+                for n_lo, n_hi in c_bnds:
+                    fn = n_hi - n_lo
+                    if fm > 0 and fn > 0:
+                        out.append((ep_idx, gid, off, m_lo, fm, n_lo, fn))
+                        off += fm * fn
+                        gid += 1
         return tuple(out)
+
+    @property
+    def total_groups(self) -> int:
+        return max(1, len(self._fibers()))
 
     def invert_sigma(self, step: int) -> tuple[int, int, int, int]:
         """Exact bijection ``step in [0, m_tiles * n_tiles) -> (fission_ep, group_id, tm, tn)``."""
         s = int(step)
         if s < 0 or s >= self.m_tiles * self.n_tiles:
             raise IndexError(f"step={s} out of range [0, {self.m_tiles * self.n_tiles})")
-        bounds = self._epoch_bounds()
-        gm = max(1, self.quotient_gm)
-        gn = max(1, self.quotient_gn)
-        sn = max(1, (self.n_tiles + gn - 1) // gn)
-        rem_s = s
-        for ep_idx, (ep_lo, ep_hi) in enumerate(bounds):
-            ep_m = ep_hi - ep_lo
-            ep_tiles = ep_m * self.n_tiles
-            if rem_s >= ep_tiles:
-                rem_s -= ep_tiles
-                continue
-            sm = max(1, (ep_m + gm - 1) // gm)
-            for gi in range(gm):
-                m_lo = ep_lo + gi * sm
-                m_hi = min(ep_hi, ep_lo + (gi + 1) * sm)
-                fm = max(0, m_hi - m_lo)
-                for gj in range(gn):
-                    n_lo = gj * sn
-                    n_hi = min(self.n_tiles, (gj + 1) * sn)
-                    fn = max(0, n_hi - n_lo)
-                    f_cnt = fm * fn
-                    if rem_s >= f_cnt:
-                        rem_s -= f_cnt
-                        continue
-                    # 2D L2/SLC swizzle strictly within fiber [m_lo, m_hi) x [n_lo, n_hi)
-                    sw = max(1, min(self.swizzle_width, fn))
-                    blk_sz = fm * sw
-                    blk_id = rem_s // blk_sz
-                    blk_rem = rem_s % blk_sz
-                    first_n = blk_id * sw
-                    cur_w = min(sw, fn - first_n)
-                    tm = m_lo + (blk_rem // cur_w)
-                    tn = n_lo + first_n + (blk_rem % cur_w)
-                    grp_id = ep_idx * (gm * gn) + gi * gn + gj
-                    return (ep_idx, grp_id, tm, tn)
+        for ep_idx, gid, off, m_lo, fm, n_lo, fn in self._fibers():
+            f_cnt = fm * fn
+            if off <= s < off + f_cnt:
+                rem_s = s - off
+                sw = max(1, min(self.swizzle_width, fn))
+                blk_sz = fm * sw
+                blk_id = rem_s // blk_sz
+                blk_rem = rem_s % blk_sz
+                first_n = blk_id * sw
+                cur_w = min(sw, fn - first_n)
+                tm = m_lo + (blk_rem // cur_w)
+                tn = n_lo + first_n + (blk_rem % cur_w)
+                return (ep_idx, gid, tm, tn)
         raise IndexError(f"step={s} failed to map within {self.m_tiles}x{self.n_tiles}")
 
     def group_tile_count(self, group_id: int) -> int:
-        bounds = self._epoch_bounds()
-        gm, gn = max(1, self.quotient_gm), max(1, self.quotient_gn)
-        per_ep = gm * gn
-        ep_idx, local_g = divmod(int(group_id), per_ep)
-        if ep_idx < 0 or ep_idx >= len(bounds):
-            return 0
-        ep_lo, ep_hi = bounds[ep_idx]
-        ep_m = ep_hi - ep_lo
-        gi, gj = divmod(local_g, gn)
-        sm = max(1, (ep_m + gm - 1) // gm)
-        sn = max(1, (self.n_tiles + gn - 1) // gn)
-        fm = max(0, min(ep_hi, ep_lo + (gi + 1) * sm) - (ep_lo + gi * sm))
-        fn = max(0, min(self.n_tiles, (gj + 1) * sn) - gj * sn)
-        return fm * fn
+        g_req = int(group_id)
+        for _ep, gid, _off, _m_lo, fm, _n_lo, fn in self._fibers():
+            if gid == g_req:
+                return fm * fn
+        return 0
 
-    def emit_cuda_invert_sigma(self, *, bm: int, bn: int, lin_var: str = "lin_cta") -> list[str]:
-        """Emit branch-light CUDA index calculation lowering ``invert_sigma(lin_cta)`` directly into silicon."""
+    def emit_cuda_invert_sigma(
+        self, *, bm: int, bn: int, lin_var: str = "lin_cta", step_expr: str | None = None,
+    ) -> list[str]:
+        """Emit exact CUDA index calculation lowering ``invert_sigma(step)`` bit-for-bit into silicon.
+
+        Shares the exact ``_fibers()`` partition with Python ``invert_sigma`` and AIR
+        ``emit_air_invert_sigma`` (including uneven ``fission_m_bounds`` and non-divisible quotients).
+        """
         sw = max(1, int(self.swizzle_width))
-        gm = max(1, int(self.quotient_gm))
-        gn = max(1, int(self.quotient_gn))
-        ep_n = max(1, int(self.fission_epochs))
-        if gm == 1 and gn == 1 and ep_n == 1:
+        fibers = self._fibers()
+        step_src = step_expr if step_expr is not None else "blockIdx.y * g_n + blockIdx.x"
+        if len(fibers) <= 1 and not self.fission_m_bounds:
             return [
-                f"    const int32_t {lin_var} = blockIdx.y * g_n + blockIdx.x, swz_w = min({sw}, max(1, g_n));",
+                f"    const int32_t {lin_var} = ({step_src}), swz_w = min({sw}, max(1, g_n));",
                 f"    const int32_t grp_sz = g_m * swz_w, grp_id = {lin_var} / grp_sz, rem_cta = {lin_var} % grp_sz;",
                 f"    const int32_t first_n = grp_id * swz_w, cur_w = min(swz_w, g_n - first_n), bm0 = (rem_cta / cur_w) * {bm}, bn0 = (first_n + (rem_cta % cur_w)) * {bn};",
-                "    const int32_t sigma_q_grp = 0;",
+                "    const int32_t sigma_ep = 0, sigma_q_grp = 0;",
             ]
-        # General quotient + fission epoch traversal: sweep each (fission_ep, gi, gj) fiber contiguously,
-        # swizzling by solved swz_w strictly inside q^{-1}(g) so group 0 drains in 1/|G| of kernel time!
-        tot_m_grps = ep_n * gm
+        nf = len(fibers)
+        ep_arr = ", ".join(str(f[0]) for f in fibers)
+        gid_arr = ", ".join(str(f[1]) for f in fibers)
+        off_arr = ", ".join(str(f[2]) for f in fibers)
+        mlo_arr = ", ".join(str(f[3]) for f in fibers)
+        fm_arr = ", ".join(str(f[4]) for f in fibers)
+        nlo_arr = ", ".join(str(f[5]) for f in fibers)
+        fn_arr = ", ".join(str(f[6]) for f in fibers)
         return [
-            f"    const int32_t {lin_var} = blockIdx.y * g_n + blockIdx.x;",
-            f"    const int32_t q_gm_tot = {tot_m_grps}, q_gn = {gn};",
-            "    const int32_t q_sm = (g_m + q_gm_tot - 1) / q_gm_tot, q_sn = (g_n + q_gn - 1) / q_gn;",
-            "    int32_t sigma_rem = lin_cta, sigma_m0 = 0, sigma_fm = g_m, sigma_n0 = 0, sigma_fn = g_n, sigma_q_grp = 0;",
-            "    for (int32_t _qg = 0; _qg < q_gm_tot * q_gn; ++_qg) {",
-            "        const int32_t _gi = _qg / q_gn, _gj = _qg % q_gn;",
-            "        const int32_t _mlo = _gi * q_sm, _mhi = min(g_m, _mlo + q_sm), _fm = max(0, _mhi - _mlo);",
-            "        const int32_t _nlo = _gj * q_sn, _nhi = min(g_n, _nlo + q_sn), _fn = max(0, _nhi - _nlo);",
-            "        const int32_t _fc = _fm * _fn;",
-            "        if (sigma_rem < _fc) { sigma_m0 = _mlo; sigma_fm = _fm; sigma_n0 = _nlo; sigma_fn = _fn; sigma_q_grp = _qg; break; }",
-            "        sigma_rem -= _fc;",
+            f"    const int32_t {lin_var} = ({step_src});",
+            f"    constexpr int32_t _sf_ep[{nf}] = {{{ep_arr}}};",
+            f"    constexpr int32_t _sf_gid[{nf}] = {{{gid_arr}}};",
+            f"    constexpr int32_t _sf_off[{nf}] = {{{off_arr}}};",
+            f"    constexpr int32_t _sf_mlo[{nf}] = {{{mlo_arr}}};",
+            f"    constexpr int32_t _sf_fm[{nf}] = {{{fm_arr}}};",
+            f"    constexpr int32_t _sf_nlo[{nf}] = {{{nlo_arr}}};",
+            f"    constexpr int32_t _sf_fn[{nf}] = {{{fn_arr}}};",
+            f"    int32_t sigma_rem = {lin_var}, sigma_m0 = _sf_mlo[0], sigma_fm = _sf_fm[0], sigma_n0 = _sf_nlo[0], sigma_fn = _sf_fn[0], sigma_ep = _sf_ep[0], sigma_q_grp = _sf_gid[0];",
+            "    #pragma unroll",
+            f"    for (int32_t _fi = 0; _fi < {nf}; ++_fi) {{",
+            "        const int32_t _fc = _sf_fm[_fi] * _sf_fn[_fi];",
+            f"        if ({lin_var} >= _sf_off[_fi] && {lin_var} < _sf_off[_fi] + _fc) {{",
+            f"            sigma_rem = {lin_var} - _sf_off[_fi]; sigma_m0 = _sf_mlo[_fi]; sigma_fm = _sf_fm[_fi];",
+            "            sigma_n0 = _sf_nlo[_fi]; sigma_fn = _sf_fn[_fi]; sigma_ep = _sf_ep[_fi]; sigma_q_grp = _sf_gid[_fi]; break;",
+            "        }",
             "    }",
             f"    const int32_t swz_w = min({sw}, max(1, sigma_fn));",
             "    const int32_t grp_sz = max(1, sigma_fm) * swz_w, grp_id = sigma_rem / grp_sz, rem_cta = sigma_rem % grp_sz;",
-            f"    const int32_t first_n = grp_id * swz_w, cur_w = max(1, min(swz_w, sigma_fn - first_n));",
+            "    const int32_t first_n = grp_id * swz_w, cur_w = max(1, min(swz_w, sigma_fn - first_n));",
             f"    const int32_t bm0 = (sigma_m0 + (rem_cta / cur_w)) * {bm}, bn0 = (sigma_n0 + first_n + (rem_cta % cur_w)) * {bn};",
         ]
 
@@ -1173,31 +1190,10 @@ class CtaTraversalSpec:
         """Emit branch-free LLVM/AIR64 IR lowering ``invert_sigma(step) -> (tm_out, tn_out[, qgrp_out])``.
 
         Bit-for-bit identical to ``CtaTraversalSpec.invert_sigma`` for ALL ``(m_tiles, n_tiles)``
-        including non-divisible quotient blocks and tail swizzle strips.
+        including uneven ``fission_m_bounds``, non-divisible quotient blocks, and tail swizzle strips.
         """
-        bounds = self._epoch_bounds()
-        gm = max(1, int(self.quotient_gm))
-        gn = max(1, int(self.quotient_gn))
-        mt = max(1, int(self.m_tiles))
-        nt = max(1, int(self.n_tiles))
-        sn = max(1, (nt + gn - 1) // gn)
         sw = max(1, int(self.swizzle_width))
-        # Enumerate exact fibers (grp_id, offset, m_lo, fm, n_lo, fn)
-        fibers: list[tuple[int, int, int, int, int, int]] = []
-        off = 0
-        for ep_idx, (ep_lo, ep_hi) in enumerate(bounds):
-            ep_m = ep_hi - ep_lo
-            sm = max(1, (ep_m + gm - 1) // gm)
-            for gi in range(gm):
-                m_lo = ep_lo + gi * sm
-                fm = max(0, min(ep_hi, ep_lo + (gi + 1) * sm) - m_lo)
-                for gj in range(gn):
-                    n_lo = gj * sn
-                    fn = max(0, min(nt, (gj + 1) * sn) - n_lo)
-                    if fm > 0 and fn > 0:
-                        gid = ep_idx * (gm * gn) + gi * gn + gj
-                        fibers.append((gid, off, m_lo, fm, n_lo, fn))
-                        off += fm * fn
+        fibers = [(gid, off, m_lo, fm, n_lo, fn) for _ep, gid, off, m_lo, fm, n_lo, fn in self._fibers()]
         lines: list[str] = []
         if len(fibers) == 1:
             gid, _off, m_lo, fm, n_lo, fn = fibers[0]
@@ -1496,8 +1492,7 @@ def solve_steiner_placement_and_routing(
                     tie += 1
                     _hq.heappush(pq, (nc, tie, nxt))
         if v not in parent:
-            # Synthesize direct fallback link when fabric links omit explicit pair
-            return [(u, v, 10.0, 5.0, f"link_n{u.node_id}_to_n{v.node_id}")], 5.0 + float(pb) / 10e3
+            raise TileMorphismError(f"Unreachable fabric route from {u} to {v}: no path in provided fabric links")
         path: list[tuple[Locus, Locus, float, float, str]] = []
         cur = v
         while cur != u:
@@ -1720,19 +1715,28 @@ def solve_steiner_placement_and_routing(
         sw_hops: list[Hop] = []
         in_us = 0.0
         out_us = 0.0
+        hub_ok = True
         for r in range(ws):
-            hs_in, c_in, _ = _mk_hops_for_pair(loci[r], hub, r)
-            hs_out, c_out, _ = _mk_hops_for_pair(hub, loci[r], ws + r)
+            try:
+                hs_in, c_in, _ = _mk_hops_for_pair(loci[r], hub, r)
+                hs_out, c_out, _ = _mk_hops_for_pair(hub, loci[r], ws + r)
+            except TileMorphismError:
+                hub_ok = False
+                break
             sw_hops.extend(hs_in)
             sw_hops.extend(hs_out)
             in_us = max(in_us, c_in)
             out_us = max(out_us, c_out)
+        if not hub_ok:
+            continue
         fvs_hub = ((FoldVertex(hub, monoid, fstate),) + fvs_all) if monoid is not None else ()
         cands.append(SteinerRoutingSolution(
             RoutingHypergraph(sources, sinks, tuple(sw_hops), fvs_hub),
             "relay_switch", round(in_us + out_us, 4), (hub,), 2,
         ))
 
+    if not cands:
+        raise TileMorphismError(f"No valid Steiner routing candidate found for demand_mode={demand_mode!r} over {ws} participants")
     return min(cands, key=lambda s: (s.est_comm_us, s.hop_depth))
 
 
@@ -1751,23 +1755,48 @@ def price_quotient_epoch_makespan(
     op_specs: Sequence[tuple[str, str, float, int, tuple[str, ...]]],
     *,
     quotient_overlap_pairs: Mapping[str, tuple[str, int]] = {},
+    op_utilizations: Mapping[str, float] = {},
 ) -> QuotientMakespanResult:
     """Compute exact resource-constrained makespan over ``(op_id, engine_id, dur_us, n_groups, dep_op_ids)``.
 
+    Physical engines share total capacity ``1.0``: concurrent streams on the same engine overlap
+    only while their summed utilization ``<= 1.0`` (default ``1.0`` serializes full-engine work,
+    while distinct physical engines such as ``apple_nax`` and ``dma_nhi`` overlap freely).
     When consumer ``dst`` is quotient-pipelined with producer ``src`` over ``G = max(1, n_groups)``
     release groups (``quotient_overlap_pairs[dst] = (src, G)``), ``dst`` starts as soon as
     group ``g = 0`` of ``src`` releases (at ``t_start(src) + dur(src) / G``) and cannot finish
-    before ``t_end(src) + dur(dst) / G`` — strictly dominating additive stage summation whenever
-    ``G > 1`` or distinct engines execute concurrently!
+    before ``t_end(src) + dur(dst) / G``.
     """
-    eng_free: dict[str, float] = {}
+    eng_intervals: dict[str, list[tuple[float, float, float]]] = {}
+    eng_finish: dict[str, float] = {}
     op_start: dict[str, float] = {}
     op_end: dict[str, float] = {}
     additive = 0.0
+
+    def _earliest_fit(eng: str, earliest_t: float, dur: float, util: float) -> float:
+        ivs = eng_intervals.get(eng)
+        if not ivs or dur <= 0.0:
+            return earliest_t
+        u = min(1.0, max(0.01, float(util)))
+        t = earliest_t
+        while True:
+            overlap_end: float | None = None
+            pts = sorted({t} | {st for st, en, _ in ivs if t < st < t + dur} | {en for st, en, _ in ivs if t < en < t + dur})
+            for p in pts:
+                active = [en for st, en, _uv in ivs if st <= p + 1e-12 and en > p + 1e-12]
+                used = sum(uv for st, en, uv in ivs if st <= p + 1e-12 and en > p + 1e-12)
+                if used + u > 1.0 + 1e-9 and active:
+                    overlap_end = min(active)
+                    break
+            if overlap_end is None:
+                return t
+            t = max(t + 1e-6, overlap_end)
+
     for oid, eng, dur_raw, _ng, deps in op_specs:
         dur = max(0.0, float(dur_raw))
+        util = min(1.0, max(0.01, float(op_utilizations.get(oid, 1.0))))
         additive += dur
-        ready = float(eng_free.get(eng, 0.0))
+        ready = 0.0
         q_pair = quotient_overlap_pairs.get(oid)
         q_src, q_g = (q_pair[0], max(1, int(q_pair[1]))) if q_pair is not None else ("", 1)
         min_end = 0.0
@@ -1781,17 +1810,18 @@ def price_quotient_epoch_makespan(
                 min_end = max(min_end, op_end[d] + dur / float(q_g))
             else:
                 ready = max(ready, op_end[d])
-        t_st = ready
+        t_st = _earliest_fit(eng, ready, dur, util)
         t_en = max(t_st + dur, min_end)
         op_start[oid] = t_st
         op_end[oid] = t_en
-        eng_free[eng] = t_en
+        eng_intervals.setdefault(eng, []).append((t_st, t_en, util))
+        eng_finish[eng] = max(eng_finish.get(eng, 0.0), t_en)
     mk = max(op_end.values(), default=0.0)
     return QuotientMakespanResult(
         makespan_us=round(mk, 4),
         additive_sum_us=round(additive, 4),
         overlapped_us=round(max(0.0, additive - mk), 4),
-        engine_finish_us=tuple(sorted((e, round(t, 4)) for e, t in eng_free.items())),
+        engine_finish_us=tuple(sorted((e, round(t, 4)) for e, t in eng_finish.items())),
         op_start_end_us=tuple((oid, round(op_start[oid], 4), round(op_end[oid], 4)) for oid, *_ in op_specs),
     )
 
