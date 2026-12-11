@@ -149,7 +149,7 @@ class KVectorMoments:
         return {
             "axes": list(self.axes),
             "mean": [round(x, 8) for x in self.mean],
-            "cov": [[round(v, 10) for v in row] for row in self.cov],
+            "cov": [[float(f"{v:.8g}") if v != 0.0 else 0.0 for v in row] for row in self.cov],
             "n_trials": self.n_trials,
         }
 
