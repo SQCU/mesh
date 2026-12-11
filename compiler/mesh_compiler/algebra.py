@@ -856,7 +856,7 @@ def scalar_expr_diff(expr: ScalarExpr, var: str) -> ScalarExpr:
         if op == "div":
             return ScalarSelect(
                 "ge", ScalarUnary("abs", expr.b), ScalarConst(SCALAR_POS_EPS),
-                _s_div(_s_sub(_s_mul(da, expr.b), _s_mul(expr.a, db)), _s_mul(expr.b, expr.b)),
+                _s_sub(_s_div(da, expr.b), _s_mul(_s_div(expr.a, expr.b), _s_div(db, expr.b))),
                 ScalarConst(0.0),
             )
         if op == "max": return ScalarSelect("ge", expr.a, expr.b, da, db)
@@ -908,7 +908,7 @@ def scalar_expr_diff(expr: ScalarExpr, var: str) -> ScalarExpr:
     if uop == "rsqrt":
         r = ScalarUnary("rsqrt", x)
         return ScalarSelect("gt", x, ScalarConst(SCALAR_POS_EPS), _s_mul(_s_mul(ScalarConst(-0.5), _s_mul(r, _s_mul(r, r))), dx), ScalarConst(0.0))
-    if uop == "recip": return ScalarSelect("ge", ScalarUnary("abs", x), ScalarConst(SCALAR_POS_EPS), _s_div(_s_neg(dx), _s_mul(x, x)), ScalarConst(0.0))
+    if uop == "recip": return ScalarSelect("ge", ScalarUnary("abs", x), ScalarConst(SCALAR_POS_EPS), _s_div(_s_neg(_s_div(dx, x)), x), ScalarConst(0.0))
     if uop == "abs": return ScalarSelect("ge", x, ScalarConst(0.0), dx, _s_neg(dx))
     if uop == "relu": return ScalarSelect("gt", x, ScalarConst(0.0), dx, ScalarConst(0.0))
     if uop == "tanh":

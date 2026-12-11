@@ -802,6 +802,54 @@ def _val_is_plain_bf16(val: IRValue | None) -> bool:
     return True if cd is None else cd.atom == AtomId.BF16
 
 
+def _extract_hadamard_ortho_basis(
+    eff_wc: CodecExpr | None,
+    wc: Any,
+    attrs: Mapping[str, Any],
+    w_val: IRValue | None,
+    w_cd: Any,
+    raw_b_dom: MixedTensorDomain | None,
+    ec: TensorContract | None,
+) -> OrthoBasis | None:
+    """Return the active Hadamard ``OrthoBasis`` carried by a contraction's codec/frame, or None."""
+    for c_cand in (eff_wc, wc):
+        if isinstance(c_cand, CodecExpr):
+            unw = c_cand.unwrap_transforms()
+            for ob in unw.ortho_bases:
+                if getattr(ob, "is_hadamard", False):
+                    return ob
+            if isinstance(unw.core, MixedRadixPack):
+                inner_unw = unw.core.inner.unwrap_transforms()
+                for ob in inner_unw.ortho_bases:
+                    if getattr(ob, "is_hadamard", False):
+                        return ob
+    w_b = getattr(w_val, "basis", None) if w_val is not None else None
+    if isinstance(w_b, OrthoBasis) and w_b.is_hadamard:
+        return w_b
+    if (
+        (w_val is not None and getattr(w_val, "in_hadamard_basis", False))
+        or (w_b is not None and (w_b == RAD_FWHT64_BASIS or getattr(w_b, "is_hadamard", False)))
+        or bool(attrs.get("in_hadamard_basis", False))
+        or (w_cd is not None and w_cd.basis == BasisKind.FWHT64)
+        or any(getattr(s, "basis", "id") == "fwht64" for d in (raw_b_dom, ec.b_domain if ec is not None else None) if d is not None for s in d.strata)
+    ):
+        return RAD_FWHT64_BASIS
+    return None
+
+
+def _is_had_act_act_ta(op: TileOp, eff_wc: Any) -> bool:
+    """True for transposed-A activation-activation contractions (e.g. ``linear_dw``) operating in a Hadamard weight frame."""
+    return isinstance(op, ContractOp) and bool(op.trans_a) and not bool(op.trans_b) and _weight_codec_is_hadamard(eff_wc)
+
+
+def _had_bf16_state_from_codec(eff_wc: Any) -> PhysicalEdgeRepr:
+    if isinstance(eff_wc, CodecExpr):
+        for ob in eff_wc.unwrap_transforms().ortho_bases:
+            if getattr(ob, "is_hadamard", False):
+                return PhysicalEdgeRepr.from_codec(OrthoWrap(ob, ATOM_WIRE_BF16))
+    return HAD64_BF16_STATE
+
+
 def _resolve_weight_codec_and_domain(
     ir_node: IRNode, values: Mapping[str, IRValue], ec: TensorContract | None, tp: TileMonoidProgram | None = None,
 ) -> tuple[bool, bool, bool, Any, CodecExpr | None, MixedTensorDomain | None]:
@@ -833,12 +881,20 @@ def _resolve_weight_codec_and_domain(
         eff_wc = ATOM_FP32 if (w_val is not None and int(w_val.mg_dtype) == 2) else ATOM_WIRE_BF16
 
     w_b = getattr(w_val, "basis", None) if w_val is not None else None
-    # For activation-activation transposed-A contractions (e.g. linear_dw: dW = dY^T @ X, trans_a=True),
-    # the contracted axis is axis 0 of both operands, NOT axis -1; last-axis FWHT64 cannot cancel across axis 0.
+    # For activation-activation transposed-A contractions (linear_dw: dW = dY^T @ X, trans_a=True, trans_b=False):
+    # slot 0 (dY) MUST stay in Identity basis (contracted along axis 0), while on Hadamard-coded layers slot 1 (X)
+    # stays in the forward Hadamard basis X_had = X @ H_K^T so dW_had = dY^T @ X_had = dW @ H_K^T directly in the
+    # Hadamard weight frame without destroying weight_codec!
     is_act_act_ta = isinstance(ir_node.op, ContractOp) and bool(ir_node.op.trans_a) and not _is_weight_value(w_val)
     if is_act_act_ta:
         w_f32_ta = w_val is not None and int(w_val.mg_dtype) == 2
-        return False, w_f32_ta, False, None, (ATOM_FP32 if w_f32_ta else ATOM_WIRE_BF16), raw_b_dom
+        if w_f32_ta:
+            return False, True, False, None, ATOM_FP32, raw_b_dom
+        had_b = _extract_hadamard_ortho_basis(eff_wc, wc, ir_node.attrs, w_val, w_cd, raw_b_dom, ec)
+        if had_b is not None:
+            had_wc: CodecExpr = OrthoWrap(had_b, ATOM_WIRE_BF16)
+            return False, False, False, had_wc, had_wc, raw_b_dom
+        return False, False, False, None, ATOM_WIRE_BF16, raw_b_dom
     w_had = bool(
         (w_val is not None and getattr(w_val, "in_hadamard_basis", False))
         or (w_b is not None and (w_b == RAD_FWHT64_BASIS or getattr(w_b, "is_hadamard", False)))
@@ -887,8 +943,8 @@ def _index_map_preserves_last_axis(op: TileOp, ir_node: IRNode, fin: IRValue | N
         r = len(raw_p)
         norm_p = tuple(int(a) % r for a in raw_p)
         return norm_p[-1] == r - 1
-    if kind in ("reshape", "broadcast", "shift_prev"):
-        return bool(in_sh and out_sh and in_sh[-1] == out_sh[-1]) if kind != "shift_prev" else True
+    if kind in ("reshape", "broadcast", "shift_prev", "shift_next"):
+        return bool(in_sh and out_sh and in_sh[-1] == out_sh[-1]) if kind not in ("shift_prev", "shift_next") else True
     if kind == "slice":
         if not in_sh:
             return False
@@ -1084,6 +1140,8 @@ def _infer_node_spec(idx: int, ir_node: IRNode, values: Mapping[str, IRValue], *
     ep_flag = ad.get("producer_supports_fused_epilogue")
     sup_ep = ep_flag if isinstance(ep_flag, bool) else _op_epilogue_fusible(op)
     w_had, w_f32, w_zero, wc, eff_wc, w_bdom = _resolve_weight_codec_and_domain(ir_node, values, ec, tp) if is_contraction else (False, False, False, None, None, None)
+    if _is_had_act_act_ta(op, eff_wc):
+        sup_ep = False
     if w_bdom is None and is_contraction and isinstance(eff_wc, CodecExpr) and not w_zero:
         w_bdom = MixedTensorDomain.from_codec_expr(eff_wc, k_dim)
     kvc = ad.get("kv_codec") or (tp.kv_codec if tp is not None else None)
@@ -1094,7 +1152,7 @@ def _infer_node_spec(idx: int, ir_node: IRNode, values: Mapping[str, IRValue], *
     wire_had = bool(ad["egraph_wire_hadamard_legal"]) if "egraph_wire_hadamard_legal" in ad else not (mk in (MonoidKind.C0_MAX, MonoidKind.C0_MIN) or str(ad.get("monoid_kind", ad.get("monoid", ""))).strip().lower() in ("c0_max", "c0_min", "max", "min"))
     raw_lidx = ad.get("layer_idx", ad.get("antithetic_depth_idx"))
     lidx = int(raw_lidx) if raw_lidx is not None else int(default_layer_idx)
-    tspec_w: CodecTransducerSpec | None = lower_codec_to_transducer(eff_wc, k_dim, skip_fwht=w_had) if (is_contraction and isinstance(eff_wc, CodecExpr) and not w_zero) else None
+    tspec_w: CodecTransducerSpec | None = lower_codec_to_transducer(eff_wc, k_dim, skip_fwht=(w_had or _is_had_act_act_ta(op, eff_wc))) if (is_contraction and isinstance(eff_wc, CodecExpr) and not w_zero) else None
     w_osplit = max(0, int(ad.get("outlier_split_k", 0) or 0))
     if w_osplit == 0 and tspec_w is not None and "i8" in tspec_w.legal_codomains and tspec_w.k_hi > 0:
         w_osplit = int(tspec_w.k_hi)
@@ -1343,7 +1401,7 @@ def _build_tile_program_for_node(spec: _NodeSpec, in_state: PhysicalEdgeRepr, ou
         ec_built = dc_replace(spec.attached_contract, a_domain=a_dom, b_domain=b_dom, trans_a=ta, trans_b=tb, epilogue=merged_ep) if spec.attached_contract is not None else dc_replace(TensorContract.from_matmul(a_sh, b_sh, trans_a=ta, trans_b=tb, a_domain=a_dom, b_domain=b_dom), trans_a=ta, trans_b=tb, epilogue=merged_ep)
         pfields, pmeta = _resolve_preserved_attrs(spec, in_state)
         c_attrs: dict[str, Any] = {**pmeta, **ad, "walsh_row": w_row}
-        if in_state.is_fwht64: c_attrs["skip_fwht"] = True
+        if in_state.is_fwht64 or _is_had_act_act_ta(op, spec.eff_weight_codec): c_attrs["skip_fwht"] = True
         if in_state.has_skip_mask:
             c_attrs["skip_mask_block"] = in_state.skip_mask_block
             c_attrs["active_block_frac"] = in_state.active_block_frac
@@ -1428,7 +1486,7 @@ def _build_tile_program_for_node(spec: _NodeSpec, in_state: PhysicalEdgeRepr, ou
         return _apply_preserved_program_fields(lift_pointwise_to_tile_ir(max(1, spec.out_elems or (r_pw * c_pw)), pw, rows=r_pw, cols=c_pw, in_atom=ia, out_atom=poa, alpha=1.0 if (alpha == 0.0 and pw not in ("scale", "add_scale", "res_scale", "add_const", "rsub_const")) else alpha, beta=float(fv[1]) if len(fv) > 1 else float(ad.get("beta", 0.0)), epilogue_ops=tuple(EpilogueNode(f"ep_{i}", ("Z",), ek) for i, ek in enumerate(ep_k)), expr=op.expr, broadcast_mod=bmod, is_bwd=op.is_bwd, bwd_of=op.bwd_of, name=spec.node_id), spec, in_state, extra_meta=pw_meta or None)
     if isinstance(op, IndexMapOp):
         im_meta: tuple[tuple[str, Any], ...] = (("op_family", "c0_index_map"), ("index_map_kind", op.kind))
-        if op.kind == "shift_prev":
+        if op.kind in ("shift_prev", "shift_next"):
             b_sp = max(1, int(ad.get("batch", spec.batch) or spec.batch))
             l_sp = max(1, int(ad.get("seq_len", spec.m) or spec.m))
             d_sp = max(1, int(ad.get("d_state", spec.n) or spec.n))
@@ -1461,7 +1519,7 @@ def _linear_port_codomain(spec: _NodeSpec, in_state: PhysicalEdgeRepr, node: Nod
         return None
     cd = in_state.exec_codomain
     if cd == "bf16" and isinstance(spec.eff_weight_codec, CodecExpr):
-        tspec = lower_codec_to_transducer(spec.eff_weight_codec, spec.k, node, skip_fwht=spec.w_is_had)
+        tspec = lower_codec_to_transducer(spec.eff_weight_codec, spec.k, node, skip_fwht=(spec.w_is_had or _is_had_act_act_ta(spec.op, spec.eff_weight_codec)))
         if any(
             (ms := node.primary_cu.mma_for(hw_op)) is not None and ms.supports_online_input_quant
             for c in tspec.legal_codomains
@@ -1845,6 +1903,8 @@ def _feasible_output_states(spec: _NodeSpec, in_state: PhysicalEdgeRepr, candida
     if (isinstance(op, ScanOp) and op.is_single_step) or _is_custom_monoid_fold(op): return (default_id_out,)
     if isinstance(op, ScanOp) and not op.is_matrix_scan: return (in_state,) if (in_state.is_fwht64 and not in_state.is_quantized) else (default_id_out,)
     if isinstance(op, ContractOp):
+        if _is_had_act_act_ta(op, spec.eff_weight_codec):
+            return (_had_bf16_state_from_codec(spec.eff_weight_codec),)
         base_out = STD_F32_STATE if spec.out_is_f32 else STD_BF16_STATE
         nxt_wr = (int(spec.layer_idx) + 1) & 63
         had_outs = [
@@ -2497,6 +2557,7 @@ def _producer_native_output_state(spec: _NodeSpec, in_state: PhysicalEdgeRepr) -
         return HAD64_BF16_STATE
     if isinstance(op, RowFoldOp) and op.is_norm: return (_had_bf16_for(in_state) if in_state.is_fwht64 else STD_BF16_STATE) if spec.scalar_norm_weight else STD_BF16_STATE
     if isinstance(op, Stream2COp) and op.is_standard_softmax: return _had_bf16_for(in_state) if in_state.is_fwht64 else STD_BF16_STATE
+    if _is_had_act_act_ta(op, spec.eff_weight_codec): return _had_bf16_state_from_codec(spec.eff_weight_codec)
     return (STD_F32_STATE if spec.out_is_f32 else STD_BF16_STATE) if (isinstance(op, ContractOp) or (isinstance(op, PointwiseOp) and op.is_binary and not op.is_linear_in_basis)) else in_state
 
 
@@ -4695,7 +4756,8 @@ def compile_to_solved_tile_graph(
             if inp not in estate:
                 ish, iel = _infer_edge_shape_and_elems(inp, mg.values, sp)
                 _reg_edge(inp, ish, iel, _infer_external_value_state(val) if val is not None else STD_BF16_STATE, None, 0.0)
-            cur_st, tgt_st = estate[inp], ch.input_state
+            cur_st = estate[inp]
+            tgt_st = _had_bf16_state_from_codec(sp.eff_weight_codec) if (ii == 1 and _is_had_act_act_ta(sp.op, sp.eff_weight_codec)) else ch.input_state
             if cur_st == tgt_st or _skip_edge_state_check(sp.op, ii, len(nd.inputs), cur_st):
                 rewired_in.append(inp); continue
             is_remat_nd = str(nd.attrs.get("ad_phase", "")).strip().lower() == "remat"
@@ -5189,7 +5251,8 @@ def compile_to_solved_tile_graph(
             ed = final_edges[enm]
             if ed.is_weight or _skip_edge_state_check(op_t, ei, len(op.in_edges), ed.state): continue
             if is_split_s2 and enm not in s2_partials: continue
-            if ed.state != op.in_state: raise RuntimeError(f"Representation mismatch at {op.op_id!r} ({op.op_kind}): {enm!r} {ed.state.pretty()} != {op.in_state.pretty()}")
+            exp_in_st = _had_bf16_state_from_codec(op.tile_program.weight_codec) if (ei == 1 and op.tile_program is not None and _is_had_act_act_ta(op_t, op.tile_program.weight_codec)) else op.in_state
+            if ed.state != exp_in_st: raise RuntimeError(f"Representation mismatch at {op.op_id!r} ({op.op_kind}): {enm!r} {ed.state.pretty()} != {exp_in_st.pretty()}")
     raw_reps = mg.metadata.get("coded_edge_reps")
     raw_reps_m = raw_reps if isinstance(raw_reps, Mapping) else None
     jac_sens_map, _, _, _ = _compute_jacobian_contract_allocations(

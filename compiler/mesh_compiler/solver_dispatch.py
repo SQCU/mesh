@@ -525,11 +525,12 @@ def _emit_python_ref(prog: TileMonoidProgram, plan: ParetoTilePlan, node: NodeAr
                     row.append(_apply_ep(acc))
                 out.append(row)
             return out
-        if isinstance(prog.op, IndexMapOp) and prog.op.kind == "shift_prev":
+        if isinstance(prog.op, IndexMapOp) and prog.op.kind in ("shift_prev", "shift_next"):
             meta_sp = dict(prog.metadata)
             b_sp = max(1, int(meta_sp.get("batch", prog.batch)))
             l_sp = max(1, int(meta_sp.get("seq_len", prog.m)))
             d_sp = max(1, int(meta_sp.get("d_state", prog.n)))
+            is_next_sp = (prog.op.kind == "shift_next")
             def _flatten(obj: Any) -> list[float]:
                 if isinstance(obj, list):
                     acc_f: list[float] = []
@@ -543,10 +544,10 @@ def _emit_python_ref(prog: TileMonoidProgram, plan: ParetoTilePlan, node: NodeAr
                 b_mat: list[list[float]] = []
                 for ti in range(l_sp):
                     _sync()
-                    if ti == 0:
+                    if (ti == l_sp - 1) if is_next_sp else (ti == 0):
                         b_mat.append([0.0] * d_sp)
                     else:
-                        base_i = (bi * l_sp + (ti - 1)) * d_sp
+                        base_i = (bi * l_sp + (ti + 1 if is_next_sp else ti - 1)) * d_sp
                         b_mat.append([_apply_ep(flat_in[base_i + di]) for di in range(d_sp)])
                 out_sp.append(b_mat)
             return out_sp[0] if b_sp == 1 else out_sp

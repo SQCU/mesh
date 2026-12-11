@@ -1566,22 +1566,26 @@ def _emit_rope_kernel(
 def _emit_shift_prev_kernel(
     prog: TileMonoidProgram, ep_ops: tuple[EpilogueOp, ...], kernel_name: str, transfer_mode: str, *, plan: ParetoTilePlan | None = None,
 ) -> Sm120JitKernelSource:
-    """Emit SM120 kernel for ``IndexMapOp(kind='shift_prev')``: ``out[b, t, d] = 0 if t == 0 else in[b, t - 1, d]``."""
+    """Emit SM120 kernel for ``IndexMapOp(kind='shift_prev' | 'shift_next')`` along sequence axis."""
     n_warps = _plan_num_warps(plan)
     meta = dict(prog.metadata)
     l_dim = max(1, int(meta.get("seq_len", prog.m)))
     d_dim = max(1, int(meta.get("d_state", prog.n)))
+    is_next = isinstance(prog.op, IndexMapOp) and prog.op.kind == "shift_next"
     in_atom = prog.inputs[0].primary_atom if prog.inputs else TensorAtom.BF16
     out_atom = prog.epilogue.out_type.primary_atom if prog.epilogue.out_type else in_atom
     in_bf16, o_bf16 = _atom_is_bf16(in_atom), _atom_is_bf16(out_atom)
     in_ty, o_ty = _c_elem_type(in_bf16), _c_elem_type(o_bf16)
+    edge_cond = "t == (SEQ_LEN - 1LL)" if is_next else "t == 0LL"
+    src_ref = "X[idx + D_STRIDE]" if is_next else "X[idx - D_STRIDE]"
+    tag = "shift_next" if is_next else "shift_prev"
     body = [
         "    const int64_t tid = static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(blockDim.x) + static_cast<int64_t>(threadIdx.x);",
         "    const int64_t stride = static_cast<int64_t>(gridDim.x) * static_cast<int64_t>(blockDim.x), n_tot = static_cast<int64_t>(numel);",
         f"    constexpr int64_t SEQ_LEN = {l_dim}LL, D_STRIDE = {d_dim}LL;",
         "    for (int64_t idx = tid; idx < n_tot; idx += stride) {",
         "        const int64_t t = (idx / D_STRIDE) % SEQ_LEN;",
-        f"        const float out_v = (t == 0LL) ? 0.0f : {_load_expr('X[idx - D_STRIDE]', in_bf16)};",
+        f"        const float out_v = ({edge_cond}) ? 0.0f : {_load_expr(src_ref, in_bf16)};",
         f"        O[idx] = {_store_expr('out_v', o_bf16)};",
         "    }",
     ]
@@ -1594,7 +1598,7 @@ def _emit_shift_prev_kernel(
         kernel_name=kernel_name, params=params, body_stmts=body, program_kind="index_map",
         monoid_kind=prog.monoid.combine_kind, epilogue_ops=ep_ops,
         default_block=(n_warps * _SM120_WARP_SIZE, 1, 1), smem_bytes=0,
-        features=[f"shift_prev:L={l_dim},D={d_dim}"], stage_role="pointwise",
+        features=[f"{tag}:L={l_dim},D={d_dim}"], stage_role="pointwise",
         output_param_names=("O",), bf16=(in_bf16 or o_bf16), transfer_mode=transfer_mode,
         tile_config=(("num_warps", n_warps),),
     )
@@ -1874,7 +1878,7 @@ def lower_tile_monoid_to_sm120_cuda(
         return _with_explicit_sm120_grid(_emit_rope_kernel(prog, eff_eps, kname, tx_mode, plan=eff_plan), prog, eff_plan)
     if not c_nodes and isinstance(op, FrameCastOp) and not op.is_rope:
         return _with_explicit_sm120_grid(_emit_row_transform_kernel(prog, eff_eps, kname, tx_mode, plan=eff_plan), prog, eff_plan)
-    if not c_nodes and isinstance(op, IndexMapOp) and op.kind == "shift_prev":
+    if not c_nodes and isinstance(op, IndexMapOp) and op.kind in ("shift_prev", "shift_next"):
         return _with_explicit_sm120_grid(_emit_shift_prev_kernel(prog, eff_eps, kname, tx_mode, plan=eff_plan), prog, eff_plan)
     if not c_nodes and prog.is_elementwise_map:
         return _with_explicit_sm120_grid(_emit_pointwise_kernel(prog, eff_eps, kname, tx_mode, plan=eff_plan), prog, eff_plan)

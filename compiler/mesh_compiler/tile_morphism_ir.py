@@ -244,6 +244,7 @@ class Hop:
     wire_layout: LayoutMorphism = field(default_factory=lambda: LayoutMorphism((1,), (1,), 2))
     vc_id: int = 0
     completion_scope: VisibilityScope = VisibilityScope.FABRIC
+    is_reversed: bool = False
 
 
 @dataclass(frozen=True)
@@ -709,9 +710,14 @@ def _reverse_hop_link_id(link_id: str, src: Locus, dst: Locus) -> str:
         (f"_{sn}_{dn}", f"_{dn}_{sn}"),
     )
     for pat, rep in pats:
-        if pat in link_id:
-            return link_id.replace(pat, rep, 1)
-    return link_id[4:] if link_id.startswith("rev_") else f"rev_{link_id}"
+        if pat == rep:
+            continue
+        lo, hi = (pat, rep) if pat < rep else (rep, pat)
+        if link_id.count(lo) + link_id.count(hi) == 1:
+            cand = link_id.replace(lo, hi, 1) if lo in link_id else link_id.replace(hi, lo, 1)
+            if cand.count(lo) + cand.count(hi) == 1:
+                return cand
+    return link_id
 
 
 def adjoint_routing_hypergraph(
@@ -722,8 +728,9 @@ def adjoint_routing_hypergraph(
     """Contravariant dagger functor on a distributed ``RoutingHypergraph``.
 
     Swaps sources <-> sinks, reverses every directed ``Hop`` (preserving link identity
-    direction reversal and transforming ``wire_codec`` via ``adjoint_codec_expr``), and
-    reverses interval order on non-commutative C2 ``FoldVertex`` reductions.
+    direction reversal via ``is_reversed`` and transforming ``wire_codec`` via
+    ``adjoint_codec_expr``), and reverses interval order on non-commutative C2
+    ``FoldVertex`` reductions.
     """
     adj_c = wire_codec_adjoint or adjoint_codec_expr
     adj_hops = tuple(
@@ -735,6 +742,7 @@ def adjoint_routing_hypergraph(
             wire_layout=h.wire_layout,
             vc_id=h.vc_id,
             completion_scope=h.completion_scope,
+            is_reversed=not h.is_reversed,
         )
         for h in reversed(rhg.hops)
     )

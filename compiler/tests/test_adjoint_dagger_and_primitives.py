@@ -198,16 +198,17 @@ def test_distributed_routing_hypergraph_adjoint_05_l18() -> None:
             )
             assert [fv.input_intervals for fv in adj2.fold_vertices] == [fv.input_intervals for fv in rhg.fold_vertices]
 
-    # Explicit arbitrary link_id (e.g., "tb5" without _n0_to_n1 pattern) must also be an exact double-dagger involution!
-    tb5_rhg = RoutingHypergraph(
-        sources=(((((0, "src", (0,)), 0, "hop_tx")), loci4[0]),),
-        sinks=(((((1, "dst", (0,)), 0, "hop_rx")), loci4[1]),),
-        hops=(Hop(src=loci4[0], dst=loci4[1], link_id="tb5", wire_codec=had_codec),),
-    )
-    tb5_adj1 = adjoint_routing_hypergraph(tb5_rhg)
-    tb5_adj2 = adjoint_routing_hypergraph(tb5_adj1)
-    assert tb5_adj1.hops[0].link_id == "rev_tb5"
-    assert tb5_adj2.hops == tb5_rhg.hops and tb5_adj2.hops[0].link_id == "tb5"
+    # Explicit arbitrary/opaque link_ids (incl. "tb5", "rev_tb5", "rev_rev_tb5", repeated tokens) must ALL be exact double-dagger involutions!
+    for opaque_lid in ("tb5", "rev_tb5", "rev_rev_tb5", "link_n0_to_n1_n1_to_n0", "foo_0_1_0_1"):
+        tb5_rhg = RoutingHypergraph(
+            sources=(((((0, "src", (0,)), 0, "hop_tx")), loci4[0]),),
+            sinks=(((((1, "dst", (0,)), 0, "hop_rx")), loci4[1]),),
+            hops=(Hop(src=loci4[0], dst=loci4[1], link_id=opaque_lid, wire_codec=had_codec),),
+        )
+        tb5_adj1 = adjoint_routing_hypergraph(tb5_rhg)
+        tb5_adj2 = adjoint_routing_hypergraph(tb5_adj1)
+        assert tb5_adj1.hops[0].is_reversed is True and tb5_adj1.hops[0].src == loci4[1] and tb5_adj1.hops[0].dst == loci4[0]
+        assert tb5_adj2.hops == tb5_rhg.hops and tb5_adj2.hops[0].link_id == opaque_lid and tb5_adj2.hops[0].is_reversed is False
 
     # Verify broadcast from root=2 has 3 hops (2->0, 2->1, 2->3) and adjoint reverses ALL 3 into root=2
     bc_rhg = build_collective_routing_hypergraph("broadcast", loci4, wire_codec=had_codec, root_rank=2)
@@ -429,7 +430,29 @@ def test_transfer_inner_product_duality_all_6_families_05_l19() -> None:
                 is_rev = ack == "affine_scan_rev"
                 for u, v in hop_pairs:
                     assert (u > v) if is_rev else (u < v), f"Wrong scan hop direction ({u}->{v}) for {ack}"
-                return _eval_collective_operator(ack, y_by_rank, scan_gains=scan_gains)
+                # Execute Hillis-Steele doubling scan STRICTLY along emitted rhg.hops (never bypassing hops!)
+                # Reverse recurrence: y[r] = g[r+1]*y[r+1] + b[r]; forward recurrence: y[r] = g[r]*y[r-1] + b[r].
+                eff_g = (
+                    [[scan_gains[r + 1][j] if r + 1 < ws else 1.0 for j in range(d_in)] for r in range(ws)]
+                    if is_rev
+                    else [[scan_gains[r][j] if r > 0 else 1.0 for j in range(d_in)] for r in range(ws)]
+                )
+                cur_a = [list(eff_g[r]) for r in range(ws)]
+                cur_b = [list(y_by_rank[r]) for r in range(ws)]
+                stride = 1
+                while stride < ws:
+                    nxt_a = [list(row) for row in cur_a]
+                    nxt_b = [list(row) for row in cur_b]
+                    for dst_r in range(ws):
+                        src_r = (dst_r + stride) if is_rev else (dst_r - stride)
+                        if 0 <= src_r < ws:
+                            assert (src_r, dst_r) in hop_pairs, f"Emitted {ack} RoutingHypergraph missing required hop ({src_r}->{dst_r})"
+                            # Affine monoid combine: (a_dst, b_dst) o (a_src, b_src) = (a_dst * a_src, a_dst * b_src + b_dst)
+                            nxt_a[dst_r] = [cur_a[dst_r][j] * cur_a[src_r][j] for j in range(d_in)]
+                            nxt_b[dst_r] = [cur_a[dst_r][j] * cur_b[src_r][j] + cur_b[dst_r][j] for j in range(d_in)]
+                    cur_a, cur_b = nxt_a, nxt_b
+                    stride <<= 1
+                return cur_b
             raise ValueError(f"Unsupported emitted adjoint collective {ack!r}")
 
         # 1. all_reduce (self-adjoint)
@@ -468,6 +491,11 @@ def test_transfer_inner_product_duality_all_6_families_05_l19() -> None:
         # 5. c2_affine_scan_fwd <-> c2_affine_scan_rev
         (bn_sf,) = _bwd_nodes("affine_scan_fwd", scan_direction="forward", monoid_kind="c2_affine_scan")
         (bn_sr,) = _bwd_nodes("affine_scan_rev", scan_direction="reverse", monoid_kind="c2_affine_scan")
+        # Negative control: stripping emitted hops MUST cause _exec_emitted_bwd_rhg to fail!
+        from dataclasses import replace as _dc_rpl_rhg
+        empty_rhg_node = _dc_rpl_rhg(bn_sf, attrs={**bn_sf.attrs, "routing_hypergraph": _dc_rpl_rhg(bn_sf.attrs["routing_hypergraph"], hops=())})
+        with pytest.raises(AssertionError, match="missing required hop"):
+            _exec_emitted_bwd_rhg(empty_rhg_node, Y_full, scan_gains=gains)
         assert (bn_sf.attrs["collective_kind"], bn_sr.attrs["collective_kind"]) == ("affine_scan_rev", "affine_scan_fwd")
         assert abs(_inner(_eval_collective_operator("affine_scan_fwd", X_full, scan_gains=gains), Y_full) - _inner(X_full, _exec_emitted_bwd_rhg(bn_sf, Y_full, scan_gains=gains))) < 1e-10
         assert abs(_inner(_eval_collective_operator("affine_scan_rev", X_full, scan_gains=gains), Y_full) - _inner(X_full, _exec_emitted_bwd_rhg(bn_sr, Y_full, scan_gains=gains))) < 1e-10
@@ -701,6 +729,48 @@ def test_affine_scan_shift_prev_live_air_and_sm120_05_l26() -> None:
         da_s = _run_sm120_program_fp32(tp_sc_red, pr_s, out_shape=(Ls, 1))
         assert abs(da_s[0] - 0.0) < 1e-6 and abs(da_s[1] - 5.0) < 1e-5, f"SM120 scalar gain d_a mismatch: {da_s}"
 
+    # 6. Reverse forward scan (direction="reverse"): y[t] = a[t]*y[t+1] + b[t] (y[L]=0)
+    # AD MUST emit shift_next (scan_shift=+1) so d_a[t] = sum_d(d_b[t] * y[t+1]) with y[L] = 0!
+    # Counterexample: L=2, D=2, a=[0.3, 0.5], b=[(0, 0), (2, 3)], loss=sum(y[0]) -> y[1]=(2, 3), db[0]=(1, 1) -> d_a[0]=5.0, d_a[1]=0.0!
+    tp_rev_sc = lift_affine_scan_to_tile_ir(Bs, Ls, Ds, is_block_scalar_gain=True, direction="reverse", atom=TensorAtom.FP32)
+    g_rev_sc = MeshIRGraph(
+        values={
+            "a": IRValue("a", (Ls, 1), nir.MG_DTYPE_F32, Ls * 4, buf_kind=1),
+            "b": IRValue("b", (Ls, Ds), nir.MG_DTYPE_F32, Ls * Ds * 4, buf_kind=1),
+            "y": IRValue("y", (Ls, Ds), nir.MG_DTYPE_F32, Ls * Ds * 4, buf_kind=1),
+        },
+        nodes=[
+            IRNode(
+                nir.MG_OP_AIR_KERNEL, nir.MG_DTYPE_F32, ["a", "b"], ["y"], [Ls, Ds, Bs, 0, 0, 0, 0, 0],
+                op=ScanOp(combine=AFFINE_SCAN_COMBINE_IR, gain_rank=0, direction="reverse"),
+                attrs={"node_id": "scan_rev_sc", "op_kind": "c2_affine_scan", "direction": "reverse", "batch": Bs, "seq_len": Ls, "d_state": Ds, "is_block_scalar_gain": True, "tile_program": tp_rev_sc},
+            )
+        ],
+    )
+    res_rev = differentiate_mesh_ir_graph(g_rev_sc, wrt_inputs=["a", "b"], output_names=["y"])
+    rev_sh = next(n for n in res_rev.fwd_bwd_graph.nodes if isinstance(n.op, IndexMapOp) and n.op.kind == "shift_next")
+    assert rev_sh.attrs.get("scan_shift") == 1
+    rev_mul = next(n for n in res_rev.fwd_bwd_graph.nodes if n.attrs.get("ad_phase") == "bwd" and n.attrs.get("op_kind") == "mul")
+    rev_red = next(n for n in res_rev.fwd_bwd_graph.nodes if n.attrs.get("ad_phase") == "bwd" and n.attrs.get("op_kind") == "row_fold_sum")
+    tp_rsh, tp_rmul, tp_rred = rev_sh.attrs["tile_program"], rev_mul.attrs["tile_program"], rev_red.attrs["tile_program"]
+    # y[0]=(0.6, 0.9), y[1]=(2.0, 3.0) -> shift_next gives [(2.0, 3.0), (0.0, 0.0)]
+    # db[0]=(1.0, 1.0), db[1]=(0.3, 0.3) -> mul gives [(2.0, 3.0), (0.0, 0.0)] -> sum_D gives [5.0, 0.0]!
+    y_rev_in = [0.6, 0.9, 2.0, 3.0]
+    db_rev_in = [1.0, 1.0, 0.3, 0.3]
+    py_rsh = _emit_python_ref(tp_rsh, py_ref_plan, M5_MAX_NODE)
+    assert py_rsh.python_ref_fn is not None
+    assert py_rsh.python_ref_fn([[0.6, 0.9], [2.0, 3.0]]) == [[2.0, 3.0], [0.0, 0.0]]
+    if _has_metal_gpu():
+        yn_m = _run_air_program_fp32(tp_rsh, y_rev_in, out_len=Ls * Ds)
+        pr_rm = _run_air_program_fp32(tp_rmul, db_rev_in, yn_m, out_len=Ls * Ds)
+        da_rm = _run_air_program_fp32(tp_rred, pr_rm, out_len=Ls)
+        assert abs(da_rm[0] - 5.0) < 1e-5 and abs(da_rm[1] - 0.0) < 1e-6, f"AIR reverse scan scalar d_a mismatch: {da_rm}"
+    if _has_cuda_gpu():
+        yn_s = _run_sm120_program_fp32(tp_rsh, y_rev_in, out_shape=(Ls, Ds))
+        pr_rs = _run_sm120_program_fp32(tp_rmul, db_rev_in, yn_s, out_shape=(Ls, Ds))
+        da_rs = _run_sm120_program_fp32(tp_rred, pr_rs, out_shape=(Ls, 1))
+        assert abs(da_rs[0] - 5.0) < 1e-5 and abs(da_rs[1] - 0.0) < 1e-6, f"SM120 reverse scan scalar d_a mismatch: {da_rs}"
+
 
 # ---------------------------------------------------------------------------
 # 4. L32 — gate_up_act zero unconditional recompute + budget-driven coded remat
@@ -839,24 +909,38 @@ def test_backward_coded_mixed_radix_ozaki_fwht64_no_superfluous_seams_05_l33() -
             assert len(ct_ops) == 3, f"{tag} on {arch.sku_id}: expected 3 contractions (fwd+dx+dw), got {len(ct_ops)}"
             for cop in ct_ops:
                 assert cop.lowering_isa == expected_isa, f"{tag} on {arch.sku_id}: op {cop.op_id} used {cop.lowering_isa}, expected {expected_isa}"
+            # Verify backward linear_dw preserves the Hadamard weight frame (dW_had = dY^T @ X_had = dW @ H_K^T)
+            # instead of dropping to Identity BF16!
+            fwd_cop = next(cop for cop in ct_ops if "lin_" in cop.op_id)
+            dw_cop = next(cop for cop in ct_ops if "dw" in cop.op_id)
+            assert dw_cop.out_state.is_fwht64, f"{tag}/{arch.sku_id}: linear_dw lost Hadamard output frame ({dw_cop.out_state.pretty()})"
+            assert dw_cop.tile_program is not None and isinstance(dw_cop.tile_program.weight_codec, OrthoWrap), (
+                f"{tag}/{arch.sku_id}: linear_dw.tile_program.weight_codec lost OrthoWrap ({dw_cop.tile_program.weight_codec!r})"
+            )
+            assert solved.edges[dw_cop.in_edges[1]].state.is_fwht64, f"{tag}/{arch.sku_id}: linear_dw slot-1 X must stay in FWHT64"
+            if tag == "fwht64":
+                # On FWHT64 layers, linear_dw directly reuses the forward pass's x__seam_0_fwht64_u_bf16 with ZERO extra seam!
+                assert dw_cop.in_edges[1] == fwd_cop.in_edges[0], f"fwht64/{arch.sku_id}: linear_dw failed to reuse forward x_had edge"
             # Verify ZERO superfluous repr_convert seams on ALL THREE codecs (mr, ozaki, fwht64):
-            # Only the external BF16 inputs (x, d_y) may receive a single entry quant/FWHT seam; no redundant seams!
             inserted_seams = [op for op in solved.ops if op.is_inserted_seam]
             for sm in inserted_seams:
                 assert sm.in_state != sm.out_state, f"Identity/superfluous seam {sm.op_id} on {tag}/{arch.sku_id}"
-            assert len(inserted_seams) <= 3, f"Excess seams on {tag}/{arch.sku_id}: {[(o.op_id, o.in_state.pretty(), o.out_state.pretty()) for o in inserted_seams]}"
+            max_seams = 2 if tag == "fwht64" else 3
+            assert len(inserted_seams) <= max_seams, f"Excess seams on {tag}/{arch.sku_id}: {[(o.op_id, o.in_state.pretty(), o.out_state.pretty()) for o in inserted_seams]}"
 
     # Live GPU execution of full differentiated forward+backward linear block (dX = dY @ W, dW = dY^T @ X)
-    # on BOTH plain BF16 AND coded FWHT64 (OrthoWrap(RAD_FWHT64_BASIS, ATOM_WIRE_BF16))!
+    # on BOTH plain BF16 AND coded FWHT64 (verifying BOTH native Hadamard-framed dW_had AND Identity-decoded dW)!
     M_live, N_live, K_live = 64, 64, 64
     gen = torch.Generator().manual_seed(5033)
     x_cpu = (torch.randn(M_live, K_live, generator=gen) * 0.25).to(torch.bfloat16)
     w_cpu = (torch.randn(N_live, K_live, generator=gen) * 0.25).to(torch.bfloat16)
     dy_cpu = (torch.randn(M_live, N_live, generator=gen) * 0.25).to(torch.bfloat16)
+    from mesh_compiler.codec_optimizer import _fwht64_core
     with allow_compiler_frontend("test_05_l33_live_ref"):
         y_ref = (x_cpu.float() @ w_cpu.float().T)
         dx_ref = (dy_cpu.float() @ w_cpu.float())
         dw_ref = (dy_cpu.float().T @ x_cpu.float())
+        dw_had_ref = _fwht64_core(dw_ref, mask=int(RAD_FWHT64_BASIS.rad_sign_mask))
 
     for live_tag, live_attrs in (
         ("bf16", {"node_id": "lin_live_bf16"}),
@@ -873,21 +957,24 @@ def test_backward_coded_mixed_radix_ozaki_fwht64_no_superfluous_seams_05_l33() -
         res_l = differentiate_mesh_ir_graph(g_live, wrt_inputs=["x", "w"], output_names=["y"])
         in_names = ["x", *res_l.cotangent_inputs]
         out_names = ["y", res_l.input_grads["x"], res_l.input_grads["w"]]
+        exp_dw = dw_had_ref if live_tag == "fwht64" else dw_ref
 
         if _has_metal_gpu():
             from mesh_compiler.metal_solved_exec import CompiledMetalSolvedGraph
             solved_m = compile_to_solved_tile_graph(res_l.fwd_bwd_graph, M5_MAX_NODE, input_names=in_names, output_names=out_names)
+            assert solved_m.edges[res_l.input_grads["w"]].state.is_fwht64 == (live_tag == "fwht64")
             cm = CompiledMetalSolvedGraph(solved_m, param_tensors={"w": w_cpu})
             y_m, dx_m, dw_m = cm(x_cpu, dy_cpu)
             with allow_compiler_frontend(f"test_05_l33_live_m_chk_{live_tag}"):
                 assert float((y_m.float() - y_ref).abs().max()) < 6e-2, f"M5 {live_tag} y err"
                 assert float((dx_m.float() - dx_ref).abs().max()) < 6e-2, f"M5 {live_tag} dx err"
-                assert float((dw_m.float() - dw_ref).abs().max()) < 6e-2, f"M5 {live_tag} dw err"
+                assert float((dw_m.float() - exp_dw).abs().max()) < 6e-2, f"M5 {live_tag} dw err"
 
         if _has_cuda_gpu():
             from mesh_compiler.sm120_backend import CompiledSM120MeshGraph
             dev = torch.device("cuda", 0)
             solved_s = compile_to_solved_tile_graph(res_l.fwd_bwd_graph, SM120_NODE, input_names=in_names, output_names=out_names)
+            assert solved_s.edges[res_l.input_grads["w"]].state.is_fwht64 == (live_tag == "fwht64")
             with allow_compiler_frontend(f"test_05_l33_live_s_prep_{live_tag}"):
                 w_dev, x_dev, dy_dev = w_cpu.to(dev), x_cpu.to(dev), dy_cpu.to(dev)
             cs = CompiledSM120MeshGraph(solved_s, node=SM120_NODE, param_tensors={"w": w_dev})
@@ -897,7 +984,7 @@ def test_backward_coded_mixed_radix_ozaki_fwht64_no_superfluous_seams_05_l33() -
                     torch.cuda.synchronize(dev)
                     assert float((y_s.cpu().float() - y_ref).abs().max()) < 6e-2, f"SM120 {live_tag} y err"
                     assert float((dx_s.cpu().float() - dx_ref).abs().max()) < 6e-2, f"SM120 {live_tag} dx err"
-                    assert float((dw_s.cpu().float() - dw_ref).abs().max()) < 6e-2, f"SM120 {live_tag} dw err"
+                    assert float((dw_s.cpu().float() - exp_dw).abs().max()) < 6e-2, f"SM120 {live_tag} dw err"
             finally:
                 cs.close()
 
@@ -1012,6 +1099,14 @@ def test_scalar_primitives_4way_coherence_and_finite_diff_05_l37_l39() -> None:
     assert eval_scalar_expr(scalar_expr_diff(ScalarUnary("recip", ScalarVar("x")), "x"), {"x": 0.0}) == 0.0
     assert eval_scalar_expr(scalar_expr_diff(ScalarBinary("div", ScalarVar("x"), ScalarVar("y")), "x"), {"x": 3.0, "y": 0.0}) == 0.0
     assert eval_scalar_expr(scalar_expr_diff(ScalarBinary("div", ScalarVar("x"), ScalarVar("y")), "y"), {"x": 3.0, "y": 0.0}) == 0.0
+    # Unsquared denominator in recip/div AD: at |denom|=1e-16 > SCALAR_POS_EPS=1e-30 (where denom^2=1e-32 < 1e-30!),
+    # derivatives MUST NOT falsely collapse to 0.0!
+    dr_small = eval_scalar_expr(scalar_expr_diff(ScalarUnary("recip", ScalarVar("x")), "x"), {"x": 1e-16})
+    assert abs(dr_small - (-1e32)) <= 1e-10 * 1e32, f"recip'(1e-16) collapsed: {dr_small}"
+    ddx_small = eval_scalar_expr(scalar_expr_diff(ScalarBinary("div", ScalarVar("x"), ScalarVar("y")), "x"), {"x": 2.0, "y": 1e-16})
+    ddy_small = eval_scalar_expr(scalar_expr_diff(ScalarBinary("div", ScalarVar("x"), ScalarVar("y")), "y"), {"x": 2.0, "y": 1e-16})
+    assert abs(ddx_small - 1e16) <= 1e-10 * 1e16, f"d/dx(x/1e-16) collapsed: {ddx_small}"
+    assert abs(ddy_small - (-2e32)) <= 1e-10 * 2e32, f"d/dy(2/1e-16) collapsed: {ddy_small}"
     # General non-constant pow(x, y) symbolic AD wrt BOTH x and y (including smooth y == 0!)
     pow_xy = ScalarBinary("pow", ScalarVar("x"), ScalarVar("y"))
     dp_dx = scalar_expr_diff(pow_xy, "x")

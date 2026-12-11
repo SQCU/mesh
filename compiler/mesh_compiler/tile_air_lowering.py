@@ -2485,12 +2485,13 @@ def _lower_pointwise_kernel(prog: TileMonoidProgram, kernel_name: str, plan: Can
 
 
 def _lower_shift_prev_kernel(prog: TileMonoidProgram, kernel_name: str, plan: CanonicalEpiloguePlan, *, tile_plan: ParetoTilePlan | None = None) -> tuple[AirKernelSpec, str]:
-    """Lower ``IndexMapOp(kind='shift_prev')``: ``out[b, t, d] = 0 if t == 0 else in[b, t - 1, d]``."""
+    """Lower ``IndexMapOp(kind='shift_prev' | 'shift_next')`` along sequence axis."""
     meta = dict(prog.metadata)
     b_dim = max(1, int(meta.get("batch", prog.batch)))
     l_dim = max(1, int(meta.get("seq_len", prog.m)))
     d_dim = max(1, int(meta.get("d_state", prog.n)))
     numel = max(1, int(meta.get("numel", b_dim * l_dim * d_dim)))
+    is_next = isinstance(prog.op, IndexMapOp) and prog.op.kind == "shift_next"
     x_atom = prog.inputs[0].primary_atom if prog.inputs else TensorAtom.BF16
     o_atom = _out_atom(prog, x_atom)
     args = (("buf_r", _atom_llvm_ty(x_atom)[1], "X"), ("buf_w", _atom_llvm_ty(o_atom)[1], "Z"), ("gid_u1", "", "gid"))
@@ -2501,12 +2502,12 @@ def _lower_shift_prev_kernel(prog: TileMonoidProgram, kernel_name: str, plan: Ca
     idx = em.zext32("%gid", "idx")
     row_i = em.op("row", f"udiv i32 %gid, {d_dim}")
     t_i = em.op("t", f"urem i32 {row_i}, {l_dim}")
-    em.cbr(em.i32_cmp("eq", t_i, 0, "is_t0"), zero_lbl, nz_lbl)
+    em.cbr(em.i32_cmp("eq", t_i, (l_dim - 1) if is_next else 0, "is_edge"), zero_lbl, nz_lbl)
     em.label(zero_lbl)
     em.br(st_lbl)
     em.label(nz_lbl)
-    prev_g = em.op("pg", f"sub i32 %gid, {d_dim}")
-    pidx = em.zext32(prev_g, "pidx")
+    src_g = em.op("sg", f"{'add' if is_next else 'sub'} i32 %gid, {d_dim}")
+    pidx = em.zext32(src_g, "pidx")
     pval = em.load_elem_f32("%X", pidx, x_atom, "pv")
     em.br(st_lbl)
     em.label(st_lbl)
@@ -2884,7 +2885,7 @@ def _compute_tile_air_launch_contract(
         grid = (m, b, 1)
     elif prog.indirect_domain is not None and prog.indirect_domain.mode == "ragged_ep":
         grid = (cdiv(n, 32), max(1, int(p_meta.get("num_ranks", prog.indirect_domain.group_count)) if prog.indirect_domain.direction == "dispatch" else m), 1)
-    elif isinstance(prog.op, IndexMapOp) and prog.op.kind == "shift_prev":
+    elif isinstance(prog.op, IndexMapOp) and prog.op.kind in ("shift_prev", "shift_next"):
         sp_nel = max(1, int(p_meta.get("numel", b * m * n)))
         grid = (cdiv(sp_nel, wg), 1, 1)
     elif isinstance(prog.op, RowFoldOp) and prog.op.is_euclidean_norm:
@@ -2999,7 +3000,7 @@ def _lower_program_into_builder(
             spec, fn_ir = _lower_rope_kernel(prog, kname, ep_plan, tile_plan=eff_plan)
         elif not contracts and isinstance(op, FrameCastOp) and not op.is_rope:
             spec, fn_ir = _lower_repr_convert_kernel(prog, kname, ep_plan, tile_plan=eff_plan)
-        elif not contracts and isinstance(op, IndexMapOp) and op.kind == "shift_prev":
+        elif not contracts and isinstance(op, IndexMapOp) and op.kind in ("shift_prev", "shift_next"):
             spec, fn_ir = _lower_shift_prev_kernel(prog, kname, ep_plan, tile_plan=eff_plan)
         elif not contracts and prog.is_elementwise_map:
             spec, fn_ir = _lower_pointwise_kernel(prog, kname, ep_plan, tile_plan=eff_plan)
