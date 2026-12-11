@@ -24,7 +24,7 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import ctypes
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -2364,32 +2364,20 @@ def cmd_fleet(args: argparse.Namespace) -> int:
                 )
                 if de.status != "OK":
                     failures.append(f"{p}/{de.program_id}: {de.error}")
-            # Attach live distributed entries to the pool's anchor certificate and recompute summary + hull
-            tp_by_id = {e.program_id: e for e in tp_entries}
-            all_e = tuple(tp_by_id.get(e.program_id, e) for e in anchor.entries) + tuple(other_dist_entries)
-            ok_e = [e for e in all_e if e.status == "OK"]
-            pts = [e.moments.mean for e in ok_e]
-            hull_ids = tuple(ok_e[i].program_id for i in pareto_frontier_indices(pts)) if pts else ()
-            new_cert = ParetoCertificate(
-                schema_version=anchor.schema_version,
-                timestamp_utc=anchor.timestamp_utc,
-                git_sha=anchor.git_sha,
-                parent_sha=anchor.parent_sha,
-                git_dirty=anchor.git_dirty,
-                pool=anchor.pool,
-                host_id=anchor.host_id,
-                node_sku=anchor.node_sku,
-                hw_model=anchor.hw_model,
-                gpu_count=anchor.gpu_count,
-                available_cluster_ranks=anchor.available_cluster_ranks,
-                domain_spec_hash=anchor.domain_spec_hash,
-                rolling_seed=anchor.rolling_seed,
-                fresh_seed=anchor.fresh_seed,
-                entries=all_e,
-                hull_program_ids=hull_ids,
-                summary=_summarize_certificate(all_e, anchor.available_cluster_ranks),
-            )
-            certs[certs.index(anchor)] = new_cert
+            # These pool-wide measurements share one run and one standalone scaling reference.
+            tp_by_id = {
+                e.program_id: replace(e, extra={**e.extra, "standalone_reference_host": anchor.host_id,
+                                               "standalone_reference_gpu_us": baseline_gpu_us})
+                for e in tp_entries
+            }
+            for host_cert in pool_certs if tp_entries else (anchor,):
+                entries = tuple(tp_by_id.get(e.program_id, e) for e in host_cert.entries) + tuple(other_dist_entries)
+                ok = [e for e in entries if e.status == "OK"]
+                frontier = pareto_frontier_indices([e.moments.mean for e in ok]) if ok else ()
+                certs[certs.index(host_cert)] = replace(
+                    host_cert, entries=entries, hull_program_ids=tuple(ok[i].program_id for i in frontier),
+                    summary=_summarize_certificate(entries, host_cert.available_cluster_ranks),
+                )
     finally:
         if str(local_stage / "compiler") in sys.path:
             sys.path.remove(str(local_stage / "compiler"))
