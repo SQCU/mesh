@@ -2027,16 +2027,21 @@ def compile_persistent_megakernel(
                         if isinstance(pre_trav, CtaTraversalSpec) and pre_trav.m_tiles == gx and pre_trav.n_tiles == gy:
                             mk_trav = pre_trav
                         else:
-                            # Use real tile geometry (bm, bn, k) from kernel_plan.op_tile_shapes when available
-                            tile_sh = next(
-                                ((int(bm_s), int(bn_s), int(k_s)) for oid_s, bm_s, bn_s, k_s in (kernel_plan.op_tile_shapes or ()) if oid_s in (d_oid, base_oid)),
-                                (64, 64, 1024),
-                            )
-                            mk_slc_b = sum(max(int(die.slc_bytes), int(die.l2_bytes)) for die in node.dies) or (16 * 1024 * 1024)
-                            mk_trav = solve_cta_swizzle_traversal(
-                                gx, gy, bm=max(1, tile_sh[0]), bn=max(1, tile_sh[1]), k_dim=max(1, tile_sh[2]),
-                                l2_bytes=mk_slc_b, wave_tiles=int(getattr(node, "total_cus", 0) or 0),
-                            )
+                            k_nm_l = str(getattr(d, "kernel_name", "") or "").lower()
+                            # Never double-swizzle kernels that already embed invert_sigma (oz3) or 1D streaming seams
+                            if "seam" in base_oid.lower() or "_oz3_" in k_nm_l:
+                                mk_trav = CtaTraversalSpec(m_tiles=gx, n_tiles=gy, quotient_gm=1, quotient_gn=1, swizzle_width=1)
+                            else:
+                                # Use real tile geometry (bm, bn, k) from kernel_plan.op_tile_shapes when available
+                                tile_sh = next(
+                                    ((int(bm_s), int(bn_s), int(k_s)) for oid_s, bm_s, bn_s, k_s in (kernel_plan.op_tile_shapes or ()) if oid_s in (d_oid, base_oid)),
+                                    (64, 64, 1024),
+                                )
+                                mk_slc_b = sum(max(int(die.slc_bytes), int(die.l2_bytes)) for die in node.dies) or (16 * 1024 * 1024)
+                                mk_trav = solve_cta_swizzle_traversal(
+                                    gx, gy, bm=max(1, tile_sh[0]), bn=max(1, tile_sh[1]), k_dim=max(1, tile_sh[2]),
+                                    l2_bytes=mk_slc_b, wave_tiles=int(getattr(node, "total_cus", 0) or 0),
+                                )
                         decomp_lines.append(
                             mk_trav.emit_air_invert_sigma(t_glob, tm_out=f"%d{di}_gx", tn_out=f"%d{di}_gy", pfx=f"d{di}_sw")
                             + f"  %d{di}_g2a = insertelement <2 x i32> undef, i32 %d{di}_gx, i64 0\n"

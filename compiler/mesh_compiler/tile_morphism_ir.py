@@ -1242,6 +1242,23 @@ class CtaTraversalSpec:
         sw = max(1, int(self.swizzle_width))
         fibers = [(gid, off, m_lo, fm, n_lo, fn) for _ep, gid, off, m_lo, fm, n_lo, fn in self._fibers()]
         lines: list[str] = []
+        def _udiv(dst: str, src: str, c: int) -> str:
+            if c > 0 and (c & (c - 1)) == 0:
+                sh = c.bit_length() - 1
+                return f"  {dst} = lshr i32 {src}, {sh}" if sh > 0 else f"  {dst} = add nuw i32 {src}, 0"
+            return f"  {dst} = udiv i32 {src}, {c}"
+
+        def _urem(dst: str, src: str, c: int) -> str:
+            if c > 0 and (c & (c - 1)) == 0:
+                return f"  {dst} = and i32 {src}, {c - 1}"
+            return f"  {dst} = urem i32 {src}, {c}"
+
+        def _mul(dst: str, src: str, c: int) -> str:
+            if c > 0 and (c & (c - 1)) == 0:
+                sh = c.bit_length() - 1
+                return f"  {dst} = shl nuw i32 {src}, {sh}" if sh > 0 else f"  {dst} = add nuw i32 {src}, 0"
+            return f"  {dst} = mul nuw i32 {src}, {c}"
+
         if len(fibers) == 1:
             gid, _off, m_lo, fm, n_lo, fn = fibers[0]
             eff_sw = max(1, min(sw, fn))
@@ -1256,14 +1273,14 @@ class CtaTraversalSpec:
                     lines.append(f"  {tm_out} = add nuw i32 {step_var}, 0")
                     lines.append(f"  {tn_out} = add nuw i32 0, 0")
                 else:
-                    lines.append(f"  {tm_out} = urem i32 {step_var}, {fm}")
-                    lines.append(f"  {tn_out} = udiv i32 {step_var}, {fm}")
+                    lines.append(_urem(tm_out, step_var, fm))
+                    lines.append(_udiv(tn_out, step_var, fm))
             elif tail_w == 0:
-                lines.append(f"  %{pfx}_b = udiv i32 {step_var}, {blk_sz}")
-                lines.append(f"  %{pfx}_r = urem i32 {step_var}, {blk_sz}")
-                lines.append(f"  {tm_out} = udiv i32 %{pfx}_r, {eff_sw}")
-                lines.append(f"  %{pfx}_ln = urem i32 %{pfx}_r, {eff_sw}")
-                lines.append(f"  %{pfx}_bn = mul nuw i32 %{pfx}_b, {eff_sw}")
+                lines.append(_udiv(f"%{pfx}_b", step_var, blk_sz))
+                lines.append(_urem(f"%{pfx}_r", step_var, blk_sz))
+                lines.append(_udiv(tm_out, f"%{pfx}_r", eff_sw))
+                lines.append(_urem(f"%{pfx}_ln", f"%{pfx}_r", eff_sw))
+                lines.append(_mul(f"%{pfx}_bn", f"%{pfx}_b", eff_sw))
                 lines.append(f"  {tn_out} = add nuw i32 %{pfx}_bn, %{pfx}_ln")
             else:
                 full_tiles = full_blks * blk_sz
