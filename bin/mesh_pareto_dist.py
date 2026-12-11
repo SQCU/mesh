@@ -36,6 +36,8 @@ from mesh_pareto_stats import DEFAULT_AXES, KVectorMoments, ProgramCertEntry  # 
 
 _POISON_VAL = 9999.0
 _MIN_BF16_SNR_DB = 25.0
+# Metal owners close in __del__; keep them alive when a worker returns with GPU work outstanding.
+_undrained_metal_resources: list[tuple[Any, ...]] = []
 
 
 def _snr_db_f32(y_cpu: Any, ref_f32: Any) -> float:
@@ -417,15 +419,25 @@ def run_metal_dist_worker(
     except Exception as exc:
         result["error"] = f"{type(exc).__name__}: {exc}"
     finally:
-        input_owner = gemm if gemm is not None else in_buf
-        for resource in (executor, session, input_owner, out_buf, dev):
-            if resource is None:
-                continue
+        resources = (session, gemm if gemm is not None else in_buf, out_buf, dev)
+        executor_drained = True
+        if executor is not None:
             try:
-                resource.close()
+                executor.close()
             except Exception as exc:
+                executor_drained = False
+                _undrained_metal_resources.append((executor, *resources))
                 if result["ok"]:
                     result.update(ok=False, error=f"{type(exc).__name__}: {exc}")
+        if executor_drained:
+            for resource in resources:
+                if resource is None:
+                    continue
+                try:
+                    resource.close()
+                except Exception as exc:
+                    if result["ok"]:
+                        result.update(ok=False, error=f"{type(exc).__name__}: {exc}")
     return result
 
 
