@@ -469,7 +469,7 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
             return LoweredSolvedGraph(solved, (), float(getattr(getattr(solved, "dp_plan", None), "total_est_us", 0.0)), solver_ledger=solved.solver_ledger)
         return replace(lower_solved_tile_graph(replace(solved, ops=non_tx), self.node_arch), solved_graph=solved)
 
-    def _bind_stage_ptr_slots(self, k_src: Any, sop: Any, s_in: list[int], s_out: list[int], s_ep_in: Sequence[int], ensure_slot: Callable[..., int], slot_bytes: list[int], *, op_idx: int = 0, resolve_scratch: Callable[..., int] | None = None) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
+    def _bind_stage_ptr_slots(self, k_src: Any, sop: Any, s_in: list[int], s_out: list[int], s_ep_in: Sequence[int], ensure_slot: Callable[..., int], slot_bytes: list[int], *, op_idx: int = 0, resolve_scratch: Callable[..., int] | None = None, alloc_staging_slot: Callable[..., int] | None = None) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
         pnames = tuple(getattr(k_src, "param_names", ()) or ())
         pctypes = tuple(getattr(k_src, "param_ctypes", ()) or ())
         if pbinds := tuple(getattr(k_src, "ptr_bindings", ()) or ()):
@@ -532,7 +532,10 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                         if eff_i >= len(s_in): raise UnsupportedMeshIROpError(f"Op {sop.op_id!r} ptr_binding {pnm!r} needs ep_in[{idx}] (in_edge[{eff_i}]), only {len(s_in)} present")
                         in_sp_b.append((s_in[eff_i], pi))
                 elif role in ("pub_group_done", "pub_doorbell"):
-                    pub_slot = ensure_slot(f"{sop.op_id}__{role}", nbytes=1024)
+                    if alloc_staging_slot is not None:
+                        pub_slot = alloc_staging_slot(f"{sop.op_id}__{role}", 1024)
+                    else:
+                        pub_slot = ensure_slot(f"{sop.op_id}__{role}", nbytes=1024)
                     out_sp_b.append((pub_slot, pi))
                 else:
                     raise UnsupportedMeshIROpError(f"Op {sop.op_id!r} unsupported ptr_binding role={role!r}")
@@ -1436,7 +1439,7 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                     base_dims.update({dk: int(dv) for dk, dv in (getattr(tp_op, "metadata", ()) or ()) if dk in ("head_dim", "D", "D_k", "D_v", "rows", "cols", "dim", "Q_len", "KV_len") and isinstance(dv, (int, float)) and not isinstance(dv, bool)})
                 for stg_idx, k_src in enumerate(srcs):
                     stg_contract = art_contracts[stg_idx] if stg_idx < len(art_contracts) else getattr(k_src, "launch_contract", None)
-                    in_sp, out_sp = self._bind_stage_ptr_slots(k_src, sop, in_slots, out_slots, (), _ensure_slot, slot_bytes, op_idx=op_idx, resolve_scratch=_resolve_scratch)
+                    in_sp, out_sp = self._bind_stage_ptr_slots(k_src, sop, in_slots, out_slots, (), _ensure_slot, slot_bytes, op_idx=op_idx, resolve_scratch=_resolve_scratch, alloc_staging_slot=_alloc_pt_staging_slot)
                     stg_dims = dict(base_dims)
                     for tk, tv in (getattr(k_src, "tile_config", ()) or ()):
                         if tk in ("head_dim", "bm", "bn", "bk", "bq", "bkv", "split_k", "split_kv", "splits") and isinstance(tv, (int, float)) and not isinstance(tv, bool):
