@@ -2329,11 +2329,14 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
         pb = int(page_bytes)
         from .codec_micro_ir import codec_page_layout, emit_waterfilling_dispatch_air_ssa
         min_pb = max(
-            (codec_page_layout(bp.codec, page_bytes=max(1, pb)).block_bytes for bp in self.activation_breakpoint_table.breakpoints),
+            (
+                max((off + bb for _nm, _dt, bb, off, _al in codec_page_layout(bp.codec, page_bytes=max(1, pb)).stream_specs), default=64)
+                for bp in self.activation_breakpoint_table.breakpoints
+            ),
             default=64,
         )
         if pb < min_pb:
-            raise ValueError(f"run_online_waterfilling page_bytes={pb} smaller than largest breakpoint block_bytes={min_pb}")
+            raise ValueError(f"run_online_waterfilling page_bytes={pb} smaller than largest breakpoint aligned stream extent={min_pb}")
         wf_pipe = self._waterfill_pipes.get(pb)
         if wf_pipe is None:
             from . import air_emitter as ae

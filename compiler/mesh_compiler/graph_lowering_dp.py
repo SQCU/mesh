@@ -1430,9 +1430,10 @@ def _node_legal_input_states(spec: _NodeSpec, cand_tuple: tuple[PhysicalEdgeRepr
                 )
             if isinstance(ac, MixedRadixPack) and use_mr_i8 and isinstance(w_core_bs, MixedRadixPack):
                 phys_rp_ok = (st_a.radix_pack == eff_rp) if eff_rp != (1, 1) else (not st_a.is_radix_packed)
-                phys_qa_ok = (st_a.q_max == eff_qa) if (eff_qa < 127 and st_a.is_i8) else (st_a.q_max in (31, 127) or not st_a.is_i8)
+                phys_qa_ok = (st_a.q_max == eff_qa) if eff_qa < 127 else (st_a.q_max in (31, 127))
                 return (
-                    int(ac.row_pack) == int(w_core_bs.row_pack)
+                    st_a.is_i8
+                    and int(ac.row_pack) == int(w_core_bs.row_pack)
                     and int(ac.base_a) == int(w_core_bs.base_a)
                     and int(ac.q_a_max) == int(w_core_bs.q_a_max)
                     and phys_rp_ok
@@ -1883,7 +1884,6 @@ def solve_graph_lowering_plan(
         opts_u: list[tuple[OpNodeLoweringChoice, float]] = []
         budget_active_u = (
             error_budget is not None
-            and error_budget.min_witness_tier is not WitnessTier.EXACT
             and isinstance(sp.op, ContractOp)
             and (len(w_cands_by_node[u]) > 1 or len(cand_tuple) > 1)
         )

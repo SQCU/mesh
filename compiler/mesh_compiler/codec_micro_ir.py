@@ -988,10 +988,43 @@ class AirSsaBackend:
                 r0 = rads[0]
                 st_v, h_v, inv_h_v, rm1_v = "1", _air_f32_hex(0.5 * float(r0 - 1)), _air_f32_hex(1.0 / max(0.5, 0.5 * float(r0 - 1))), _air_f32_hex(float(r0 - 1))
             bm, _ = self._emit_pair_absmax(sa, sb, q, out, simd_max=True)
-            out.append(
-                f"  %{q}_sc0 = fmul fast float {bm}, {inv_h_v}\n"
-                f"  %{q}_sc = call fast float @air.fast_fmax.f32(float %{q}_sc0, float {_air_f32_hex(1e-7)}) #11"
-            )
+            if self.row_var is None and rads[0] <= 5:
+                # Canonical least-squares scale fit for bv <= 5 (matches codec_optimizer._quantize_mixed_radix_lane_2d).
+                r0 = rads[0]
+                h0_f = 0.5 * float(r0 - 1)
+                h_seed = _air_f32_hex(1.8 / max(h0_f, 0.5))
+                out.append(
+                    f"  %{q}_sq0 = fmul fast float {sa}, {sa}\n  %{q}_sq1 = fmul fast float {sb}, {sb}\n"
+                    f"  %{q}_sql = fadd fast float %{q}_sq0, %{q}_sq1\n  %{q}_sqs = call fast float @air.simd_sum.f32(float %{q}_sql) #15\n"
+                    f"  %{q}_msq = fmul fast float %{q}_sqs, {_air_f32_hex(1.0 / 64.0)}\n"
+                    f"  %{q}_msqc = call fast float @air.fast_fmax.f32(float %{q}_msq, float {_air_f32_hex(1e-20)}) #11\n"
+                    f"  %{q}_irms = call fast float @air.fast_rsqrt.f32(float %{q}_msqc) #11\n"
+                    f"  %{q}_rms = fmul fast float %{q}_msq, %{q}_irms\n"
+                    f"  %{q}_sc0r = fmul fast float %{q}_rms, {h_seed}\n"
+                    f"  %{q}_sc0 = call fast float @air.fast_fmax.f32(float %{q}_sc0r, float {_air_f32_hex(1e-7)}) #11\n"
+                    f"  %{q}_i0s = fdiv fast float 1.000000e+00, %{q}_sc0\n"
+                    f"  %{q}_qa0 = fadd fast float {h_v}, 0.000000e+00\n"
+                    f"  %{q}_m0a = fmul fast float {sa}, %{q}_i0s\n  %{q}_s0a = fadd fast float %{q}_m0a, %{q}_qa0\n"
+                    f"  %{q}_r0a = call fast float @air.fast_rint.f32(float %{q}_s0a) #11\n"
+                    f"  %{q}_c0a = call fast float @air.fast_clamp.f32(float %{q}_r0a, float 0.000000e+00, float {rm1_v}) #11\n"
+                    f"  %{q}_q0a = fsub fast float %{q}_c0a, {h_v}\n"
+                    f"  %{q}_m0b = fmul fast float {sb}, %{q}_i0s\n  %{q}_s0b = fadd fast float %{q}_m0b, %{q}_qa0\n"
+                    f"  %{q}_r0b = call fast float @air.fast_rint.f32(float %{q}_s0b) #11\n"
+                    f"  %{q}_c0b = call fast float @air.fast_clamp.f32(float %{q}_r0b, float 0.000000e+00, float {rm1_v}) #11\n"
+                    f"  %{q}_q0b = fsub fast float %{q}_c0b, {h_v}\n"
+                    f"  %{q}_n0 = fmul fast float {sa}, %{q}_q0a\n  %{q}_n1 = fmul fast float {sb}, %{q}_q0b\n"
+                    f"  %{q}_nl = fadd fast float %{q}_n0, %{q}_n1\n  %{q}_num = call fast float @air.simd_sum.f32(float %{q}_nl) #15\n"
+                    f"  %{q}_d0l = fmul fast float %{q}_q0a, %{q}_q0a\n  %{q}_d1l = fmul fast float %{q}_q0b, %{q}_q0b\n"
+                    f"  %{q}_dl = fadd fast float %{q}_d0l, %{q}_d1l\n  %{q}_den0 = call fast float @air.simd_sum.f32(float %{q}_dl) #15\n"
+                    f"  %{q}_den = call fast float @air.fast_fmax.f32(float %{q}_den0, float 1.000000e+00) #11\n"
+                    f"  %{q}_ls = fdiv fast float %{q}_num, %{q}_den\n"
+                    f"  %{q}_sc = call fast float @air.fast_fmax.f32(float %{q}_ls, float {_air_f32_hex(1e-7)}) #11"
+                )
+            else:
+                out.append(
+                    f"  %{q}_sc0 = fmul fast float {bm}, {inv_h_v}\n"
+                    f"  %{q}_sc = call fast float @air.fast_fmax.f32(float %{q}_sc0, float {_air_f32_hex(1e-7)}) #11"
+                )
             sc_rec = self._emit_store_scale_blk64(f"%{q}_sc", op.scale_buf, sfmt, q, out)
             out.append(f"  %{q}_inv = fdiv fast float 1.000000e+00, {sc_rec}")
             mask_bits = 0xFFFFFFFF if pk == "u32" else (0xFFFF if pk == "u16" else 0xFF)
@@ -1365,8 +1398,7 @@ class AirSsaBackend:
                 elif (d_val & (d_val - 1)) == 0:
                     out.append(f"  {dst_v} = lshr i32 {src_v}, {d_val.bit_length() - 1}")
                 else:
-                    m_bar = ((1 << 32) + d_val - 1) // d_val
-                    out.append(f"  {dst_v} = tail call i32 @air.mul_hi.u.i32(i32 {src_v}, i32 {m_bar}) #11")
+                    out.append(f"  {dst_v} = udiv i32 {src_v}, {d_val}")
             if self.row_var is None:
                 rv0 = rads[0]
                 half_h0 = _air_f32_hex(0.5 * float(rv0 - 1))
@@ -3129,9 +3161,22 @@ class CudaBackend:
                 f"    constexpr uint32_t {q}_st[{len(rads)}] = {{{st_arr}}}, {q}_rd[{len(rads)}] = {{{rd_arr}}};\n"
                 f"    constexpr float {q}_hf[{len(rads)}] = {{{hf_arr}}};\n"
                 f"    uint32_t {q}_mrl = ((uint32_t)({rv_expr})) % {len(rads)}u;\n"
-                f"    float {q}_hv = {q}_hf[{q}_mrl], {q}_rm1 = float({q}_rd[{q}_mrl] - 1u);\n"
-                f"    float {q}_mx = warp_reduce_max(fmaxf(fabsf({src[0]}), fabsf({src[1]})));\n"
-                f"    float {q}_sc = fmaxf({q}_mx / fmaxf({q}_hv, 0.5f), 1e-7f), {q}_sc_r = {q}_sc;"
+                f"    uint32_t {q}_bv = {q}_rd[{q}_mrl];\n"
+                f"    float {q}_hv = {q}_hf[{q}_mrl], {q}_rm1 = float({q}_bv - 1u), {q}_sc = 1e-7f;\n"
+                f"    if ({q}_bv <= 5u) {{\n"
+                f"        float {q}_sq = {src[0]} * {src[0]} + {src[1]} * {src[1]};\n"
+                f"        for (int _off = 16; _off > 0; _off >>= 1) {q}_sq += __shfl_xor_sync(0xFFFFFFFFu, {q}_sq, _off);\n"
+                f"        float {q}_sc0 = fmaxf(sqrtf({q}_sq * (1.0f / 64.0f)) * (1.8f / fmaxf({q}_hv, 0.5f)), 1e-7f);\n"
+                f"        float {q}_q0a = fminf({q}_rm1, fmaxf(0.0f, rintf({src[0]} / {q}_sc0 + {q}_hv))) - {q}_hv;\n"
+                f"        float {q}_q0b = fminf({q}_rm1, fmaxf(0.0f, rintf({src[1]} / {q}_sc0 + {q}_hv))) - {q}_hv;\n"
+                f"        float {q}_nm = {src[0]} * {q}_q0a + {src[1]} * {q}_q0b, {q}_dn = {q}_q0a * {q}_q0a + {q}_q0b * {q}_q0b;\n"
+                f"        for (int _off = 16; _off > 0; _off >>= 1) {{ {q}_nm += __shfl_xor_sync(0xFFFFFFFFu, {q}_nm, _off); {q}_dn += __shfl_xor_sync(0xFFFFFFFFu, {q}_dn, _off); }}\n"
+                f"        {q}_sc = fmaxf({q}_nm / fmaxf({q}_dn, 1.0f), 1e-7f);\n"
+                f"    }} else {{\n"
+                f"        float {q}_mx = warp_reduce_max(fmaxf(fabsf({src[0]}), fabsf({src[1]})));\n"
+                f"        {q}_sc = fmaxf({q}_mx / fmaxf({q}_hv, 0.5f), 1e-7f);\n"
+                f"    }}\n"
+                f"    float {q}_sc_r = {q}_sc;"
             )
             if op.scale_buf and sfmt != "none":
                 if sfmt == "fp16":

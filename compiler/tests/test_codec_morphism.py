@@ -918,6 +918,12 @@ def test_waterfilling_breakpoint_table_runtime_gpu_dispatch_03_l20() -> None:
         _pg_mr, _lay_mr, dec_mr = _run_air_codec_on_metal(mr_dense, x_tern, coherent=False, do_decode=True)
         assert dec_mr is not None
         assert torch.allclose(dec_mr, x_tern, rtol=1e-2, atol=1e-2), f"Unsigned dense MixedRadixPack roundtrip drifted: max_err={(dec_mr - x_tern).abs().max().item()}"
+        # Codex catch #3: canonical bv<=5 least-squares scale fit matches dequant_packed_codec_expr on Gaussian inputs!
+        from mesh_compiler.codec_optimizer import dequant_packed_codec_expr
+        x_gauss = torch.linspace(-2.5, 2.5, 64, dtype=torch.float32)
+        _pg_g, _lay_g, dec_g = _run_air_codec_on_metal(mr_dense, x_gauss, coherent=False, do_decode=True)
+        ref_g, _ = dequant_packed_codec_expr(x_gauss.unsqueeze(0), mr_dense, absorb_fwht64=False)
+        assert dec_g is not None and torch.allclose(dec_g, ref_g.squeeze(0), rtol=2e-2, atol=2e-2)
     finally:
         compiled.close()
 
@@ -985,6 +991,13 @@ def test_jacobian_depth_allocation_and_operand_tuple_dp_03_l36() -> None:
         edge_codec_constraints={"w1": (ca.ATOM_WIRE_BF16,), "w2": (ca.ATOM_WIRE_BF16,)},
     )
     assert plan_sing.choices["lin1"].input_state.is_bf16 and plan_sing.choices["lm_head"].input_state.is_bf16
+    # Codex catch: WitnessTier.EXACT + singleton INT4 + tight max_rel_rmse=1e-6 MUST reject (not bypass budget)!
+    with pytest.raises(ValueError, match="No feasible lowering option"):
+        solve_graph_lowering_plan(
+            g, M5_MAX_NODE, error_budget=ErrorBudget(max_total_kl=1e-6, max_rel_rmse=1e-6, min_witness_tier=WitnessTier.EXACT, temperature=1.0),
+            output_names=("y",),
+            edge_codec_constraints={"w1": (ca.ATOM_INT4,), "w2": (ca.ATOM_INT4,)},
+        )
     # End-to-end compilation under Jacobian budget succeeds cleanly.
     solved = compile_to_solved_tile_graph(g, M5_MAX_NODE, error_budget=budget, output_names=("y",))
     assert solved.error_certificate.is_within_budget(budget)
@@ -1042,6 +1055,11 @@ def test_dynamic_activation_candidates_blocksplit_and_mixed_radix_03_l37() -> No
     # Codex catch: spoofed physical radix_pack=(2,5) / q_max=2 with matching embedded codec_expr MUST be rejected!
     mr_spoofed_phys = PhysicalEdgeRepr.from_codec(mr_w, row_scaled=True, radix_pack=(2, 5), q_max=2)
     assert mr_spoofed_phys not in _node_legal_input_states(sp_mr, (*static_cands, mr_spoofed_phys), M5_MAX_NODE)
+    # Codex catch: BF16 physical stream with q_max=2 and embedded MixedRadixPack MUST be rejected (no non-i8 bypass)!
+    from dataclasses import replace as _dc_replace
+    from mesh_compiler.graph_lowering_dp import STD_BF16_STATE
+    mr_spoofed_bf16 = _dc_replace(mr_act_st, streams=(_dc_replace(STD_BF16_STATE.data_stream, q_max=2),))
+    assert mr_spoofed_bf16 not in _node_legal_input_states(sp_mr, (*static_cands, mr_spoofed_bf16), M5_MAX_NODE)
 
     # Full Viterbi DP accepts pinned dynamic BlockSplitSum input end-to-end (proving it competes on the frontier!).
     plan = solve_graph_lowering_plan(g, M5_MAX_NODE, pinned_edge_states={"x": bs_act_st}, output_names=("y",))
@@ -1071,9 +1089,9 @@ def test_error_certificate_antithetic_quadrature_and_calibrated_kl_03_l38() -> N
 
     # 2b. Codex associativity counterexample: unrotated U=1, Walsh row A=0 (1), Walsh row B=1 (1):
     # BOTH (U ∘ A) ∘ B and U ∘ (A ∘ B) MUST equal 1 + sqrt(2) = 2.41421356... (strict monoid associativity!).
-    c_u = ErrorCertificate(0.0, 1.0, WitnessTier.RATE_DISTORTION, sources=("U",))
-    c_a = ErrorCertificate(0.0, 1.0, WitnessTier.RATE_DISTORTION, sources=("A",), walsh_rows=(0,))
-    c_b = ErrorCertificate(0.0, 1.0, WitnessTier.RATE_DISTORTION, sources=("B",), walsh_rows=(1,))
+    c_u = ErrorCertificate(0.1, 1.0, WitnessTier.RATE_DISTORTION, sources=("U",))
+    c_a = ErrorCertificate(0.2, 1.0, WitnessTier.RATE_DISTORTION, sources=("A",), walsh_rows=(0,))
+    c_b = ErrorCertificate(0.3, 1.0, WitnessTier.RATE_DISTORTION, sources=("B",), walsh_rows=(1,))
     lhs_assoc = c_u.compose(c_a).compose(c_b)
     rhs_assoc = c_u.compose(c_a.compose(c_b))
     assert lhs_assoc == rhs_assoc
