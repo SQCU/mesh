@@ -4,8 +4,10 @@
 #include <IOKit/IOMapper.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOService.h>
+#include <IOKit/IOSubMemoryDescriptor.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOWorkLoop.h>
+#include <kern/task_ref.h>
 #include <libkern/OSAtomic.h>
 #include <libkern/c++/OSIterator.h>
 #include <libkern/c++/OSNumber.h>
@@ -16,10 +18,10 @@
 #define MESH_UK_ALLOWED_BUILD "26B131"
 #define MESH_UK_MAX_ITER 64u
 #define MESH_UK_MAX_PIN_BYTES (256ULL * 1024ULL * 1024ULL)
-#define MESH_UK_MAX_ARENA_EXTENTS 128u
+#define MESH_UK_MAX_ARENA_EXTENTS 2048u
 #define MESH_UK_MAX_EXTENT_BYTES (256ULL << 30)
-#define MESH_UK_VER_PACKED ((0ULL << 32) | (7ULL << 16) | 2ULL)
-#define MESH_UK_FEATURES 0x1FULL
+#define MESH_UK_VER_PACKED ((0ULL << 32) | (8ULL << 16) | 0ULL)
+#define MESH_UK_FEATURES 0x1FFULL
 #define MESH_UK_WIRE_POOL 16u
 
 // Opaque non-virtual direct-symbol declarations (K5: ZERO virtual methods on private Apple classes;
@@ -316,7 +318,64 @@ enum MeshUKSelector : uint32_t {
 	kMeshUKSelArenaPinExtent = 16,
 	kMeshUKSelCaps = 17,
 	kMeshUKSelArenaUnpin = 18,
-	kMeshUKSelCount = 19,
+	kMeshUKSelPinExtentDir = 19,
+	kMeshUKSelUnpinSlot = 20,
+	kMeshUKSelVolumePin = 21,
+	kMeshUKSelVolumeAttach = 22,
+	kMeshUKSelVolumeUnpin = 23,
+	kMeshUKSelCount = 24,
+};
+
+class MeshUKProbeUserClient;
+
+class MeshUKDirectMap : public IOSubMemoryDescriptor {
+	OSDeclareDefaultStructors(MeshUKDirectMap)
+public:
+	bool initWithBacking(IOMemoryDescriptor *md);
+	IOMemoryMap *takeMapping();
+	IOMemoryMap *makeMapping(IOMemoryDescriptor *owner, task_t task, IOVirtualAddress address,
+	                         IOOptionBits options, IOByteCount offset, IOByteCount length) APPLE_KEXT_OVERRIDE;
+	void free() APPLE_KEXT_OVERRIDE;
+
+private:
+	// The backing descriptor owns every map. Supply the unused slots locally because
+	// the SDK and running kernels can mangle their VM map parameter differently.
+	IOReturn doMap(vm_map_t, IOVirtualAddress *, IOOptionBits, IOByteCount, IOByteCount) APPLE_KEXT_OVERRIDE {
+		return kIOReturnUnsupported;
+	}
+	IOReturn doUnmap(vm_map_t, IOVirtualAddress, IOByteCount) APPLE_KEXT_OVERRIDE {
+		return kIOReturnUnsupported;
+	}
+	IOLock *fLock {nullptr};
+	IOMemoryMap *fMapping {nullptr};
+	bool fMappingInFlight {false};
+	bool fRevoked {false};
+};
+
+struct MeshUKVolumeUser {
+	MeshUKProbeUserClient *client;
+	MeshUKVolumeUser *next;
+	MeshUKVolumeUser **prev;
+};
+
+struct MeshUKSharedExtent {
+	uint64_t handle;
+	MeshUKProbeUserClient *owner;
+	uint32_t ownerSlot;
+	task_t sourceTask;
+	IOMemoryDescriptor *md;
+	uint64_t bytes;
+	uint32_t refCount;
+	bool retired;
+	MeshUKVolumeUser *users;
+	IOLock *cmdLock;
+	struct Waiter { Waiter *next; };
+	Waiter *firstWaiter;
+	Waiter *lastWaiter;
+	bool cmdBusy;
+
+	void enterDMA();
+	void leaveDMA();
 };
 
 class MeshUKProbe : public IOService {
@@ -338,6 +397,15 @@ public:
 	void transitionState(MeshUKState next);
 
 private:
+	friend class MeshUKProbeUserClient;
+	IOReturn publishVolume(MeshUKSharedExtent *extent, uint64_t &handle);
+	MeshUKSharedExtent *retainVolume(uint64_t handle);
+	bool retireVolumes(MeshUKProbeUserClient *owner, uint64_t handle, MeshUKVolumeUser *&pending);
+	void releaseVolume(MeshUKSharedExtent *extent, MeshUKVolumeUser *user = nullptr);
+
+	IOLock *fVolLock {nullptr};
+	MeshUKSharedExtent *fVolumes[MESH_UK_MAX_ARENA_EXTENTS] {};
+	uint64_t fVolumeGeneration {0};
 	IOLock *fStateLock {nullptr};
 	volatile uint32_t fState {kMeshUKDormant};
 	bool fBuildAllowed {false};
@@ -361,27 +429,32 @@ public:
 	                        void *reference) APPLE_KEXT_OVERRIDE;
 
 private:
-	struct MeshUKArenaExtent {
-		IOMemoryDescriptor *md;
-		IODMACommand *txDMA;
-		IODMACommand *rxDMA;
-		IOMapper *txMapper;
-		IOMapper *rxMapper;
-		uint64_t bytes;
+	struct MeshUKArenaBinding {
+		MeshUKSharedExtent *shared;
+		MeshUKVolumeUser *volumeUser;
+		IOMemoryDescriptor *privateMD;
+		IODMACommand *txDMA, *rxDMA;
+		IOMapper *txMapper, *rxMapper;
+		uint64_t txIova, rxIova, bytes, privateVa;
+		uint32_t dirMask;
+		bool sharedMapper;
+		MeshUKArenaBinding *nextRetired;
 	};
 
-	static void destroyArenaExtent(MeshUKArenaExtent &ext);
+	void destroyArenaBinding(MeshUKArenaBinding *binding);
+	MeshUKArenaBinding *retireArenaBindingLocked(MeshUKArenaBinding *binding);
 	void releaseDirectMappingsLockedSafe();
 	void releaseRingsLockedSafe();
 	void releaseWireCmdsLockedSafe();
 	void releasePathsLockedSafe(uint32_t mask = 3u);
 	void unpinArenaSlotLockedSafe(uint32_t slot);
 	void unpinArenaLockedSafe();
-	IOReturn pinArenaSlot(uint32_t slot, uint64_t va, uint64_t len,
-	                      uint64_t *outTxIova, uint64_t *outRxIova, uint64_t *outSegs);
+	IOReturn pinArenaSlot(uint64_t slot, uint64_t va, uint64_t len,
+	                     uint64_t dir, uint64_t handle, uint64_t *output, bool legacy = false);
 	void unpinBufferLockedSafe();
 	void detachEventsLockedSafe();
-	void quiesceSession();
+	void quiesceSession(MeshUKVolumeUser **pending = nullptr);
+	static void quiesceVolumeUsers(MeshUKVolumeUser *pending);
 
 	static void sOnTxEventSignaled(OSObject *target, IOSurfaceSharedEvent *event,
 	                               uint64_t value, uint64_t replyValue);
@@ -430,6 +503,11 @@ private:
 	                      IOExternalMethodArguments *args);
 	static IOReturn sArenaUnpin(MeshUKProbeUserClient *target, void *ref,
 	                            IOExternalMethodArguments *args);
+	static IOReturn sPinExtentDir(MeshUKProbeUserClient *target, void *ref, IOExternalMethodArguments *args);
+	static IOReturn sUnpinSlot(MeshUKProbeUserClient *target, void *ref, IOExternalMethodArguments *args);
+	static IOReturn sVolumePin(MeshUKProbeUserClient *target, void *ref, IOExternalMethodArguments *args);
+	static IOReturn sVolumeAttach(MeshUKProbeUserClient *target, void *ref, IOExternalMethodArguments *args);
+	static IOReturn sVolumeUnpin(MeshUKProbeUserClient *target, void *ref, IOExternalMethodArguments *args);
 
 	static const IOExternalMethodDispatch sMethods[kMeshUKSelCount];
 
@@ -437,7 +515,10 @@ private:
 	task_t fTask {nullptr};
 	IOLock *fSessionLock {nullptr};
 	bool fQuiesced {false};
-	volatile SInt32 fInflightDoorbell {0};
+	bool fQuiescing {false};
+	bool fQuiesceDone {false};
+	bool fMethodActive {false};
+	uint32_t fInflightDoorbell {0};
 
 	// Stage 2/4 NHI TX/RX ring state (strictly torn down BEFORE DART unmap in quiesceSession / clientDied).
 	IOThunderboltController *fRingCtrl {nullptr};
@@ -456,10 +537,11 @@ private:
 	IOMemoryDescriptor *fRxDescMem {nullptr};
 	IOMemoryDescriptor *fRxDevMem {nullptr};
 	uint32_t fDirectMappedMask {0};
+	MeshUKDirectMap *fDirectMaps[4] {};
 
-	// Stage 4 persistent multi-extent per-ring DART arena mappings (up to 32 x 1 GiB contiguous windows).
-	MeshUKArenaExtent fArenaExtents[MESH_UK_MAX_ARENA_EXTENTS] {};
-	uint64_t fArenaTotalBytes {0};
+	MeshUKArenaBinding *fArenaSlots[MESH_UK_MAX_ARENA_EXTENTS] {};
+	MeshUKArenaBinding *fRetiredBindings {nullptr};
+	uint64_t fRetiredCount {0};
 
 	// Stage 3 XDomain wire paths + raw TX/RX command + shared GPU memory descriptors.
 	IOThunderboltPath *fTxPath {nullptr};
@@ -503,8 +585,213 @@ private:
 
 OSDefineMetaClassAndStructors(MeshUKProbe, IOService)
 OSDefineMetaClassAndStructors(MeshUKProbeUserClient, IOUserClient)
+OSDefineMetaClassAndStructors(MeshUKDirectMap, IOSubMemoryDescriptor)
+
+bool MeshUKDirectMap::initWithBacking(IOMemoryDescriptor *md) {
+	fLock = IOLockAlloc();
+	return fLock && initSubRange(md, 0, md->getLength(), md->getDirection());
+}
+
+IOMemoryMap *MeshUKDirectMap::makeMapping(IOMemoryDescriptor *owner, task_t task, IOVirtualAddress address,
+                                          IOOptionBits options, IOByteCount offset, IOByteCount length) {
+	IOLockLock(fLock);
+	const bool begin = !fRevoked && !fMappingInFlight && !fMapping;
+	if (begin) {
+		fMappingInFlight = true;
+	}
+	IOLockUnlock(fLock);
+	if (!begin) {
+		reinterpret_cast<IOMemoryMap *>(address)->release();
+		return nullptr;
+	}
+	auto *mapping = IOSubMemoryDescriptor::makeMapping(owner, task, address, options, offset, length);
+	if (mapping) {
+		mapping->retain();
+	}
+	IOLockLock(fLock);
+	fMapping = mapping;
+	fMappingInFlight = false;
+	IOLockWakeup(fLock, &fMappingInFlight, true);
+	IOLockUnlock(fLock);
+	return mapping;
+}
+
+IOMemoryMap *MeshUKDirectMap::takeMapping() {
+	IOLockLock(fLock);
+	fRevoked = true;
+	if (fMappingInFlight) {
+		IOLockSleep(fLock, &fMappingInFlight, THREAD_UNINT);
+	}
+	auto *mapping = fMapping;
+	fMapping = nullptr;
+	IOLockUnlock(fLock);
+	return mapping;
+}
+
+void MeshUKDirectMap::free() {
+	if (fLock) {
+		IOLockFree(fLock);
+	}
+	IOSubMemoryDescriptor::free();
+}
 
 static volatile SInt64 gMeshUKGlobalPinnedBytes = 0;
+
+static bool validArenaRange(uint64_t va, uint64_t bytes) {
+	return va != 0 && bytes != 0 && bytes <= MESH_UK_MAX_EXTENT_BYTES &&
+	       ((va | bytes) & 0x3FFFULL) == 0 && va + bytes > va;
+}
+
+static IOReturn preparePinnedMemory(task_t task, uint64_t va, uint64_t bytes, IOMemoryDescriptor *&md,
+                                  IODirection direction = kIODirectionInOut) {
+	md = IOMemoryDescriptor::withAddressRange(va, bytes, direction, task);
+	if (!md) {
+		return kIOReturnNoMemory;
+	}
+	const IOReturn kr = md->prepare(direction);
+	if (kr == kIOReturnSuccess) {
+		OSAddAtomic64(static_cast<SInt64>(bytes), &gMeshUKGlobalPinnedBytes);
+	} else {
+		OSSafeReleaseNULL(md);
+	}
+	return kr;
+}
+
+static void completePinnedMemory(IOMemoryDescriptor *md, uint64_t bytes,
+                                IODirection direction = kIODirectionInOut) {
+	md->complete(direction);
+	OSAddAtomic64(-static_cast<SInt64>(bytes), &gMeshUKGlobalPinnedBytes);
+	md->release();
+}
+
+void MeshUKSharedExtent::enterDMA() {
+	Waiter waiter {};
+	IOLockLock(cmdLock);
+	if (cmdBusy) {
+		if (lastWaiter) {
+			lastWaiter->next = &waiter;
+		} else {
+			firstWaiter = &waiter;
+		}
+		lastWaiter = &waiter;
+		IOLockSleep(cmdLock, &waiter, THREAD_UNINT);
+	} else {
+		cmdBusy = true;
+	}
+	IOLockUnlock(cmdLock);
+}
+
+void MeshUKSharedExtent::leaveDMA() {
+	IOLockLock(cmdLock);
+	if (auto *waiter = firstWaiter) {
+		firstWaiter = waiter->next;
+		if (!firstWaiter) {
+			lastWaiter = nullptr;
+		}
+		IOLockWakeup(cmdLock, waiter, true);
+	} else {
+		cmdBusy = false;
+	}
+	IOLockUnlock(cmdLock);
+}
+
+IOReturn MeshUKProbe::publishVolume(MeshUKSharedExtent *extent, uint64_t &handle) {
+	uint32_t slot = MESH_UK_MAX_ARENA_EXTENTS;
+	bool occupied = false;
+	IOLockLock(fVolLock);
+	for (uint32_t i = 0; i < MESH_UK_MAX_ARENA_EXTENTS; ++i) {
+		const auto *current = fVolumes[i];
+		if (!current && slot == MESH_UK_MAX_ARENA_EXTENTS) {
+			slot = i;
+		}
+		if (current && current->owner == extent->owner && current->ownerSlot == extent->ownerSlot) {
+			occupied = true;
+			break;
+		}
+	}
+	if (!occupied && slot < MESH_UK_MAX_ARENA_EXTENTS && fVolumeGeneration < (UINT64_MAX >> 16)) {
+		handle = (++fVolumeGeneration << 16) | slot;
+		extent->handle = handle;
+		fVolumes[slot] = extent;
+	}
+	IOLockUnlock(fVolLock);
+	return handle != 0 ? kIOReturnSuccess : (occupied ? kIOReturnExclusiveAccess : kIOReturnNoResources);
+}
+
+MeshUKSharedExtent *MeshUKProbe::retainVolume(uint64_t handle) {
+	const uint64_t slot = handle & 0xFFFFULL;
+	if (slot >= MESH_UK_MAX_ARENA_EXTENTS) {
+		return nullptr;
+	}
+	IOLockLock(fVolLock);
+	auto *extent = fVolumes[slot];
+	if (extent && extent->handle == handle && extent->refCount < 16384u) {
+		++extent->refCount;
+	} else {
+		extent = nullptr;
+	}
+	IOLockUnlock(fVolLock);
+	return extent;
+}
+
+void MeshUKProbe::releaseVolume(MeshUKSharedExtent *extent, MeshUKVolumeUser *user) {
+	IOLockLock(fVolLock);
+	if (user && !extent->retired) {
+		*user->prev = user->next;
+		if (user->next) {
+			user->next->prev = user->prev;
+		}
+	} else {
+		user = nullptr;
+	}
+	const bool last = --extent->refCount == 0;
+	IOLockUnlock(fVolLock);
+	if (user) {
+		user->client->release();
+		IOFree(user, sizeof(*user));
+	}
+	if (last) {
+		if (extent->md) {
+			completePinnedMemory(extent->md, extent->bytes);
+		}
+		task_deallocate(extent->sourceTask);
+		if (extent->cmdLock) {
+			IOLockFree(extent->cmdLock);
+		}
+		IOFree(extent, sizeof(*extent));
+	}
+}
+
+bool MeshUKProbe::retireVolumes(MeshUKProbeUserClient *owner, uint64_t handle, MeshUKVolumeUser *&pending) {
+	const uint64_t first = handle == 0 ? 0 : handle & 0xFFFFULL;
+	const uint64_t limit = handle == 0 ? MESH_UK_MAX_ARENA_EXTENTS : first + 1;
+	bool found = false;
+	for (uint64_t i = first; i < limit && i < MESH_UK_MAX_ARENA_EXTENTS; ++i) {
+		IOLockLock(fVolLock);
+		auto *extent = fVolumes[i];
+		if (extent && extent->owner == owner && (handle == 0 || extent->handle == handle)) {
+			fVolumes[i] = nullptr;
+			extent->retired = true;
+			extent->owner = nullptr;
+			auto *user = extent->users;
+			for (uint32_t j = 0; user != nullptr && j < extent->refCount; ++j) {
+				auto *next = user->next;
+				user->next = pending;
+				pending = user;
+				user = next;
+			}
+			extent->users = nullptr;
+		} else {
+			extent = nullptr;
+		}
+		IOLockUnlock(fVolLock);
+		if (extent) {
+			found = true;
+			releaseVolume(extent);
+		}
+	}
+	return found;
+}
 
 bool MeshUKProbe::checkAllowedOSBuild() const {
 	IORegistryEntry *root = IORegistryEntry::getRegistryRoot();
@@ -538,7 +825,8 @@ bool MeshUKProbe::start(IOService *provider) {
 		return false;
 	}
 	fStateLock = IOLockAlloc();
-	if (!fStateLock) {
+	fVolLock = IOLockAlloc();
+	if (!fStateLock || !fVolLock) {
 		return false;
 	}
 	fState = kMeshUKDormant;
@@ -554,6 +842,9 @@ void MeshUKProbe::stop(IOService *provider) {
 }
 
 void MeshUKProbe::free() {
+	if (fVolLock) {
+		IOLockFree(fVolLock);
+	}
 	if (fStateLock) {
 		IOLockFree(fStateLock);
 		fStateLock = nullptr;
@@ -759,6 +1050,11 @@ const IOExternalMethodDispatch MeshUKProbeUserClient::sMethods[kMeshUKSelCount] 
 	{ (IOExternalMethodAction)&MeshUKProbeUserClient::sArenaPinExtent, 3, 0, 4, 0 },
 	{ (IOExternalMethodAction)&MeshUKProbeUserClient::sCaps, 0, 0, 4, 0 },
 	{ (IOExternalMethodAction)&MeshUKProbeUserClient::sArenaUnpin, 0, 0, 1, 0 },
+	{ (IOExternalMethodAction)&MeshUKProbeUserClient::sPinExtentDir, 4, 0, 4, 0 },
+	{ (IOExternalMethodAction)&MeshUKProbeUserClient::sUnpinSlot, 1, 0, 1, 0 },
+	{ (IOExternalMethodAction)&MeshUKProbeUserClient::sVolumePin, 3, 0, 2, 0 },
+	{ (IOExternalMethodAction)&MeshUKProbeUserClient::sVolumeAttach, 3, 0, 4, 0 },
+	{ (IOExternalMethodAction)&MeshUKProbeUserClient::sVolumeUnpin, 1, 0, 1, 0 },
 };
 
 bool MeshUKProbeUserClient::initWithTask(task_t owningTask, void *securityToken, uint32_t type,
@@ -779,47 +1075,43 @@ bool MeshUKProbeUserClient::initWithTask(task_t owningTask, void *securityToken,
 }
 
 bool MeshUKProbeUserClient::start(IOService *provider) {
-	fProvider = OSDynamicCast(MeshUKProbe, provider);
-	if (!fProvider || !IOUserClient::start(provider)) {
+	auto *mesh = OSDynamicCast(MeshUKProbe, provider);
+	if (!mesh || !IOUserClient::start(provider)) {
 		return false;
 	}
+	mesh->retain();
+	fProvider = mesh;
 	fProvider->transitionState(kMeshUKLive);
 	return true;
 }
 
 void MeshUKProbeUserClient::releaseDirectMappingsLockedSafe() {
-	IOMemoryDescriptor *descs[4] = {nullptr, nullptr, nullptr, nullptr};
-
-	if (fSessionLock) {
-		IOLockLock(fSessionLock);
-		descs[0] = fTxDescMem;
-		descs[1] = fTxDevMem;
-		descs[2] = fRxDescMem;
-		descs[3] = fRxDevMem;
-		fTxDescMem = nullptr;
-		fTxDevMem = nullptr;
-		fRxDescMem = nullptr;
-		fRxDevMem = nullptr;
-		fDirectMappedMask = 0;
-		IOLockUnlock(fSessionLock);
+	if (!fSessionLock) {
+		return;
 	}
-	// K4: revoke every EL0 IOMemoryMap BEFORE stopping NHI rings or unmapping DART.
-	for (uint32_t i = 0; i < 4u; i++) {
-		IOMemoryDescriptor *md = descs[i];
-		if (!md) {
-			continue;
-		}
-		uint32_t mIter = 0;
-		while (mIter < MESH_UK_MAX_ITER) {
-			IOMemoryMap *m = this->removeMappingForDescriptor(md);
-			if (!m) {
-				break;
+	IOLockLock(fSessionLock);
+	IOMemoryDescriptor *descs[] = {fTxDescMem, fTxDevMem, fRxDescMem, fRxDevMem};
+	MeshUKDirectMap *maps[] = {fDirectMaps[0], fDirectMaps[1], fDirectMaps[2], fDirectMaps[3]};
+	fTxDescMem = fTxDevMem = fRxDescMem = fRxDevMem = nullptr;
+	fDirectMappedMask = 0;
+	for (uint32_t i = 0; i < 4u; ++i) {
+		fDirectMaps[i] = nullptr;
+	}
+	IOLockUnlock(fSessionLock);
+	for (uint32_t i = 0; i < 4u; ++i) {
+		if (maps[i]) {
+			if (auto *mapping = maps[i]->takeMapping()) {
+				auto *listed = removeMappingForDescriptor(mapping->getMemoryDescriptor());
+				mapping->unmap();
+				if (listed && listed != mapping) {
+					listed->unmap();
+				}
+				OSSafeReleaseNULL(listed);
+				mapping->release();
 			}
-			m->unmap();
-			m->release();
-			mIter++;
+			maps[i]->release();
 		}
-		md->release();
+		OSSafeReleaseNULL(descs[i]);
 	}
 }
 
@@ -867,59 +1159,74 @@ void MeshUKProbeUserClient::releaseRingsLockedSafe() {
 	}
 }
 
-void MeshUKProbeUserClient::destroyArenaExtent(MeshUKArenaExtent &ext) {
-	// Strict DART teardown order (K4): clearMemoryDescriptor -> complete -> release.
-	if (ext.txDMA) {
-		ext.txDMA->clearMemoryDescriptor();
-		ext.txDMA->release();
-		ext.txDMA = nullptr;
+static void clearArenaDMA(IODMACommand *dma) {
+	if (dma) {
+		dma->clearMemoryDescriptor();
+		dma->release();
 	}
-	if (ext.rxDMA) {
-		ext.rxDMA->clearMemoryDescriptor();
-		ext.rxDMA->release();
-		ext.rxDMA = nullptr;
+}
+
+void MeshUKProbeUserClient::destroyArenaBinding(MeshUKArenaBinding *binding) {
+	if (!binding) {
+		return;
 	}
-	if (ext.md) {
-		ext.md->complete(kIODirectionInOut);
-		ext.md->release();
-		ext.md = nullptr;
+	auto *shared = binding->shared;
+	if (shared) {
+		shared->enterDMA();
 	}
-	if (ext.txMapper) {
-		ext.txMapper->release();
-		ext.txMapper = nullptr;
+	clearArenaDMA(binding->txDMA);
+	clearArenaDMA(binding->rxDMA);
+	if (shared) {
+		shared->leaveDMA();
+		fProvider->releaseVolume(shared, binding->volumeUser);
 	}
-	if (ext.rxMapper) {
-		ext.rxMapper->release();
-		ext.rxMapper = nullptr;
+	if (binding->privateMD) {
+		completePinnedMemory(binding->privateMD, binding->bytes);
 	}
-	ext.bytes = 0;
+	OSSafeReleaseNULL(binding->txMapper);
+	OSSafeReleaseNULL(binding->rxMapper);
+	IOFree(binding, sizeof(*binding));
+}
+
+MeshUKProbeUserClient::MeshUKArenaBinding *MeshUKProbeUserClient::retireArenaBindingLocked(
+    MeshUKArenaBinding *binding) {
+	if (binding && (fRingsStarted || fDirectMappedMask != 0)) {
+		binding->nextRetired = fRetiredBindings;
+		fRetiredBindings = binding;
+		++fRetiredCount;
+		return nullptr;
+	}
+	return binding;
 }
 
 void MeshUKProbeUserClient::unpinArenaSlotLockedSafe(uint32_t slot) {
-	if (slot >= MESH_UK_MAX_ARENA_EXTENTS) {
-		return;
-	}
-	MeshUKArenaExtent ext = {};
-	if (fSessionLock) {
-		IOLockLock(fSessionLock);
-		ext = fArenaExtents[slot];
-		fArenaExtents[slot] = {};
-		if (fArenaTotalBytes >= ext.bytes) {
-			fArenaTotalBytes -= ext.bytes;
-		} else {
-			fArenaTotalBytes = 0;
-		}
-		IOLockUnlock(fSessionLock);
-	}
-	if (ext.bytes > 0) {
-		OSAddAtomic64(-static_cast<SInt64>(ext.bytes), &gMeshUKGlobalPinnedBytes);
-	}
-	destroyArenaExtent(ext);
+	IOLockLock(fSessionLock);
+	auto *binding = retireArenaBindingLocked(fArenaSlots[slot]);
+	fArenaSlots[slot] = nullptr;
+	IOLockUnlock(fSessionLock);
+	destroyArenaBinding(binding);
 }
 
 void MeshUKProbeUserClient::unpinArenaLockedSafe() {
-	for (uint32_t i = 0; i < MESH_UK_MAX_ARENA_EXTENTS; i++) {
+	if (!fSessionLock) {
+		return;
+	}
+	for (uint32_t i = 0; i < MESH_UK_MAX_ARENA_EXTENTS; ++i) {
 		unpinArenaSlotLockedSafe(i);
+	}
+	IOLockLock(fSessionLock);
+	const bool reclaim = !fRingsStarted && fDirectMappedMask == 0;
+	auto *retired = reclaim ? fRetiredBindings : nullptr;
+	const uint64_t count = reclaim ? fRetiredCount : 0;
+	if (reclaim) {
+		fRetiredBindings = nullptr;
+		fRetiredCount = 0;
+	}
+	IOLockUnlock(fSessionLock);
+	for (uint64_t i = 0; i < count; ++i) {
+		auto *next = retired->nextRetired;
+		destroyArenaBinding(retired);
+		retired = next;
 	}
 }
 
@@ -942,17 +1249,13 @@ void MeshUKProbeUserClient::unpinBufferLockedSafe() {
 		fPinnedBytes = 0;
 		IOLockUnlock(fSessionLock);
 	}
-	if (prevBytes > 0) {
-		OSAddAtomic64(-static_cast<SInt64>(prevBytes), &gMeshUKGlobalPinnedBytes);
-	}
 	// Strict DART teardown order (K4): clearMemoryDescriptor -> complete -> release.
 	if (dma) {
 		dma->clearMemoryDescriptor();
 		dma->release();
 	}
 	if (md) {
-		md->complete(kIODirectionInOut);
-		md->release();
+		completePinnedMemory(md, prevBytes);
 	}
 	if (mapper) {
 		mapper->release();
@@ -988,6 +1291,7 @@ void MeshUKProbeUserClient::releaseWireCmdsLockedSafe() {
 	IOThunderboltReceiveCommand *rxCmds[MESH_UK_WIRE_POOL] = {nullptr};
 	IOMemoryDescriptor *txMD = nullptr;
 	IOMemoryDescriptor *rxMD = nullptr;
+	uint64_t bytes = 0;
 
 	if (fSessionLock) {
 		IOLockLock(fSessionLock);
@@ -1002,6 +1306,7 @@ void MeshUKProbeUserClient::releaseWireCmdsLockedSafe() {
 		rxMD = fWireRxMD;
 		fWireTxMD = nullptr;
 		fWireRxMD = nullptr;
+		bytes = fWireBufBytes;
 		fWireBufBytes = 0;
 		IOLockUnlock(fSessionLock);
 	}
@@ -1016,12 +1321,10 @@ void MeshUKProbeUserClient::releaseWireCmdsLockedSafe() {
 		}
 	}
 	if (txMD) {
-		txMD->complete(kIODirectionOut);
-		txMD->release();
+		completePinnedMemory(txMD, bytes, kIODirectionOut);
 	}
 	if (rxMD) {
-		rxMD->complete(kIODirectionIn);
-		rxMD->release();
+		completePinnedMemory(rxMD, bytes, kIODirectionIn);
 	}
 }
 
@@ -1079,42 +1382,72 @@ void MeshUKProbeUserClient::releasePathsLockedSafe(uint32_t mask) {
 	}
 }
 
-void MeshUKProbeUserClient::quiesceSession() {
-	if (fSessionLock) {
+void MeshUKProbeUserClient::quiesceSession(MeshUKVolumeUser **pending) {
+	if (!fSessionLock) {
+		return;
+	}
+	bool run = false;
+	for (uint32_t i = 0; i < 501u; ++i) {
 		IOLockLock(fSessionLock);
-		const bool already = fQuiesced;
 		fQuiesced = true;
+		const bool done = fQuiesceDone;
+		run = !done && !fQuiescing && !fMethodActive;
+		if (run) {
+			fQuiescing = true;
+		}
 		IOLockUnlock(fSessionLock);
-		if (already) {
+		if (done) {
 			return;
 		}
+		if (run) {
+			break;
+		}
+		IOSleep(10);
+	}
+	if (!run) {
+		return;
 	}
 	if (fProvider) {
 		fProvider->transitionState(kMeshUKDraining);
 	}
-	// Cancel GPU doorbell listeners first so no new EL1 submit can start, then drain inflight doorbell.
 	detachEventsLockedSafe();
-	uint32_t drainIter = 0;
-	while (fInflightDoorbell > 0 && drainIter < 20u) {
-		IOSleep(1);
-		drainIter++;
+	IOLockLock(fSessionLock);
+	if (fInflightDoorbell != 0) {
+		IOLockSleep(fSessionLock, &fInflightDoorbell, THREAD_UNINT);
 	}
-	// K4/K10: revoke EL0 ring+MMIO mappings FIRST, then quiesce & deallocate NHI rings
-	// BEFORE unmapping wire MDs, paths, or DART arena/buffer mappings.
+	IOLockUnlock(fSessionLock);
 	releaseDirectMappingsLockedSafe();
 	releaseRingsLockedSafe();
 	releaseWireCmdsLockedSafe();
 	releasePathsLockedSafe(3u);
 	unpinArenaLockedSafe();
 	unpinBufferLockedSafe();
+
+	MeshUKVolumeUser *local = nullptr;
 	if (fProvider) {
+		fProvider->retireVolumes(this, 0, pending ? *pending : local);
 		fProvider->transitionState(kMeshUKDormant);
+	}
+	IOLockLock(fSessionLock);
+	fQuiesceDone = true;
+	fQuiescing = false;
+	IOLockUnlock(fSessionLock);
+	if (!pending) {
+		quiesceVolumeUsers(local);
+	}
+}
+
+void MeshUKProbeUserClient::quiesceVolumeUsers(MeshUKVolumeUser *pending) {
+	for (auto *user = pending; user != nullptr; user = pending) {
+		pending = user->next;
+		user->client->quiesceSession(&pending);
+		user->client->release();
+		IOFree(user, sizeof(*user));
 	}
 }
 
 void MeshUKProbeUserClient::stop(IOService *provider) {
 	quiesceSession();
-	fProvider = nullptr;
 	IOUserClient::stop(provider);
 }
 
@@ -1124,6 +1457,7 @@ void MeshUKProbeUserClient::free() {
 		IOLockFree(fSessionLock);
 		fSessionLock = nullptr;
 	}
+	OSSafeReleaseNULL(fProvider);
 	IOUserClient::free();
 }
 
@@ -1143,43 +1477,41 @@ IOReturn MeshUKProbeUserClient::clientMemoryForType(UInt32 type, IOOptionBits *o
 	if (!options || !memory || type > 3u) {
 		return kIOReturnBadArgument;
 	}
+	const uint32_t bit = 1u << type;
 	IOMemoryDescriptor *md = nullptr;
-	IOOptionBits opt = kIOMapDefaultCache;
-	IOReturn status = kIOReturnNotReady;
-	if (fSessionLock) {
-		IOLockLock(fSessionLock);
-		if (!fQuiesced && fDirectMode && fRingsStarted) {
-			const uint32_t bit = (1u << type);
-			if (fDirectMappedMask & bit) {
-				status = kIOReturnExclusiveAccess;
-			} else {
-				if (type == 0u) {
-					md = fTxDescMem;
-					opt = kIOMapDefaultCache;
-				} else if (type == 1u) {
-					md = fTxDevMem;
-					opt = kIOMapInhibitCache;
-				} else if (type == 2u) {
-					md = fRxDescMem;
-					opt = kIOMapDefaultCache;
-				} else {
-					md = fRxDevMem;
-					opt = kIOMapInhibitCache;
-				}
-				if (md) {
-					md->retain();
-					fDirectMappedMask |= bit;
-					status = kIOReturnSuccess;
-				}
-			}
+	IOLockLock(fSessionLock);
+	const bool mapped = (fDirectMappedMask & bit) != 0;
+	if (!mapped && !fQuiesced && fDirectMode && fRingsStarted) {
+		IOMemoryDescriptor *descs[] = {fTxDescMem, fTxDevMem, fRxDescMem, fRxDevMem};
+		md = descs[type];
+		if (md) {
+			md->retain();
 		}
-		IOLockUnlock(fSessionLock);
 	}
+	IOLockUnlock(fSessionLock);
 	if (!md) {
-		return status;
+		return mapped ? kIOReturnExclusiveAccess : kIOReturnNotReady;
 	}
-	*options = opt;
-	*memory = md;
+
+	auto *desc = new MeshUKDirectMap;
+	const bool initialized = desc && desc->initWithBacking(md);
+	IOLockLock(fSessionLock);
+	IOMemoryDescriptor *descs[] = {fTxDescMem, fTxDevMem, fRxDescMem, fRxDevMem};
+	const bool publish = initialized && !fQuiesced && fDirectMode && fRingsStarted &&
+	                     !(fDirectMappedMask & bit) && descs[type] == md;
+	if (publish) {
+		fDirectMaps[type] = desc;
+		desc->retain();
+		fDirectMappedMask |= bit;
+	}
+	IOLockUnlock(fSessionLock);
+	md->release();
+	if (!publish) {
+		OSSafeReleaseNULL(desc);
+		return initialized ? kIOReturnAborted : kIOReturnNoMemory;
+	}
+	*options = (type & 1u) ? kIOMapInhibitCache : kIOMapDefaultCache;
+	*memory = desc;
 	return kIOReturnSuccess;
 }
 
@@ -1189,9 +1521,32 @@ IOReturn MeshUKProbeUserClient::externalMethod(uint32_t selector, IOExternalMeth
 	if (selector >= kMeshUKSelCount) {
 		return kIOReturnUnsupported;
 	}
-	return IOUserClient::externalMethod(selector, args,
-	                                    const_cast<IOExternalMethodDispatch *>(&sMethods[selector]),
-	                                    this, nullptr);
+	const bool guarded = selector != kMeshUKSelStatus && selector != kMeshUKSelCountControllers &&
+	                     selector != kMeshUKSelCaps && selector != kMeshUKSelQuiesce &&
+	                     selector != kMeshUKSelVolumeUnpin;
+	if (guarded) {
+		IOLockLock(fSessionLock);
+		const bool ready = !fQuiesced && !fMethodActive;
+		if (ready) {
+			fMethodActive = true;
+		}
+		IOLockUnlock(fSessionLock);
+		if (!ready) {
+			return kIOReturnNotReady;
+		}
+	}
+	const IOReturn result = IOUserClient::externalMethod(
+	    selector, args, const_cast<IOExternalMethodDispatch *>(&sMethods[selector]), this, nullptr);
+	if (guarded) {
+		IOLockLock(fSessionLock);
+		fMethodActive = false;
+		const bool needsQuiesce = fQuiesced && !fQuiesceDone && !fQuiescing;
+		IOLockUnlock(fSessionLock);
+		if (needsQuiesce) {
+			quiesceSession();
+		}
+	}
+	return result;
 }
 
 void MeshUKProbeUserClient::sOnTxEventSignaled(OSObject *target, IOSurfaceSharedEvent *event,
@@ -1228,7 +1583,6 @@ void MeshUKProbeUserClient::sOnGpuDoorbellTx(OSObject *target, IOSurfaceSharedEv
 	if (slot >= MESH_UK_WIRE_POOL) {
 		return;
 	}
-	OSIncrementAtomic(&self->fInflightDoorbell);
 	IOThunderboltTransmitQueue *txq = nullptr;
 	IOThunderboltTransmitCommand *txCmd = nullptr;
 	uint64_t maxBytes = 0;
@@ -1237,6 +1591,7 @@ void MeshUKProbeUserClient::sOnGpuDoorbellTx(OSObject *target, IOSurfaceSharedEv
 		txq = self->fTxQueue;
 		txCmd = self->fWireTxCmds[slot];
 		maxBytes = self->fWireBufBytes;
+		++self->fInflightDoorbell;
 		txq->retain();
 		txCmd->retain();
 	}
@@ -1250,9 +1605,15 @@ void MeshUKProbeUserClient::sOnGpuDoorbellTx(OSObject *target, IOSurfaceSharedEv
 		txq->submit(txCmd);
 		OSIncrementAtomic64(reinterpret_cast<volatile SInt64 *>(&self->fCallbacksFired));
 	}
-	OSSafeReleaseNULL(txCmd);
-	OSSafeReleaseNULL(txq);
-	OSDecrementAtomic(&self->fInflightDoorbell);
+	if (txCmd) {
+		txCmd->release();
+		txq->release();
+		IOLockLock(self->fSessionLock);
+		if (--self->fInflightDoorbell == 0) {
+			IOLockWakeup(self->fSessionLock, &self->fInflightDoorbell, true);
+		}
+		IOLockUnlock(self->fSessionLock);
+	}
 }
 
 void MeshUKProbeUserClient::sOnPathActivate(void *target, void *param, IOReturn status, void *obj) {
@@ -1417,16 +1778,9 @@ IOReturn MeshUKProbeUserClient::sPinBuffer(MeshUKProbeUserClient *target, void *
 		return kIOReturnNoDevice;
 	}
 
-	IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(
-	    static_cast<mach_vm_address_t>(va), static_cast<mach_vm_size_t>(len),
-	    kIODirectionInOut, target->fTask);
-	if (!md) {
-		mapper->release();
-		return kIOReturnNoMemory;
-	}
-	IOReturn kr = md->prepare(kIODirectionInOut);
+	IOMemoryDescriptor *md = nullptr;
+	IOReturn kr = preparePinnedMemory(target->fTask, va, len, md);
 	if (kr != kIOReturnSuccess) {
-		md->release();
 		mapper->release();
 		return kr;
 	}
@@ -1436,16 +1790,14 @@ IOReturn MeshUKProbeUserClient::sPinBuffer(MeshUKProbeUserClient *target, void *
 	IODMACommand *dma = IODMACommand::withSpecification(
 	    IODMACommand::OutputHost64, 64, 0, IODMACommand::kMapped, 0, dmaAlign, mapper, nullptr);
 	if (!dma) {
-		md->complete(kIODirectionInOut);
-		md->release();
+		completePinnedMemory(md, len);
 		mapper->release();
 		return kIOReturnNoMemory;
 	}
 	kr = dma->setMemoryDescriptor(md, true);
 	if (kr != kIOReturnSuccess) {
 		dma->release();
-		md->complete(kIODirectionInOut);
-		md->release();
+		completePinnedMemory(md, len);
 		mapper->release();
 		return kr;
 	}
@@ -1475,8 +1827,7 @@ IOReturn MeshUKProbeUserClient::sPinBuffer(MeshUKProbeUserClient *target, void *
 	if (totalMapped != len) {
 		dma->clearMemoryDescriptor();
 		dma->release();
-		md->complete(kIODirectionInOut);
-		md->release();
+		completePinnedMemory(md, len);
 		mapper->release();
 		return kIOReturnNotAligned;
 	}
@@ -1489,15 +1840,13 @@ IOReturn MeshUKProbeUserClient::sPinBuffer(MeshUKProbeUserClient *target, void *
 		target->fPinnedDMA = dma;
 		target->fPinnedMapper = mapper;
 		target->fPinnedBytes = totalMapped;
-		OSAddAtomic64(static_cast<SInt64>(totalMapped), &gMeshUKGlobalPinnedBytes);
 	}
 	IOLockUnlock(target->fSessionLock);
 
 	if (quiesced) {
 		dma->clearMemoryDescriptor();
 		dma->release();
-		md->complete(kIODirectionInOut);
-		md->release();
+		completePinnedMemory(md, len);
 		mapper->release();
 		return kIOReturnAborted;
 	}
@@ -2256,34 +2605,16 @@ IOReturn MeshUKProbeUserClient::sWirePrep(MeshUKProbeUserClient *target, void *r
 		return kIOReturnNotReady;
 	}
 
-	IOMemoryDescriptor *txMD = IOMemoryDescriptor::withAddressRange(
-	    static_cast<mach_vm_address_t>(txVA), static_cast<mach_vm_size_t>(bufBytes),
-	    kIODirectionOut, target->fTask);
-	IOMemoryDescriptor *rxMD = IOMemoryDescriptor::withAddressRange(
-	    static_cast<mach_vm_address_t>(rxVA), static_cast<mach_vm_size_t>(bufBytes),
-	    kIODirectionIn, target->fTask);
-	if (!txMD || !rxMD) {
-		OSSafeReleaseNULL(txMD);
-		OSSafeReleaseNULL(rxMD);
-		txq->release();
-		rxq->release();
-		ctrl->release();
-		return kIOReturnNoMemory;
+	IOMemoryDescriptor *txMD = nullptr;
+	IOMemoryDescriptor *rxMD = nullptr;
+	IOReturn kr = preparePinnedMemory(target->fTask, txVA, bufBytes, txMD, kIODirectionOut);
+	if (kr == kIOReturnSuccess) {
+		kr = preparePinnedMemory(target->fTask, rxVA, bufBytes, rxMD, kIODirectionIn);
 	}
-	IOReturn kr = txMD->prepare(kIODirectionOut);
 	if (kr != kIOReturnSuccess) {
-		txMD->release();
-		rxMD->release();
-		txq->release();
-		rxq->release();
-		ctrl->release();
-		return kr;
-	}
-	kr = rxMD->prepare(kIODirectionIn);
-	if (kr != kIOReturnSuccess) {
-		txMD->complete(kIODirectionOut);
-		txMD->release();
-		rxMD->release();
+		if (txMD) {
+			completePinnedMemory(txMD, bufBytes, kIODirectionOut);
+		}
 		txq->release();
 		rxq->release();
 		ctrl->release();
@@ -2316,10 +2647,8 @@ IOReturn MeshUKProbeUserClient::sWirePrep(MeshUKProbeUserClient *target, void *r
 			if (txCmds[i]) { txCmds[i]->setMemoryDescriptor(nullptr); txCmds[i]->release(); }
 			if (rxCmds[i]) { rxCmds[i]->setMemoryDescriptor(nullptr); rxCmds[i]->release(); }
 		}
-		txMD->complete(kIODirectionOut);
-		txMD->release();
-		rxMD->complete(kIODirectionIn);
-		rxMD->release();
+		completePinnedMemory(txMD, bufBytes, kIODirectionOut);
+		completePinnedMemory(rxMD, bufBytes, kIODirectionIn);
 		return kIOReturnNoMemory;
 	}
 
@@ -2349,10 +2678,8 @@ IOReturn MeshUKProbeUserClient::sWirePrep(MeshUKProbeUserClient *target, void *r
 			rxCmds[i]->setMemoryDescriptor(nullptr);
 			rxCmds[i]->release();
 		}
-		txMD->complete(kIODirectionOut);
-		txMD->release();
-		rxMD->complete(kIODirectionIn);
-		rxMD->release();
+		completePinnedMemory(txMD, bufBytes, kIODirectionOut);
+		completePinnedMemory(rxMD, bufBytes, kIODirectionIn);
 		return kIOReturnAborted;
 	}
 
@@ -2649,181 +2976,188 @@ IOReturn MeshUKProbeUserClient::sRingStart(MeshUKProbeUserClient *target, void *
 	return kIOReturnSuccess;
 }
 
-IOReturn MeshUKProbeUserClient::pinArenaSlot(uint32_t slot, uint64_t va, uint64_t len,
-                                             uint64_t *outTxIova, uint64_t *outRxIova, uint64_t *outSegs) {
-	if (!fTask || !outTxIova || !outRxIova || !outSegs) {
-		return kIOReturnBadArgument;
-	}
-	if (slot >= MESH_UK_MAX_ARENA_EXTENTS || va == 0 || len == 0 || len > MESH_UK_MAX_EXTENT_BYTES ||
-	    (va & 0x3FFFULL) != 0 || (len & 0x3FFFULL) != 0 || va + len <= va) {
-		return kIOReturnBadArgument;
-	}
-	unpinArenaSlotLockedSafe(slot);
-
-	IOThunderboltTransmitQueue *txq = nullptr;
-	IOThunderboltReceiveQueue *rxq = nullptr;
-	IOLockLock(fSessionLock);
-	if (!fQuiesced && fTxQueue && fRxQueue) {
-		txq = fTxQueue;
-		rxq = fRxQueue;
-		txq->retain();
-		rxq->retain();
-	}
-	IOLockUnlock(fSessionLock);
-	if (!txq || !rxq) {
-		return kIOReturnNotReady;
-	}
-
-	IOMapper *txMap = txq->copyMapper();
-	IOMapper *rxMap = rxq->copyMapper();
-	if (!txMap || !rxMap) {
-		OSSafeReleaseNULL(txMap);
-		OSSafeReleaseNULL(rxMap);
-		txq->release();
-		rxq->release();
+static IOReturn bindArenaDMA(IOMapper *mapper, IOMemoryDescriptor *md, uint64_t bytes,
+                             IODMACommand *&dma, uint64_t &iova) {
+	if (!mapper) {
 		return kIOReturnNoDevice;
 	}
-	const char *txCN = txMap->getMetaClass() ? txMap->getMetaClass()->getClassName() : "";
-	const char *rxCN = rxMap->getMetaClass() ? rxMap->getMetaClass()->getClassName() : "";
-	if (strcmp(txCN, "IOThunderboltMultiMapper") == 0 || strcmp(rxCN, "IOThunderboltMultiMapper") == 0) {
-		txMap->release();
-		rxMap->release();
-		txq->release();
-		rxq->release();
+	const auto *meta = mapper->getMetaClass();
+	if (meta && strcmp(meta->getClassName(), "IOThunderboltMultiMapper") == 0) {
 		return kIOReturnUnsupported;
 	}
-
-	IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(
-	    static_cast<mach_vm_address_t>(va), static_cast<mach_vm_size_t>(len),
-	    kIODirectionInOut, fTask);
-	if (!md) {
-		txMap->release();
-		rxMap->release();
-		txq->release();
-		rxq->release();
+	const uint64_t page = mapper->getPageSize();
+	const UInt32 align = page >= 4096 && page <= 65536 ? static_cast<UInt32>(page) : 16384u;
+	dma = IODMACommand::withSpecification(
+	    IODMACommand::OutputHost64, 64, 0, IODMACommand::kMapped, 0, align, mapper, nullptr);
+	if (!dma) {
 		return kIOReturnNoMemory;
 	}
-	IOReturn kr = md->prepare(kIODirectionInOut);
+	IOReturn kr = dma->setMemoryDescriptor(md, true);
 	if (kr != kIOReturnSuccess) {
-		md->release();
-		txMap->release();
-		rxMap->release();
-		txq->release();
-		rxq->release();
 		return kr;
 	}
-
-	const uint64_t txPg = txMap->getPageSize();
-	const uint64_t rxPg = rxMap->getPageSize();
-	const UInt32 txAlign = (txPg >= 4096ULL && txPg <= 65536ULL) ? static_cast<UInt32>(txPg) : 16384u;
-	const UInt32 rxAlign = (rxPg >= 4096ULL && rxPg <= 65536ULL) ? static_cast<UInt32>(rxPg) : 16384u;
-
-	IODMACommand *txDma = IODMACommand::withSpecification(
-	    IODMACommand::OutputHost64, 64, 0, IODMACommand::kMapped, 0, txAlign, txMap, nullptr);
-	IODMACommand *rxDma = IODMACommand::withSpecification(
-	    IODMACommand::OutputHost64, 64, 0, IODMACommand::kMapped, 0, rxAlign, rxMap, nullptr);
-	if (!txDma || !rxDma) {
-		OSSafeReleaseNULL(txDma);
-		OSSafeReleaseNULL(rxDma);
-		md->complete(kIODirectionInOut);
-		md->release();
-		txMap->release();
-		rxMap->release();
-		txq->release();
-		rxq->release();
-		return kIOReturnNoMemory;
-	}
-	kr = txDma->setMemoryDescriptor(md, true);
-	if (kr != kIOReturnSuccess) {
-		txDma->release();
-		rxDma->release();
-		md->complete(kIODirectionInOut);
-		md->release();
-		txMap->release();
-		rxMap->release();
-		txq->release();
-		rxq->release();
-		return kr;
-	}
-	kr = rxDma->setMemoryDescriptor(md, true);
-	if (kr != kIOReturnSuccess) {
-		txDma->clearMemoryDescriptor();
-		txDma->release();
-		rxDma->release();
-		md->complete(kIODirectionInOut);
-		md->release();
-		txMap->release();
-		rxMap->release();
-		txq->release();
-		rxq->release();
-		return kr;
-	}
-
-	uint64_t txIovaBase = 0, txMapped = 0;
-	uint32_t txSegs = 0, iter = 0;
 	UInt64 offset = 0;
-	while (offset < len && iter < MESH_UK_MAX_ITER) {
-		IODMACommand::Segment64 seg = {0, 0};
-		UInt32 numSeg = 1;
-		kr = txDma->gen64IOVMSegments(&offset, &seg, &numSeg);
-		if (kr != kIOReturnSuccess || numSeg == 0) {
-			break;
-		}
-		if (txSegs == 0) txIovaBase = seg.fIOVMAddr;
-		txMapped += seg.fLength;
-		txSegs++;
-		iter++;
-	}
-
-	uint64_t rxIovaBase = 0, rxMapped = 0;
-	uint32_t rxSegs = 0;
-	iter = 0;
-	offset = 0;
-	while (offset < len && iter < MESH_UK_MAX_ITER) {
-		IODMACommand::Segment64 seg = {0, 0};
-		UInt32 numSeg = 1;
-		kr = rxDma->gen64IOVMSegments(&offset, &seg, &numSeg);
-		if (kr != kIOReturnSuccess || numSeg == 0) {
-			break;
-		}
-		if (rxSegs == 0) rxIovaBase = seg.fIOVMAddr;
-		rxMapped += seg.fLength;
-		rxSegs++;
-		iter++;
-	}
-
-	MeshUKArenaExtent ext = {md, txDma, rxDma, txMap, rxMap, len};
-
-	// Enforce single contiguous DART IOVA window per extent so EL0 arithmetic (iova[off >> shift] + (off & mask)) is exact.
-	if (txSegs != 1u || rxSegs != 1u || txMapped != len || rxMapped != len) {
-		destroyArenaExtent(ext);
-		txq->release();
-		rxq->release();
+	UInt32 count = 1;
+	IODMACommand::Segment64 segment {};
+	kr = dma->gen64IOVMSegments(&offset, &segment, &count);
+	if (kr != kIOReturnSuccess || count != 1 || segment.fLength != bytes) {
 		return kIOReturnNotAligned;
 	}
-
-	bool stored = false;
-	IOLockLock(fSessionLock);
-	if (!fQuiesced && fTxQueue == txq && fRxQueue == rxq && fArenaExtents[slot].md == nullptr) {
-		fArenaExtents[slot] = ext;
-		fArenaTotalBytes += len;
-		OSAddAtomic64(static_cast<SInt64>(len), &gMeshUKGlobalPinnedBytes);
-		stored = true;
-	}
-	IOLockUnlock(fSessionLock);
-
-	txq->release();
-	rxq->release();
-
-	if (!stored) {
-		destroyArenaExtent(ext);
-		return kIOReturnAborted;
-	}
-
-	*outTxIova = txIovaBase;
-	*outRxIova = rxIovaBase;
-	*outSegs = (static_cast<uint64_t>(txSegs) << 32) | static_cast<uint64_t>(rxSegs);
+	iova = segment.fIOVMAddr;
 	return kIOReturnSuccess;
+}
+
+IOReturn MeshUKProbeUserClient::pinArenaSlot(uint64_t slot, uint64_t va, uint64_t bytes,
+                                             uint64_t dir, uint64_t handle, uint64_t *output, bool legacy) {
+	if (slot >= MESH_UK_MAX_ARENA_EXTENTS || dir == 0 || dir > 3 ||
+	    (handle == 0 && (!fTask || !validArenaRange(va, bytes)))) {
+		return kIOReturnBadArgument;
+	}
+	if (!fTxQueue || !fRxQueue) {
+		return kIOReturnNotReady;
+	}
+	auto *shared = handle ? fProvider->retainVolume(handle) : nullptr;
+	if (handle && !shared) {
+		return kIOReturnNotFound;
+	}
+	auto *old = fArenaSlots[slot];
+	const bool same = !legacy && old && (shared ? old->shared == shared :
+	                          !old->shared && old->privateVa == va && old->bytes == bytes);
+	const uint32_t existing = same ? old->dirMask : 0;
+	const uint32_t missing = static_cast<uint32_t>(dir) & ~existing;
+	const uint32_t combined = existing | missing;
+	MeshUKArenaBinding staged {};
+	MeshUKArenaBinding *fresh = nullptr;
+	MeshUKVolumeUser *user = nullptr;
+	MeshUKArenaBinding *replaced = nullptr;
+	IOReturn kr = kIOReturnSuccess;
+	staged.bytes = shared ? shared->bytes : bytes;
+	if (!same) {
+		fresh = static_cast<MeshUKArenaBinding *>(IOMallocZero(sizeof(*fresh)));
+		if (shared) {
+			user = static_cast<MeshUKVolumeUser *>(IOMallocZero(sizeof(*user)));
+		}
+		if (!fresh || (shared && !user)) {
+			kr = kIOReturnNoMemory;
+		} else if (!shared) {
+			kr = preparePinnedMemory(fTask, va, bytes, staged.privateMD);
+		}
+	}
+	if (kr == kIOReturnSuccess && missing != 0) {
+		if (missing & 1u) {
+			staged.txMapper = fTxQueue->copyMapper();
+		}
+		if (missing & 2u) {
+			staged.rxMapper = fRxQueue->copyMapper();
+		}
+		auto *tx = missing & 1u ? staged.txMapper : (same ? old->txMapper : nullptr);
+		auto *rx = missing & 2u ? staged.rxMapper : (same ? old->rxMapper : nullptr);
+		staged.sharedMapper = combined == 3u && tx && tx == rx;
+		auto *md = shared ? shared->md : (same ? old->privateMD : staged.privateMD);
+		if (shared) {
+			shared->enterDMA();
+		}
+		if (missing & 1u) {
+			if (staged.sharedMapper && (existing & 2u)) {
+				staged.txIova = old->rxIova;
+			} else {
+				kr = bindArenaDMA(tx, md, staged.bytes, staged.txDMA, staged.txIova);
+			}
+		}
+		if (kr == kIOReturnSuccess && (missing & 2u)) {
+			if (staged.sharedMapper) {
+				staged.rxIova = existing & 1u ? old->txIova : staged.txIova;
+			} else {
+				kr = bindArenaDMA(rx, md, staged.bytes, staged.rxDMA, staged.rxIova);
+			}
+		}
+		if (shared) {
+			shared->leaveDMA();
+		}
+	}
+
+	if (kr == kIOReturnSuccess) {
+		IOLockLock(fSessionLock);
+		if (shared) {
+			IOLockLock(fProvider->fVolLock);
+		}
+		if (fQuiesced || (shared && shared->retired)) {
+			kr = kIOReturnAborted;
+		} else {
+			auto *binding = same ? old : fresh;
+			if (!same) {
+				*binding = staged;
+				binding->privateVa = va;
+				if (shared) {
+					user->client = this;
+					retain();
+					user->prev = &shared->users;
+					user->next = shared->users;
+					if (user->next) {
+						user->next->prev = &user->next;
+					}
+					shared->users = user;
+					binding->shared = shared;
+					binding->volumeUser = user;
+				}
+				fArenaSlots[slot] = binding;
+				replaced = retireArenaBindingLocked(old);
+			}
+			if (missing & 1u) {
+				binding->txDMA = staged.txDMA;
+				binding->txMapper = staged.txMapper;
+				binding->txIova = staged.txIova;
+			}
+			if (missing & 2u) {
+				binding->rxDMA = staged.rxDMA;
+				binding->rxMapper = staged.rxMapper;
+				binding->rxIova = staged.rxIova;
+			}
+			if (missing != 0) {
+				binding->sharedMapper = staged.sharedMapper;
+				if (staged.sharedMapper && (existing & 2u)) {
+					binding->txDMA = binding->rxDMA;
+					binding->rxDMA = nullptr;
+				}
+				binding->dirMask = combined;
+			}
+			output[0] = binding->txIova;
+			output[1] = binding->rxIova;
+			output[2] = (static_cast<uint64_t>(combined & 1u) << 32) | ((combined & 2u) >> 1);
+			output[3] = binding->bytes;
+		}
+		if (shared) {
+			IOLockUnlock(fProvider->fVolLock);
+		}
+		IOLockUnlock(fSessionLock);
+	}
+	if (kr != kIOReturnSuccess) {
+		const bool hasDMA = staged.txDMA || staged.rxDMA;
+		if (shared && hasDMA) {
+			shared->enterDMA();
+		}
+		clearArenaDMA(staged.txDMA);
+		clearArenaDMA(staged.rxDMA);
+		if (shared && hasDMA) {
+			shared->leaveDMA();
+		}
+		OSSafeReleaseNULL(staged.txMapper);
+		OSSafeReleaseNULL(staged.rxMapper);
+		if (staged.privateMD) {
+			completePinnedMemory(staged.privateMD, staged.bytes);
+		}
+		if (fresh) {
+			IOFree(fresh, sizeof(*fresh));
+		}
+		if (user) {
+			IOFree(user, sizeof(*user));
+		}
+	}
+	if (shared && (same || kr != kIOReturnSuccess)) {
+		fProvider->releaseVolume(shared);
+	}
+	destroyArenaBinding(replaced);
+	return kr;
 }
 
 IOReturn MeshUKProbeUserClient::sArenaPin(MeshUKProbeUserClient *target, void *ref,
@@ -2831,19 +3165,8 @@ IOReturn MeshUKProbeUserClient::sArenaPin(MeshUKProbeUserClient *target, void *r
 	if (!target || !args) {
 		return kIOReturnBadArgument;
 	}
-	const uint64_t va = args->scalarInput[0];
-	const uint64_t len = args->scalarInput[1];
 	target->unpinArenaLockedSafe();
-	uint64_t txIova = 0, rxIova = 0, segs = 0;
-	IOReturn kr = target->pinArenaSlot(0u, va, len, &txIova, &rxIova, &segs);
-	if (kr != kIOReturnSuccess) {
-		return kr;
-	}
-	args->scalarOutput[0] = txIova;
-	args->scalarOutput[1] = rxIova;
-	args->scalarOutput[2] = segs;
-	args->scalarOutput[3] = len;
-	return kIOReturnSuccess;
+	return target->pinArenaSlot(0, args->scalarInput[0], args->scalarInput[1], 3, 0, args->scalarOutput);
 }
 
 IOReturn MeshUKProbeUserClient::sArenaPinExtent(MeshUKProbeUserClient *target, void *ref,
@@ -2851,21 +3174,82 @@ IOReturn MeshUKProbeUserClient::sArenaPinExtent(MeshUKProbeUserClient *target, v
 	if (!target || !args) {
 		return kIOReturnBadArgument;
 	}
-	const uint64_t rawSlot = args->scalarInput[0];
-	const uint64_t va = args->scalarInput[1];
-	const uint64_t len = args->scalarInput[2];
-	if (rawSlot >= MESH_UK_MAX_ARENA_EXTENTS) {
+	const auto *in = args->scalarInput;
+	return target->pinArenaSlot(in[0], in[1], in[2], 3, 0, args->scalarOutput, true);
+}
+
+IOReturn MeshUKProbeUserClient::sPinExtentDir(MeshUKProbeUserClient *target, void *ref,
+                                              IOExternalMethodArguments *args) {
+	const auto *in = args->scalarInput;
+	return target->pinArenaSlot(in[0], in[1], in[2], in[3], 0, args->scalarOutput);
+}
+
+IOReturn MeshUKProbeUserClient::sUnpinSlot(MeshUKProbeUserClient *target, void *ref,
+                                          IOExternalMethodArguments *args) {
+	const uint64_t slot = args->scalarInput[0];
+	if (slot >= MESH_UK_MAX_ARENA_EXTENTS) {
 		return kIOReturnBadArgument;
 	}
-	uint64_t txIova = 0, rxIova = 0, segs = 0;
-	IOReturn kr = target->pinArenaSlot(static_cast<uint32_t>(rawSlot), va, len, &txIova, &rxIova, &segs);
+	target->unpinArenaSlotLockedSafe(static_cast<uint32_t>(slot));
+	args->scalarOutput[0] = 1;
+	return kIOReturnSuccess;
+}
+
+IOReturn MeshUKProbeUserClient::sVolumePin(MeshUKProbeUserClient *target, void *ref,
+                                           IOExternalMethodArguments *args) {
+	const auto *in = args->scalarInput;
+	if (!target->fTask || in[0] >= MESH_UK_MAX_ARENA_EXTENTS || !validArenaRange(in[1], in[2])) {
+		return kIOReturnBadArgument;
+	}
+	auto *extent = static_cast<MeshUKSharedExtent *>(IOMallocZero(sizeof(MeshUKSharedExtent)));
+	if (!extent) {
+		return kIOReturnNoMemory;
+	}
+	extent->owner = target;
+	extent->ownerSlot = static_cast<uint32_t>(in[0]);
+	extent->sourceTask = target->fTask;
+	extent->bytes = in[2];
+	extent->refCount = 1;
+	task_reference(extent->sourceTask);
+	extent->cmdLock = IOLockAlloc();
+	IOReturn kr = extent->cmdLock ?
+	    preparePinnedMemory(extent->sourceTask, in[1], in[2], extent->md) : kIOReturnNoMemory;
+	uint64_t handle = 0;
+	if (kr == kIOReturnSuccess) {
+		IOLockLock(target->fSessionLock);
+		kr = target->fQuiesced ? kIOReturnAborted : target->fProvider->publishVolume(extent, handle);
+		IOLockUnlock(target->fSessionLock);
+	}
 	if (kr != kIOReturnSuccess) {
+		target->fProvider->releaseVolume(extent);
 		return kr;
 	}
-	args->scalarOutput[0] = txIova;
-	args->scalarOutput[1] = rxIova;
-	args->scalarOutput[2] = segs;
-	args->scalarOutput[3] = len;
+	args->scalarOutput[0] = handle;
+	args->scalarOutput[1] = in[2];
+	return kIOReturnSuccess;
+}
+
+IOReturn MeshUKProbeUserClient::sVolumeAttach(MeshUKProbeUserClient *target, void *ref,
+                                              IOExternalMethodArguments *args) {
+	const auto *in = args->scalarInput;
+	if (in[1] == 0) {
+		return kIOReturnBadArgument;
+	}
+	return target->pinArenaSlot(in[0], 0, 0, in[2], in[1], args->scalarOutput);
+}
+
+IOReturn MeshUKProbeUserClient::sVolumeUnpin(MeshUKProbeUserClient *target, void *ref,
+                                             IOExternalMethodArguments *args) {
+	const uint64_t handle = args->scalarInput[0];
+	if (handle == 0) {
+		return kIOReturnBadArgument;
+	}
+	MeshUKVolumeUser *pending = nullptr;
+	if (!target->fProvider->retireVolumes(target, handle, pending)) {
+		return kIOReturnNotFound;
+	}
+	quiesceVolumeUsers(pending);
+	args->scalarOutput[0] = 1;
 	return kIOReturnSuccess;
 }
 
@@ -2898,7 +3282,7 @@ extern kern_return_t _start(kmod_info_t *ki, void *data);
 extern kern_return_t _stop(kmod_info_t *ki, void *data);
 
 __attribute__((visibility("default")))
-KMOD_EXPLICIT_DECL(io.mesh.MeshUKProbe, "0.7.2", _start, _stop)
+KMOD_EXPLICIT_DECL(io.mesh.MeshUKProbe, "0.8.0", _start, _stop)
 
 __private_extern__ kmod_start_func_t *_realmain = 0;
 __private_extern__ kmod_stop_func_t *_antimain = 0;
