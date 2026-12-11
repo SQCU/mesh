@@ -74,7 +74,8 @@ class OrthoBasis:
         if self.kind == OrthoKind.NONE:
             return IDENTITY_BASIS_TYPE
         if self.kind == OrthoKind.ROPE:
-            return RopeBasis(self.perm_id or theta_id, rope_sign)
+            eff_sign: Literal[1, -1] = (-1 if rope_sign == 1 else 1) if is_transposed else rope_sign
+            return RopeBasis(self.perm_id or theta_id, eff_sign)
         if self.kind in (OrthoKind.PLAIN_FWHT, OrthoKind.RADEMACHER_FWHT):
             bs = int(self.block_size) or 64
             rm = int(self.rad_sign_mask) & ((1 << 64) - 1)
@@ -85,7 +86,10 @@ class OrthoBasis:
                 return FWHT64_BASIS_TYPE
             w_row = _recover_walsh_row_from_mask(rm ^ int(RAD_SIGN_MASK64))
             return Fwht64Basis(w_row if w_row is not None else 0, rm, block_size=bs, is_transposed=eff_tr)
-        return IDENTITY_BASIS_TYPE
+        return GeneralOrthoBasis(
+            self.kind, int(self.block_size), int(self.axis), int(self.block_origin),
+            self.perm_id, int(self.rad_sign_mask), float(self.norm_factor), bool(is_transposed),
+        )
 
 
 IDENTITY_BASIS = OrthoBasis()
@@ -182,7 +186,36 @@ class RopeBasis:
         return RopeBasis(self.theta_id, inv)
     def pretty(self) -> str: return f"RoPE({self.theta_id}, {'+' if self.sign == 1 else '-'}1)"
 
-BasisType = IdentityBasis | Fwht64Basis | RopeBasis
+@dataclass(frozen=True)
+class GeneralOrthoBasis:
+    """Lossless phantom basis node for general orthogonal transforms (``PERM``, ``ROTATION``, ``ROUTER_PROJ``)."""
+    ortho_kind: OrthoKind
+    block_size: int = 64
+    axis: int = -1
+    block_origin: int = 0
+    perm_id: str | None = None
+    rad_sign_mask: int = 0
+    norm_factor: float = 1.0
+    is_transposed: bool = False
+    kind: Literal["general_ortho"] = "general_ortho"
+
+    def adjoint(self) -> GeneralOrthoBasis:
+        return GeneralOrthoBasis(
+            self.ortho_kind, self.block_size, self.axis, self.block_origin,
+            self.perm_id, self.rad_sign_mask, self.norm_factor, not self.is_transposed,
+        )
+
+    def to_ortho_basis(self, *, axis: int | None = None) -> tuple[OrthoBasis, bool]:
+        eff_ax = self.axis if axis is None else int(axis)
+        return OrthoBasis(self.ortho_kind, eff_ax, self.block_size, self.block_origin, self.perm_id, self.rad_sign_mask, self.norm_factor), bool(self.is_transposed)
+
+    def pretty(self) -> str:
+        tr = "^T" if self.is_transposed else ""
+        pid = f",{self.perm_id}" if self.perm_id else ""
+        return f"Ortho({self.ortho_kind.value},bs={self.block_size}{pid}){tr}"
+
+
+BasisType = IdentityBasis | Fwht64Basis | RopeBasis | GeneralOrthoBasis
 IDENTITY_BASIS_TYPE = IdentityBasis()
 FWHT64_BASIS_TYPE = Fwht64Basis()
 
@@ -195,6 +228,8 @@ def basis_type_to_ortho_basis(basis: BasisType, *, axis: int = -1) -> tuple[Orth
         return basis.to_ortho_basis(axis=axis)
     if isinstance(basis, RopeBasis):
         return OrthoBasis(OrthoKind.ROPE, axis, 2, 0, basis.theta_id, 0, 1.0), (basis.sign == -1)
+    if isinstance(basis, GeneralOrthoBasis):
+        return basis.to_ortho_basis(axis=None)
     assert_never(basis)
 
 
@@ -230,6 +265,7 @@ def adjoint_basis(basis: BasisType) -> BasisType:
             return basis
         return Fwht64Basis(basis.walsh_row, basis.rad_sign_mask, basis.block_size, not basis.is_transposed)
     if isinstance(basis, RopeBasis): return basis.adjoint()
+    if isinstance(basis, GeneralOrthoBasis): return basis.adjoint()
     assert_never(basis)
 
 @dataclass(frozen=True)

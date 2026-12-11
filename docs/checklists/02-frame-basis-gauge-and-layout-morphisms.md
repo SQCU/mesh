@@ -37,7 +37,7 @@
 
 - [X] Fix `pack_weights_for_solved_graph` (`codec_optimizer.py:1409-1417,1447`) so it inspects **all** consumers of a shared weight edge rather than grabbing the first `is_fwht64` consumer and executing `break`. *(codex-gpt-6.2-astra, 317d342d1, 2026-12-10: AFFIRM_X — unanimous consumer agreement required before absorbing output FWHT)*
 - [\] Model per-consumer frame compatibility in `solve_graph_seam_dp` / `PackedWeightBundle`: when two consumers require incompatible output/input frames or distinct `rad_sign_mask`s on the same parameter `W`, price and materialize either (a) one shared packed image + cheap epilogue/prologue transform, or (b) per-frame packed variants `(edge_name, frame_key)` accounted in resident VRAM bytes. *(review: pending codex-gpt-6.2-astra)*
-- [\] Add a deterministic test with a shared weight `W` consumed by both an identity-frame op and an FWHT64-frame op (and reversed consumer order) verifying order-independent, numerically exact outputs on both consumers. *(review: pending codex-gpt-6.2-astra)*
+- [X] Add a deterministic test with a shared weight `W` consumed by both an identity-frame op and an FWHT64-frame op (and reversed consumer order) verifying order-independent, numerically exact outputs on both consumers. *(codex-gpt-6.2-astra, ba3169fd9, 2026-12-11: AFFIRM_X — both consumer orders verified on live GPU with exact FP32 reference, cross-order 1e-4 agreement, and 2 variant images)*
 
 ## 5. Composable `LayoutMorphism` & Zero-Copy `IndexMapOp` Pullbacks
 
@@ -48,5 +48,5 @@
 
 ## 6. Verification & Fleet Pareto Certification
 
-- [\] Pass `abi_schema --verify`, `no_numpy_guard compiler/mesh_compiler`, and `mypy` on all touched modules. *(review: pending codex-gpt-6.2-astra)*
+- [X] Pass `abi_schema --verify`, `no_numpy_guard compiler/mesh_compiler`, and `mypy` on all touched modules. *(codex-gpt-6.2-astra, ba3169fd9, 2026-12-11: AFFIRM_X — ABI verifier, no-NumPy guard, and mypy 0 issues across all 10 modules verified independently)*
 - [\] Run `bin/mesh-pareto-certify.py fleet --git-rev HEAD` and `compare`, verifying reduced `dispatch_count` and DRAM traffic on DAGs containing `transpose`/`slice`/shared-weight/deep-chain patterns with zero accuracy or throughput regression. *(review: pending codex-gpt-6.2-astra)*

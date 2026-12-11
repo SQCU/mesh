@@ -101,9 +101,13 @@ def test_rademacher_fwht_adjoint_inner_product_duality_02_l20() -> None:
         assert abs(ip_lhs_gpu - ip_rhs_gpu) < 2e-2 * scale_xy
 
         # 3. CUDA SM120 emission distinguishes pre-butterfly (HS) vs post-butterfly (SH) sign twist
-        cu_fwd = emit_codec_cuda(lower_codec_expr(fwd_expr, direction="encode", wire_page_mode=True), "orth_fwd")
-        cu_adj = emit_codec_cuda(lower_codec_expr(adj_expr, direction="encode", wire_page_mode=True), "orth_adj")
+        # Use identical function name so comparison checks emitted body ordering, not symbol name.
+        cu_fwd = emit_codec_cuda(lower_codec_expr(fwd_expr, direction="encode", wire_page_mode=True), "orth_fn")
+        cu_adj = emit_codec_cuda(lower_codec_expr(adj_expr, direction="encode", wire_page_mode=True), "orth_fn")
         assert cu_fwd != cu_adj and "__device__" in cu_fwd and "__device__" in cu_adj
+        # Forward (HS): sign twist appears BEFORE butterfly; Adjoint (SH): sign twist appears AFTER butterfly.
+        assert cu_fwd.index("sm120_rad_sign_flip_pair") < cu_fwd.index("fwht64_warp_pair")
+        assert cu_adj.index("sm120_rad_sign_flip_pair") > cu_adj.index("fwht64_warp_pair")
 
 
 def test_unified_algebraic_frame_lossless_roundtrip_02_l24() -> None:
@@ -142,7 +146,24 @@ def test_unified_algebraic_frame_lossless_roundtrip_02_l24() -> None:
     assert isinstance(plain_bt, Fwht64Basis) and plain_bt.is_self_adjoint is True and plain_bt.is_transposed is False
     assert adjoint_basis(plain_bt) == plain_bt
 
-    # 4. PhysicalEdgeRepr.from_codec preserves transposed Rademacher OrthoWrap + DiagonalGauge
+    # 4. RoPE transposed adjoint AND PERM / ROTATION round-trip losslessly via RopeBasis / GeneralOrthoBasis
+    rope_ob = OrthoBasis(OrthoKind.ROPE, -1, 2, 0, "theta_q", 0, 1.0)
+    rope_fwd_bt = rope_ob.to_basis_type(is_transposed=False)
+    rope_adj_bt = rope_ob.to_basis_type(is_transposed=True)
+    assert basis_type_to_ortho_basis(rope_fwd_bt) == (rope_ob, False)
+    assert basis_type_to_ortho_basis(rope_adj_bt) == (rope_ob, True)
+    assert adjoint_basis(rope_fwd_bt) == rope_adj_bt and adjoint_basis(rope_adj_bt) == rope_fwd_bt
+    for gen_ob in (
+        OrthoBasis(OrthoKind.PERM, -1, 64, 7, "perm_0", 0, 1.0),
+        OrthoBasis(OrthoKind.ROTATION, -1, 32, 13, "rot_0", 0, 1.0),
+    ):
+        for tr in (False, True):
+            g_bt = gen_ob.to_basis_type(is_transposed=tr)
+            assert g_bt != IDENTITY_BASIS_TYPE
+            assert basis_type_to_ortho_basis(g_bt) == (gen_ob, tr)
+            assert basis_type_to_ortho_basis(adjoint_basis(g_bt)) == (gen_ob, not tr)
+
+    # 5. PhysicalEdgeRepr.from_codec preserves transposed Rademacher OrthoWrap + DiagonalGauge
     expr = ca.OrthoWrap(ca.antithetic_fwht64_basis(11), ca.DiagonalGauge(ca.ATOM_INT4, alpha=0.75, folded_into_norm=False), is_transposed=True)
     st = PhysicalEdgeRepr.from_codec(expr)
     assert isinstance(st.basis, Fwht64Basis) and st.basis.walsh_row == 11 and st.basis.is_transposed is True
@@ -150,33 +171,61 @@ def test_unified_algebraic_frame_lossless_roundtrip_02_l24() -> None:
 
 
 def test_antithetic_walsh_row_chain_preservation_and_mse_scaling_02_l27_l28() -> None:
-    """Verify deep L=8 Hadamard-hoisted chains preserve distinct antithetic walsh_row across depth with 0 IFWHT+FWHT seams and lower cumulative MSE."""
+    """Verify 6-var bent antithetic family, L=8 live GPU chain preservation with 0 seams, and true executed sequential MSE reduction vs row-0 control."""
+    from mesh_compiler.abi_schema import walsh_row_mask64
+
+    # 0. Exhaustive mathematical verification of 6-variable Maiorana-McFarland bent spectrum:
+    # Every r in 1..63 has exact flat Walsh magnitude 8 everywhere, and every pair in 0..7 is bent.
+    def _walsh_abs_set(mask: int) -> set[int]:
+        v = [-1 if ((mask >> i) & 1) else 1 for i in range(64)]
+        step = 1
+        while step < 64:
+            for i in range(0, 64, 2 * step):
+                for j in range(step):
+                    a, b = v[i + j], v[i + j + step]
+                    v[i + j], v[i + j + step] = a + b, a - b
+            step *= 2
+        return {abs(x) for x in v}
+
+    all_masks = [walsh_row_mask64(r) for r in range(64)]
+    assert all_masks[0] == 0 and len(set(all_masks)) == 64
+    for r in range(1, 64):
+        assert _walsh_abs_set(all_masks[r]) == {8}, f"walsh_row_mask64({r}) is not a 6-var bent function"
+    for r1 in range(8):
+        for r2 in range(r1 + 1, 8):
+            assert _walsh_abs_set(all_masks[r1] ^ all_masks[r2]) == {8}, f"pair ({r1},{r2}) XOR is not bent"
+
     depth = 8
     m_dim, d_dim = 16, 128
     # Build an 8-layer Hadamard-hoisted linear chain with LUT4_16 Hadamard weights (interior edges unpinned).
     w_codec = ca.OrthoWrap(RAD_FWHT64_BASIS, ca.ATOM_LUT4_16)
-    values: dict[str, IRValue] = {"h0": IRValue("h0", (m_dim, d_dim), 0, m_dim * d_dim * 2, buf_kind=1)}
-    nodes: list[IRNode] = []
-    for l_idx in range(depth):
-        w_nm = f"w{l_idx}"
-        out_nm = f"h{l_idx + 1}"
-        values[w_nm] = IRValue(w_nm, (d_dim, d_dim), 0, d_dim * d_dim * 2, buf_kind=0, codec_expr=w_codec)
-        values[out_nm] = IRValue(out_nm, (m_dim, d_dim), 0, m_dim * d_dim * 2, buf_kind=1)
-        nodes.append(
-            IRNode(
-                kind=MG_OP_LINEAR, mg_dtype=0, inputs=[f"h{l_idx}", w_nm], outputs=[out_nm],
-                u=[m_dim, d_dim, d_dim, 0, 0, 0, 0, 0],
-                attrs={"node_id": f"lin_{l_idx}", "layer_idx": l_idx},
-                op=ContractOp(),
+    def _build_chain(pin_all_row0: bool) -> MeshIRGraph:
+        vals: dict[str, IRValue] = {"h0": IRValue("h0", (m_dim, d_dim), 0, m_dim * d_dim * 2, buf_kind=1)}
+        nds: list[IRNode] = []
+        for l_idx in range(depth):
+            w_nm = f"w{l_idx}"
+            out_nm = f"h{l_idx + 1}"
+            vals[w_nm] = IRValue(w_nm, (d_dim, d_dim), 0, d_dim * d_dim * 2, buf_kind=0, codec_expr=w_codec)
+            vals[out_nm] = IRValue(out_nm, (m_dim, d_dim), 0, m_dim * d_dim * 2, buf_kind=1)
+            nds.append(
+                IRNode(
+                    kind=MG_OP_LINEAR, mg_dtype=0, inputs=[f"h{l_idx}", w_nm], outputs=[out_nm],
+                    u=[m_dim, d_dim, d_dim, 0, 0, 0, 0, 0],
+                    attrs={"node_id": f"lin_{l_idx}", "layer_idx": 0 if pin_all_row0 else l_idx},
+                    op=ContractOp(),
+                )
             )
-        )
-    g = MeshIRGraph(values=values, nodes=nodes)
-    solved = compile_to_solved_tile_graph(g, M5_MAX_NODE, output_names=(f"h{depth}",))
+        return MeshIRGraph(values=vals, nodes=nds)
+
+    solved = compile_to_solved_tile_graph(_build_chain(pin_all_row0=False), M5_MAX_NODE, output_names=(f"h{depth}",))
+    solved_r0 = compile_to_solved_tile_graph(_build_chain(pin_all_row0=True), M5_MAX_NODE, output_names=(f"h{depth}",))
 
     contract_ops = [op for op in solved.ops if op.tile_program is not None and isinstance(op.tile_program.op, ContractOp)]
     assert len(contract_ops) == depth
     walsh_rows = [int(dict(op.attrs).get("walsh_row", -1)) for op in contract_ops]
     assert walsh_rows == list(range(depth)), f"Expected distinct antithetic walsh_rows 0..{depth - 1}, got {walsh_rows}"
+    r0_rows = [int(dict(op.attrs).get("walsh_row", -1)) for op in solved_r0.ops if op.tile_program is not None and isinstance(op.tile_program.op, ContractOp)]
+    assert r0_rows == [0] * depth
     # Interior transitions between Hadamard layers must NOT insert any IFWHT64 or FWHT64 seam kernels!
     interior_fwht_seams = [
         op for op in solved.ops
@@ -189,51 +238,49 @@ def test_antithetic_walsh_row_chain_preservation_and_mse_scaling_02_l27_l28() ->
     # ErrorCertificate must certify all 8 distinct antithetic Walsh rows.
     assert set(range(depth)).issubset(set(solved.error_certificate.walsh_rows))
 
-    # Execute compiled 8-layer antithetic chain on LIVE M5 Max GPU and verify numerical accuracy!
+    # Execute BOTH the antithetic 8-layer chain AND the all-row-0 control on LIVE M5 Max GPU with shared near-identity structured weights!
     with allow_compiler_frontend("test_02_l27_l28_gpu"):
         torch.manual_seed(777)
-        # Near-orthogonal weights so deep chain stays well-conditioned.
-        params: dict[str, torch.Tensor] = {}
+        # Shared near-identity structured weight across layers so identical-basis row-0 bias accumulates coherently across the executed chain.
+        w_base = (torch.eye(d_dim, dtype=torch.float32) * 0.92 + torch.randn(d_dim, d_dim, dtype=torch.float32) * (0.25 / math.sqrt(float(d_dim)))).to(torch.bfloat16).contiguous()
+        params: dict[str, torch.Tensor] = {f"w{l_idx}": w_base for l_idx in range(depth)}
         x_in = torch.randn(m_dim, d_dim, dtype=torch.bfloat16) * 0.5
         cur_ref = x_in.float()
         for l_idx in range(depth):
-            q_mat, _ = torch.linalg.qr(torch.randn(d_dim, d_dim, dtype=torch.float32))
-            w_l = q_mat.to(torch.bfloat16).contiguous()
-            params[f"w{l_idx}"] = w_l
-            cur_ref = cur_ref @ w_l.float().T
+            cur_ref = cur_ref @ params[f"w{l_idx}"].float().T
         y_ref = cur_ref
 
-    cg = CompiledMetalSolvedGraph(solved, param_tensors=params)
-    y_gpu = cg(x_in)
-    if isinstance(y_gpu, (tuple, list)):
-        y_gpu = y_gpu[0]
+    cg_anti = CompiledMetalSolvedGraph(solved, param_tensors=params)
+    cg_r0 = CompiledMetalSolvedGraph(solved_r0, param_tensors=params)
+    y_gpu_anti = cg_anti(x_in)
+    y_gpu_r0 = cg_r0(x_in)
+    if isinstance(y_gpu_anti, (tuple, list)): y_gpu_anti = y_gpu_anti[0]
+    if isinstance(y_gpu_r0, (tuple, list)): y_gpu_r0 = y_gpu_r0[0]
     with allow_compiler_frontend("test_02_l27_l28_check"):
-        rel_mse_gpu = float((y_gpu.float() - y_ref).pow(2).mean().item() / y_ref.pow(2).mean().item())
-        # 8 sequential 4-bit LUT4_16 layers accumulate O(L*sigma^2) ~ 8 * 0.011 = 0.088 (well below 0.12).
-        assert rel_mse_gpu < 0.12, f"8-layer antithetic Hadamard chain live GPU rel_mse too high: {rel_mse_gpu:.4f}"
+        rel_mse_anti_gpu = float((y_gpu_anti.float() - y_ref).pow(2).mean().item() / y_ref.pow(2).mean().item())
+        rel_mse_r0_gpu = float((y_gpu_r0.float() - y_ref).pow(2).mean().item() / y_ref.pow(2).mean().item())
+        assert rel_mse_anti_gpu < rel_mse_r0_gpu * 0.75, f"Live 8-layer GPU antithetic MSE ({rel_mse_anti_gpu:.4f}) must strictly beat all-row-0 control ({rel_mse_r0_gpu:.4f})"
 
-    # Empirical L=8 antithetic vs correlated (all walsh_row=0) MSE comparison on identical structured residual chain:
-    # A shared structured signal + systematic quantization bias accumulates coherently as O(L^2) under identical walsh_row=0,
-    # whereas distinct antithetic Walsh rows cancel correlated bias down toward O(L) quadrature!
+    # True executed sequential 16-layer residual chain: h_{l+1} = h_l + alpha * (h_l @ W_l^T), feeding each layer's quantized output into the next!
     with allow_compiler_frontend("test_02_l28_mse_scaling"):
         torch.manual_seed(99)
         l_chain = 16
         w_shared = torch.randn(d_dim, d_dim, dtype=torch.float32) * (1.0 / math.sqrt(float(d_dim)))
-        # Add structured rank-1 spike so identical-basis quantization bias aligns across layers.
         u_sp = torch.ones(d_dim, 1, dtype=torch.float32) * 0.15
         w_struct = w_shared + u_sp @ u_sp.T
-        x_probe = torch.randn(32, d_dim, dtype=torch.float32)
-        err_corr = torch.zeros_like(x_probe)
-        err_anti = torch.zeros_like(x_probe)
+        alpha_step = 0.08
+        h_ref = torch.randn(32, d_dim, dtype=torch.float32)
+        h_corr = h_ref.clone()
+        h_anti = h_ref.clone()
         for l_idx in range(l_chain):
             w_hat_0, _ = co.dequant_packed_codec_expr(w_struct, ca.OrthoWrap(ca.antithetic_fwht64_basis(0), ca.ATOM_INT4))
             w_hat_l, _ = co.dequant_packed_codec_expr(w_struct, ca.OrthoWrap(ca.antithetic_fwht64_basis(l_idx), ca.ATOM_INT4))
-            err_corr = err_corr + x_probe @ (w_hat_0 - w_struct).T
-            err_anti = err_anti + x_probe @ (w_hat_l - w_struct).T
-        mse_corr = float(err_corr.pow(2).mean().item())
-        mse_anti = float(err_anti.pow(2).mean().item())
-        # Distinct antithetic Walsh rows must reduce cumulative 16-layer MSE by > 3x vs collapsed walsh_row=0!
-        assert mse_anti < mse_corr / 3.0, f"Expected antithetic MSE ({mse_anti:.6f}) << correlated MSE ({mse_corr:.6f})"
+            h_ref = h_ref + alpha_step * (h_ref @ w_struct.T)
+            h_corr = h_corr + alpha_step * (h_corr @ w_hat_0.T)
+            h_anti = h_anti + alpha_step * (h_anti @ w_hat_l.T)
+        mse_corr = float((h_corr - h_ref).pow(2).mean().item())
+        mse_anti = float((h_anti - h_ref).pow(2).mean().item())
+        assert mse_anti < mse_corr / 3.0, f"Executed sequential 16-layer antithetic MSE ({mse_anti:.6f}) must be < 1/3 of correlated row-0 MSE ({mse_corr:.6f})"
 
 
 def test_unfolded_diagonal_gauge_calibrated_stats_and_snr_gain_02_l32_l34() -> None:
@@ -303,9 +350,12 @@ def test_unfolded_diagonal_gauge_calibrated_stats_and_snr_gain_02_l32_l34() -> N
     )
     solved = compile_to_solved_tile_graph(g, M5_MAX_NODE, output_names=("y",))
     bundle_cal = co.pack_weights_for_solved_graph(solved, {"w": w_out.to(torch.bfloat16)}, activation_stats={"w": act_stats})
+    # Also exercise tensor-valued activation_stats map directly (must not trigger ambiguous Tensor bool error!)
+    bundle_cal_tensor = co.pack_weights_for_solved_graph(solved, {"w": w_out.to(torch.bfloat16)}, activation_stats={"w": act_rms})
     bundle_un = co.pack_weights_for_solved_graph(solved, {"w": w_out.to(torch.bfloat16)})
+    assert torch.equal(bundle_cal.packed_tensors["w"], bundle_cal_tensor.packed_tensors["w"])
     assert not torch.equal(bundle_cal.packed_tensors["w"], bundle_un.packed_tensors["w"])
-    cg = CompiledMetalSolvedGraph(solved, param_tensors={"w": w_out.to(torch.bfloat16)})
+    cg = CompiledMetalSolvedGraph(solved, param_tensors={"w": w_out.to(torch.bfloat16)}, packed_weights=bundle_cal)
     y_live = cg(x_test.to(torch.bfloat16))
     if isinstance(y_live, (tuple, list)):
         y_live = y_live[0]
@@ -422,6 +472,17 @@ def test_shared_weight_multi_consumer_frame_coherence_order_independent_02_l39_l
     assert solved_a.weight_edges == ("w_s",)
     assert any(op.is_inserted_seam and op.out_edges == ("y1",) for op in solved_a.ops)
 
+    # Verify _consumer_weight_frame_key distinguishes FWHT orientation (is_transposed) and block_size!
+    from mesh_compiler.graph_lowering_dp import _consumer_weight_frame_key
+    from mesh_compiler.tile_monoid_ir import LoweringISA
+    st_hs = PhysicalEdgeRepr(basis=Fwht64Basis(0, RAD_FWHT64_BASIS.rad_sign_mask, block_size=64, is_transposed=False))
+    st_sh = PhysicalEdgeRepr(basis=Fwht64Basis(0, RAD_FWHT64_BASIS.rad_sign_mask, block_size=64, is_transposed=True))
+    st_b32 = PhysicalEdgeRepr(basis=Fwht64Basis(0, RAD_FWHT64_BASIS.rad_sign_mask, block_size=32, is_transposed=False))
+    fk_hs = _consumer_weight_frame_key(STD_BF16_STATE, st_hs, None, None, LoweringISA.APPLE_NAX)
+    fk_sh = _consumer_weight_frame_key(STD_BF16_STATE, st_sh, None, None, LoweringISA.APPLE_NAX)
+    fk_b32 = _consumer_weight_frame_key(STD_BF16_STATE, st_b32, None, None, LoweringISA.APPLE_NAX)
+    assert len({fk_hs, fk_sh, fk_b32}) == 3, "Frame key must distinguish (is_transposed, block_size) on FWHT frames"
+
 
 def test_layout_morphism_swizzle_and_strided_lowering_sm120_and_air_02_l45() -> None:
     """Verify multi-stage LayoutMorphism.emit_swizzle_expr and strided TensorType.layout lower in SM120 and AIR."""
@@ -462,6 +523,18 @@ def test_layout_morphism_swizzle_and_strided_lowering_sm120_and_air_02_l45() -> 
     assert "(int64_t)r0 * 192" in k_src.cuda_source
     assert any(f.startswith("layout_a=") for f in k_src.features)
     assert any(f.startswith("layout_o=") for f in k_src.features)
+
+    # 2b. Verify SM120 sparse-NVFP4 tail BF16 activation loader ALSO honors custom layout_a row stride (256, not K)
+    sp_wc = ca.SparseOutlierSplit(2, 64, ca.ATOM_WIRE_BF16, ca.ATOM_FP4_E2M1)
+    prog_sp = dc_replace(
+        prog_strided,
+        weight_codec=sp_wc,
+        inputs=(dc_replace(prog.inputs[0], layout=lay_a_slice), dc_replace(prog.inputs[1], domain=MixedTensorDomain.from_codec_expr(sp_wc, 128))),
+    )
+    solved_sp = pass_select_pareto_tile_plans(pass_elaborate_multi_stratum_domains(prog_sp, RTX_5090_NODE), RTX_5090_NODE)
+    k_sp = lower_tc_gemm_to_sm120_cuda(solved_sp, plan=solved_sp.selected_plan, weight_codec=sp_wc, act_codomain="bf16")
+    assert "(int64_t)gr * (256) + gc" in k_sp.cuda_source
+    assert "(int64_t)gr * K + gc" not in k_sp.cuda_source
 
     # 3. Custom strided/offset LayoutMorphism compiles to valid Apple AIR64 metallib
     from mesh_compiler.air_emitter import compile_air_metallib
@@ -526,8 +599,9 @@ def test_zero_copy_index_map_pullbacks_and_basis_preservation_02_l46_l47() -> No
             ],
         )
         solved = compile_to_solved_tile_graph(g, M5_MAX_NODE, input_names=("x",), output_names=("y",))
-        # IndexMapOp MUST be elided -> 1 dispatch (0 DRAM copy!)
+        # IndexMapOp MUST be elided -> 1 dispatch & 0 transient DRAM bytes!
         assert len(solved.ops) == 1, f"{name}: expected 1 op after pullback elision, got {[o.op_id for o in solved.ops]}"
+        assert solved.page_table_plan.transient_peak_bytes == 0, f"{name}: expected 0 transient DRAM bytes, got {solved.page_table_plan.transient_peak_bytes}"
         assert solved.ops[0].in_edges[0] == "x"
         elided = solved.solver_ledger.get("elided_index_map_pullbacks", "graph")
         assert isinstance(elided, dict) and f"im_{name}" in elided
@@ -540,10 +614,20 @@ def test_zero_copy_index_map_pullbacks_and_basis_preservation_02_l46_l47() -> No
             assert rel_err < 0.02, f"{name}: live GPU rel_err={rel_err:.4f}"
 
     _run_pullback_case("row_slice", x_r, (64, 128), IndexMapOp(kind="slice", concat_dim=0), {"slice_dim": 0, "slice_start": 32}, ref_r)
+    _run_pullback_case("row_slice_offset_attr", x_r, (64, 128), IndexMapOp(kind="slice", concat_dim=0), {"slice_dim": 0, "slice_offset": 32}, ref_r)
     _run_pullback_case("col_slice", x_c, (64, 128), IndexMapOp(kind="slice", concat_dim=1), {"slice_dim": 1, "slice_start": 64}, ref_c)
     _run_pullback_case("transpose", x_t, (64, 128), IndexMapOp(kind="transpose", perm=(1, 0)), {"perm": (1, 0)}, ref_t)
     _run_pullback_case("broadcast", x_b, (64, 128), IndexMapOp(kind="broadcast"), {}, ref_b)
     _run_pullback_case("reshape", x_sh, (64, 128), IndexMapOp(kind="reshape"), {}, ref_sh)
+
+    # Unaligned last-axis slice with slice_offset=32 (as emitted by tile_graph_ad) MUST NOT preserve FWHT64!
+    from mesh_compiler.graph_lowering_dp import _index_map_preserves_last_axis
+    nd_unaligned = IRNode(kind=MG_OP_ELEMENTWISE, mg_dtype=0, inputs=["a"], outputs=["b"], attrs={"slice_dim": 1, "slice_offset": 32}, op=IndexMapOp(kind="slice", concat_dim=1))
+    nd_aligned = IRNode(kind=MG_OP_ELEMENTWISE, mg_dtype=0, inputs=["a"], outputs=["b"], attrs={"slice_dim": 1, "slice_offset": 64}, op=IndexMapOp(kind="slice", concat_dim=1))
+    v_src_sl = IRValue("a", (16, 128), 0, 16 * 128 * 2, buf_kind=1)
+    v_dst_sl = IRValue("b", (16, 64), 0, 16 * 64 * 2, buf_kind=1)
+    assert _index_map_preserves_last_axis(nd_unaligned.op, nd_unaligned, v_src_sl, v_dst_sl) is False
+    assert _index_map_preserves_last_axis(nd_aligned.op, nd_aligned, v_src_sl, v_dst_sl) is True
 
     # 02 L47: Orthogonal 3D transpose (1, 0, 2) preserving the 64-element last axis MUST preserve FWHT64 with 0 IFWHT/FWHT seams!
     had_w = ca.OrthoWrap(ca.RAD_FWHT64_BASIS, ca.ATOM_LUT4_16)

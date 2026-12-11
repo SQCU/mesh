@@ -846,10 +846,13 @@ def _index_map_preserves_last_axis(op: TileOp, ir_node: IRNode, fin: IRValue | N
         dim = int(raw_d) % r if raw_d is not None else 0
         if dim != r - 1:
             return True
-        st_i = int(ad.get("slice_start", ad.get("start", 0)) or 0)
+        raw_st = next((ad[k] for k in ("slice_start", "slice_offset", "start") if k in ad and ad[k] is not None), None)
+        if raw_st is None:
+            return False
+        st_i = int(raw_st)
         step_i = int(ad.get("slice_step", ad.get("step", 1)) or 1)
         out_k = out_sh[-1] if out_sh else 0
-        return step_i == 1 and (st_i % 64) == 0 and out_k > 0 and (out_k % 64) == 0
+        return st_i >= 0 and step_i == 1 and (st_i % 64) == 0 and out_k > 0 and (out_k % 64) == 0
     if kind == "gather_rows":
         return True
     if kind == "concat":
@@ -900,7 +903,13 @@ def _build_index_map_pullback_layout(
         r = len(src_shape)
         raw_d = ad.get("slice_dim", ad.get("dim", top.concat_dim))
         dim = int(raw_d) % r if raw_d is not None else 0
-        st_i = int(ad.get("slice_start", ad.get("start", 0)) or 0)
+        raw_st = next((ad[k] for k in ("slice_start", "slice_offset", "start") if k in ad and ad[k] is not None), None)
+        if raw_st is None:
+            if src_shape[dim] != dst_shape[dim]:
+                return None
+            st_i = 0
+        else:
+            st_i = int(raw_st)
         step_i = int(ad.get("slice_step", ad.get("step", 1)) or 1)
         if step_i <= 0 or st_i < 0:
             return None
@@ -1055,22 +1064,32 @@ def _infer_node_spec(idx: int, ir_node: IRNode, values: Mapping[str, IRValue], *
 
 def _infer_specs_for_graph(ir_graph: MeshIRGraph) -> list[_NodeSpec]:
     prod_of: dict[str, int] = {}
-    c_depth: list[int] = [0] * len(ir_graph.nodes)
-    is_c_flags = [isinstance(_infer_node_op(nd), ContractOp) for nd in ir_graph.nodes]
+    had_depth: list[int] = [0] * len(ir_graph.nodes)
+    is_had_c: list[bool] = []
+    for nd in ir_graph.nodes:
+        op = _infer_node_op(nd)
+        if isinstance(op, ContractOp):
+            ad = nd.attrs
+            tp = ad.get("tile_program") if isinstance(ad.get("tile_program"), TileMonoidProgram) else None
+            ec = ad.get("contract") if isinstance(ad.get("contract"), TensorContract) else None
+            w_had, *_ = _resolve_weight_codec_and_domain(nd, ir_graph.values, ec, tp)
+            is_had_c.append(bool(w_had))
+        else:
+            is_had_c.append(False)
     for i, nd in enumerate(ir_graph.nodes):
         pred_d = -1
         for inp in nd.inputs:
             if inp is not None and inp in prod_of and not _is_weight_value(ir_graph.values.get(inp)):
                 p = prod_of[inp]
-                pd = c_depth[p] + (1 if is_c_flags[p] else 0)
+                pd = had_depth[p] + (1 if is_had_c[p] else 0)
                 if pd > pred_d:
                     pred_d = pd
-        c_depth[i] = max(0, pred_d)
+        had_depth[i] = max(0, pred_d)
         for out in nd.outputs:
             if out is not None:
                 prod_of[out] = i
     return [
-        _infer_node_spec(i, nd, ir_graph.values, default_layer_idx=c_depth[i] if is_c_flags[i] else 0)
+        _infer_node_spec(i, nd, ir_graph.values, default_layer_idx=had_depth[i] if is_had_c[i] else 0)
         for i, nd in enumerate(ir_graph.nodes)
     ]
 
@@ -2240,15 +2259,27 @@ def _consumer_weight_frame_key(
 ) -> tuple[tuple[Any, ...], tuple[Any, ...], str, bool]:
     """Canonical order-independent frame key required on a consumed weight parameter."""
     if isinstance(in_state.basis, Fwht64Basis):
-        in_bk: tuple[Any, ...] = ("fwht64", int(in_state.basis.walsh_row) & 63, int(in_state.basis.effective_rad_sign_mask))
-    elif isinstance(eff_wc, CodecExpr) and (ob := eff_wc.unwrap_transforms().ortho_bases):
-        in_bk = ("codec_ortho", tuple((b.kind.value, int(b.block_size), int(b.rad_sign_mask)) for b in ob))
+        in_bk: tuple[Any, ...] = (
+            "fwht64", int(in_state.basis.walsh_row) & 63, int(in_state.basis.effective_rad_sign_mask),
+            int(in_state.basis.block_size), bool(in_state.basis.is_transposed),
+        )
+    elif isinstance(eff_wc, CodecExpr):
+        ow_list: list[tuple[str, int, int, bool]] = []
+        cur_w: Any = eff_wc
+        while isinstance(cur_w, (OrthoWrap, DiagonalGauge)):
+            if isinstance(cur_w, OrthoWrap):
+                ow_list.append((cur_w.basis.kind.value, int(cur_w.basis.block_size), int(cur_w.basis.rad_sign_mask), bool(cur_w.is_transposed)))
+            cur_w = cur_w.inner
+        in_bk = ("codec_ortho", tuple(ow_list)) if ow_list else ("id", 0, 0, 64, False)
     else:
-        in_bk = ("id", 0, 0)
+        in_bk = ("id", 0, 0, 64, False)
     if isinstance(out_state.basis, Fwht64Basis):
-        out_bk: tuple[Any, ...] = ("fwht64", int(out_state.basis.walsh_row) & 63, int(out_state.basis.effective_rad_sign_mask))
+        out_bk: tuple[Any, ...] = (
+            "fwht64", int(out_state.basis.walsh_row) & 63, int(out_state.basis.effective_rad_sign_mask),
+            int(out_state.basis.block_size), bool(out_state.basis.is_transposed),
+        )
     else:
-        out_bk = ("id", 0, 0)
+        out_bk = ("id", 0, 0, 64, False)
     wc_lbl = eff_wc.label() if isinstance(eff_wc, CodecExpr) else ""
     exec_cd = str(plan.exec_codomain).strip().lower() if plan is not None else ""
     per_row_i8 = bool(exec_cd in ("i8", "int8", "mpp_i8") and getattr(isa, "value", str(isa)) == "apple_nax")
@@ -4399,11 +4430,11 @@ def compile_to_solved_tile_graph(
                 if isinstance(wc_u, CodecExpr):
                     v_st = PhysicalEdgeRepr.from_codec(wc_u)
                     if in_bk_u[0] == "fwht64" and not v_st.is_fwht64:
-                        fb_u = Fwht64Basis(walsh_row=int(in_bk_u[1]) & 63, rad_sign_mask=int(in_bk_u[2]))
+                        fb_u = Fwht64Basis(walsh_row=int(in_bk_u[1]) & 63, rad_sign_mask=int(in_bk_u[2]), block_size=int(in_bk_u[3]), is_transposed=bool(in_bk_u[4]))
                         v_st = dc_replace(v_st, basis=fb_u)
                 else:
                     if in_bk_u[0] == "fwht64":
-                        fb_u = Fwht64Basis(walsh_row=int(in_bk_u[1]) & 63, rad_sign_mask=int(in_bk_u[2]))
+                        fb_u = Fwht64Basis(walsh_row=int(in_bk_u[1]) & 63, rad_sign_mask=int(in_bk_u[2]), block_size=int(in_bk_u[3]), is_transposed=bool(in_bk_u[4]))
                         v_st = dc_replace(w_base_st, basis=fb_u)
                     else:
                         v_st = dc_replace(w_base_st, basis=IDENTITY_BASIS_TYPE)

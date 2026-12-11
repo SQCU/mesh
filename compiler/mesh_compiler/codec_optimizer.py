@@ -1887,24 +1887,25 @@ def pack_weights_for_solved_graph(
             if not isinstance(raw := eff_state[sd_key], torch.Tensor): raise TypeError(f"Weight edge {ename!r} must be a torch.Tensor")
             w_raw = raw.detach()
             sh, nel, rbytes = tuple(int(d) for d in w_raw.shape), int(w_raw.numel()), int(w_raw.numel() * w_raw.element_size())
-            out_had_basis: Any = None
+            out_had_basis: tuple[OrthoBasis, bool] | None = None
             if w_raw.ndim == 2 and sh[0] >= 64 and (sh[0] % 64) == 0:
-                consumer_out_bases: list[Any] = []
+                consumer_out_bases: list[tuple[OrthoBasis, bool] | None] = []
                 for op in solved.ops:
                     if ename in op.in_edges and op.out_edges and (oe := solved.edges.get(op.out_edges[0])) is not None:
                         if oe.state.is_fwht64:
                             if isinstance(oe.state.basis, Fwht64Basis):
-                                consumer_out_bases.append(oe.state.basis.to_ortho_basis()[0])
+                                consumer_out_bases.append(oe.state.basis.to_ortho_basis())
                             else:
                                 ob_l = oe.state.codec.unwrap_transforms().ortho_bases if isinstance(oe.state.codec, CodecExpr) else ()
-                                consumer_out_bases.append(ob_l[0] if ob_l else ca.RAD_FWHT64_BASIS)
+                                consumer_out_bases.append((ob_l[0] if ob_l else ca.RAD_FWHT64_BASIS, False))
                         else:
                             consumer_out_bases.append(None)
                 unique_out_bases = list(dict.fromkeys(consumer_out_bases))
-                # Only absorb output FWHT into the shared weight when ALL consumers agree on the exact basis
+                # Only absorb output FWHT into the shared weight when ALL consumers agree on the exact (basis, is_transposed)
                 out_had_basis = unique_out_bases[0] if (len(unique_out_bases) == 1 and unique_out_bases[0] is not None) else None
                 if out_had_basis is not None:
-                    w_raw = _apply_ortho_torch(w_raw.float().transpose(0, 1).contiguous(), out_had_basis, inverse=False).transpose(0, 1).contiguous().to(w_raw.dtype)
+                    out_ob, out_tr = out_had_basis
+                    w_raw = _apply_ortho_torch(w_raw.float().transpose(0, 1).contiguous(), out_ob, inverse=out_tr).transpose(0, 1).contiguous().to(w_raw.dtype)
             cexpr = (
                 ((codec_exprs.get(ename) or codec_exprs.get(rec_sd_key)) if codec_exprs else None)
                 or next((ce for op in solved.ops if ename in op.in_edges for ce in (getattr(op.tile_program, "weight_codec", None), dict(op.attrs).get("weight_codec"), dict(op.attrs).get("codec_expr"), getattr(op.orig_ir_node, "attrs", {}).get("weight_codec") if op.orig_ir_node else None, getattr(op.orig_ir_node, "attrs", {}).get("codec_expr") if op.orig_ir_node else None) if isinstance(ce, CodecExpr)), None)
@@ -1924,11 +1925,15 @@ def pack_weights_for_solved_graph(
                 )
                 act_rms_w: torch.Tensor | None = None
                 if activation_stats:
-                    raw_as: Any = activation_stats.get(ename) or activation_stats.get(rec_sd_key)
+                    raw_as: Any = activation_stats.get(ename)
+                    if raw_as is None:
+                        raw_as = activation_stats.get(rec_sd_key)
                     if raw_as is None:
                         for op in solved.ops:
                             if ename in op.in_edges and op.in_edges:
-                                raw_as = activation_stats.get(op.in_edges[0]) or activation_stats.get(op.op_id)
+                                raw_as = activation_stats.get(op.in_edges[0])
+                                if raw_as is None:
+                                    raw_as = activation_stats.get(op.op_id)
                                 if raw_as is not None:
                                     break
                     if isinstance(raw_as, OnlineActivationStats):
@@ -1941,16 +1946,19 @@ def pack_weights_for_solved_graph(
                 if did_fwht: fwht_edges.append(ename)
             else:
                 if is_had and nel > 0:
-                    in_ob = tuple(
-                        b for b in (cexpr.unwrap_transforms().ortho_bases if cexpr is not None else ())
-                        if b.kind in (OrthoKind.PLAIN_FWHT, OrthoKind.RADEMACHER_FWHT) and int(b.block_size) == 64
-                    )
-                    if not in_ob and isinstance(st.basis, Fwht64Basis):
-                        in_ob = (st.basis.to_ortho_basis()[0],)
-                    if in_ob:
+                    in_ob_pairs: list[tuple[OrthoBasis, bool]] = []
+                    if cexpr is not None:
+                        cur_ce: Any = cexpr
+                        while isinstance(cur_ce, (ca.OrthoWrap, ca.DiagonalGauge)):
+                            if isinstance(cur_ce, ca.OrthoWrap) and cur_ce.basis.kind in (OrthoKind.PLAIN_FWHT, OrthoKind.RADEMACHER_FWHT) and int(cur_ce.basis.block_size) == 64:
+                                in_ob_pairs.append((cur_ce.basis, bool(cur_ce.is_transposed)))
+                            cur_ce = cur_ce.inner
+                    if not in_ob_pairs and isinstance(st.basis, Fwht64Basis):
+                        in_ob_pairs = [st.basis.to_ortho_basis()]
+                    if in_ob_pairs:
                         ww_f = w_raw.float()
-                        for b_in in in_ob:
-                            ww_f = _apply_ortho_torch(ww_f, b_in, inverse=False)
+                        for b_in, b_tr in in_ob_pairs:
+                            ww_f = _apply_ortho_torch(ww_f, b_in, inverse=b_tr)
                         ww, did_fwht = ww_f.to(w_raw.dtype).contiguous(), True
                     else:
                         ww, did_fwht = (absorb_fwht64_into_linear_weight(w_raw, side="in") if w_raw.ndim >= 2 else fwht64_blocks(w_raw, dim=-1)), True

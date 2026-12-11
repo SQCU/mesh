@@ -1399,12 +1399,11 @@ def _emit_unified_tc_gemm(
         val_dec = (lambda e: f"bf16_to_f32({e})") if sp_vty_tag == "bf16" else ((lambda e: f"fp8_e4m3_to_f32({e})") if sp_vty_tag == "fp8" else (lambda e: e))
         sp_sa_v4, sp_i_v4, sp_v_v4 = eff_bm * 8, (eff_bn * sp_k + 15) // 16, (eff_bn * sp_k * 4 + 15) // 16
         total_smem = max(total_smem, (sp_sa_v4 + sp_i_v4 + sp_v_v4) * 16)
-        sp_ld_a = (
-            _emit_tc_nvfp4_dequant_a(bm=eff_bm, threads=threads, a_nv_ptr="A", k_off_expr="k_base", dst_stmt="sA_sp[r * 64 + c] = bv;") if eff_act == "nvfp4"
-            else [
+        sp_a_bf16_ld = (
+            [
                 "            #pragma unroll",
                 f"            for (int idx = tid; idx < {sp_sa_v4}; idx += {threads}) {{",
-                "                const int r = idx >> 3, c8 = idx & 7, gr = bm0 + r, gc = k_base + (c8 << 3); u128_t* dst_p = smem + r * 8 + c8; const uint16_t* sp_g = A + a_batch + (int64_t)gr * K + gc;",
+                f"                const int r = idx >> 3, c8 = idx & 7, gr = bm0 + r, gc = k_base + (c8 << 3); u128_t* dst_p = smem + r * 8 + c8; const uint16_t* sp_g = A + a_batch + (int64_t)gr * ({a_sr_e}) + gc;",
                 "                if (gr < M && gc + 7 < K && ((reinterpret_cast<uintptr_t>(sp_g) & 15ULL) == 0ULL)) cp_async_16B(dst_p, sp_g);",
                 "                else {",
                 "                    uint16_t* d16 = reinterpret_cast<uint16_t*>(dst_p);",
@@ -1414,6 +1413,20 @@ def _emit_unified_tc_gemm(
                 "            }",
                 "            cp_async_commit();",
             ]
+            if a_sc_i == 1 else
+            [
+                "            #pragma unroll",
+                f"            for (int idx = tid; idx < {sp_sa_v4}; idx += {threads}) {{",
+                f"                const int r = idx >> 3, c8 = idx & 7, gr = bm0 + r, gc = k_base + (c8 << 3); uint16_t* d16 = reinterpret_cast<uint16_t*>(smem + r * 8 + c8); const uint16_t* sp_row = A + a_batch + (int64_t)gr * ({a_sr_e});",
+                "                #pragma unroll",
+                f"                for (int _ki = 0; _ki < 8; ++_ki) d16[_ki] = (gr < M && gc + _ki < K) ? sp_row[(int64_t)(gc + _ki) * {a_sc_i}] : 0U;",
+                "            }",
+                "            cp_async_commit();",
+            ]
+        )
+        sp_ld_a = (
+            _emit_tc_nvfp4_dequant_a(bm=eff_bm, threads=threads, a_nv_ptr="A", k_off_expr="k_base", dst_stmt="sA_sp[r * 64 + c] = bv;") if eff_act == "nvfp4"
+            else sp_a_bf16_ld
         )
         sparse_tail_lines = [
             f"    {{ const float gs_bulk = w_bulk_gscale[0];\n        #pragma unroll\n        for (int mi = 0; mi < {tm}; ++mi) for (int ni = 0; ni < {tn}; ++ni) for (int c = 0; c < 4; ++c) acc[mi][ni][c] *= gs_bulk;\n        cp_async_wait<0>(); __syncthreads();",

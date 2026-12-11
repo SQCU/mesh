@@ -368,6 +368,19 @@ static constexpr float kSm120UniformLut16Mid[7] = {
 static constexpr float kSm120UniformLut4Mag[2] = { 0.3333f, 1.0000f };
 static constexpr float kSm120UniformLut4Mid = 0.6667f;
 
+__device__ __forceinline__ unsigned int sm120_gf8_mul(unsigned int a, unsigned int x) {
+    unsigned int p = 0U;
+    #pragma unroll
+    for (int k = 0; k < 3; ++k) {
+        if (x & 1U) p ^= a;
+        const unsigned int hi = a & 4U;
+        a = (a << 1U) & 7U;
+        if (hi) a ^= 3U;
+        x >>= 1U;
+    }
+    return p;
+}
+
 __device__ __forceinline__ float sm120_rad_walsh_sign64(
     unsigned int j, uint32_t walsh_row) {
     const unsigned int idx = j & 63U;
@@ -376,15 +389,15 @@ __device__ __forceinline__ float sm120_rad_walsh_sign64(
         static_cast<unsigned int>((kSm120RadSignMask64 >> idx) & 1ULL);
     unsigned int bent_bit = 0U;
     if (wr != 0U) {
-        const unsigned int u = idx & 7U;
-        const unsigned int v = (idx >> 3U) & 7U;
-        const unsigned int a = ((wr & 7U) << 1U) | 1U;
-        const unsigned int b = (((wr >> 3U) & 7U) << 1U) | 1U;
-        const unsigned int quad =
-            static_cast<unsigned int>(__popc(((u * a) ^ (v * b)) & (u ^ (v << 1U))) & 1);
-        const unsigned int lin =
-            static_cast<unsigned int>(__popc(wr & idx) & 1);
-        bent_bit = quad ^ lin;
+        const unsigned int x = idx & 7U;
+        const unsigned int y = (idx >> 3U) & 7U;
+        const unsigned int c = wr & 7U;
+        const unsigned int b = (wr >> 3U) & 7U;
+        const unsigned int m_gf = (c != 0U) ? c : b;
+        const unsigned int q = static_cast<unsigned int>(__popc(sm120_gf8_mul(m_gf, x) & y));
+        const unsigned int lx = static_cast<unsigned int>(__popc(b & x));
+        const unsigned int ly = static_cast<unsigned int>(__popc(c & y));
+        bent_bit = (q ^ lx ^ ly) & 1U;
     }
     return ((base_bit ^ bent_bit) != 0U) ? -1.0f : 1.0f;
 }

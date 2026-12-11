@@ -102,28 +102,45 @@ CODEC_DESC_MAGIC: int = 1 << 31
 RAD_SIGN_MASK64: int = 0x965A3C69A5C3695A
 
 
-def walsh_row_mask64(row_idx: int) -> int:
-    """Canonical degree-2 bent-twisted antithetic sign mask on F_2^6 (r=0 -> 0).
+def _gf8_mul(a: int, x: int) -> int:
+    """Multiply in GF(2^3) = F_2[t]/(t^3 + t + 1)."""
+    p = 0
+    for _ in range(3):
+        if x & 1:
+            p ^= a
+        hi = a & 4
+        a = (a << 1) & 7
+        if hi:
+            a ^= 3
+        x >>= 1
+    return p
 
-    Linear Walsh characters D_r conjugate through H as block-preserving permutations
-    (H D_r H = +-Pi_p), yielding zero quantization decorrelation under symmetric
-    block-16/32/64 quantizers. Adding a quadratic bent term over (u=j&7, v=j>>3)
-    produces a bijective 64-entry nonlinear family whose pairwise H(S_l S_l')H
-    spectrum is dense, collapsing L-layer cumulative MSE from O(L^2) to O(L).
+
+def walsh_row_mask64(row_idx: int) -> int:
+    """Canonical 6-variable Maiorana-McFarland bent antithetic mask on F_2^6 (r=0 -> 0).
+
+    For ``r in 1..63`` with ``c = r & 7``, ``b = r >> 3``, ``m = c if c else b``:
+    ``q_r(x, y) = <m *_{GF(8)} x, y> ^ <b, x> ^ <c, y>`` over ``i = (y << 3) | x``.
+    Every ``r in 1..63`` is provably bent (all 64 Walsh coefficients have exact
+    magnitude 8, zero zeros), all 64 masks are distinct, and every pairwise XOR
+    within ``0..7`` is also provably bent (exact flat magnitude 8 everywhere).
     """
     wr = int(row_idx) & 63
     if wr == 0:
         return 0
-    a = ((wr & 7) << 1) | 1
-    b = (((wr >> 3) & 7) << 1) | 1
-    m = 0
+    c, b = wr & 7, (wr >> 3) & 7
+    m_gf = c if c else b
+    out = 0
     for j in range(64):
-        u, v = j & 7, (j >> 3) & 7
-        quad = (((u * a) ^ (v * b)) & (u ^ (v << 1))).bit_count() & 1
-        lin = (wr & j).bit_count() & 1
-        if quad ^ lin:
-            m |= 1 << j
-    return m
+        x, y = j & 7, (j >> 3) & 7
+        bit = (
+            (_gf8_mul(m_gf, x) & y).bit_count()
+            ^ (b & x).bit_count()
+            ^ (c & y).bit_count()
+        ) & 1
+        if bit:
+            out |= 1 << j
+    return out
 
 
 _WALSH_ROW_MASKS64: tuple[int, ...] = tuple(walsh_row_mask64(r) for r in range(64))
