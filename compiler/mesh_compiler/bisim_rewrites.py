@@ -496,9 +496,9 @@ class EGraph:
                                     for oi, pi in spine[:-1]: cur = self.add(ENode(adjoint_op(oi) or oi, (cur,), pi))
                                     oo, opay = spine[-1]; od = adjoint_op(oo) or oo
                                     pending.append((cid, ENode(od, (cur,), opay), f"egraph:adjoint_{oo}_to_{od}" if len(spine) == 1 else "egraph:adjoint_contravariant_chain"))
-                        elif op in _REV_ADJOINT_1ARY_MAP and not (op == "allreduce_sum" and any(n.op == "adjoint" and len(n.children) == 1 and any(b.op == "broadcast" for b in self._cls(n.children[0])) for n in self._cls(cid))):
+                        elif op in _REV_ADJOINT_1ARY_MAP and not (op == "allreduce_sum" and any(n.op == "adjoint" and len(n.children) == 1 and any(b.op == "broadcast" for b in self._pure_cls(n.children[0])) for n in self._pure_cls(cid))):
                             orig = _REV_ADJOINT_1ARY_MAP[op]
-                            pending.extend((cid, ENode("adjoint", (self.add(ENode(orig, (c.children[0],), pay)),)), f"egraph:adjoint_pull_{op}_to_{orig}") for c in c0 if c.op == "adjoint" and len(c.children) == 1 and not any(len(x.children) == 1 and adjoint_op(x.op) is not None for x in self._cls(c.children[0])))
+                            pending.extend((cid, ENode("adjoint", (self.add(ENode(orig, (c.children[0],), pay)),)), f"egraph:adjoint_pull_{op}_to_{orig}") for c in c0 if c.op == "adjoint" and len(c.children) == 1 and not any(len(x.children) == 1 and adjoint_op(x.op) is not None for x in self._pure_cls(c.children[0])))
                     if en["rope_so2"]:
                         if isinstance(nd.tile_op, RowFoldOp) and nd.tile_op.is_euclidean_norm and len(ch) == 1: pending.extend((cid, ENode(op, (c.children[0],), pay, nd.tile_op), f"egraph:rope_invariant:{op}") for c in c0 if c.op in ("rope", "rope_inv") and len(c.children) == 1)
                         elif op in ("dot", "dot_qk", "qk_dot") and len(ch) == 2:
@@ -574,11 +574,11 @@ class EGraph:
                             for c in c0:
                                 if c.op == "sharded_subgraph" and _payload_to_dict(c.payload).get("replicated_input", True) is not False:
                                     pending.append((cid, ENode("replicated_subgraph", c.children, c.payload), "egraph:cut_to_replicated_subgraph"))
-                        elif op == "replicated_subgraph" and not any(n.op in ("allreduce", "allreduce_sum") for n in self._cls(cid)):
+                        elif op == "replicated_subgraph" and not any(n.op in ("allreduce", "allreduce_sum") for n in self._pure_cls(cid)):
                             ar_pay = tuple(sorted((k, v) for k, v in _payload_to_dict(pay).items() if k in ("axis", "group", "group_name", "logical_bytes", "wire_codec", "bpe", "codec_expr")))
                             pending.append((cid, ENode("allreduce_sum", (self.add(ENode("sharded_subgraph", ch, pay)),), ar_pay), "egraph:replicate_to_cut_subgraph"))
                     if en["factor_commute"]:
-                        if isinstance(nd.tile_op, ContractOp) and len(ch) == 2 and not any(n.op == "scale_factor" for n in self._cls(cid)):
+                        if isinstance(nd.tile_op, ContractOp) and len(ch) == 2 and not any(n.op == "scale_factor" for n in self._pure_cls(cid)):
                             for xn in c1:
                                 xpd = _payload_to_dict(xn.payload)
                                 if xn.op == "scale_factor" and len(xn.children) == 2 and xpd.get("k_invariant", True) is not False:
@@ -588,7 +588,7 @@ class EGraph:
                                     pending.append((cid, ENode("scale_factor", (s_eid, self.add(ENode(op, (ch[0], xn.children[0]), pay, nd.tile_op))), (("k_invariant", True),)), f"egraph:commute_lifted_norm:{op}"))
                         elif op == "scale_factor" and len(ch) == 2 and _payload_to_dict(pay).get("k_invariant", True) is not False:
                             for cn in c1:
-                                if isinstance(cn.tile_op, ContractOp) and len(cn.children) == 2 and not any(n.op == cn.op for n in self._cls(cid)):
+                                if isinstance(cn.tile_op, ContractOp) and len(cn.children) == 2 and not any(n.op == cn.op for n in self._pure_cls(cid)):
                                     pending.append((cid, ENode(cn.op, (cn.children[0], self.add(ENode("scale_factor", (ch[0], cn.children[1]), pay))), cn.payload, cn.tile_op), f"egraph:uncommute_uniform_factor:{cn.op}"))
             before = len(self._hashcons) + len(self._witnesses)
             for cid, rhs, rule in pending:

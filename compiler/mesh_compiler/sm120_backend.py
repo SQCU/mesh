@@ -584,15 +584,32 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
         _nic_transports = ("rdma_roce", "roce", "nic_rail")
         sop_attrs_d = dict(getattr(sop, "attrs", ()) or ())
         fab_links = tuple(getattr(getattr(solved, "fabric", None), "links", ()) or ())
-        use_nic = bool(
-            nic_ptr != 0
-            and (
-                (getattr(tx, "transport_kind", "") or "").lower() in _nic_transports
-                or str(sop_attrs_d.get("transport_kind", "")).strip().lower() in _nic_transports
-                or any(str(getattr(st, "transport_kind", "")).lower() in _nic_transports for st in stages)
-                or any(str(getattr(lk, "transport", "")).strip().lower() in _nic_transports for lk in fab_links)
-            )
+        solved_parts = tuple(getattr(solved, "participants", ()) or ())
+        def _rank_nd(r: int) -> tuple[int, int]:
+            if 0 <= r < len(solved_parts):
+                p_o = solved_parts[r]
+                return (int(getattr(p_o, "node_id", r)), int(getattr(p_o, "device_id", 0)))
+            return (int(r), 0)
+        def _hop_transport_is_nic(u: int, v: int) -> bool | None:
+            if not fab_links:
+                return None
+            un, ud = _rank_nd(u)
+            vn, vd = _rank_nd(v)
+            matched = [
+                lk for lk in fab_links
+                if int(getattr(lk, "src_node", -1)) == un and int(getattr(lk, "src_device", 0)) == ud
+                and int(getattr(lk, "dst_node", -1)) == vn and int(getattr(lk, "dst_device", 0)) == vd
+            ]
+            if not matched:
+                matched = [lk for lk in fab_links if int(getattr(lk, "src_node", -1)) == u and int(getattr(lk, "dst_node", -1)) == v]
+            if not matched:
+                return None
+            return all(str(getattr(lk, "transport", "")).strip().lower() in _nic_transports for lk in matched)
+        explicit_op_nic = bool(
+            (getattr(tx, "transport_kind", "") or "").lower() in _nic_transports
+            or str(sop_attrs_d.get("transport_kind", "")).strip().lower() in _nic_transports
         )
+        any_stage_used_nic = False
         n_stages = max(1, len(stages))
         last_lane = lane
         elem_b_sm = 4 if (is_custom_or_matrix_ir or str(wc).strip().lower() in ("fp32", "f32")) else 2
@@ -700,13 +717,20 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                 continue
             st_skip_own = int(getattr(st_obj, "skip_own_add", 0) or 0) if st_obj is not None else 0
             st_mid = int(TileMonoidOp.OVERWRITE) if (st_role == "all_gather" or st_skip_own == 2) else mid
-            st_use_nic = bool(
-                nic_ptr != 0
-                and (
-                    use_nic
-                    or (st_obj is not None and str(getattr(st_obj, "transport_kind", "")).lower() in ("rdma_roce", "roce", "nic_rail"))
-                )
-            )
+            st_explicit_tr = str(getattr(st_obj, "transport_kind", "") or "").strip().lower() if st_obj is not None else ""
+            if nic_ptr == 0:
+                st_use_nic = False
+            elif st_explicit_tr:
+                st_use_nic = st_explicit_tr in _nic_transports
+            else:
+                hop_checks = [
+                    *(_hop_transport_is_nic(self.rank, p) for p in tx_peers if is_stage_sender),
+                    *(_hop_transport_is_nic(p, self.rank) for p in rx_peers if is_stage_receiver),
+                ]
+                resolved_hops = [h for h in hop_checks if h is not None]
+                st_use_nic = all(resolved_hops) if resolved_hops else explicit_op_nic
+            if st_use_nic:
+                any_stage_used_nic = True
             st_src_stage = int(getattr(st_obj, "src_stage_idx", -1)) if st_obj is not None else (-1 if st_idx == 0 else st_idx - 1)
             st_in_s = in_s if (st_idx == 0 or st_src_stage < 0) else out_s
             st_aux_in_s = aux_in_s if (st_idx == 0 or st_src_stage < 0 or aux_out_s < 0) else aux_out_s
@@ -942,7 +966,7 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                                     fold_out_p = [out_s, aux_out_s] if aux_out_s >= 0 else [out_s]
                                 descs.append(_make_op_desc(SM120_GRAPH_OP_TILE_AWAIT_FOLD, flags=pack_sm120_tile_fold_op_flags(wire_codec=cid, index_mode=SM120_TILE_IDX_CONTIG, monoid_op=st_mid, vc_id=vc_eff, tile_flags=tflags_rx, stream_lane=s_lane, explicit_join=False), in_slots=fold_in_p, out_slots=fold_out_p, u=[rx_rows, wire_row_elems, rx_src_bo, rx_dst_bo, peer_bo, st_mid, s_lane]))
         active_lanes[out_s] = op_lane[str(sop.op_id)] = last_lane
-        colls.append(SM120CollectiveBinding(first_desc_idx, tx_kind, int(getattr(tx, "alg_class", getattr(getattr(tx, "alg_op", None), "alg_class", 0)) or 0), int(getattr(tx, "red_op", getattr(getattr(tx, "alg_op", None), "red_op", 0)) or 0), wc, "sm120_nic_rail_publish" if use_nic else "sm120_tile_publish", "sm120_nic_rail_await_fold" if use_nic else "sm120_tile_await_fold", in_s, out_s, eff_rows, cols, strip_cnt, float(getattr(cex, "est_us", getattr(tx, "est_comm_us", 0.0)) or 0.0), collective_schedule=stages, wire_codec_id=cid, monoid_op_id=mid, transfer_edge=tx, strip_axis=st_axis, chain_stages=ch_pairs, self_sync_prev=self_sync, epilogue_fusion=epilogue_fusion, rank_shard_bytes=r_shard_bytes, rank_row_offsets=r_row_offsets, rank_row_counts=r_row_counts, is_relay_switch=is_relay_switch, monoid_fold_kernel=monoid_fold_ksrc, combine_ir=combine_ir))
+        colls.append(SM120CollectiveBinding(first_desc_idx, tx_kind, int(getattr(tx, "alg_class", getattr(getattr(tx, "alg_op", None), "alg_class", 0)) or 0), int(getattr(tx, "red_op", getattr(getattr(tx, "alg_op", None), "red_op", 0)) or 0), wc, "sm120_nic_rail_publish" if any_stage_used_nic else "sm120_tile_publish", "sm120_nic_rail_await_fold" if any_stage_used_nic else "sm120_tile_await_fold", in_s, out_s, eff_rows, cols, strip_cnt, float(getattr(cex, "est_us", getattr(tx, "est_comm_us", 0.0)) or 0.0), collective_schedule=stages, wire_codec_id=cid, monoid_op_id=mid, transfer_edge=tx, strip_axis=st_axis, chain_stages=ch_pairs, self_sync_prev=self_sync, epilogue_fusion=epilogue_fusion, rank_shard_bytes=r_shard_bytes, rank_row_offsets=r_row_offsets, rank_row_counts=r_row_counts, is_relay_switch=is_relay_switch, monoid_fold_kernel=monoid_fold_ksrc, combine_ir=combine_ir))
 
     def _compile_solved_tile_graph(self, solved: Any, *, page_table_plan: Any = None) -> None:
         self.solved_tile_graph = solved

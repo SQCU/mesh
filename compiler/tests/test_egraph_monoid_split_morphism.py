@@ -2373,3 +2373,50 @@ def test_codex_round2_counterexamples_04() -> None:
                 with torch.cuda.device(d0): ep_lib.sm120_nic_rail_destroy(h0_p)
             if h1_p.value:
                 with torch.cuda.device(d1): ep_lib.sm120_nic_rail_destroy(h1_p)
+
+    # --- Codex Round-15 counterexample probes ---
+    # (L17n) allgather(adjoint(rope(x, effect_id=0))) must NOT let effectful rope suppress adjoint_pull_allgather_to_reducescatter_sum
+    eg_ap = EGraph()
+    x_ap = eg_ap.add(ENode("input", ()))
+    r_ap = eg_ap.add(ENode("rope", (x_ap,), (("effect_id", 0),)))
+    adj_ap = eg_ap.add(ENode("adjoint", (r_ap,)))
+    ag_ap = eg_ap.add(ENode("allgather", (adj_ap,)))
+    eg_ap.saturate_weak_bisim(max_iters=3)
+    assert any(
+        n.op == "adjoint" and len(n.children) == 1 and any(c.op == "reducescatter_sum" for c in eg_ap._cls(n.children[0]))
+        for n in eg_ap._cls(ag_ap)
+    ), f"Effectful rope suppressed adjoint_pull_allgather_to_reducescatter_sum: {eg_ap._cls(ag_ap)}"
+
+    # (L30k) Mixed 4-rank fabric (0<->1 pcie_p2p IPC, 2<->3 rdma_roce, 0<->2 & 1<->3 rdma_roce) with valid NIC handle:
+    # IPC stage 0->1 MUST emit TILE_PUBLISH/TILE_AWAIT_FOLD (NOT NIC_PUBLISH) even though other links are rdma_roce
+    fab_mix4 = InterconnectFabric(
+        "mix4_ipc_roce",
+        (
+            InterconnectLink("ipc_0_1", "pcie_p2p", 56.0, 2.5, True, 8, 0, 1, 0, 0, 56.0, 22.0, TransferMechanism.POSTED_P2P_WRITE, SyncDomain.SYS_RELEASE_ACQUIRE),
+            InterconnectLink("ipc_1_0", "pcie_p2p", 56.0, 2.5, True, 8, 1, 0, 0, 0, 56.0, 22.0, TransferMechanism.POSTED_P2P_WRITE, SyncDomain.SYS_RELEASE_ACQUIRE),
+            InterconnectLink("roce_2_3", "rdma_roce", 25.0, 5.0, True, 8, 2, 3, 0, 0, 25.0, 25.0, TransferMechanism.TB5_MESH0_RDMA_WRITE, SyncDomain.MTL_SHARED_EVENT),
+            InterconnectLink("roce_3_2", "rdma_roce", 25.0, 5.0, True, 8, 3, 2, 0, 0, 25.0, 25.0, TransferMechanism.TB5_MESH0_RDMA_WRITE, SyncDomain.MTL_SHARED_EVENT),
+            InterconnectLink("roce_0_2", "rdma_roce", 25.0, 5.0, True, 8, 0, 2, 0, 0, 25.0, 25.0, TransferMechanism.TB5_MESH0_RDMA_WRITE, SyncDomain.MTL_SHARED_EVENT),
+            InterconnectLink("roce_2_0", "rdma_roce", 25.0, 5.0, True, 8, 2, 0, 0, 0, 25.0, 25.0, TransferMechanism.TB5_MESH0_RDMA_WRITE, SyncDomain.MTL_SHARED_EVENT),
+            InterconnectLink("roce_1_3", "rdma_roce", 25.0, 5.0, True, 8, 1, 3, 0, 0, 25.0, 25.0, TransferMechanism.TB5_MESH0_RDMA_WRITE, SyncDomain.MTL_SHARED_EVENT),
+            InterconnectLink("roce_3_1", "rdma_roce", 25.0, 5.0, True, 8, 3, 1, 0, 0, 25.0, 25.0, TransferMechanism.TB5_MESH0_RDMA_WRITE, SyncDomain.MTL_SHARED_EVENT),
+        ),
+        dma_caps=DmaDriverCaps(),
+        node_arches={r: SM120_NODE for r in range(4)},
+    )
+    parts4_mix = tuple(Placement(node_id=r, device_id=0) for r in range(4))
+    g_p2p_01 = MeshIRGraph(
+        values={"x": IRValue("x", (1, 8), 2, 32, buf_kind=1), "y": IRValue("y", (1, 8), 2, 32, buf_kind=1)},
+        nodes=[IRNode(kind=MG_OP_ALLREDUCE, mg_dtype=2, inputs=["x"], outputs=["y"], u=[1, 8, 0, 0, 0, 0, 0, 0], attrs={"node_id": "p2p_01", "collective_kind": "p2p", "src_rank": 0, "dst_rank": 1, "wire_codec": "fp32"}, op=TransferOp(collective_kind="p2p"))],
+    )
+    smix_0 = compile_to_solved_tile_graph(g_p2p_01, SM120_NODE, input_names=["x"], output_names=["y"], fabric=fab_mix4, world_size=4, rank=0, participants=parts4_mix)
+    cmix_0 = CompiledSM120MeshGraph(smix_0, node=SM120_NODE, world_size=4, rank=0, nic_rail_handle=dummy_h)
+    assert any(int(d.op_kind) == SM120_GRAPH_OP_TILE_PUBLISH for d in cmix_0.op_descs), f"0->1 IPC stage must emit TILE_PUBLISH: {[int(d.op_kind) for d in cmix_0.op_descs]}"
+    assert not any(int(d.op_kind) in (int(Sm120GraphOpKind.NIC_PUBLISH), int(Sm120GraphOpKind.NIC_AWAIT_FOLD)) for d in cmix_0.op_descs), f"0->1 IPC stage leaked NIC ops on mixed fabric: {[int(d.op_kind) for d in cmix_0.op_descs]}"
+    g_p2p_23 = MeshIRGraph(
+        values={"x": IRValue("x", (1, 8), 2, 32, buf_kind=1), "y": IRValue("y", (1, 8), 2, 32, buf_kind=1)},
+        nodes=[IRNode(kind=MG_OP_ALLREDUCE, mg_dtype=2, inputs=["x"], outputs=["y"], u=[1, 8, 0, 0, 0, 0, 0, 0], attrs={"node_id": "p2p_23", "collective_kind": "p2p", "src_rank": 2, "dst_rank": 3, "wire_codec": "fp32"}, op=TransferOp(collective_kind="p2p"))],
+    )
+    smix_2 = compile_to_solved_tile_graph(g_p2p_23, SM120_NODE, input_names=["x"], output_names=["y"], fabric=fab_mix4, world_size=4, rank=2, participants=parts4_mix)
+    cmix_2 = CompiledSM120MeshGraph(smix_2, node=SM120_NODE, world_size=4, rank=2, nic_rail_handle=dummy_h)
+    assert any(int(d.op_kind) == int(Sm120GraphOpKind.NIC_PUBLISH) and int(d.u[4]) == dummy_h for d in cmix_2.op_descs), f"2->3 RoCE stage must emit NIC_PUBLISH with nic_handle: {[int(d.op_kind) for d in cmix_2.op_descs]}"

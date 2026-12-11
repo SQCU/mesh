@@ -2528,6 +2528,8 @@ class SolvedTileGraph:
     execution_schedule: DagExecutionSchedule | None = None
     source_graph: MeshIRGraph | None = field(default=None, repr=False)
     lowering_residual: LoweringResidual | None = field(default=None, repr=False)
+    fabric: Any = field(default=None, repr=False)
+    participants: tuple[Any, ...] = field(default=(), repr=False)
 
     def __post_init__(self) -> None: require_solver_ledger(self.solver_ledger, context="SolvedTileGraph")
 
@@ -4463,7 +4465,7 @@ def compile_to_solved_tile_graph(
         e_ports = (*persistent_ports, *(PersistentStatePort(f"state_{ie}", ie, oe, max(int(getattr(mg.values.get(ie), "nbytes", 0)), int(getattr(mg.values.get(oe), "nbytes", 0)))) for ie, oe in state_pairs if (ie, oe) not in seen_p))
         empty_pt = pack_cooperative_page_table((ProgramPageTableEntry("main", 0, (), (), e_ports),), max_total_bytes=memory_budget_bytes)
         ledger.assert_preserves(parent_ledger, pass_name="compile_to_solved_tile_graph(empty)")
-        return SolvedTileGraph(node.sku_id, (), {}, (), (), (), empty_pt, int(empty_pt.transient_peak_bytes), dp_plan, 0, 0, 0, 0.0, persistent_state_ports=e_ports, egraph_report=egraph_rep, extensive_digest=eff_digest, timing_duals_summary=eff_duals, error_budget=eff_budget, error_certificate=err_cert, solver_ledger=ledger, source_graph=orig_source_graph, lowering_residual=LoweringResidual((), (), (), stripped_sentinels, egraph_rep))
+        return SolvedTileGraph(node.sku_id, (), {}, (), (), (), empty_pt, int(empty_pt.transient_peak_bytes), dp_plan, 0, 0, 0, 0.0, persistent_state_ports=e_ports, egraph_report=egraph_rep, extensive_digest=eff_digest, timing_duals_summary=eff_duals, error_budget=eff_budget, error_certificate=err_cert, solver_ledger=ledger, source_graph=orig_source_graph, lowering_residual=LoweringResidual((), (), (), stripped_sentinels, egraph_rep), fabric=fabric, participants=tuple(participants or ()))
 
     specs = _infer_specs_for_graph(mg); topo, dedges = _extract_dataflow_dag(mg, specs)
     out_by_src: dict[int, list[_DataEdge]] = {i: [] for i in range(len(specs))}
@@ -5263,7 +5265,7 @@ def compile_to_solved_tile_graph(
         stripped_output_sentinels=stripped_sentinels,
         egraph_report=egraph_rep,
     )
-    return SolvedTileGraph(node.sku_id, tuple(final_ops), final_edges, tuple(in_list), tuple(out_list), tuple(w_list), pt_plan, int(pt_plan.transient_peak_bytes), dp_plan, sum(1 for s in dp_plan.seams if s.fused), sum(1 for o in final_ops if o.is_inserted_seam), int(dp_plan.eliminated_seam_bytes), float(dp_plan.eliminated_seam_us), tuple(all_sc), sc_off, all_lt, tuple(rports), all_slabs, egraph_rep, eff_digest, eff_duals, sync_edges, eff_budget, err_cert, solver_ledger=ledger, execution_schedule=exec_sched, source_graph=orig_source_graph, lowering_residual=residual)
+    return SolvedTileGraph(node.sku_id, tuple(final_ops), final_edges, tuple(in_list), tuple(out_list), tuple(w_list), pt_plan, int(pt_plan.transient_peak_bytes), dp_plan, sum(1 for s in dp_plan.seams if s.fused), sum(1 for o in final_ops if o.is_inserted_seam), int(dp_plan.eliminated_seam_bytes), float(dp_plan.eliminated_seam_us), tuple(all_sc), sc_off, all_lt, tuple(rports), all_slabs, egraph_rep, eff_digest, eff_duals, sync_edges, eff_budget, err_cert, solver_ledger=ledger, execution_schedule=exec_sched, source_graph=orig_source_graph, lowering_residual=residual, fabric=fabric, participants=tuple(participants or ()))
 
 
 __all__ = [
