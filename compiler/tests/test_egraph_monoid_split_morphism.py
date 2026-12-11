@@ -2164,3 +2164,55 @@ def test_codex_round2_counterexamples_04() -> None:
     assert [(int(d.u[0]), int(d.u[1]), int(d.u[3])) for d in aw_ag4] == [(2, 8, 0), (2, 8, 64), (2, 8, 96)], f"all_gather rank 1 rx wrong: {[(int(d.u[0]), int(d.u[1]), int(d.u[3])) for d in aw_ag4]}"
     self_cp_ag = [d for d in cg_ag4_r1.op_descs if int(d.op_kind) == SM120_GRAPH_OP_CU_FUNCTION and cg_ag4_r1.slot_alias_offset[int(d.out_slots[0])] == 32]
     assert len(self_cp_ag) == 1
+
+    # --- Codex Round-11 counterexample probes ---
+    # (L17k) Two rope(x, pos=1) mutating distinct stateA vs stateB are NOT CSE'd; both mutations survive extraction
+    g_eff_ab = MeshIRGraph(
+        values={v: IRValue(v, (1, 4), 2, 16, buf_kind=1) for v in ("x", "a", "b", "z")},
+        nodes=[
+            IRNode(kind=MG_OP_HEAD_NORM_ROPE, mg_dtype=2, inputs=["x"], outputs=["a"], u=[1, 4, 0, 0, 0, 0, 0, 0], attrs={"node_id": "ra", "rope_pos": 1}, effects=EffectSpec(reads=("x", "stateA"), writes=("a", "stateA"), mutates=("stateA",)), op=FrameCastOp(is_rope=True)),
+            IRNode(kind=MG_OP_HEAD_NORM_ROPE, mg_dtype=2, inputs=["x"], outputs=["b"], u=[1, 4, 0, 0, 0, 0, 0, 0], attrs={"node_id": "rb", "rope_pos": 1}, effects=EffectSpec(reads=("x", "stateB"), writes=("b", "stateB"), mutates=("stateB",)), op=FrameCastOp(is_rope=True)),
+            IRNode(kind=MG_OP_LINEAR, mg_dtype=2, inputs=["a", "b"], outputs=["z"], u=[1, 1, 4, 0, 0, 0, 0, 0], attrs={"node_id": "dz", "op": "dot_qk"}, op=ContractOp()),
+        ],
+    )
+    eg_ab, ve_ab, nm_ab = mesh_ir_to_egraph(g_eff_ab)
+    _, ext_ab, _ = eg_ab.extract_with_model(ve_ab["z"], FabricCodecCostModel(default_world_size=1, node_arch=M5_MAX_NODE))
+    g_ab_out = extracted_expr_to_mesh_ir(ext_ab, g_eff_ab, root_outputs=("z",), node_map=nm_ab, world_size=1)
+    mut_sets = [n.effects.mutates for n in g_ab_out.nodes if n.effects.mutates]
+    assert ("stateA",) in mut_sets and ("stateB",) in mut_sets, f"Distinct stateful mutations collapsed: {mut_sets}"
+
+    # (L21k) Q having BOTH rope_angle_rad=1.0 & rope_pos=0 vs K having only rope_pos=0 must NOT cancel to bare dot
+    g_both_vs_pos = MeshIRGraph(
+        values={v: IRValue(v, (1, 4), 2, 16, buf_kind=1) for v in ("x", "y", "a", "b", "z")},
+        nodes=[
+            IRNode(kind=MG_OP_HEAD_NORM_ROPE, mg_dtype=2, inputs=["x"], outputs=["a"], u=[1, 4, 0, 0, 0, 0, 0, 0], attrs={"node_id": "rq_bp", "rope_pos": 0, "rope_angle_rad": 1.0}, op=FrameCastOp(is_rope=True)),
+            IRNode(kind=MG_OP_HEAD_NORM_ROPE, mg_dtype=2, inputs=["y"], outputs=["b"], u=[1, 4, 0, 0, 0, 0, 0, 0], attrs={"node_id": "rk_bp", "rope_pos": 0}, op=FrameCastOp(is_rope=True)),
+            IRNode(kind=MG_OP_LINEAR, mg_dtype=2, inputs=["a", "b"], outputs=["z"], u=[1, 1, 4, 0, 0, 0, 0, 0], attrs={"node_id": "dz_bp", "op": "dot_qk"}, op=ContractOp()),
+        ],
+    )
+    eg_bp, ve_bp, nm_bp = mesh_ir_to_egraph(g_both_vs_pos)
+    eg_bp.saturate_weak_bisim()
+    _, ext_bp, _ = eg_bp.extract_with_model(ve_bp["z"], FabricCodecCostModel(default_world_size=1, node_arch=M5_MAX_NODE))
+    g_bp_out = extracted_expr_to_mesh_ir(ext_bp, g_both_vs_pos, root_outputs=("z",), node_map=nm_bp, world_size=1)
+    assert not any(n.attrs.get("same_pos_cancelled") or n.attrs.get("op_kind") == "dot_rel_rope" for n in g_bp_out.nodes)
+
+    # (L22j) node_cost honors num_elems * elem_bytes (2048 elems > 1024 elems)
+    ms_nd_2k = ENode("matrix_scan", (0,), (("num_elems", 2048), ("elem_bytes", 4), ("world_size", 2)))
+    assert cm_ms.node_cost(ms_nd_2k, ()) > cm_ms.node_cost(ms_nd, ()), "matrix_scan cost failed to scale with num_elems"
+
+    # (L27j) MonoidKind / MonoidAlgebraClass enum passed directly to lift_transfer_to_tile_ir unwraps .value cleanly
+    from mesh_compiler.basis_gauge_types import MonoidAlgebraClass
+    p_enum = lift_transfer_to_tile_ir("all_reduce", 2, 4, 2, monoid_kind=MonoidAlgebraClass.C0_MAX)  # type: ignore[arg-type]
+    assert p_enum.monoid.resolved_combine_ir == MAX_COMBINE_IR
+
+    # (L30h) 4-rank flat FP32 all_gather (2,8)->(8,8) encodes RAW_U8 row_elems in bytes (32B publish, 16 bf16-units = 32B await)
+    g_ag4_f32 = MeshIRGraph(
+        values={"x": IRValue("x", (2, 8), 2, 2 * 8 * 4, buf_kind=1), "y": IRValue("y", (8, 8), 2, 8 * 8 * 4, buf_kind=1)},
+        nodes=[IRNode(kind=MG_OP_ALLREDUCE, mg_dtype=2, inputs=["x"], outputs=["y"], u=[8, 8, 0, 0, 0, 0, 0, 0], attrs={"node_id": "ag4_f32", "collective_kind": "all_gather", "wire_codec": "fp32"}, op=TransferOp(collective_kind="all_gather"))],
+    )
+    s_ag4_f32 = compile_to_solved_tile_graph(g_ag4_f32, SM120_NODE, input_names=["x"], output_names=["y"], fabric=fab4_bc, world_size=4, rank=1, participants=parts4)
+    cg_ag4_f32 = CompiledSM120MeshGraph(s_ag4_f32, node=SM120_NODE, world_size=4, rank=1)
+    pub_f32 = [d for d in cg_ag4_f32.op_descs if int(d.op_kind) == SM120_GRAPH_OP_TILE_PUBLISH]
+    aw_f32 = [d for d in cg_ag4_f32.op_descs if int(d.op_kind) == SM120_GRAPH_OP_TILE_AWAIT_FOLD]
+    assert [(int(d.u[0]), int(d.u[1])) for d in pub_f32] == [(2, 32), (2, 32), (2, 32)], f"FP32 RAW_U8 publish row_elems must be 32B: {[(int(d.u[0]), int(d.u[1])) for d in pub_f32]}"
+    assert [(int(d.u[0]), int(d.u[1]), int(d.u[3])) for d in aw_f32] == [(2, 16, 0), (2, 16, 128), (2, 16, 192)], f"FP32 RAW_U8 await row_elems/offsets wrong: {[(int(d.u[0]), int(d.u[1]), int(d.u[3])) for d in aw_f32]}"

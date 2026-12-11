@@ -240,13 +240,18 @@ class FabricCodecCostModel:
 
     def node_cost(self, nd: ENode, child_nodes: Sequence[ENode] = ()) -> float:
         pd, op = _payload_to_dict(nd.payload), nd.op
-        n_b = float(pd.get("logical_bytes", self.logical_bytes))
+        raw_eb = float(pd.get("elem_bytes", 2.0) or 2.0)
+        if "logical_bytes" in pd:
+            n_b = float(pd["logical_bytes"])
+        elif "num_elems" in pd:
+            n_b = float(pd["num_elems"]) * raw_eb
+        else:
+            n_b = float(self.logical_bytes)
         bw, alpha, p, dbw, lu = self.fabric_params(axis=pd.get("axis") if isinstance(pd.get("axis"), str) else None)
         eff_node = self._resolve_effective_node(self._effective_fab_arches())
         caps = DmaDriverCaps.resolve(self.dma_caps, fabric=self.fabric, transport_profile=self.transport_profile)
         pg_b = max(1, int(caps.page_bytes))
         p, rf = max(1, p), (float(max(1, p) - 1) / float(max(1, p)) if p > 1 else 0.0)
-        raw_eb = float(pd.get("elem_bytes", 2.0) or 2.0)
         raw_bpe = 8.0 * raw_eb
         ce, inh = self.resolve_codec_expr(nd, child_nodes=child_nodes)
         bpe, kl_pen = raw_bpe, 0.0
@@ -506,6 +511,9 @@ class EGraph:
                                     tq_id, tk_id = str(pq.get("theta_id", "default")), str(pk.get("theta_id", "default"))
                                     same_sched = (bq == bk) and (tq_id == tk_id)
                                     rp_d = dict(_payload_to_dict(pay))
+                                    if ("rope_angle_rad" in pq) != ("rope_angle_rad" in pk):
+                                        # Explicit rope_angle_rad overrides rope_pos in AIR/SM120; never equate mixed sides.
+                                        continue
                                     if "rope_angle_rad" in pq and "rope_angle_rad" in pk:
                                         aq, ak = float(pq["rope_angle_rad"]), float(pk["rope_angle_rad"])
                                         if not same_sched and not (aq == 0.0 and ak == 0.0):
@@ -717,6 +725,24 @@ def mesh_ir_to_egraph(
         nb = _node_logical_bytes(nd, values)
         op_kind_s = str(ad.get("op_kind") or ad.get("op") or "").strip().lower()
         eid: int
+        nd_eff = getattr(nd, "effects", None)
+        _has_distinct_effects = False
+        if nd_eff is not None:
+            _in_set = {str(x) for x in inps if x is not None}
+            _out_set = {str(x) for x in outs if x is not None}
+            _has_distinct_effects = bool(
+                getattr(nd_eff, "mutates", ())
+                or str(getattr(nd_eff, "fence_scope", "NONE") or "NONE").strip().upper() not in ("", "NONE")
+                or str(getattr(nd_eff, "engine", "default") or "default").strip().lower() not in ("", "default")
+                or any(str(r) not in _in_set for r in (getattr(nd_eff, "reads", ()) or ()))
+                or any(str(w) not in _out_set for w in (getattr(nd_eff, "writes", ()) or ()))
+            )
+
+        def _add_enode(en_op_s: str, ch_t: tuple[int, ...], pay_t: tuple[tuple[str, Any], ...], top_o: Any = None) -> int:
+            if _has_distinct_effects:
+                pay_t = tuple(sorted({**_payload_to_dict(pay_t), "effect_id": int(idx)}.items()))
+            return eg.add(ENode(en_op_s, ch_t, pay_t, top_o))
+
         if isinstance(op, FrameCastOp) and len(ch) >= 1:
             sb, db = _norm_basis_tag(op.src_basis), _norm_basis_tag(op.dst_basis)
             if op.is_rope or db == "rope" or sb == "rope":
@@ -766,7 +792,7 @@ def mesh_ir_to_egraph(
             else:
                 en_op = "frame_cast"
                 pay = (("src_basis", sb), ("dst_basis", db), ("src_codomain", op.src_codomain), ("dst_codomain", op.dst_codomain), ("src_gauge", op.src_gauge), ("dst_gauge", op.dst_gauge))
-            eid = eg.add(ENode(en_op, ch if en_op in ("rope", "rope_inv") else (ch[0],), pay, op))
+            eid = _add_enode(en_op, ch if en_op in ("rope", "rope_inv") else (ch[0],), pay, op)
         elif isinstance(op, RowFoldOp) and op.is_norm and len(ch) >= 1:
             # Non-uniform per-channel gamma blocks uniform scalar commutation unless scalar_norm_weight=True.
             has_gamma_inp = len(inps) >= 2 and not bool(ad.get("scalar_norm_weight", False))
@@ -774,7 +800,7 @@ def mesh_ir_to_egraph(
             pay_n: list[tuple[str, Any]] = [("has_nonuniform_gamma", has_nonunif)]
             if nb > 0:
                 pay_n.append(("logical_bytes", nb))
-            eid = eg.add(ENode("lifted_norm", (ch[0],), tuple(sorted(pay_n)), op))
+            eid = _add_enode("lifted_norm", (ch[0],), tuple(sorted(pay_n)), op)
         elif isinstance(op, ContractOp) and len(ch) >= 2:
             if op_kind_s in ("dot", "dot_qk", "qk_dot") or bool(ad.get("is_qk_dot", False)):
                 pay_qk: tuple[tuple[str, Any], ...] = tuple(sorted((("node_idx", idx), *( (("logical_bytes", nb),) if nb > 0 else () ))))
@@ -835,7 +861,7 @@ def mesh_ir_to_egraph(
                 pay_d["top_k"] = int(ad["top_k"])
             if isinstance(ad.get("wire_codec"), str) and ad["wire_codec"]:
                 pay_d["wire_codec"] = str(ad["wire_codec"])
-            eid = eg.add(ENode(en_op, ch, tuple(sorted(pay_d.items())), op))
+            eid = _add_enode(en_op, ch, tuple(sorted(pay_d.items())), op)
         elif op_kind_s in ("quant", "quant_nvfp4") or int(getattr(nd, "kind", -1)) == 92:
             q_op = "quant_nvfp4" if (op_kind_s == "quant_nvfp4" or "nvfp4" in str(ad.get("codec", ad.get("wire_codec", ""))).lower()) else "quant"
             q_pay: dict[str, Any] = {"bpe": float(ad.get("bpe", 4.5 if q_op == "quant_nvfp4" else 8.0))}
@@ -843,12 +869,12 @@ def mesh_ir_to_egraph(
                 q_pay["logical_bytes"] = nb
             if isinstance(ad.get("codec"), str):
                 q_pay["codec"] = str(ad["codec"])
-            eid = eg.add(ENode(q_op, (ch[0],), tuple(sorted(q_pay.items())), op))
+            eid = _add_enode(q_op, (ch[0],), tuple(sorted(q_pay.items())), op)
         elif _is_softcap_pointwise(op, nd, ad) and len(ch) == 1:
             sc_pay: dict[str, Any] = {"softcap": float(ad.get("softcap", 30.0))}
             if nb > 0:
                 sc_pay["logical_bytes"] = nb
-            eid = eg.add(ENode("softcap", (ch[0],), tuple(sorted(sc_pay.items())), op))
+            eid = _add_enode("softcap", (ch[0],), tuple(sorted(sc_pay.items())), op)
         elif op_kind_s in ("sharded_subgraph", "replicated_subgraph") and len(ch) >= 1:
             sg_pay: dict[str, Any] = {
                 "group": str(ad.get("group", "tp")),
@@ -858,12 +884,12 @@ def mesh_ir_to_egraph(
             }
             if nb > 0:
                 sg_pay["logical_bytes"] = nb
-            eid = eg.add(ENode(op_kind_s, ch, tuple(sorted(sg_pay.items())), op))
+            eid = _add_enode(op_kind_s, ch, tuple(sorted(sg_pay.items())), op)
         elif isinstance(op, PointwiseOp) and op.is_additive and len(ch) == 2:
-            eid = eg.add(ENode("add", ch, (("logical_bytes", nb),) if nb > 0 else (), op))
+            eid = _add_enode("add", ch, (("logical_bytes", nb),) if nb > 0 else (), op)
         else:
             op_tag = str(ad.get("op_kind") or (type(op).__name__ if op is not None else "op"))
-            eid = eg.add(ENode(op_tag, ch, (("node_idx", idx),), op))
+            eid = _add_enode(op_tag, ch, (("node_idx", idx),), op)
         node_eid[idx] = eid
         if outs:
             val_eid[outs[0]] = eid

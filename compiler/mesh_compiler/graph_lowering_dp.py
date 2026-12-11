@@ -1303,7 +1303,7 @@ def _build_transfer_tile_program(spec: _NodeSpec, in_state: PhysicalEdgeRepr, ou
         out_basis="fwht64" if out_state.is_fwht64 else "id",
         wire_codec=wc, wire_codec_expr=wce,
         is_linear_homomorphic=spec.wire_hadamard_legal if is_red else True,
-        monoid_kind=(str(op_mk) if op_mk is not None else None),
+        monoid_kind=(str(getattr(op_mk, "value", op_mk)) if op_mk is not None else None),
         combine_ir=(op_cir if isinstance(op_cir, _MCIR) else None),
         is_block_scalar_gain=bool(ad.get("is_block_scalar_gain", True)),
         wy_rank=(int(ad["wy_rank"]) if ad.get("wy_rank") is not None else None),

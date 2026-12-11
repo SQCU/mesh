@@ -763,7 +763,8 @@ def _resolve_transfer_monoid_spec(
         from .numerics_ir import COLLECTIVE_ALIASES
         _ca_hit = COLLECTIVE_ALIASES.get(ck)
         ck_norm = _ca_hit[0] if _ca_hit is not None else ck
-        mk = str(monoid_kind or "").strip().lower()
+        raw_mk_v = getattr(monoid_kind, "value", monoid_kind)
+        mk = str(raw_mk_v or "").strip().lower()
         if not mk:
             if ck_norm in ("online_softmax", "c1_online_softmax", "online_softmax_cp", "hier_softmax_reduce"):
                 mk = "online_softmax"
