@@ -990,23 +990,30 @@ def _apply_ortho_torch(wf: torch.Tensor, basis: Any, *, inverse: bool = False) -
         return _fwht64_core(wf, mask=m, inverse=inverse) if int(wf.shape[-1]) >= 64 else _fwht_pow2_torch(wf, mask=m, inverse=inverse)
     return wf
 
-def _pack_streams_recursive(wf: torch.Tensor, expr: CodecExpr, pfx: str, out: dict[str, torch.Tensor], *, fixed_rscale: torch.Tensor | None = None, absorb_fwht64: bool = True, per_row_i8: bool = False) -> torch.Tensor:
+def _pack_streams_recursive(wf: torch.Tensor, expr: CodecExpr, pfx: str, out: dict[str, torch.Tensor], *, fixed_rscale: torch.Tensor | None = None, absorb_fwht64: bool = True, per_row_i8: bool = False, act_rms: torch.Tensor | None = None) -> torch.Tensor:
     n, k = int(wf.shape[0]), int(wf.shape[1]); nb = k // 64
     if isinstance(expr, ca.DiagonalGauge):
         if expr.folded_into_norm:
-            return _pack_streams_recursive(wf, expr.inner, pfx, out, fixed_rscale=fixed_rscale, absorb_fwht64=absorb_fwht64, per_row_i8=per_row_i8)
-        # Per-K-channel gauge vector of length K (nb * 64 floats) matching air_emitter kb*64 indexing
-        chan_rms = wf.pow(2).mean(dim=0).sqrt().clamp_min(1e-6)
-        geo = torch.exp(chan_rms.log().mean())
+            return _pack_streams_recursive(wf, expr.inner, pfx, out, fixed_rscale=fixed_rscale, absorb_fwht64=absorb_fwht64, per_row_i8=per_row_i8, act_rms=act_rms)
+        # Per-K-channel gauge vector of length K (nb * 64 floats) matching air_emitter kb*64 indexing.
+        # Uses calibrated activation RMS via solve_diagonal_gauge when supplied, else weight-RMS balancer.
         alpha = max(0.0, min(1.0, float(expr.alpha)))
-        d = (geo / chan_rms).pow(alpha).clamp(0.125, 8.0).to(torch.float32).contiguous()
+        if act_rms is not None:
+            a_vec = act_rms.detach().to(device=wf.device, dtype=torch.float32).reshape(-1)
+            if int(a_vec.numel()) != k:
+                raise ValueError(f"DiagonalGauge act_rms length {int(a_vec.numel())} != weight K={k}")
+            d = solve_diagonal_gauge(wf, a_vec, alpha=alpha, max_ratio=8.0)[0].to(torch.float32).contiguous()
+        else:
+            chan_rms = wf.pow(2).mean(dim=0).sqrt().clamp_min(1e-6)
+            geo = torch.exp(chan_rms.log().mean())
+            d = (geo / chan_rms).pow(alpha).clamp(0.125, 8.0).to(torch.float32).contiguous()
         out[f"{pfx}diag"] = d
         w_scaled = (wf * d.unsqueeze(0)).contiguous()
-        w_hat_scaled = _pack_streams_recursive(w_scaled, expr.inner, f"{pfx}dg_", out, fixed_rscale=fixed_rscale, absorb_fwht64=absorb_fwht64, per_row_i8=per_row_i8)
+        w_hat_scaled = _pack_streams_recursive(w_scaled, expr.inner, f"{pfx}dg_", out, fixed_rscale=fixed_rscale, absorb_fwht64=absorb_fwht64, per_row_i8=per_row_i8, act_rms=None)
         return (w_hat_scaled / d.unsqueeze(0)).contiguous()
     if isinstance(expr, ca.OrthoWrap):
-        if not absorb_fwht64: return _pack_streams_recursive(wf, expr.inner, pfx, out, fixed_rscale=fixed_rscale, absorb_fwht64=False, per_row_i8=per_row_i8)
-        wt_hat = _pack_streams_recursive(_apply_ortho_torch(wf, expr.basis), expr.inner, pfx, out, fixed_rscale=fixed_rscale, absorb_fwht64=True, per_row_i8=per_row_i8)
+        if not absorb_fwht64: return _pack_streams_recursive(wf, expr.inner, pfx, out, fixed_rscale=fixed_rscale, absorb_fwht64=False, per_row_i8=per_row_i8, act_rms=act_rms)
+        wt_hat = _pack_streams_recursive(_apply_ortho_torch(wf, expr.basis), expr.inner, pfx, out, fixed_rscale=fixed_rscale, absorb_fwht64=True, per_row_i8=per_row_i8, act_rms=act_rms)
         return _apply_ortho_torch(wt_hat, expr.basis, inverse=True)
     if isinstance(expr, ca.StreamLutCode):
         if expr.entropy_wrap in ("rans", "mealy_rans"):
@@ -1294,19 +1301,19 @@ def _pack_streams_recursive(wf: torch.Tensor, expr: CodecExpr, pfx: str, out: di
         return w_hat
     raise ValueError(f"pack_codec_streams_for_micro_ir: unsupported CodecExpr {expr!r}")
 
-def dequant_packed_codec_expr(weight: torch.Tensor, expr: CodecExpr, *, absorb_fwht64: bool = True, per_row_i8: bool = False) -> tuple[torch.Tensor, int]:
+def dequant_packed_codec_expr(weight: torch.Tensor, expr: CodecExpr, *, absorb_fwht64: bool = True, per_row_i8: bool = False, act_rms: torch.Tensor | None = None) -> tuple[torch.Tensor, int]:
     """Pack and reconstruct a 2D weight tensor through the exact recursive codec stream packer; returns (w_hat, packed_bytes)."""
     wf = weight.detach().to(torch.float32).contiguous()
     streams: dict[str, torch.Tensor] = {}
-    w_hat = _pack_streams_recursive(wf, expr, "", streams, absorb_fwht64=absorb_fwht64, per_row_i8=per_row_i8)
+    w_hat = _pack_streams_recursive(wf, expr, "", streams, absorb_fwht64=absorb_fwht64, per_row_i8=per_row_i8, act_rms=act_rms)
     packed_bytes = sum(int(t.numel() * t.element_size()) for t in streams.values())
     return w_hat, packed_bytes
 
 
-def pack_codec_streams_for_micro_ir(weight: torch.Tensor, expr: CodecExpr, *, align_bytes: int = EDGE_BUFFER_ALIGN_BYTES, absorb_fwht64: bool = True, per_row_i8: bool = False) -> tuple[torch.Tensor, tuple[tuple[str, int, int], ...]]:
+def pack_codec_streams_for_micro_ir(weight: torch.Tensor, expr: CodecExpr, *, align_bytes: int = EDGE_BUFFER_ALIGN_BYTES, absorb_fwht64: bool = True, per_row_i8: bool = False, act_rms: torch.Tensor | None = None) -> tuple[torch.Tensor, tuple[tuple[str, int, int], ...]]:
     wf = weight.detach().to(torch.float32).contiguous()
     streams: dict[str, torch.Tensor] = {}
-    _pack_streams_recursive(wf, expr, "", streams, absorb_fwht64=absorb_fwht64, per_row_i8=per_row_i8)
+    _pack_streams_recursive(wf, expr, "", streams, absorb_fwht64=absorb_fwht64, per_row_i8=per_row_i8, act_rms=act_rms)
     if (k_strata := ca.resolve_k_axis_block_split_strata(expr, int(wf.shape[-1]))) is not None:
         ordered = [f"s{i}_{sp.name}" for i, (_k0, _kl, sc) in enumerate(k_strata) for sp in lower_codec_expr(sc, direction="decode", skip_fwht=False).inputs if not sp.is_scalar and f"s{i}_{sp.name}" in streams]
     else:
@@ -1788,7 +1795,14 @@ def absorb_fwht64_into_linear_weight(weight: torch.Tensor, *, side: str = "in", 
         if side in ("out", "both"): w = fwht64_blocks(w, dim=-2)
         return w.to(weight.dtype).contiguous()
 
-def pack_weights_for_solved_graph(solved: SolvedTileGraph, state_dict: Mapping[str, Any], *, weight_key_map: Mapping[str, str] | None = None, codec_exprs: Mapping[str, CodecExpr] | None = None) -> PackedWeightBundle:
+def pack_weights_for_solved_graph(
+    solved: SolvedTileGraph,
+    state_dict: Mapping[str, Any],
+    *,
+    weight_key_map: Mapping[str, str] | None = None,
+    codec_exprs: Mapping[str, CodecExpr] | None = None,
+    activation_stats: Mapping[str, OnlineActivationStats | torch.Tensor] | None = None,
+) -> PackedWeightBundle:
     from .eager_guard import allow_compiler_frontend
     w_edges = list(dict.fromkeys([e for e in solved.weight_edges if e in solved.edges] + [e for e in sorted(solved.edges) if solved.edges[e].is_weight]))
     eff_state: dict[str, Any] = dict(state_dict)
@@ -1885,7 +1899,21 @@ def pack_weights_for_solved_graph(solved: SolvedTileGraph, state_dict: Mapping[s
                     and getattr(op.lowering_isa, "value", str(op.lowering_isa)) == "apple_nax"
                     for op in solved.ops
                 )
-                pt, s_offsets = pack_codec_streams_for_micro_ir(w_raw, cexpr, align_bytes=EDGE_BUFFER_ALIGN_BYTES, absorb_fwht64=True, per_row_i8=use_per_row_i8)
+                act_rms_w: torch.Tensor | None = None
+                if activation_stats:
+                    raw_as: Any = activation_stats.get(ename) or activation_stats.get(sd_key)
+                    if raw_as is None:
+                        for op in solved.ops:
+                            if ename in op.in_edges and op.in_edges:
+                                raw_as = activation_stats.get(op.in_edges[0]) or activation_stats.get(op.op_id)
+                                if raw_as is not None:
+                                    break
+                    if isinstance(raw_as, OnlineActivationStats):
+                        if raw_as.num_samples > 0:
+                            act_rms_w = raw_as.act_rms()
+                    elif isinstance(raw_as, torch.Tensor):
+                        act_rms_w = raw_as
+                pt, s_offsets = pack_codec_streams_for_micro_ir(w_raw, cexpr, align_bytes=EDGE_BUFFER_ALIGN_BYTES, absorb_fwht64=True, per_row_i8=use_per_row_i8, act_rms=act_rms_w)
                 pb, sdt, did_fwht, eff_label = int(pt.numel()), cexpr.label(), bool(is_had), cexpr.label()
                 if did_fwht: fwht_edges.append(ename)
             else:

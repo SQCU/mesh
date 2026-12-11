@@ -19,6 +19,7 @@ _T = TypeVar("_T")
 from .abi_schema import (
     ATOM_SPECS, ATOM_SPEC_BY_NAME, CODEC_DESC_MAGIC, DYADIC_LUT2_I8, SPARSE_DTYPE_SPECS,
     AtomId, BasisKind, CodecDescriptor, LutKind, ScaleFmt, SparseDtype,
+    recover_walsh_row64, walsh_row_mask64,
 )
 from .algebra import (
     ALG_C0_COMM, ContractOp, PointwiseOp, RowFoldOp, Stream2COp, TileOp, TransferOp,
@@ -116,18 +117,6 @@ class LoweringCertificate:
 
 # 2. Antithetic Walsh-Hadamard Basis Algebra
 _MASK64 = (1 << 64) - 1
-
-def walsh_row_mask64(row_idx: int) -> int:
-    r = int(row_idx) & 63
-    p, parity = r >> 1, r & 1
-    return sum((1 << j) for j in range(64) if (((p & j).bit_count() ^ parity) & 1) != 0)
-
-def recover_walsh_row64(xor_mask: int) -> int | None:
-    m = int(xor_mask) & _MASK64
-    parity = m & 1
-    unflipped = m ^ (_MASK64 if parity else 0)
-    r = (sum((((unflipped >> (1 << k)) & 1) << k) for k in range(5)) << 1) | parity
-    return r if walsh_row_mask64(r) == m else None
 
 def verify_antithetic_pair_correlation(basis: OrthoBasis, partner_bases: Sequence[OrthoBasis] | None = None, *, base_rho: float = 0.12) -> float:
     if basis.kind != OrthoKind.RADEMACHER_FWHT or not partner_bases: return float(base_rho)

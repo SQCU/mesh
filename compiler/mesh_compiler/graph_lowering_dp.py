@@ -373,15 +373,8 @@ class PhysicalEdgeRepr:
         if eff_basis is None:
             had_b = next((b for b in all_bases if getattr(b, "is_hadamard", False)), None)
             if had_b is not None:
-                rm = int(getattr(had_b, "rad_sign_mask", 0))
-                base_rm = int(RAD_FWHT64_BASIS.rad_sign_mask)
-                if had_b.kind == OrthoKind.PLAIN_FWHT and rm == 0:
-                    eff_basis = Fwht64Basis(0, 0)
-                elif rm == base_rm:
-                    eff_basis = FWHT64_BASIS_TYPE
-                else:
-                    w_row = next((r for r in range(64) if walsh_row_mask64(r) == (rm ^ base_rm)), 0)
-                    eff_basis = Fwht64Basis(w_row, rm)
+                is_tr_b = any(isinstance(nd, OrthoWrap) and nd.basis == had_b and bool(nd.is_transposed) for nd in codec.walk())
+                eff_basis = had_b.to_basis_type(is_transposed=is_tr_b)
             elif in_had:
                 eff_basis = FWHT64_BASIS_TYPE
             else:
@@ -395,7 +388,7 @@ class PhysicalEdgeRepr:
                     if len(uf_gauges) == 1
                     else "diag_" + "+".join(f"a{float(g.alpha):g}" for g in uf_gauges)
                 )
-                eff_gauge = DiagGauge(gid, positive=True)
+                eff_gauge = DiagGauge(gid, positive=True, alpha=float(uf_gauges[0].alpha) if len(uf_gauges) == 1 else None)
             else:
                 eff_gauge = DiagGauge("coded", positive=True) if unfolded_diag else UNIT_GAUGE_TYPE
         return cls(
@@ -1009,7 +1002,8 @@ def _can_reuse_attached_program(spec: _NodeSpec, in_state: PhysicalEdgeRepr, out
     if type(tp_op) is not type(op): return False
     if isinstance(op, ContractOp) and isinstance(tp_op, ContractOp):
         if not op.trans_b and (tp_op.trans_a != op.trans_a or tp_op.trans_b): return False
-        if str(ad.get("act", ad.get("act_kind", ""))).strip().lower() != str(dict(tp.epilogue.params).get("act", "")).strip().lower() or (spec.layer_idx & 63) != int(tm.get("walsh_row", 0)): return False
+        exp_wr = (int(in_state.basis.walsh_row) & 63) if isinstance(in_state.basis, Fwht64Basis) else (int(spec.layer_idx) & 63)
+        if str(ad.get("act", ad.get("act_kind", ""))).strip().lower() != str(dict(tp.epilogue.params).get("act", "")).strip().lower() or exp_wr != int(tm.get("walsh_row", 0)): return False
         if spec.weight_b_domain is not None and len(tp.inputs) >= 2 and tp.inputs[1].domain != spec.weight_b_domain: return False
         if int(tm.get("skip_mask_block", 0) or 0) != in_state.skip_mask_block: return False
     elif isinstance(op, ScanOp) and isinstance(tp_op, ScanOp):
@@ -1100,8 +1094,8 @@ def _build_tile_program_for_node(spec: _NodeSpec, in_state: PhysicalEdgeRepr, ou
         ta, tb = (op.trans_a, op.trans_b) if not op.trans_b else ((bool(spec.attached_contract.trans_a), bool(spec.attached_contract.trans_b)) if spec.attached_contract is not None else (False, True))
         a_sh = ((spec.batch, spec.k, spec.m) if ta else (spec.batch, spec.m, spec.k)) if spec.batch > 1 else ((spec.k, spec.m) if ta else (spec.m, spec.k))
         b_sh = ((spec.batch, spec.n, spec.k) if tb else (spec.batch, spec.k, spec.n)) if spec.batch > 1 else ((spec.n, spec.k) if tb else (spec.k, spec.n))
-        w_row = 0 if in_state.is_fwht64 else (int(spec.layer_idx) & 63)
-        ant_basis = antithetic_fwht64_basis(w_row)
+        w_row = (int(in_state.basis.walsh_row) & 63) if isinstance(in_state.basis, Fwht64Basis) else (int(spec.layer_idx) & 63)
+        ant_basis = in_state.basis.to_ortho_basis()[0] if (isinstance(in_state.basis, Fwht64Basis) and in_state.basis.rad_sign_mask is not None) else antithetic_fwht64_basis(w_row)
         eff_wc = _propagate_antithetic_walsh_row(spec.weight_codec, w_row) if isinstance(spec.weight_codec, CodecExpr) else spec.weight_codec
         b_dom = _resolve_b_domain_for_linear(spec, a_dom, eff_wc)
         ec_ep = spec.attached_contract.epilogue if spec.attached_contract is not None else EpilogueSpec()
@@ -1358,11 +1352,20 @@ def _evaluate_node_choices(
     elif isinstance(op, Stream2COp) and op.is_standard_softmax and (out_state.basis != in_state.basis or out_state.bytes_per_elem < 2.0):
         fused_pack, ep_us = True, _fused_enc_us(out_state.basis == in_state.basis)
     ep_r = round(ep_us, 4)
-    w_ce = spec.eff_weight_codec if isinstance(spec.eff_weight_codec, CodecExpr) else None
+    w_ce = (
+        solved_prog.weight_codec
+        if isinstance(solved_prog.weight_codec, CodecExpr)
+        else (spec.eff_weight_codec if isinstance(spec.eff_weight_codec, CodecExpr) else None)
+    )
     bpair: BilinearPairSpec | None = None
     if isinstance(op, ContractOp) and w_ce is not None and not spec.w_is_zero:
         bpair = evaluate_bilinear_pair(in_state.codec, w_ce, node_arch=node, m=spec.m, n=spec.n, k=spec.k)
-    out: list[tuple[OpNodeLoweringChoice, float]] = [(OpNodeLoweringChoice(spec.node_id, spec.op_kind, in_state, out_state, plan, plan.lowering_isa, round(max(float(node.launch_alpha_us), float(plan.est_us) + delta_us + ep_us), 4), fused_pack, solved_prog, weight_codec=w_ce, bilinear_pair=bpair), ep_r)]
+    ant_tie_us = (
+        -0.0001
+        if (isinstance(op, ContractOp) and spec.w_is_had and int(spec.layer_idx) > 0 and isinstance(in_state.basis, Fwht64Basis) and (int(in_state.basis.walsh_row) & 63) == (int(spec.layer_idx) & 63))
+        else 0.0
+    )
+    out: list[tuple[OpNodeLoweringChoice, float]] = [(OpNodeLoweringChoice(spec.node_id, spec.op_kind, in_state, out_state, plan, plan.lowering_isa, round(max(float(node.launch_alpha_us), float(plan.est_us) + delta_us + ep_us) + ant_tie_us, 4), fused_pack, solved_prog, weight_codec=w_ce, bilinear_pair=bpair), ep_r)]
     if isinstance(op, ContractOp):
         for eid in ("ane", "sme2"):
             if node.engine_spec(eid) is None: continue
@@ -1459,7 +1462,7 @@ def _node_legal_input_states(spec: _NodeSpec, cand_tuple: tuple[PhysicalEdgeRepr
                 _is_aligned_bs_or_mr_act(s)
                 if _is_dynamic_bs_or_mr(s)
                 else (
-                    (s.is_fwht64 if spec.w_is_had else s.is_identity_basis)
+                    ((s.is_fwht64 and (not isinstance(s.basis, Fwht64Basis) or (int(s.basis.walsh_row) & 63) in (0, int(spec.layer_idx) & 63))) if spec.w_is_had else s.is_identity_basis)
                     and (s.radix_pack == eff_rp if eff_rp != (1, 1) else not s.is_radix_packed)
                     and (s.q_max == eff_qa if (eff_qa < 127 and s.is_i8) else (s.q_max in (31, 127) or not s.is_i8))
                     and (
@@ -1528,7 +1531,13 @@ def _feasible_output_states(spec: _NodeSpec, in_state: PhysicalEdgeRepr, candida
     if isinstance(op, ScanOp) and not op.is_matrix_scan: return (in_state,) if (in_state.is_fwht64 and not in_state.is_quantized) else (default_id_out,)
     if isinstance(op, ContractOp):
         base_out = STD_F32_STATE if spec.out_is_f32 else STD_BF16_STATE
-        had_outs = [s for s in candidates if s.is_fwht64 and s.is_bf16 and not s.has_row_scale and isinstance(s.gauge, UnitGauge) and not s.is_radix_packed and not s.has_outlier_split] if spec.w_is_had else []
+        nxt_wr = (int(spec.layer_idx) + 1) & 63
+        had_outs = [
+            s for s in candidates
+            if s.is_fwht64 and s.is_bf16 and not s.has_row_scale and isinstance(s.gauge, UnitGauge)
+            and not s.is_radix_packed and not s.has_outlier_split
+            and (not isinstance(s.basis, Fwht64Basis) or (int(s.basis.walsh_row) & 63) in (0, nxt_wr))
+        ] if spec.w_is_had else []
         mr_outs = [
             s for s in candidates
             if s.is_radix_packed and s.is_i8 and s.has_row_scale and not s.has_outlier_split
@@ -1855,6 +1864,17 @@ def solve_graph_lowering_plan(
                     )
                     if mr_act_st not in cands:
                         cands.append(mr_act_st)
+            if sp_w.w_is_had and candidate_states is None and isinstance(sp.op, ContractOp):
+                wr_l = int(sp.layer_idx) & 63
+                if wr_l > 0:
+                    ant_b_l = antithetic_fwht64_basis(wr_l)
+                    ant_bf16 = PhysicalEdgeRepr.from_codec(OrthoWrap(ant_b_l, ATOM_WIRE_BF16))
+                    if ant_bf16 not in cands:
+                        cands.append(ant_bf16)
+                    if node.supports_mma(HwOperand.I8):
+                        ant_i6 = PhysicalEdgeRepr.from_codec(OrthoWrap(ant_b_l, ATOM_INT6), row_scaled=True, q_max=31)
+                        if ant_i6 not in cands:
+                            cands.append(ant_i6)
             if sp_w.w_outlier_split_k > 0:
                 for os_atom, os_qm in ((ATOM_INT8, 127), (ATOM_INT6, 31)):
                     os_base = OrthoWrap(RAD_FWHT64_BASIS, os_atom) if sp_w.w_is_had else os_atom
@@ -2091,8 +2111,12 @@ def _epilogue_ops_for_transition(src: PhysicalEdgeRepr, dst: PhysicalEdgeRepr) -
 
 def _producer_native_output_state(spec: _NodeSpec, in_state: PhysicalEdgeRepr) -> PhysicalEdgeRepr:
     op = spec.op
-    if isinstance(op, RowFoldOp) and op.is_norm: return (HAD64_BF16_STATE if in_state.is_fwht64 else STD_BF16_STATE) if spec.scalar_norm_weight else STD_BF16_STATE
-    if isinstance(op, Stream2COp) and op.is_standard_softmax: return HAD64_BF16_STATE if in_state.is_fwht64 else STD_BF16_STATE
+    def _had_bf16_for(st: PhysicalEdgeRepr) -> PhysicalEdgeRepr:
+        if isinstance(st.basis, Fwht64Basis) and (st.basis.walsh_row != 0 or st.basis.rad_sign_mask is not None):
+            return PhysicalEdgeRepr.from_codec(OrthoWrap(st.basis.to_ortho_basis()[0], ATOM_WIRE_BF16))
+        return HAD64_BF16_STATE
+    if isinstance(op, RowFoldOp) and op.is_norm: return (_had_bf16_for(in_state) if in_state.is_fwht64 else STD_BF16_STATE) if spec.scalar_norm_weight else STD_BF16_STATE
+    if isinstance(op, Stream2COp) and op.is_standard_softmax: return _had_bf16_for(in_state) if in_state.is_fwht64 else STD_BF16_STATE
     return (STD_F32_STATE if spec.out_is_f32 else STD_BF16_STATE) if (isinstance(op, ContractOp) or (isinstance(op, PointwiseOp) and op.is_binary and not op.is_linear_in_basis)) else in_state
 
 
@@ -3916,6 +3940,13 @@ def compile_to_solved_tile_graph(
         s_cols = max(1, int(csh[-1])) if csh else max(1, int(cel))
         sprog = lift_repr_convert_to_tile_ir(s_rows, s_cols, src_basis=_basis_str(cur_st), dst_basis=_basis_str(tgt_st), src_codomain=cur_st.exec_codomain, dst_codomain=tgt_st.exec_codomain, src_gauge="unit" if isinstance(cur_st.gauge, UnitGauge) else "diag", dst_gauge="unit" if isinstance(tgt_st.gauge, UnitGauge) else "diag", name=cid)
         seam_md = list(extra_md)
+        if cur_st.basis != tgt_st.basis:
+            had_b_seam = tgt_st.basis if isinstance(tgt_st.basis, Fwht64Basis) else (cur_st.basis if isinstance(cur_st.basis, Fwht64Basis) else None)
+            if had_b_seam is not None:
+                seam_md += [
+                    ("walsh_row", int(had_b_seam.walsh_row) & 63),
+                    ("rad_sign_mask", int(had_b_seam.effective_rad_sign_mask)),
+                ]
         oz_st = tgt_st.codec.unwrap_transforms().core
         if isinstance(oz_st, OzakiCrtCode):
             seam_md += [
@@ -4023,8 +4054,9 @@ def compile_to_solved_tile_graph(
         if ch.bilinear_pair is not None: op_attrs_d["bilinear_pair"] = ch.bilinear_pair
         if bool(dict(tp_obj.metadata).get("skip_fwht", False)): op_attrs_d["skip_fwht"] = True
         if isinstance(sp.op, ContractOp):
-            w_row = 0 if op_in_state.is_fwht64 else (int(sp.layer_idx) & 63)
-            op_attrs_d.setdefault("walsh_row", w_row); op_attrs_d.setdefault("antithetic_basis", antithetic_fwht64_basis(w_row))
+            w_row = (int(op_in_state.basis.walsh_row) & 63) if isinstance(op_in_state.basis, Fwht64Basis) else (int(sp.layer_idx) & 63)
+            ant_b_op = op_in_state.basis.to_ortho_basis()[0] if (isinstance(op_in_state.basis, Fwht64Basis) and op_in_state.basis.rad_sign_mask is not None) else antithetic_fwht64_basis(w_row)
+            op_attrs_d.setdefault("walsh_row", w_row); op_attrs_d.setdefault("antithetic_basis", ant_b_op)
             if rewired_in:
                 a_edge = rewired_in[0]
                 if op_in_state.has_row_scale or op_in_state.has_blk64_scale:

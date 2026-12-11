@@ -50,13 +50,9 @@ def _log2_exact(n: int) -> int:
 
 
 def _effective_rad_walsh_mask(walsh_row: int) -> int:
-    """Fold Rademacher-64 base sign mask with antithetic Walsh row into one i64 constant."""
-    wr = walsh_row & 63
-    p, parity, mask = wr >> 1, wr & 1, 0
-    for j in range(64):
-        if ((_RAD_SIGN64_BASE >> j) & 1) ^ (((p & j).bit_count() ^ parity) & 1):
-            mask |= 1 << j
-    return mask
+    """Fold Rademacher-64 base sign mask with canonical bent-twisted antithetic row into one i64 constant."""
+    from .abi_schema import walsh_row_mask64
+    return (_RAD_SIGN64_BASE ^ walsh_row_mask64(walsh_row)) & ((1 << 64) - 1)
 
 
 _TY_META: Dict[str, Tuple[int, str]] = {

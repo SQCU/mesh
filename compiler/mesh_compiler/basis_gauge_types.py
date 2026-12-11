@@ -10,7 +10,7 @@ import math
 import sys
 from typing import Any, Literal, TypedDict, TypeVar, assert_never
 
-from .abi_schema import RAD_SIGN_MASK64
+from .abi_schema import RAD_SIGN_MASK64, recover_walsh_row64 as _recover_walsh_row_from_mask, walsh_row_mask64 as _walsh_row_mask64_local
 
 _E = TypeVar("_E", bound=Enum)
 
@@ -66,6 +66,26 @@ class OrthoBasis:
     @property
     def commutes_with_scalar_norm(self) -> bool:
         return self.kind in (OrthoKind.NONE, OrthoKind.RADEMACHER_FWHT, OrthoKind.PLAIN_FWHT, OrthoKind.PERM, OrthoKind.ROTATION)
+
+    def to_basis_type(
+        self, *, is_transposed: bool = False, theta_id: str = "default", rope_sign: Literal[1, -1] = 1
+    ) -> BasisType:
+        """Lossless projection into the phantom ``BasisType`` ADT inside ``AlgebraicFrame``."""
+        if self.kind == OrthoKind.NONE:
+            return IDENTITY_BASIS_TYPE
+        if self.kind == OrthoKind.ROPE:
+            return RopeBasis(self.perm_id or theta_id, rope_sign)
+        if self.kind in (OrthoKind.PLAIN_FWHT, OrthoKind.RADEMACHER_FWHT):
+            bs = int(self.block_size) or 64
+            rm = int(self.rad_sign_mask) & ((1 << 64) - 1)
+            eff_tr = bool(is_transposed) and (not self.is_self_adjoint)
+            if self.kind == OrthoKind.PLAIN_FWHT and rm == 0:
+                return Fwht64Basis(0, 0, block_size=bs, is_transposed=False)
+            if rm == int(RAD_SIGN_MASK64) and bs == 64 and not eff_tr:
+                return FWHT64_BASIS_TYPE
+            w_row = _recover_walsh_row_from_mask(rm ^ int(RAD_SIGN_MASK64))
+            return Fwht64Basis(w_row if w_row is not None else 0, rm, block_size=bs, is_transposed=eff_tr)
+        return IDENTITY_BASIS_TYPE
 
 
 IDENTITY_BASIS = OrthoBasis()
@@ -123,11 +143,34 @@ class IdentityBasis:
 
 @dataclass(frozen=True)
 class Fwht64Basis:
-    walsh_row: int = 0; rad_sign_mask: int | None = None; kind: Literal["fwht64"] = "fwht64"
+    walsh_row: int = 0; rad_sign_mask: int | None = None
+    block_size: int = 64; is_transposed: bool = False; kind: Literal["fwht64"] = "fwht64"
+
+    @property
+    def effective_rad_sign_mask(self) -> int:
+        if self.rad_sign_mask is not None:
+            return int(self.rad_sign_mask) & ((1 << 64) - 1)
+        return (int(RAD_SIGN_MASK64) ^ _walsh_row_mask64_local(self.walsh_row)) & ((1 << 64) - 1)
+
+    @property
+    def is_self_adjoint(self) -> bool:
+        m = self.effective_rad_sign_mask
+        return m == 0 or m == ((1 << 64) - 1)
+
+    def to_ortho_basis(self, *, axis: int = -1) -> tuple[OrthoBasis, bool]:
+        bs = max(1, int(self.block_size) or 64)
+        nf = 1.0 / math.sqrt(float(bs))
+        if self.rad_sign_mask == 0:
+            return OrthoBasis(OrthoKind.PLAIN_FWHT, axis, bs, 0, None, 0, nf), False
+        m = self.effective_rad_sign_mask
+        return OrthoBasis(OrthoKind.RADEMACHER_FWHT, axis, bs, 0, None, m, nf), bool(self.is_transposed) and (not self.is_self_adjoint)
+
     def pretty(self) -> str:
-        if self.rad_sign_mask is not None and self.walsh_row:
-            return f"FWHT64(row={self.walsh_row},mask={self.rad_sign_mask:#x})"
-        return f"FWHT64(row={self.walsh_row})" if self.walsh_row else "FWHT64"
+        tr = "^T" if self.is_transposed else ""
+        bs_s = f",bs={self.block_size}" if self.block_size != 64 else ""
+        if self.rad_sign_mask is not None and (self.walsh_row or self.rad_sign_mask != int(RAD_SIGN_MASK64)):
+            return f"FWHT64(row={self.walsh_row},mask={self.rad_sign_mask:#x}{bs_s}){tr}"
+        return f"FWHT64(row={self.walsh_row}{bs_s}){tr}" if (self.walsh_row or bs_s) else f"FWHT64{tr}"
 
 @dataclass(frozen=True)
 class RopeBasis:
@@ -143,6 +186,18 @@ BasisType = IdentityBasis | Fwht64Basis | RopeBasis
 IDENTITY_BASIS_TYPE = IdentityBasis()
 FWHT64_BASIS_TYPE = Fwht64Basis()
 
+
+def basis_type_to_ortho_basis(basis: BasisType, *, axis: int = -1) -> tuple[OrthoBasis, bool]:
+    """Lossless lift from ``BasisType`` back to ``(OrthoBasis, is_transposed)``."""
+    if isinstance(basis, IdentityBasis):
+        return IDENTITY_BASIS, False
+    if isinstance(basis, Fwht64Basis):
+        return basis.to_ortho_basis(axis=axis)
+    if isinstance(basis, RopeBasis):
+        return OrthoBasis(OrthoKind.ROPE, axis, 2, 0, basis.theta_id, 0, 1.0), (basis.sign == -1)
+    assert_never(basis)
+
+
 @dataclass(frozen=True)
 class UnitGauge:
     kind: Literal["unit"] = "unit"
@@ -150,14 +205,14 @@ class UnitGauge:
 
 @dataclass(frozen=True)
 class DiagGauge:
-    scale_id: str = "default"; positive: bool = True; kind: Literal["diag"] = "diag"
-    def invert(self) -> DiagInvGauge: return DiagInvGauge(self.scale_id, self.positive)
+    scale_id: str = "default"; positive: bool = True; alpha: float | None = None; kind: Literal["diag"] = "diag"
+    def invert(self) -> DiagInvGauge: return DiagInvGauge(self.scale_id, self.positive, self.alpha)
     def pretty(self) -> str: return f"Diag({self.scale_id},{'+' if self.positive else '±'})"
 
 @dataclass(frozen=True)
 class DiagInvGauge:
-    scale_id: str = "default"; positive: bool = True; kind: Literal["diag_inv"] = "diag_inv"
-    def invert(self) -> DiagGauge: return DiagGauge(self.scale_id, self.positive)
+    scale_id: str = "default"; positive: bool = True; alpha: float | None = None; kind: Literal["diag_inv"] = "diag_inv"
+    def invert(self) -> DiagGauge: return DiagGauge(self.scale_id, self.positive, self.alpha)
     def pretty(self) -> str: return f"DiagInv({self.scale_id},{'+' if self.positive else '±'})"
 
 GaugeType = UnitGauge | DiagGauge | DiagInvGauge
@@ -170,7 +225,10 @@ def invert_gauge(gauge: GaugeType) -> GaugeType:
 
 def adjoint_basis(basis: BasisType) -> BasisType:
     if isinstance(basis, IdentityBasis): return IDENTITY_BASIS_TYPE
-    if isinstance(basis, Fwht64Basis): return basis
+    if isinstance(basis, Fwht64Basis):
+        if basis.is_self_adjoint:
+            return basis
+        return Fwht64Basis(basis.walsh_row, basis.rad_sign_mask, basis.block_size, not basis.is_transposed)
     if isinstance(basis, RopeBasis): return basis.adjoint()
     assert_never(basis)
 
@@ -189,6 +247,20 @@ class AlgebraicFrame:
     def is_positive_gauge(self) -> bool: return True if isinstance(self.gauge, UnitGauge) else bool(self.gauge.positive)
     def invert_gauge(self) -> GaugeType: return invert_gauge(self.gauge)
     def adjoint(self) -> AlgebraicFrame: return AlgebraicFrame(adjoint_basis(self.basis), self.gauge)
+    def to_ortho_basis(self, *, axis: int = -1) -> tuple[OrthoBasis, bool]: return basis_type_to_ortho_basis(self.basis, axis=axis)
+    @classmethod
+    def from_ortho_and_gauge(
+        cls, ortho: OrthoBasis, *, is_transposed: bool = False,
+        scale_id: str = "", positive: bool = True, inverted: bool = False, alpha: float | None = None,
+    ) -> AlgebraicFrame:
+        b = ortho.to_basis_type(is_transposed=is_transposed)
+        if not scale_id:
+            g: GaugeType = UNIT_GAUGE_TYPE
+        elif inverted:
+            g = DiagInvGauge(scale_id, positive=positive, alpha=alpha)
+        else:
+            g = DiagGauge(scale_id, positive=positive, alpha=alpha)
+        return cls(b, g)
     def pretty(self) -> str: return f"({self.basis.pretty()}, {self.gauge.pretty()})"
 
 IDENTITY_FRAME = AlgebraicFrame(IDENTITY_BASIS_TYPE, UNIT_GAUGE_TYPE)

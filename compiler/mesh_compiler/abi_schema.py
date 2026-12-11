@@ -101,6 +101,38 @@ MG_OP_GRAPH_SINKHORN_COMPARE = 127; MG_OP_AIR_KERNEL = 128; MG_OP_UNIFORM_PORT_S
 CODEC_DESC_MAGIC: int = 1 << 31
 RAD_SIGN_MASK64: int = 0x965A3C69A5C3695A
 
+
+def walsh_row_mask64(row_idx: int) -> int:
+    """Canonical degree-2 bent-twisted antithetic sign mask on F_2^6 (r=0 -> 0).
+
+    Linear Walsh characters D_r conjugate through H as block-preserving permutations
+    (H D_r H = +-Pi_p), yielding zero quantization decorrelation under symmetric
+    block-16/32/64 quantizers. Adding a quadratic bent term over (u=j&7, v=j>>3)
+    produces a bijective 64-entry nonlinear family whose pairwise H(S_l S_l')H
+    spectrum is dense, collapsing L-layer cumulative MSE from O(L^2) to O(L).
+    """
+    wr = int(row_idx) & 63
+    if wr == 0:
+        return 0
+    a = ((wr & 7) << 1) | 1
+    b = (((wr >> 3) & 7) << 1) | 1
+    m = 0
+    for j in range(64):
+        u, v = j & 7, (j >> 3) & 7
+        quad = (((u * a) ^ (v * b)) & (u ^ (v << 1))).bit_count() & 1
+        lin = (wr & j).bit_count() & 1
+        if quad ^ lin:
+            m |= 1 << j
+    return m
+
+
+_WALSH_ROW_MASKS64: tuple[int, ...] = tuple(walsh_row_mask64(r) for r in range(64))
+_WALSH_ROW_BY_MASK64: dict[int, int] = {m: r for r, m in enumerate(_WALSH_ROW_MASKS64)}
+
+
+def recover_walsh_row64(xor_mask: int) -> int | None:
+    return _WALSH_ROW_BY_MASK64.get(int(xor_mask) & ((1 << 64) - 1))
+
 SYM_UNIFORM_16_MAG: tuple[float, ...] = tuple(round((2 * i + 1) / 15.0, 4) for i in range(8))
 SYM_UNIFORM_16_MID: tuple[float, ...] = tuple(round(0.5 * (a + b), 4) for a, b in zip(SYM_UNIFORM_16_MAG[:-1], SYM_UNIFORM_16_MAG[1:]))
 SYM_UNIFORM_16: tuple[float, ...] = tuple(-x for x in reversed(SYM_UNIFORM_16_MAG)) + SYM_UNIFORM_16_MAG
@@ -944,7 +976,7 @@ __all__ = sorted({
     "ALL_POD_STRUCT_SPECS", "ATOM_SPECS", "ATOM_SPEC_BY_NAME", "AbiVerificationReport", "AtomId", "AtomSpec", "BasisKind", "BitFieldLayout", "BitFieldSpec",
     "CANONICAL_CTYPES_MAP", "CODEC_DESC_LAYOUT", "CODEC_DESC_MAGIC", "CodecDescriptor", "DYADIC_LUT2_I8", "EDGE_BUFFER_ALIGN_BYTES", "FP4_E2M1_LUT", "FP4_E2M1_MAG", "FP4_E2M1_MID", "FP4_E2M1_PACKED_2X_U32", "FractionalRoPEGeometry",
     "SYM_UNIFORM_16", "SYM_UNIFORM_16_MAG", "SYM_UNIFORM_16_MID", "SYM_UNIFORM_4", "SYM_UNIFORM_4_MAG", "SYM_UNIFORM_4_MID", "LutKind", "MESH_HAD_I6_BLK_BYTES", "MESH_HAD_I6_BLK_ELEMS", "MESH_HAD_I6_BLKS_PAGE", "MESH_HAD_I8_BLK_BYTES",
-    "RAD_SIGN_MASK64", "SPARSE_DTYPE_SPECS", "STREAM_LUT2_I8_DEFAULT",
+    "RAD_SIGN_MASK64", "SPARSE_DTYPE_SPECS", "STREAM_LUT2_I8_DEFAULT", "walsh_row_mask64", "recover_walsh_row64",
     "MESH_HAD_I8_BLK_ELEMS", "MESH_HAD_I8_BLKS_PAGE", "MESH_PAGE_BYTES", "MESH_TILE_QUANTUM", "METAL_HEADER_STRUCT_SPECS",
     "WIRE_CODEC_PAGE_SPEC", "is_compressed_wire_codec", "resolve_wire_page_spec", "MG_OP_MACRO_DOMAINS", "MG_TILE_AWAIT_FOLD_DESC_SPEC", "MG_TILE_FLAG_AUX_WELFORD3",
     "MG_TILE_FLAG_SPIN_WAIT", "MG_TILE_PUBLISH_DESC_SPEC", "MatmulTileFactorization", "MgOpParityReport",
