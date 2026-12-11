@@ -2352,11 +2352,12 @@ def solve_graph_lowering_plan(
         nd_u, sp_u, ch_u = ir_graph.nodes[u], specs[u], ch_idx[u]
         if not isinstance(sp_u.op, ContractOp):
             continue
+        is_act_act_u = str(nd_u.attrs.get("op_kind", "")).strip().lower() in ("linear_dw", "grouped_moe_bwd_dw")
         for ii_w, inp_w in enumerate(nd_u.inputs):
             if inp_w is None:
                 continue
             val_w = ir_graph.values.get(inp_w)
-            if _is_weight_value(val_w) or (val_w is None and sp_u.weight_codec is not None and ii_w >= 1):
+            if _is_weight_value(val_w) or (not is_act_act_u and sp_u.weight_codec is not None and ii_w >= 1):
                 sw_cons_dp.setdefault(inp_w, []).append((u, ch_u))
     sw_conflicts: list[tuple[str, int, int]] = []
     for w_nm, c_list in sorted(sw_cons_dp.items()):
@@ -4670,10 +4671,11 @@ def compile_to_solved_tile_graph(
         raw_alg_eps = nd.attrs.get("epilogue_ops", ())
         alg_eps = tuple(str(e).strip().lower() for e in raw_alg_eps if str(e).strip()) if isinstance(raw_alg_eps, (tuple, list)) else ()
         eo, ep_ops, rewired_in, orig_act_in = eff_out_idx[u], tuple(dict.fromkeys((*alg_eps, *ep_ops_idx[u]))), [], None
+        is_act_act = str(nd.attrs.get("op_kind", "")).strip().lower() in ("linear_dw", "grouped_moe_bwd_dw")
         for ii, inp in enumerate(nd.inputs):
             if inp is None: continue
             val = mg.values.get(inp)
-            if _is_weight_value(val) or (val is None and sp.weight_codec is not None and ii >= 1 and inp not in prod_ir and inp not in req_in_set):
+            if _is_weight_value(val) or (not is_act_act and sp.weight_codec is not None and ii >= 1 and inp not in prod_ir and inp not in req_in_set):
                 if inp not in estate:
                     ish, iel = _infer_edge_shape_and_elems(inp, mg.values)
                     _reg_edge(inp, ish, iel, _infer_external_value_state(val) if val is not None else ch.input_state, None, 0.0, True)
