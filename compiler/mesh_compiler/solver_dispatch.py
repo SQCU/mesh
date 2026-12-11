@@ -166,7 +166,25 @@ def _emit_apple_nax_contract(prog: TileMonoidProgram, plan: ParetoTilePlan, node
         raise ValueError(f"APPLE_NAX({prog.name!r}): contraction has no weight codec or RHS domain")
     ta = prog.op.trans_a if isinstance(prog.op, ContractOp) else bool(meta.get("trans_a", False))
     tb = prog.op.trans_b if isinstance(prog.op, ContractOp) else bool(meta.get("trans_b", True))
+    lay_a = prog.inputs[0].layout if prog.inputs else None
+    lay_b = prog.inputs[1].layout if len(prog.inputs) >= 2 else None
+    lay_o = prog.epilogue.out_type.layout if prog.epilogue.out_type is not None else None
+    lay_kw: dict[str, Any] = {"layout_a": lay_a, "layout_b": lay_b, "layout_o": lay_o}
+    lay_tag_parts: list[str] = []
+    for l_pfx, l_obj, d_sr, d_sc in (
+        ("la", lay_a, 1 if ta else int(prog.k), int(prog.m) if ta else 1),
+        ("lb", lay_b, int(prog.k) if tb else 1, 1 if tb else int(prog.n)),
+        ("lo", lay_o, int(prog.n), 1),
+    ):
+        if l_obj is not None and len(l_obj.strides) >= 2:
+            eb_l = max(1, int(l_obj.elem_bytes))
+            off_l = int(l_obj.offset_bytes) // eb_l
+            sr_l, sc_l = int(l_obj.strides[-2]), int(l_obj.strides[-1])
+            if sr_l != d_sr or sc_l != d_sc or off_l != 0:
+                lay_tag_parts.append(f"{l_pfx}_{sr_l}_{sc_l}_{off_l}")
+    lsfx = ("_" + "_".join(lay_tag_parts)) if lay_tag_parts else ""
     tsfx = f"_t{int(ta)}{int(tb)}" if (ta or not tb) else ""
+    tsfx = f"{tsfx}{lsfx}"
     skip_fwht, exec_cd = bool(meta.get("skip_fwht", False)), str(plan.exec_codomain).strip().lower()
     coh_out = bool(meta.get("coherent_out", False))
     coh_out_vol = bool(meta.get("coherent_out_volatile", True))
@@ -231,7 +249,7 @@ def _emit_apple_nax_contract(prog: TileMonoidProgram, plan: ParetoTilePlan, node
             skip_mask_block=(smb if is_direct_hw else 0),
             mr_strata=mr_strata_arg,
             mr_unsigned=bool(mr is not None and mr.unsigned_intra_block),
-            out_radix_pack=out_rp, coherent_out=coh_out, coherent_out_volatile=coh_out_vol, split_k=splits, **sp_kw,
+            out_radix_pack=out_rp, coherent_out=coh_out, coherent_out_volatile=coh_out_vol, split_k=splits, **lay_kw, **sp_kw,
         )
         if mr is not None:
             extra_md = (("logical_bm", bm * int(mr.row_pack)), ("logical_bn", bn * int(mr.col_pack))) + extra_md
@@ -241,7 +259,7 @@ def _emit_apple_nax_contract(prog: TileMonoidProgram, plan: ParetoTilePlan, node
         if a_atom == "i8" or b_atom == "i8":
             raise ValueError(f"APPLE_NAX({prog.name!r}): forbidden bare dense INT8 materialization across all tiles")
         k_kind = "air_dyn" if (pub_mode or coh_out or smb > 0 or is_sparse_moe or splits > 1) else "gemm_bf16"
-        spec = mb.emit_nax_composed_gemm(f"air_nax_gemm_{prog.name}_{bm}x{bn}_sg{nsg}{f'_sm{smb}' if smb > 0 else ''}{sk_sfx}{tsfx}{sfx}", K=int(prog.k), N=int(prog.n), BM=bm, BN=bn, atom_a=a_atom, atom_b=b_atom, nsg=nsg, M_exact=int(prog.m), trans_a=ta, trans_b=tb, pub_mode=pub_mode, publish_wire_codec=pwc, epilogue_spec=ep_spec, plan=plan, sram_budget_bytes=sram_b, spec_kind=k_kind, buf_names={"A_lo": "X", "W_data": "W", "sA": "SX", "sW": "SW", "O": "Y"}, skip_mask_block=smb, coherent_out=coh_out, coherent_out_volatile=coh_out_vol, split_k=splits, **sp_kw)
+        spec = mb.emit_nax_composed_gemm(f"air_nax_gemm_{prog.name}_{bm}x{bn}_sg{nsg}{f'_sm{smb}' if smb > 0 else ''}{sk_sfx}{tsfx}{sfx}", K=int(prog.k), N=int(prog.n), BM=bm, BN=bn, atom_a=a_atom, atom_b=b_atom, nsg=nsg, M_exact=int(prog.m), trans_a=ta, trans_b=tb, pub_mode=pub_mode, publish_wire_codec=pwc, epilogue_spec=ep_spec, plan=plan, sram_budget_bytes=sram_b, spec_kind=k_kind, buf_names={"A_lo": "X", "W_data": "W", "sA": "SX", "sW": "SW", "O": "Y"}, skip_mask_block=smb, coherent_out=coh_out, coherent_out_volatile=coh_out_vol, split_k=splits, **lay_kw, **sp_kw)
         if is_sparse_moe or coh_out or splits > 1:
             extra_md = (("dyn_args", tuple(spec.dyn_args)),) + extra_md
     else:
@@ -251,7 +269,7 @@ def _emit_apple_nax_contract(prog: TileMonoidProgram, plan: ParetoTilePlan, node
             tuple((s.k_start, s.k_len, s.micro, s.stream_prefix or f"w_s{si}_") for si, s in enumerate(tspec.strata))
             if len(tspec.strata) >= 2 else ((0, int(prog.k), tspec.strata[0].micro, "w_"),)
         )
-        spec = mb.emit_nax_composed_gemm(f"air_nax_bf16_pipe_{prog.name}_{bm}x{bn}_sg{nsg}{sk_sfx}{tsfx}{sfx}", K=int(prog.k), N=int(prog.n), BM=bm, BN=bn, atom_a="bf16", atom_b="bf16", strata=nax_st, nsg=nsg, bk_step=int(plan.bk), sram_budget_bytes=sram_b, plan=plan, M_exact=int(prog.m), trans_a=ta, trans_b=tb, pub_mode=pub_mode, publish_wire_codec=pwc, epilogue_spec=ep_spec, spec_kind="air_dyn", buf_names={"A_lo": "X", "O": "Y"}, coherent_out=coh_out, coherent_out_volatile=coh_out_vol, split_k=splits, **sp_kw)
+        spec = mb.emit_nax_composed_gemm(f"air_nax_bf16_pipe_{prog.name}_{bm}x{bn}_sg{nsg}{sk_sfx}{tsfx}{sfx}", K=int(prog.k), N=int(prog.n), BM=bm, BN=bn, atom_a="bf16", atom_b="bf16", strata=nax_st, nsg=nsg, bk_step=int(plan.bk), sram_budget_bytes=sram_b, plan=plan, M_exact=int(prog.m), trans_a=ta, trans_b=tb, pub_mode=pub_mode, publish_wire_codec=pwc, epilogue_spec=ep_spec, spec_kind="air_dyn", buf_names={"A_lo": "X", "O": "Y"}, coherent_out=coh_out, coherent_out_volatile=coh_out_vol, split_k=splits, **lay_kw, **sp_kw)
         extra_md = (("dyn_args", tuple(spec.dyn_args)),) + extra_md
     cdiv = lambda a, d: (int(a) + int(d) - 1) // max(1, int(d))
     emd0 = dict(extra_md)

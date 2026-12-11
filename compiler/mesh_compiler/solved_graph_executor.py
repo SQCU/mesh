@@ -85,10 +85,17 @@ def auto_pack_weights(solved: Any, param_tensors: Mapping[str, torch.Tensor] | N
     """Auto-pack ``CodecExpr`` weight streams once when not pre-supplied by the caller."""
     if packed_weights is not None or not param_tensors:
         return packed_weights
-    if any(
-        isinstance(getattr(op.tile_program, "weight_codec", None), CodecExpr)
-        or isinstance(dict(getattr(op, "attrs", ()) or ()).get("weight_codec"), CodecExpr)
-        for op in getattr(solved, "ops", ())
+    if (
+        any(
+            isinstance(getattr(op.tile_program, "weight_codec", None), CodecExpr)
+            or isinstance(dict(getattr(op, "attrs", ()) or ()).get("weight_codec"), CodecExpr)
+            for op in getattr(solved, "ops", ())
+        )
+        or (getattr(solved, "solver_ledger", None) is not None and bool(solved.solver_ledger.get("shared_weight_frame_variants", "graph")))
+        or any(
+            w not in param_tensors or (w in getattr(solved, "edges", {}) and solved.edges[w].state.is_fwht64)
+            for w in getattr(solved, "weight_edges", ())
+        )
     ):
         from .codec_optimizer import pack_weights_for_solved_graph
         return pack_weights_for_solved_graph(solved, param_tensors)

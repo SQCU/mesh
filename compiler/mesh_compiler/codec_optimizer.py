@@ -938,6 +938,7 @@ class PackedWeightEntry:
 class PackedWeightBundle:
     node_sku: str; packed_tensors: dict[str, Any]; entries: dict[str, PackedWeightEntry]; packed_bytes: int; raw_bytes: int
     aligned_packed_bytes: int = 0; fwht64_absorbed_edges: tuple[str, ...] = (); align_bytes: int = EDGE_BUFFER_ALIGN_BYTES
+    frame_variants: tuple[tuple[str, str, str], ...] = ()
     @property
     def compression_ratio(self) -> float: return 1.0 if self.packed_bytes <= 0 else float(self.raw_bytes) / float(self.packed_bytes)
     def to_summary_dict(self) -> dict[str, Any]:
@@ -946,6 +947,7 @@ class PackedWeightBundle:
             "packed_bytes": int(self.packed_bytes), "aligned_packed_bytes": int(self.aligned_packed_bytes),
             "compression_ratio": round(self.compression_ratio, 4), "align_bytes": int(self.align_bytes),
             "fwht64_absorbed_edges": list(self.fwht64_absorbed_edges),
+            "frame_variants": [{"variant_edge": v, "base_edge": b, "frame_key": fk} for v, b, fk in self.frame_variants],
             "entries": {k: {f: list(e.shape) if f == "shape" else getattr(e, f) for f in ("state_dict_key", "shape", "num_elems", "codec_label", "exec_codomain", "basis", "fwht64_absorbed", "raw_bytes", "packed_bytes", "aligned_bytes", "byte_offset", "tail_scale_offset_bytes", "align_bytes", "storage_dtype", "scale_count")} for k, e in self.entries.items()},
         }
 
@@ -1860,21 +1862,42 @@ def pack_weights_for_solved_graph(
                 eff_state[b_edge] = w_base_t.to(raw_orig.dtype).contiguous()
                 eff_state[v_edge] = v_pad.to(raw_orig.dtype).contiguous()
                 eff_state[u_edge] = u_pad.to(raw_orig.dtype).contiguous()
+    variant_sd_keys: dict[str, str] = {}
+    frame_variants_list: list[tuple[str, str, str]] = []
+    sw_vars = solved.solver_ledger.get("shared_weight_frame_variants", "graph") if getattr(solved, "solver_ledger", None) is not None else None
+    if isinstance(sw_vars, Mapping):
+        for v_edge, v_info in sorted(sw_vars.items()):
+            if not isinstance(v_info, Mapping) or v_info.get("mode") != "per_frame_variant":
+                continue
+            base_e = str(v_info.get("base_edge", ""))
+            if not base_e:
+                continue
+            frame_variants_list.append((str(v_edge), base_e, str(v_info.get("frame_key", ""))))
+            if v_edge not in eff_state:
+                base_sd = _resolve_sd_key(base_e, eff_state, weight_key_map)
+                eff_state[v_edge] = eff_state[base_sd]
+                variant_sd_keys[str(v_edge)] = base_sd
     packed, entries, fwht_edges, cursor, tot_p, tot_r = {}, {}, [], 0, 0, 0
     dt_map = {"f32": (torch.float32, "fp32"), "fp32": (torch.float32, "fp32"), "float32": (torch.float32, "fp32"), "f16": (torch.float16, "fp16"), "fp16": (torch.float16, "fp16"), "float16": (torch.float16, "fp16"), "mpp_f16": (torch.float16, "fp16")}
     with allow_compiler_frontend("pack_weights_for_solved_graph"):
+        from .basis_gauge_types import Fwht64Basis
         for ename in w_edges:
             st, sd_key = solved.edges[ename].state, _resolve_sd_key(ename, eff_state, weight_key_map)
+            rec_sd_key = variant_sd_keys.get(ename, sd_key)
             if not isinstance(raw := eff_state[sd_key], torch.Tensor): raise TypeError(f"Weight edge {ename!r} must be a torch.Tensor")
             w_raw = raw.detach()
             sh, nel, rbytes = tuple(int(d) for d in w_raw.shape), int(w_raw.numel()), int(w_raw.numel() * w_raw.element_size())
+            out_had_basis: Any = None
             if w_raw.ndim == 2 and sh[0] >= 64 and (sh[0] % 64) == 0:
                 consumer_out_bases: list[Any] = []
                 for op in solved.ops:
                     if ename in op.in_edges and op.out_edges and (oe := solved.edges.get(op.out_edges[0])) is not None:
                         if oe.state.is_fwht64:
-                            ob_l = oe.state.codec.unwrap_transforms().ortho_bases if isinstance(oe.state.codec, CodecExpr) else ()
-                            consumer_out_bases.append(ob_l[0] if ob_l else ca.RAD_FWHT64_BASIS)
+                            if isinstance(oe.state.basis, Fwht64Basis):
+                                consumer_out_bases.append(oe.state.basis.to_ortho_basis()[0])
+                            else:
+                                ob_l = oe.state.codec.unwrap_transforms().ortho_bases if isinstance(oe.state.codec, CodecExpr) else ()
+                                consumer_out_bases.append(ob_l[0] if ob_l else ca.RAD_FWHT64_BASIS)
                         else:
                             consumer_out_bases.append(None)
                 unique_out_bases = list(dict.fromkeys(consumer_out_bases))
@@ -1883,7 +1906,7 @@ def pack_weights_for_solved_graph(
                 if out_had_basis is not None:
                     w_raw = _apply_ortho_torch(w_raw.float().transpose(0, 1).contiguous(), out_had_basis, inverse=False).transpose(0, 1).contiguous().to(w_raw.dtype)
             cexpr = (
-                ((codec_exprs.get(ename) or codec_exprs.get(sd_key)) if codec_exprs else None)
+                ((codec_exprs.get(ename) or codec_exprs.get(rec_sd_key)) if codec_exprs else None)
                 or next((ce for op in solved.ops if ename in op.in_edges for ce in (getattr(op.tile_program, "weight_codec", None), dict(op.attrs).get("weight_codec"), dict(op.attrs).get("codec_expr"), getattr(op.orig_ir_node, "attrs", {}).get("weight_codec") if op.orig_ir_node else None, getattr(op.orig_ir_node, "attrs", {}).get("codec_expr") if op.orig_ir_node else None) if isinstance(ce, CodecExpr)), None)
                 or (st.codec if isinstance(st.codec, CodecExpr) else None)
             )
@@ -1901,7 +1924,7 @@ def pack_weights_for_solved_graph(
                 )
                 act_rms_w: torch.Tensor | None = None
                 if activation_stats:
-                    raw_as: Any = activation_stats.get(ename) or activation_stats.get(sd_key)
+                    raw_as: Any = activation_stats.get(ename) or activation_stats.get(rec_sd_key)
                     if raw_as is None:
                         for op in solved.ops:
                             if ename in op.in_edges and op.in_edges:
@@ -1914,7 +1937,7 @@ def pack_weights_for_solved_graph(
                     elif isinstance(raw_as, torch.Tensor):
                         act_rms_w = raw_as
                 pt, s_offsets = pack_codec_streams_for_micro_ir(w_raw, cexpr, align_bytes=EDGE_BUFFER_ALIGN_BYTES, absorb_fwht64=True, per_row_i8=use_per_row_i8, act_rms=act_rms_w)
-                pb, sdt, did_fwht, eff_label = int(pt.numel()), cexpr.label(), bool(is_had), cexpr.label()
+                pb, sdt, did_fwht, eff_label = int(pt.numel()), cexpr.label(), bool(is_had or out_had_basis is not None), cexpr.label()
                 if did_fwht: fwht_edges.append(ename)
             else:
                 if is_had and nel > 0:
@@ -1922,6 +1945,8 @@ def pack_weights_for_solved_graph(
                         b for b in (cexpr.unwrap_transforms().ortho_bases if cexpr is not None else ())
                         if b.kind in (OrthoKind.PLAIN_FWHT, OrthoKind.RADEMACHER_FWHT) and int(b.block_size) == 64
                     )
+                    if not in_ob and isinstance(st.basis, Fwht64Basis):
+                        in_ob = (st.basis.to_ortho_basis()[0],)
                     if in_ob:
                         ww_f = w_raw.float()
                         for b_in in in_ob:
@@ -1930,7 +1955,7 @@ def pack_weights_for_solved_graph(
                     else:
                         ww, did_fwht = (absorb_fwht64_into_linear_weight(w_raw, side="in") if w_raw.ndim >= 2 else fwht64_blocks(w_raw, dim=-1)), True
                 else:
-                    ww, did_fwht = w_raw, False
+                    ww, did_fwht = w_raw, bool(out_had_basis is not None)
                 if did_fwht: fwht_edges.append(ename)
                 if ck in ("zero", "null", "null_support", "atom_zero"): pt, pb, sdt = torch.empty((0,), dtype=torch.uint8, device=w_raw.device), 0, "zero"
                 else:
@@ -1939,8 +1964,8 @@ def pack_weights_for_solved_graph(
             boff, abytes = align_up_bytes(cursor, EDGE_BUFFER_ALIGN_BYTES), align_up_bytes(pb, EDGE_BUFFER_ALIGN_BYTES)
             cursor, tot_p, tot_r = boff + abytes, tot_p + pb, tot_r + rbytes
             packed[ename] = pt
-            entries[ename] = PackedWeightEntry(ename, sd_key, sh, nel, eff_label, st.exec_codomain, "fwht64" if is_had else ("rope" if st.is_rope else "identity"), did_fwht, rbytes, pb, abytes, boff, tsoff, EDGE_BUFFER_ALIGN_BYTES, sdt, sc_cnt, s_offsets, cexpr)
-    return PackedWeightBundle(str(solved.node_sku), packed, entries, tot_p, tot_r, cursor, tuple(fwht_edges), EDGE_BUFFER_ALIGN_BYTES)
+            entries[ename] = PackedWeightEntry(ename, rec_sd_key, sh, nel, eff_label, st.exec_codomain, "fwht64" if (is_had or out_had_basis is not None) else ("rope" if st.is_rope else "identity"), did_fwht, rbytes, pb, abytes, boff, tsoff, EDGE_BUFFER_ALIGN_BYTES, sdt, sc_cnt, s_offsets, cexpr)
+    return PackedWeightBundle(str(solved.node_sku), packed, entries, tot_p, tot_r, cursor, tuple(fwht_edges), EDGE_BUFFER_ALIGN_BYTES, tuple(frame_variants_list))
 
 __all__ = [
     "SYM_UNIFORM_16", "LayerCodecAssignment", "LayerCodecCandidate", "LayerCodecSpec",

@@ -328,3 +328,243 @@ def test_unfolded_diagonal_gauge_calibrated_stats_and_snr_gain_02_l32_l34() -> N
         snr_live = 10.0 * math.log10(float(y_ref.pow(2).mean()) / max(1e-12, float((y_live.float() - y_ref).pow(2).mean())))
         snr_live_un = 10.0 * math.log10(float(y_ref.pow(2).mean()) / max(1e-12, float((y_live_un.float() - y_ref).pow(2).mean())))
         assert snr_live > snr_live_un + 3.0, f"Live Metal GPU DiagonalGauge SNR ({snr_live:.2f} dB) must beat ungauged ({snr_live_un:.2f} dB) by >3 dB"
+
+
+def test_shared_weight_multi_consumer_frame_coherence_order_independent_02_l39_l40() -> None:
+    """Shared weight W consumed by Identity-frame op and FWHT64-frame op (both orders) yields identical, numerically exact live GPU outputs."""
+    from mesh_compiler.graph_lowering_dp import HAD64_BF16_STATE, STD_BF16_STATE
+
+    with allow_compiler_frontend("test_02_l39_l40_setup"):
+        torch.manual_seed(3940)
+        m_dim, n_dim, k_dim = 32, 128, 128
+        x_id = torch.randn(m_dim, k_dim, dtype=torch.bfloat16)
+        x_had_raw = torch.randn(m_dim, k_dim, dtype=torch.bfloat16)
+        w_shared = (torch.randn(n_dim, k_dim, dtype=torch.float32) * (1.0 / math.sqrt(k_dim))).to(torch.bfloat16)
+        ref_id = x_id.float() @ w_shared.float().T
+        ref_had = x_had_raw.float() @ w_shared.float().T
+
+    def _build_and_run(reverse_order: bool) -> tuple[Any, Any, torch.Tensor, torch.Tensor]:
+        n_id = IRNode(
+            kind=MG_OP_LINEAR, mg_dtype=0, inputs=["x_id", "w_shared"], outputs=["y_id"],
+            u=[m_dim, n_dim, k_dim, 0, 0, 0, 0, 0],
+            attrs={"node_id": "lin_id", "weight_codec": ca.ATOM_WIRE_BF16},
+            op=ContractOp(),
+        )
+        n_had = IRNode(
+            kind=MG_OP_LINEAR, mg_dtype=0, inputs=["x_had", "w_shared"], outputs=["y_had"],
+            u=[m_dim, n_dim, k_dim, 0, 0, 0, 0, 0],
+            attrs={"node_id": "lin_had", "weight_codec": ca.OrthoWrap(ca.RAD_FWHT64_BASIS, ca.ATOM_WIRE_BF16)},
+            op=ContractOp(),
+        )
+        nodes = [n_had, n_id] if reverse_order else [n_id, n_had]
+        g = MeshIRGraph(
+            values={
+                "x_id": IRValue("x_id", (m_dim, k_dim), 0, m_dim * k_dim * 2, buf_kind=1),
+                "x_had": IRValue("x_had", (m_dim, k_dim), 0, m_dim * k_dim * 2, buf_kind=1),
+                "w_shared": IRValue("w_shared", (n_dim, k_dim), 0, n_dim * k_dim * 2, buf_kind=0),
+                "y_id": IRValue("y_id", (m_dim, n_dim), 0, m_dim * n_dim * 2, buf_kind=1),
+                "y_had": IRValue("y_had", (m_dim, n_dim), 0, m_dim * n_dim * 2, buf_kind=1),
+            },
+            nodes=nodes,
+        )
+        solved = compile_to_solved_tile_graph(
+            g, M5_MAX_NODE, input_names=("x_id", "x_had"), output_names=("y_id", "y_had"),
+        )
+        bundle = co.pack_weights_for_solved_graph(solved, {"w_shared": w_shared})
+        cg = CompiledMetalSolvedGraph(solved, param_tensors={"w_shared": w_shared}, packed_weights=bundle)
+        outs = cg(x_id, x_had_raw)
+        assert isinstance(outs, (tuple, list)) and len(outs) == 2
+        return solved, bundle, outs[0].float(), outs[1].float()
+
+    s_fwd, b_fwd, y_id_fwd, y_had_fwd = _build_and_run(reverse_order=False)
+    s_rev, b_rev, y_id_rev, y_had_rev = _build_and_run(reverse_order=True)
+
+    # Both orders must detect the shared-weight conflict, emit identical deterministic variant edge sets, and account VRAM.
+    assert len(s_fwd.dp_plan.shared_weight_conflicts) == 1
+    assert s_fwd.dp_plan.shared_weight_conflicts[0][0] == "w_shared"
+    assert s_fwd.dp_plan.shared_weight_conflicts[0][1] == 2
+    assert set(s_fwd.weight_edges) == set(s_rev.weight_edges)
+    assert len(s_fwd.weight_edges) == 2
+    assert len(b_fwd.frame_variants) == 2 and b_fwd.frame_variants == b_rev.frame_variants
+    assert b_fwd.packed_bytes == 2 * (n_dim * k_dim * 2)
+
+    with allow_compiler_frontend("test_02_l39_l40_check"):
+        for tag, y_id, y_had in (("fwd", y_id_fwd, y_had_fwd), ("rev", y_id_rev, y_had_rev)):
+            rel_id = float((y_id - ref_id).norm() / ref_id.norm().clamp_min(1e-6))
+            rel_had = float((y_had - ref_had).norm() / ref_had.norm().clamp_min(1e-6))
+            assert rel_id < 0.02, f"{tag} Identity consumer rel_err={rel_id:.4f}"
+            assert rel_had < 0.02, f"{tag} FWHT64 consumer rel_err={rel_had:.4f}"
+        # Strict order-independence on live GPU outputs
+        assert torch.allclose(y_id_fwd, y_id_rev, atol=1e-4, rtol=1e-4)
+        assert torch.allclose(y_had_fwd, y_had_rev, atol=1e-4, rtol=1e-4)
+
+    # Also verify Option (a) under tight VRAM budget: same input frame, differing output frames -> shared image + epilogue seam.
+    g_out_diff = MeshIRGraph(
+        values={
+            "x0": IRValue("x0", (m_dim, k_dim), 0, m_dim * k_dim * 2, buf_kind=1),
+            "x1": IRValue("x1", (m_dim, k_dim), 0, m_dim * k_dim * 2, buf_kind=1),
+            "w_s": IRValue("w_s", (n_dim, k_dim), 0, n_dim * k_dim * 2, buf_kind=0),
+            "y0": IRValue("y0", (m_dim, n_dim), 0, m_dim * n_dim * 2, buf_kind=1),
+            "y1": IRValue("y1", (m_dim, n_dim), 0, m_dim * n_dim * 2, buf_kind=1),
+        },
+        nodes=[
+            IRNode(kind=MG_OP_LINEAR, mg_dtype=0, inputs=["x0", "w_s"], outputs=["y0"], u=[m_dim, n_dim, k_dim, 0, 0, 0, 0, 0], attrs={"node_id": "c0", "weight_codec": ca.OrthoWrap(ca.RAD_FWHT64_BASIS, ca.ATOM_WIRE_BF16)}, op=ContractOp()),
+            IRNode(kind=MG_OP_LINEAR, mg_dtype=0, inputs=["x1", "w_s"], outputs=["y1"], u=[m_dim, n_dim, k_dim, 0, 0, 0, 0, 0], attrs={"node_id": "c1", "weight_codec": ca.OrthoWrap(ca.RAD_FWHT64_BASIS, ca.ATOM_WIRE_BF16)}, op=ContractOp()),
+        ],
+    )
+    solved_a = compile_to_solved_tile_graph(
+        g_out_diff, M5_MAX_NODE, input_names=("x0", "x1"), output_names=("y0", "y1"),
+        pinned_edge_states={"y0": STD_BF16_STATE, "y1": HAD64_BF16_STATE},
+        memory_budget_bytes=n_dim * k_dim * 2 + 8192,
+    )
+    sw_led = solved_a.solver_ledger.get("shared_weight_frame_variants", "graph")
+    assert isinstance(sw_led, dict) and sw_led.get("w_s", {}).get("mode") == "shared_image_plus_epilogue_seam"
+    assert solved_a.weight_edges == ("w_s",)
+    assert any(op.is_inserted_seam and op.out_edges == ("y1",) for op in solved_a.ops)
+
+
+def test_layout_morphism_swizzle_and_strided_lowering_sm120_and_air_02_l45() -> None:
+    """Verify multi-stage LayoutMorphism.emit_swizzle_expr and strided TensorType.layout lower in SM120 and AIR."""
+    from dataclasses import replace as dc_replace
+    from mesh_compiler.air_emitter import AirModuleBuilder, _emit_air_swizzle_offset
+    from mesh_compiler.contract_ir import MixedTensorDomain, TensorAtom, TensorContract
+    from mesh_compiler.hardware_model import RTX_5090_NODE, find_air_toolchain
+    from mesh_compiler.sm120_nvrtc_runtime import emit_smem_swizzle_fn
+    from mesh_compiler.sm120_tc_jit import lower_tc_gemm_to_sm120_cuda
+    from mesh_compiler.tile_monoid_ir import (
+        LayoutMorphism, lift_contract_to_tile_ir, pass_elaborate_multi_stratum_domains, pass_select_pareto_tile_plans,
+    )
+
+    # 1. Multi-stage GF(2)^k swizzle lowers via LayoutMorphism.emit_swizzle_expr in both CUDA & AIR64
+    l_s1 = LayoutMorphism((64, 64), (64, 1), elem_bytes=2, swizzle_bits=3, swizzle_base=4, swizzle_shift=7)
+    l_s2 = LayoutMorphism((64, 64), (64, 1), elem_bytes=2, swizzle_bits=2, swizzle_base=4, swizzle_shift=9)
+    l_multi = l_s1.compose(l_s2)
+    assert len(l_multi.effective_swizzle_stages) == 2
+    cuda_swz, cuda_tag = emit_smem_swizzle_fn("tc_swz_multi", l_multi)
+    assert cuda_tag == "swz_m2_xor" and ">> 9" in cuda_swz and ">> 7" in cuda_swz
+    air_swz = _emit_air_swizzle_offset(l_multi, "%off_b", out_var="%off_swz")
+    assert "lshr i32 %off_b, 9" in air_swz and "lshr i32 %off_b_swz_0, 7" in air_swz and "xor i32" in air_swz
+
+    # 2. Custom strided/offset LayoutMorphism on A, B, O lowers cleanly into SM120 TC GEMM CUDA
+    ec = TensorContract.from_matmul((64, 128), (128, 128), trans_a=False, trans_b=True, a_domain=MixedTensorDomain.uniform(128, TensorAtom.BF16), b_domain=MixedTensorDomain.uniform(128, TensorAtom.BF16))
+    prog = lift_contract_to_tile_ir(ec)
+    lay_a_slice = LayoutMorphism((64, 128), (256, 1), elem_bytes=2, offset_bytes=64 * 2)
+    lay_o_stride = LayoutMorphism((64, 128), (192, 1), elem_bytes=2, offset_bytes=16 * 2)
+    prog_strided = dc_replace(
+        prog,
+        inputs=(dc_replace(prog.inputs[0], layout=lay_a_slice), prog.inputs[1]),
+        epilogue=dc_replace(prog.epilogue, out_type=dc_replace(prog.epilogue.out_type, layout=lay_o_stride)),
+    )
+    solved_p = pass_select_pareto_tile_plans(pass_elaborate_multi_stratum_domains(prog_strided, RTX_5090_NODE), RTX_5090_NODE)
+    k_src = lower_tc_gemm_to_sm120_cuda(solved_p, plan=solved_p.selected_plan)
+    assert "(int64_t)gr * 256 + gc" in k_src.cuda_source
+    assert "+ 64" in k_src.cuda_source
+    assert "(int64_t)r0 * 192" in k_src.cuda_source
+    assert any(f.startswith("layout_a=") for f in k_src.features)
+    assert any(f.startswith("layout_o=") for f in k_src.features)
+
+    # 3. Custom strided/offset LayoutMorphism compiles to valid Apple AIR64 metallib
+    from mesh_compiler.air_emitter import compile_air_metallib
+    from mesh_compiler.solver_dispatch import _require_air_cap
+    cap = _require_air_cap(M5_MAX_NODE)
+    mb = AirModuleBuilder(cap, module_name="test_layout_air")
+    mb.emit_nax_composed_gemm(
+        "air_nax_strided_test", K=128, N=128, BM=32, BN=64, M_exact=64,
+        layout_a=lay_a_slice, layout_o=lay_o_stride,
+    )
+    ir_txt = mb.build_ir()
+    assert "mul nuw i64 %row0_64, 256" in ir_txt
+    assert "add nuw i64 %x_off0, 64" in ir_txt
+    assert "mul nuw i64 %row0_64, 192" in ir_txt
+    assert "add nuw i64 %y_off0, 16" in ir_txt
+    mlib = compile_air_metallib(ir_txt, cap)
+    assert len(mlib) > 0
+
+
+def test_zero_copy_index_map_pullbacks_and_basis_preservation_02_l46_l47() -> None:
+    """Verify zero-copy LayoutMorphism pullbacks elide slice/transpose/broadcast/reshape on live GPU and orthogonal IndexMapOps preserve FWHT64 without seams."""
+    from mesh_compiler.algebra import IndexMapOp
+    from mesh_compiler.numerics_ir import MG_OP_ELEMENTWISE, MG_OP_TRANSPOSE
+
+    with allow_compiler_frontend("test_02_l46_l47_setup"):
+        torch.manual_seed(4647)
+        w = (torch.randn(128, 128, dtype=torch.float32) * (1.0 / math.sqrt(128))).to(torch.bfloat16)
+
+        # Case 1: Row slice X[32:96, :] @ W.T
+        x_r = torch.randn(128, 128, dtype=torch.bfloat16)
+        ref_r = x_r[32:96, :].float() @ w.float().T
+
+        # Case 2: Col slice X[:, 64:192] @ W.T
+        x_c = torch.randn(64, 256, dtype=torch.bfloat16)
+        ref_c = x_c[:, 64:192].float() @ w.float().T
+
+        # Case 3: 2D Transpose X.T @ W.T (X is [128, 64], X.T is [64, 128])
+        x_t = torch.randn(128, 64, dtype=torch.bfloat16)
+        ref_t = x_t.T.contiguous().float() @ w.float().T
+
+        # Case 4: Row broadcast X_row[1, 128] -> [64, 128] @ W.T
+        x_b = torch.randn(1, 128, dtype=torch.bfloat16)
+        ref_b = x_b.expand(64, 128).float() @ w.float().T
+
+        # Case 5: Reshape (2, 32, 128) -> (64, 128) @ W.T
+        x_sh = torch.randn(2, 32, 128, dtype=torch.bfloat16)
+        ref_sh = x_sh.reshape(64, 128).float() @ w.float().T
+
+    def _run_pullback_case(name: str, x_in: torch.Tensor, dst_shape: tuple[int, ...], im_op: IndexMapOp, im_attrs: dict[str, Any], ref: torch.Tensor) -> None:
+        src_sh = tuple(int(d) for d in x_in.shape)
+        m_o, k_o = int(math.prod(dst_shape[:-1])), int(dst_shape[-1])
+        g = MeshIRGraph(
+            values={
+                "x": IRValue("x", src_sh, 0, int(x_in.numel()) * 2, buf_kind=1),
+                "x_v": IRValue("x_v", dst_shape, 0, int(math.prod(dst_shape)) * 2, buf_kind=1),
+                "w": IRValue("w", (128, 128), 0, 128 * 128 * 2, buf_kind=0),
+                "y": IRValue("y", (m_o, 128), 0, m_o * 128 * 2, buf_kind=1),
+            },
+            nodes=[
+                IRNode(kind=MG_OP_TRANSPOSE if im_op.kind == "transpose" else MG_OP_ELEMENTWISE, mg_dtype=0, inputs=["x"], outputs=["x_v"], u=[int(math.prod(dst_shape)), 0, 0, 0, 0, 0, 0, 0], attrs={"node_id": f"im_{name}", **im_attrs}, op=im_op),
+                IRNode(kind=MG_OP_LINEAR, mg_dtype=0, inputs=["x_v", "w"], outputs=["y"], u=[m_o, 128, k_o, 0, 0, 0, 0, 0], attrs={"node_id": f"lin_{name}"}, op=ContractOp()),
+            ],
+        )
+        solved = compile_to_solved_tile_graph(g, M5_MAX_NODE, input_names=("x",), output_names=("y",))
+        # IndexMapOp MUST be elided -> 1 dispatch (0 DRAM copy!)
+        assert len(solved.ops) == 1, f"{name}: expected 1 op after pullback elision, got {[o.op_id for o in solved.ops]}"
+        assert solved.ops[0].in_edges[0] == "x"
+        elided = solved.solver_ledger.get("elided_index_map_pullbacks", "graph")
+        assert isinstance(elided, dict) and f"im_{name}" in elided
+        cg = CompiledMetalSolvedGraph(solved, param_tensors={"w": w})
+        y_gpu = cg(x_in)
+        if isinstance(y_gpu, (tuple, list)):
+            y_gpu = y_gpu[0]
+        with allow_compiler_frontend(f"test_02_l46_chk_{name}"):
+            rel_err = float((y_gpu.float() - ref).norm() / ref.norm().clamp_min(1e-6))
+            assert rel_err < 0.02, f"{name}: live GPU rel_err={rel_err:.4f}"
+
+    _run_pullback_case("row_slice", x_r, (64, 128), IndexMapOp(kind="slice", concat_dim=0), {"slice_dim": 0, "slice_start": 32}, ref_r)
+    _run_pullback_case("col_slice", x_c, (64, 128), IndexMapOp(kind="slice", concat_dim=1), {"slice_dim": 1, "slice_start": 64}, ref_c)
+    _run_pullback_case("transpose", x_t, (64, 128), IndexMapOp(kind="transpose", perm=(1, 0)), {"perm": (1, 0)}, ref_t)
+    _run_pullback_case("broadcast", x_b, (64, 128), IndexMapOp(kind="broadcast"), {}, ref_b)
+    _run_pullback_case("reshape", x_sh, (64, 128), IndexMapOp(kind="reshape"), {}, ref_sh)
+
+    # 02 L47: Orthogonal 3D transpose (1, 0, 2) preserving the 64-element last axis MUST preserve FWHT64 with 0 IFWHT/FWHT seams!
+    had_w = ca.OrthoWrap(ca.RAD_FWHT64_BASIS, ca.ATOM_LUT4_16)
+    g_ortho = MeshIRGraph(
+        values={
+            "x": IRValue("x", (4, 16, 128), 0, 4 * 16 * 128 * 2, buf_kind=1),
+            "w0": IRValue("w0", (128, 128), 0, 128 * 128 * 2, buf_kind=0, codec_expr=had_w),
+            "h0": IRValue("h0", (4, 16, 128), 0, 4 * 16 * 128 * 2, buf_kind=1),
+            "h0_t": IRValue("h0_t", (16, 4, 128), 0, 16 * 4 * 128 * 2, buf_kind=1),
+            "w1": IRValue("w1", (128, 128), 0, 128 * 128 * 2, buf_kind=0, codec_expr=had_w),
+            "y": IRValue("y", (16, 4, 128), 0, 16 * 4 * 128 * 2, buf_kind=1),
+        },
+        nodes=[
+            IRNode(kind=MG_OP_LINEAR, mg_dtype=0, inputs=["x", "w0"], outputs=["h0"], u=[64, 128, 128, 0, 0, 0, 0, 0], attrs={"node_id": "lin0", "layer_idx": 0}, op=ContractOp()),
+            IRNode(kind=MG_OP_TRANSPOSE, mg_dtype=0, inputs=["h0"], outputs=["h0_t"], u=[64 * 128, 0, 0, 0, 0, 0, 0, 0], attrs={"node_id": "tr_ortho", "perm": (1, 0, 2)}, op=IndexMapOp(kind="transpose", perm=(1, 0, 2))),
+            IRNode(kind=MG_OP_LINEAR, mg_dtype=0, inputs=["h0_t", "w1"], outputs=["y"], u=[64, 128, 128, 0, 0, 0, 0, 0], attrs={"node_id": "lin1", "layer_idx": 0}, op=ContractOp()),
+        ],
+    )
+    solved_ortho = compile_to_solved_tile_graph(g_ortho, M5_MAX_NODE, input_names=("x",), output_names=("y",))
+    tr_op = next(op for op in solved_ortho.ops if op.op_id == "tr_ortho")
+    assert tr_op.in_state.is_fwht64 and tr_op.out_state.is_fwht64, f"Orthogonal transpose broke FWHT64: in={tr_op.in_state.pretty()}, out={tr_op.out_state.pretty()}"
+    interior_seams = [op for op in solved_ortho.ops if op.is_inserted_seam and op.in_edges and op.in_edges[0] in ("h0", "h0_t")]
+    assert not interior_seams, f"Orthogonal IndexMapOp must insert 0 interior IFWHT/FWHT seams, got {[s.op_id for s in interior_seams]}"
+

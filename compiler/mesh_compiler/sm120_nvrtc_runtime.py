@@ -39,19 +39,30 @@ def sanitize_ident(name: str) -> str:
     c = re.sub(r"[^0-9A-Za-z_]", "_", name)
     return ("k_" + c) if (not c or c[0].isdigit()) else c
 def emit_smem_swizzle_fn(fn_name: str, layout: LayoutMorphism) -> tuple[str, str]:
-    if layout.swizzle_bits <= 0:
+    stages = layout.effective_swizzle_stages
+    if not stages:
         return f"__device__ __forceinline__ int {fn_name}(int r, int c16) {{ (void)r; return c16; }}", "swz_none"
     row_bytes = int(layout.strides[0]) * int(layout.elem_bytes)
-    mask, base, shift = (1 << int(layout.swizzle_bits)) - 1, int(layout.swizzle_base), int(layout.swizzle_shift)
-    is_pow2 = row_bytes >= 16 and (row_bytes & (row_bytes - 1)) == 0
-    row_log2 = int(round(math.log2(row_bytes))) if is_pow2 else -1
-    if is_pow2 and base == 4 and shift >= row_log2:
-        rs = shift - row_log2
-        rt = f"(r & {mask})" if rs == 0 else f"((r >> {rs}) & {mask})"
-        fn = f"__device__ __forceinline__ int {fn_name}(int r, int c16) {{ return c16 ^ {rt}; }}"
-    else:
-        fn = f"__device__ __forceinline__ int {fn_name}(int r, int c16) {{\n    const int b = r * {row_bytes} + (c16 << {base});\n    return ((b ^ (((b >> {shift}) & {mask}) << {base})) - r * {row_bytes}) >> {base};\n}}"
-    return fn, f"swz{16 << int(layout.swizzle_bits)}_xor"
+    if len(stages) == 1:
+        sb, base, shift = stages[0]
+        mask = (1 << int(sb)) - 1
+        is_pow2 = row_bytes >= 16 and (row_bytes & (row_bytes - 1)) == 0
+        row_log2 = int(round(math.log2(row_bytes))) if is_pow2 else -1
+        if is_pow2 and base == 4 and shift >= row_log2:
+            rs = shift - row_log2
+            rt = f"(r & {mask})" if rs == 0 else f"((r >> {rs}) & {mask})"
+            fn = f"__device__ __forceinline__ int {fn_name}(int r, int c16) {{ return c16 ^ {rt}; }}"
+            return fn, f"swz{16 << int(sb)}_xor"
+    base0 = int(stages[0][1])
+    swz_expr = layout.emit_swizzle_expr("b", lang="cuda")
+    fn = (
+        f"__device__ __forceinline__ int {fn_name}(int r, int c16) {{\n"
+        f"    const int b = r * {row_bytes} + (c16 << {base0});\n"
+        f"    return (({swz_expr}) - r * {row_bytes}) >> {base0};\n"
+        f"}}"
+    )
+    tag = f"swz{16 << int(stages[0][0])}_xor" if len(stages) == 1 else f"swz_m{len(stages)}_xor"
+    return fn, tag
 def emit_xor_reduce_stmts(var: str, op: str, masks: Sequence[int], *, indent: str = "        ") -> list[str]:
     tpl = {
         "sum": "{ind}{v} += __shfl_xor_sync(0xFFFFFFFFU, {v}, {m});",
