@@ -880,7 +880,7 @@ def test_live_sm120_invert_sigma_gemm_and_group_doorbell() -> None:
         from mesh_compiler.sm120_nvrtc_runtime import CudaDriverBinding, NvrtcBinding, pack_kernel_args
         uneven_spec = solve_cta_swizzle_traversal(5, 4, bm=64, bn=64, k_dim=256, quotient_gm=2, quotient_gn=1, fission_epochs=2)
         probe_lines = [
-            "#include <cstdint>",
+            "typedef int int32_t;",
             'extern "C" __global__ void probe_invert_sigma_uneven(int32_t* out_coords, int32_t g_m, int32_t g_n) {',
             '    const int32_t tot = g_m * g_n, stride = max(1, (int32_t)(gridDim.y * gridDim.x));',
             '    for (int32_t _pstep = blockIdx.y * (int32_t)gridDim.x + blockIdx.x; _pstep < tot; _pstep += stride) {',
