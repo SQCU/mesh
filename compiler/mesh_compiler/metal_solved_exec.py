@@ -2304,15 +2304,20 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
     def submit_step(self, *inputs: torch.Tensor) -> MetalPendingStep:
         return self._submit_impl(inputs)
 
-    def run_online_waterfilling(self, x: torch.Tensor, *, lam_scale: float = 1.0) -> tuple[torch.Tensor, torch.Tensor]:
-        """Execute the compiled AIR64 ``WaterfillingBreakpointTable`` dispatch kernel on live Metal GPU.
+    def run_online_waterfilling(
+        self, x: torch.Tensor, *, lam_scale: float = 1.0, page_bytes: int = 4096,
+    ) -> tuple[torch.Tensor, torch.Tensor, bytes]:
+        """Execute the fused AIR64 ``WaterfillingBreakpointTable`` select + encode kernel on live Metal GPU.
 
         Args:
             x: Activation tensor whose total element count is a positive multiple of 64.
             lam_scale: Scalar Lagrangian multiplier scaling live per-block L2 energy ``e_b``.
+            page_bytes: Stride in bytes per 64-element encoded activation wire page (default 4096).
 
         Returns:
-            ``(codec_ids[n_blocks]: int32, block_energies[n_blocks]: float32)`` computed on GPU.
+            ``(codec_ids[n_blocks]: int32, block_energies[n_blocks]: float32, encoded_pages: bytes)``
+            where ``encoded_pages[b*page_bytes : (b+1)*page_bytes]`` holds the GPU-encoded wire page
+            produced by the selected breakpoint codec for block ``b``.
         """
         if self.activation_breakpoint_table is None or not self.waterfilling_air_ir:
             raise RuntimeError("CompiledMetalSolvedGraph has no lowered WaterfillingBreakpointTable")
@@ -2333,17 +2338,20 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
         nb_bp = len(self.activation_breakpoint_table.breakpoints)
         lam_hi_bytes = self.waterfilling_table_bytes[16 : 16 + 4 * nb_bp]
         cid_bytes = self.waterfilling_table_bytes[16 + 4 * nb_bp : 16 + 8 * nb_bp]
+        tot_page_b = n_blocks * int(page_bytes)
         bx = self.device.alloc_buffer(max(16, n_el * 4))
         blh = self.device.alloc_buffer(max(16, len(lam_hi_bytes)))
         bcid = self.device.alloc_buffer(max(16, len(cid_bytes)))
         bout_c = self.device.alloc_buffer(max(16, n_blocks * 4))
         bout_e = self.device.alloc_buffer(max(16, n_blocks * 4))
         blam = self.device.alloc_buffer(16)
+        bpages = self.device.alloc_buffer(max(16, tot_page_b))
         try:
             bx.copy_from_bytes(struct.pack(f"<{n_el}f", *xf.tolist()), 0)
             blh.copy_from_bytes(lam_hi_bytes, 0)
             bcid.copy_from_bytes(cid_bytes, 0)
             blam.copy_from_bytes(struct.pack("<f", float(lam_scale)), 0)
+            bpages.copy_from_bytes(b"\x00" * tot_page_b, 0)
             enc = self.device.new_command_encoder()
             enc.set_pipeline(self._waterfill_pipe)
             enc.set_buffer(bx, 0, 0)
@@ -2352,13 +2360,15 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
             enc.set_buffer(bout_c, 0, 3)
             enc.set_buffer(bout_e, 0, 4)
             enc.set_buffer(blam, 0, 5)
+            enc.set_buffer(bpages, 0, 6)
             enc.dispatch((n_blocks, 1, 1), (32, 1, 1))
             enc.commit_async().wait()
             cids = torch.tensor(struct.unpack(f"<{n_blocks}i", ctypes.string_at(bout_c.ptr, n_blocks * 4)), dtype=torch.int32)
             energies = torch.tensor(struct.unpack(f"<{n_blocks}f", ctypes.string_at(bout_e.ptr, n_blocks * 4)), dtype=torch.float32)
-            return cids, energies
+            pages = ctypes.string_at(bpages.ptr, tot_page_b)
+            return cids, energies, pages
         finally:
-            for bf in (bx, blh, bcid, bout_c, bout_e, blam):
+            for bf in (bx, blh, bcid, bout_c, bout_e, blam, bpages):
                 bf.close()
 
     @staticmethod

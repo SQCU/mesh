@@ -1418,20 +1418,33 @@ def _node_legal_input_states(spec: _NodeSpec, cand_tuple: tuple[PhysicalEdgeRepr
             tuple(int(st.width) for st in w_core_bs.strata if int(st.width) > 0)
             if isinstance(w_core_bs, BlockSplitSum) else ()
         )
+        w_bs_perm = tuple(w_core_bs.perm_indices) if isinstance(w_core_bs, BlockSplitSum) else ()
         def _is_aligned_bs_or_mr_act(st_a: PhysicalEdgeRepr) -> bool:
             ac = st_a.codec.unwrap_transforms().core
             if isinstance(ac, BlockSplitSum) and w_bs_widths:
                 a_widths = tuple(int(st.width) for st in ac.strata if int(st.width) > 0)
-                return a_widths == w_bs_widths and (st_a.is_fwht64 if spec.w_is_had else st_a.is_identity_basis)
-            if isinstance(ac, MixedRadixPack) and use_mr_i8:
-                return (st_a.is_fwht64 if spec.w_is_had else st_a.is_identity_basis)
+                return (
+                    a_widths == w_bs_widths
+                    and tuple(ac.perm_indices) == w_bs_perm
+                    and (st_a.is_fwht64 if spec.w_is_had else st_a.is_identity_basis)
+                )
+            if isinstance(ac, MixedRadixPack) and use_mr_i8 and isinstance(w_core_bs, MixedRadixPack):
+                return (
+                    int(ac.row_pack) == int(w_core_bs.row_pack)
+                    and int(ac.base_a) == int(w_core_bs.base_a)
+                    and int(ac.q_a_max) == int(w_core_bs.q_a_max)
+                    and (st_a.is_fwht64 if spec.w_is_had else st_a.is_identity_basis)
+                )
             return False
+        def _is_dynamic_bs_or_mr(st_a: PhysicalEdgeRepr) -> bool:
+            return isinstance(st_a.codec.unwrap_transforms().core, (BlockSplitSum, MixedRadixPack))
         basis_pool = [
             s for s in legal
             if not isinstance(s.codec.unwrap_transforms().core, OzakiCrtCode)
             and (
                 _is_aligned_bs_or_mr_act(s)
-                or (
+                if _is_dynamic_bs_or_mr(s)
+                else (
                     (s.is_fwht64 if spec.w_is_had else s.is_identity_basis)
                     and (s.radix_pack == eff_rp if eff_rp != (1, 1) else not s.is_radix_packed)
                     and (s.q_max == eff_qa if (eff_qa < 127 and s.is_i8) else (s.q_max in (31, 127) or not s.is_i8))
@@ -1446,7 +1459,8 @@ def _node_legal_input_states(spec: _NodeSpec, cand_tuple: tuple[PhysicalEdgeRepr
             s for s in basis_pool
             if (
                 _is_aligned_bs_or_mr_act(s)
-                or (
+                if _is_dynamic_bs_or_mr(s)
+                else (
                     s.exec_codomain in legal_cds
                     and (s.has_row_scale if s.exec_codomain == "i8" else True)
                     and (not s.is_quantized or not is_forbidden_dense_int8_codec(s.codec) or s.is_radix_packed or s.has_outlier_split)
@@ -1864,7 +1878,8 @@ def solve_graph_lowering_plan(
                 raise ValueError(f"Conflicting pinned_edge_states on transfer node {sp.node_id!r}: input={p_in.pretty()} != output={p_out.pretty()}")
         opts_u: list[tuple[OpNodeLoweringChoice, float]] = []
         budget_active_u = (error_budget is not None and len(w_cands_by_node[u]) > 1 and isinstance(sp.op, ContractOp))
-        max_rmse_u = float(error_budget.max_rel_rmse) / float(max(1, n_contracts)) if (budget_active_u and error_budget is not None) else float("inf")
+        max_rmse_u = float(rmse_caps.get(u, float(error_budget.max_rel_rmse))) if (budget_active_u and error_budget is not None) else float("inf")
+        _we_u, tm_a_u, tm_w_u, ch_e_u = _extract_contract_telemetry(sp, ir_graph) if budget_active_u else (None, None, None, None)
         for wc_cand in w_cands_by_node[u]:
             sp_w = _spec_with_weight_codec(sp, wc_cand, node)
             try:
@@ -1875,13 +1890,13 @@ def solve_graph_lowering_plan(
                 raise
             w_rmse = 0.0
             if budget_active_u and isinstance(wc_cand, CodecExpr) and _is_lossy_codec_expr(wc_cand):
-                wm_u = evaluate_operator_moments(wc_cand)
+                wm_u = evaluate_operator_moments(wc_cand, channel_energies=ch_e_u, tensor_moments=tm_w_u)
                 w_rmse = 0.0 if float(wm_u.snr_db) >= 140.0 else max(0.0, 10.0 ** (-float(wm_u.snr_db) / 20.0))
             for s_in in in_sts:
                 if budget_active_u:
                     a_rmse = 0.0
                     if _is_lossy_codec_expr(s_in.codec):
-                        am_u = evaluate_operator_moments(s_in.codec)
+                        am_u = evaluate_operator_moments(s_in.codec, channel_energies=ch_e_u, tensor_moments=tm_a_u)
                         a_rmse = 0.0 if float(am_u.snr_db) >= 140.0 else max(0.0, 10.0 ** (-float(am_u.snr_db) / 20.0))
                     if (a_rmse + w_rmse) > max_rmse_u + 1e-12:
                         continue
@@ -3360,13 +3375,17 @@ def _is_lossy_codec_expr(expr: CodecExpr) -> bool:
     return not (isinstance(core, CodecAtom) and core.kind in (AtomKind.FP32, AtomKind.BF16, AtomKind.ZERO))
 
 def _extract_walsh_rows_for_codec(expr: CodecExpr) -> tuple[int, ...]:
-    """Extract certifying antithetic Rademacher/Walsh row indices from ``OrthoBasis`` transforms."""
+    """Extract certifying antithetic Rademacher/Walsh row indices from ``OrthoBasis`` transforms.
+
+    Unrecognized masks return empty so they conservatively compose in the correlated ``l1`` bucket.
+    """
     rows: list[int] = []
     base_m = int(RAD_FWHT64_BASIS.rad_sign_mask)
     for b in expr.unwrap_transforms().ortho_bases:
         if b.kind == OrthoKind.RADEMACHER_FWHT:
             wr = recover_walsh_row64(int(b.rad_sign_mask) ^ base_m)
-            rows.append(int(wr) if wr is not None else (int(b.rad_sign_mask) & 0xFFFF))
+            if wr is not None:
+                rows.append(int(wr))
     return tuple(dict.fromkeys(rows))
 
 
@@ -3845,14 +3864,19 @@ def compile_to_solved_tile_graph(
         specs, mg, node, error_budget=None, edge_codec_constraints=None,
     )
     h_traces: dict[str, float] = {}
+    md_ht = mg.metadata.get("hessian_traces") if isinstance(mg.metadata, Mapping) else None
+    if isinstance(md_ht, Mapping):
+        for hk, hv in md_ht.items():
+            h_traces[str(hk)] = max(1e-6, float(hv))
     for sp in specs:
         if sp.idx in jac_sens_map:
-            jw = jac_sens_map[sp.idx]
-            h_traces[f"{sp.node_id}:weight"] = jw
+            # Logit variance scales quadratically with Jacobian sensitivity: H_eff = J_l^2 when explicit Hessian trace is absent.
+            j_curv = float(jac_sens_map[sp.idx]) ** 2
+            h_traces.setdefault(f"{sp.node_id}:weight", j_curv)
             if sp.ir_node is not None:
                 for inp in sp.ir_node.inputs[1:]:
                     if inp is not None and inp in final_edges and final_edges[inp].is_weight:
-                        h_traces[inp] = jw
+                        h_traces.setdefault(inp, j_curv)
     err_temp = float(eff_budget.temperature)
     err_cert = _aggregate_error_certificate(final_ops, final_edges, raw_reps_m, temperature=err_temp, hessian_traces=h_traces)
     if error_budget is not None:

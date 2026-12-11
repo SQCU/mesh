@@ -63,6 +63,7 @@ def _run_air_codec_on_metal(
     do_decode: bool = True,
     prefill_page: bytes | None = None,
     skip_fwht: bool = True,
+    wire_page_mode: bool | None = None,
 ) -> tuple[bytes, Any, torch.Tensor | None]:
     """Compile and execute AIR64 codec encode/decode kernels on live Apple Silicon GPU."""
     cap = air_capability_for_node(M5_MAX_NODE)
@@ -110,7 +111,8 @@ def _run_air_codec_on_metal(
         if coherent:
             assert "@air.store.system_coherent.volatile." in ssa_e
     if do_decode:
-        prog_d = lower_codec_expr(expr, direction="decode", skip_fwht=skip_fwht, wire_page_mode=(prefill_page is None))
+        eff_wpm = (prefill_page is None) if wire_page_mode is None else bool(wire_page_mode)
+        prog_d = lower_codec_expr(expr, direction="decode", skip_fwht=skip_fwht, wire_page_mode=eff_wpm)
         ssa_d = _add("k_dec", prog_d, "decode")
         knames.append("k_dec")
         if coherent:
@@ -410,11 +412,14 @@ def test_compute_edge_nbytes_matches_page_offsets_and_unpacked_floor_03_l19() ->
     assert _compute_edge_nbytes(64 * 2048, st_i6_i8) >= 64 * 2048
 
     # Codex counterexample: ResidualCode(ATOM_FP32, ATOM_INT4) at 64 elements must NOT early-return 256 bytes!
-    fp32_res = ca.ResidualCode(ca.ATOM_FP32, ca.ATOM_INT4)
-    lay_fp32_res = codec_page_layout(fp32_res)
-    max_fp32_res = max(off + bb for _nm, _dt, bb, off, _al in lay_fp32_res.stream_specs)
-    assert max_fp32_res >= 4036
-    assert _compute_edge_nbytes(64, PhysicalEdgeRepr.from_codec(fp32_res)) >= max_fp32_res
+    for mmse_flag, exp_min in ((False, 4036), (True, 3800)):
+        fp32_res = ca.ResidualCode(ca.ATOM_FP32, ca.ATOM_INT4, mmse_gauge=mmse_flag)
+        lay_fp32_res = codec_page_layout(fp32_res)
+        if mmse_flag:
+            assert "mmse_gain" in lay_fp32_res.stream_map()
+        max_fp32_res = max(off + bb for _nm, _dt, bb, off, _al in lay_fp32_res.stream_specs)
+        assert max_fp32_res >= exp_min
+        assert _compute_edge_nbytes(64, PhysicalEdgeRepr.from_codec(fp32_res)) >= max_fp32_res
 
     # Codex counterexample #2: unfolded DiagonalGauge(ATOM_FP32) at 1 element must cover 256B dg_data (not return 4B)!
     dg_fp32 = ca.DiagonalGauge(ca.ATOM_FP32, alpha=0.5, folded_into_norm=False)
@@ -864,28 +869,43 @@ def test_waterfilling_breakpoint_table_runtime_gpu_dispatch_03_l20() -> None:
     packed = pack_waterfilling_breakpoint_table(table)
     assert len(packed) == 16 + 12 * len(table.breakpoints)
 
-    # Verify CUDA emitter for SM120.
+    # Verify CUDA emitter for SM120 includes fused switch + per-codec page encoder helpers.
     cu_wf = emit_waterfilling_dispatch_cuda(table)
-    assert "__shfl_xor_sync" in cu_wf and "bp_lam_hi" in cu_wf and "out_codec_ids" in cu_wf
+    assert "__shfl_xor_sync" in cu_wf and "switch (sel)" in cu_wf and "sm120_waterfill_dispatch_enc_c" in cu_wf
 
-    # Compile through CompiledMetalSolvedGraph (discharging SCOPE_EXECUTION_BACKEND receipt) and run live GPU kernel!
+    # Compile through CompiledMetalSolvedGraph (discharging SCOPE_EXECUTION_BACKEND receipt) and run fused live GPU select+encode!
     w1_t = torch.randn(128, 128, dtype=torch.bfloat16) * 0.05
     compiled = CompiledMetalSolvedGraph(solved, param_tensors={"w1": w1_t}, node_arch=M5_MAX_NODE)
     try:
         assert compiled.activation_breakpoint_table is table
-        # Construct 4 blocks with wide dynamic range spanning breakpoint transitions.
-        lam_mid = next((float(bp.lam_hi) for bp in table.breakpoints if math.isfinite(float(bp.lam_hi)) and float(bp.lam_hi) > 0.0), 1.0)
+        # Construct 4 blocks spanning the full breakpoint ladder (quiet -> low -> mid -> extreme outlier).
+        finite_his = [float(bp.lam_hi) for bp in table.breakpoints if math.isfinite(float(bp.lam_hi)) and float(bp.lam_hi) > 0.0]
+        lam_lo = finite_his[0] if finite_his else 0.01
+        lam_hi_top = finite_his[-2] if len(finite_his) >= 2 else (finite_his[-1] if finite_his else 100.0)
         x_blk = torch.zeros(4, 64, dtype=torch.float32)
-        x_blk[0] = 0.01  # very low energy -> lowest breakpoint
-        x_blk[1] = math.sqrt(max(1e-4, lam_mid * 0.25) / 64.0)
-        x_blk[2] = math.sqrt(max(1e-2, lam_mid * 2.5) / 64.0)
-        x_blk[3] = math.sqrt(max(1.0, lam_mid * 50.0) / 64.0)  # high energy outlier -> highest breakpoint
-        gpu_cids, gpu_e = compiled.run_online_waterfilling(x_blk, lam_scale=1.0)
+        x_blk[0] = torch.linspace(-1.0, 1.0, 64) * math.sqrt(max(1e-6, lam_lo * 0.25) / 21.33)
+        x_blk[1] = torch.linspace(-1.0, 1.0, 64) * math.sqrt(max(1e-4, lam_lo * 2.0) / 21.33)
+        x_blk[2] = torch.linspace(-1.0, 1.0, 64) * math.sqrt(max(1e-2, lam_lo * 50.0) / 21.33)
+        x_blk[3] = torch.linspace(-1.0, 1.0, 64) * math.sqrt(max(1.0, lam_hi_top * 4.0) / 21.33)
+        gpu_cids, gpu_e, gpu_pages = compiled.run_online_waterfilling(x_blk, lam_scale=1.0)
         host_e = x_blk.pow(2).sum(dim=-1)
         assert torch.allclose(gpu_e, host_e, rtol=1e-3, atol=1e-5)
         expected_cids = torch.tensor([table._select_bp(float(e)).codec_idx for e in host_e.tolist()], dtype=torch.int32)
         assert torch.equal(gpu_cids, expected_cids), f"GPU waterfill cids {gpu_cids.tolist()} != host {expected_cids.tolist()}"
         assert int(gpu_cids[0]) != int(gpu_cids[3])  # quiet vs heavy outlier block select distinct codecs!
+        bp_by_cid = {int(bp.codec_idx): bp for bp in table.breakpoints}
+        assert bp_by_cid[int(gpu_cids[3])].unit_distortion < bp_by_cid[int(gpu_cids[0])].unit_distortion
+        # Decode each GPU-encoded page on live M5 Max GPU using its GPU-selected codec and verify EXACT parity with dedicated encode+decode!
+        rel_errs: list[float] = []
+        for bi in range(4):
+            sel_codec = bp_by_cid[int(gpu_cids[bi])].codec
+            blk_page = gpu_pages[bi * 4096 : (bi + 1) * 4096]
+            _, _, dec_b = _run_air_codec_on_metal(sel_codec, x_blk[bi], coherent=False, do_decode=True, prefill_page=blk_page, wire_page_mode=True)
+            _, _, ref_dec_b = _run_air_codec_on_metal(sel_codec, x_blk[bi], coherent=False, do_decode=True)
+            assert dec_b is not None and ref_dec_b is not None and torch.isfinite(dec_b).all()
+            assert torch.allclose(dec_b, ref_dec_b, rtol=1e-5, atol=1e-5), f"Waterfill block {bi} codec={sel_codec.label()} mismatch vs dedicated encoder"
+            rel_errs.append(float((dec_b - x_blk[bi]).pow(2).mean().sqrt() / x_blk[bi].pow(2).mean().sqrt().clamp_min(1e-6)))
+        assert rel_errs[3] < 1e-3, f"High-energy outlier block expected high-precision encoding, got rel_err={rel_errs[3]}"
     finally:
         compiled.close()
 
@@ -935,6 +955,17 @@ def test_jacobian_depth_allocation_and_operand_tuple_dp_03_l36() -> None:
         op_rmse_cap=rmse_caps[0], op_kl_cap=kl_caps[0],
     )
     assert len(w_cands) >= 2 and len(act_cands) >= 1
+    # Verify the final option loop uses Jacobian rmse_caps[0] (NOT uniform max_rel_rmse/2):
+    # a low-sensitivity layer can choose a codec whose RMSE lies strictly between max_rel_rmse/2 and rmse_caps[0]!
+    from mesh_compiler.graph_lowering_dp import solve_graph_lowering_plan
+    tight_budget = ErrorBudget(max_total_kl=0.05, max_rel_rmse=0.08, min_witness_tier=WitnessTier.RATE_DISTORTION, temperature=0.7)
+    _s2, rc2, _kc2, _sd2 = _compute_jacobian_contract_allocations(specs, g, M5_MAX_NODE, error_budget=tight_budget, edge_codec_constraints=None)
+    assert rc2[0] > tight_budget.max_rel_rmse / 2.0 > rc2[1]
+    plan_jac = solve_graph_lowering_plan(
+        g, M5_MAX_NODE, error_budget=tight_budget, output_names=("y",),
+        edge_codec_constraints={"w1": (ca.ATOM_INT4, ca.ATOM_WIRE_BF16), "w2": (ca.ATOM_INT4, ca.ATOM_WIRE_BF16)},
+    )
+    assert "lin1" in plan_jac.choices and "lm_head" in plan_jac.choices
     # End-to-end compilation under Jacobian budget succeeds cleanly.
     solved = compile_to_solved_tile_graph(g, M5_MAX_NODE, error_budget=budget, output_names=("y",))
     assert solved.error_certificate.is_within_budget(budget)
@@ -979,9 +1010,21 @@ def test_dynamic_activation_candidates_blocksplit_and_mixed_radix_03_l37() -> No
     assert bs_act_st in feas_bs
     assert mr_act_st in feas_mr
 
-    # Full Viterbi DP compiles cleanly with dynamically injected states.
-    plan = solve_graph_lowering_plan(g, M5_MAX_NODE, output_names=("y",))
-    assert "lin_bs" in plan.choices and "lin_mr" in plan.choices
+    # Codex catches: opposite K-block perm_indices BlockSplitSum & mismatched MixedRadixPack MUST be rejected!
+    bs_bad_perm = PhysicalEdgeRepr.from_codec(
+        ca.BlockSplitSum((ca.BlockStratum("hi", 64, ca.ATOM_WIRE_BF16), ca.BlockStratum("lo", 64, ca.ATOM_INT6)), perm_indices=(1, 0))
+    )
+    mr_bad_pack = PhysicalEdgeRepr.from_codec(
+        ca.MixedRadixPack(ca.ATOM_INT8, row_pack=2, col_pack=2, base_a=5, base_w=5, q_a_max=2, q_w_max=2, k_window=64),
+        row_scaled=True,
+    )
+    assert bs_bad_perm not in _node_legal_input_states(sp_bs, (*static_cands, bs_bad_perm), M5_MAX_NODE)
+    assert mr_bad_pack not in _node_legal_input_states(sp_mr, (*static_cands, mr_bad_pack), M5_MAX_NODE)
+
+    # Full Viterbi DP accepts pinned dynamic BlockSplitSum input end-to-end (proving it competes on the frontier!).
+    plan = solve_graph_lowering_plan(g, M5_MAX_NODE, pinned_edge_states={"x": bs_act_st}, output_names=("y",))
+    assert plan.choices["lin_bs"].input_state == bs_act_st
+    assert "lin_mr" in plan.choices
 
 
 def test_error_certificate_antithetic_quadrature_and_calibrated_kl_03_l38() -> None:
@@ -1003,6 +1046,21 @@ def test_error_certificate_antithetic_quadrature_and_calibrated_kl_03_l38() -> N
     c_id1 = ErrorCertificate(kl_divergence=0.02, rel_rmse_bound=0.04, witness_tier=WitnessTier.RATE_DISTORTION, sources=("id1",))
     assert math.isclose(c_id0.compose(c_id1).rel_rmse_bound, 0.07, abs_tol=1e-12)
     assert math.isclose(c_id0.compose(c_id1, independent=True).rel_rmse_bound, 0.05, abs_tol=1e-12)
+
+    # 2b. Codex associativity counterexample: unrotated U=1, Walsh row A=0 (1), Walsh row B=1 (1):
+    # BOTH (U ∘ A) ∘ B and U ∘ (A ∘ B) MUST equal 1 + sqrt(2) = 2.41421356... (strict monoid associativity!).
+    c_u = ErrorCertificate(0.0, 1.0, WitnessTier.RATE_DISTORTION, sources=("U",))
+    c_a = ErrorCertificate(0.0, 1.0, WitnessTier.RATE_DISTORTION, sources=("A",), walsh_rows=(0,))
+    c_b = ErrorCertificate(0.0, 1.0, WitnessTier.RATE_DISTORTION, sources=("B",), walsh_rows=(1,))
+    lhs_assoc = c_u.compose(c_a).compose(c_b).rel_rmse_bound
+    rhs_assoc = c_u.compose(c_a.compose(c_b)).rel_rmse_bound
+    assert math.isclose(lhs_assoc, 1.0 + math.sqrt(2.0), abs_tol=1e-12)
+    assert math.isclose(rhs_assoc, 1.0 + math.sqrt(2.0), abs_tol=1e-12)
+
+    # Unrecognized Rademacher sign mask must NOT fabricate a Walsh row ID (conservatively stays correlated).
+    from mesh_compiler.graph_lowering_dp import _extract_walsh_rows_for_codec
+    weird_basis = ca.OrthoBasis(kind=ca.OrthoKind.RADEMACHER_FWHT, axis=-1, block_size=64, rad_sign_mask=0x123456789ABCDEF1)
+    assert _extract_walsh_rows_for_codec(ca.OrthoWrap(weird_basis, ca.ATOM_INT4)) == ()
 
     # 3. Calibrated temperature/Hessian KL strictly depends on T and H (not raw kl_divergence == mse).
     kl_t1 = ca.calibrate_kl_from_mse(0.01, temperature=1.0, hessian_trace=1.0)

@@ -568,28 +568,64 @@ class ErrorCertificate:
     kl_divergence: float = 0.0; rel_rmse_bound: float = 0.0
     witness_tier: WitnessTier = WitnessTier.EXACT; min_acc_bits: int = 32; sources: tuple[str, ...] = ()
     walsh_rows: tuple[int, ...] = ()
+    correlated_rmse: float | None = None
+    row_rmse_buckets: tuple[tuple[int, float], ...] = ()
 
     def __post_init__(self) -> None:
         _validate_err_fields(self.kl_divergence, self.rel_rmse_bound, self.witness_tier, self.min_acc_bits, ("kl_divergence", "rel_rmse_bound", "witness_tier"))
+        if self.correlated_rmse is None:
+            if len(self.walsh_rows) == 1 and not self.row_rmse_buckets:
+                object.__setattr__(self, "correlated_rmse", 0.0)
+                object.__setattr__(self, "row_rmse_buckets", ((int(self.walsh_rows[0]), float(self.rel_rmse_bound)),))
+            elif self.row_rmse_buckets:
+                l2 = math.sqrt(sum(float(v) * float(v) for _, v in self.row_rmse_buckets))
+                object.__setattr__(self, "correlated_rmse", max(0.0, float(self.rel_rmse_bound) - l2))
+            else:
+                object.__setattr__(self, "correlated_rmse", float(self.rel_rmse_bound))
+        elif float(self.correlated_rmse) < 0.0 or not math.isfinite(float(self.correlated_rmse)):
+            raise ValueError(f"Invalid correlated_rmse={self.correlated_rmse!r}")
 
     @classmethod
-    def identity(cls) -> ErrorCertificate: return cls(0.0, 0.0, WitnessTier.EXACT, sys.maxsize, (), ())
+    def identity(cls) -> ErrorCertificate: return cls(0.0, 0.0, WitnessTier.EXACT, sys.maxsize, (), (), 0.0, ())
 
     def compose(self, other: ErrorCertificate, *, independent: bool | None = None) -> ErrorCertificate:
-        is_indep = (
-            bool(self.walsh_rows) and bool(other.walsh_rows) and set(self.walsh_rows).isdisjoint(other.walsh_rows)
-        ) if independent is None else bool(independent)
-        rmse = (
-            math.hypot(self.rel_rmse_bound, other.rel_rmse_bound)
-            if is_indep
-            else (self.rel_rmse_bound + other.rel_rmse_bound)
-        )
-        return ErrorCertificate(
-            self.kl_divergence + other.kl_divergence, rmse,
-            worst_tier(self.witness_tier, other.witness_tier), min(self.min_acc_bits, other.min_acc_bits),
-            self.sources + other.sources,
-            tuple(dict.fromkeys((*self.walsh_rows, *other.walsh_rows))),
-        )
+        """Associative, commutative monoid composition of error bounds.
+
+        Maintains exact decomposition ``rel_rmse_bound = correlated_rmse + sqrt(sum_r bucket[r]^2)``
+        so unrotated / same-Walsh-row errors add in ``l1`` while disjoint antithetic Walsh/Rademacher
+        rows combine in ``l2`` quadrature regardless of parenthesization order.
+        """
+        kl = self.kl_divergence + other.kl_divergence
+        tier = worst_tier(self.witness_tier, other.witness_tier)
+        bits = min(self.min_acc_bits, other.min_acc_bits)
+        srcs = self.sources + other.sources
+        if independent is False:
+            tot = self.rel_rmse_bound + other.rel_rmse_bound
+            return ErrorCertificate(kl, tot, tier, bits, srcs, (), tot, ())
+        if independent is True:
+            # Explicit independent override: combine total bounds in l2 quadrature (preserving any existing buckets if disjoint).
+            if self.row_rmse_buckets and other.row_rmse_buckets and (self.correlated_rmse or 0.0) == 0.0 and (other.correlated_rmse or 0.0) == 0.0:
+                b_map: dict[int, float] = {int(r): float(v) for r, v in self.row_rmse_buckets}
+                if set(b_map).isdisjoint(int(r) for r, _ in other.row_rmse_buckets):
+                    for r, v in other.row_rmse_buckets:
+                        b_map[int(r)] = float(v)
+                    b_tup = tuple(sorted(b_map.items()))
+                    tot = math.sqrt(sum(v * v for _, v in b_tup))
+                    return ErrorCertificate(kl, tot, tier, bits, srcs, tuple(r for r, _ in b_tup), 0.0, b_tup)
+            tot = math.hypot(self.rel_rmse_bound, other.rel_rmse_bound)
+            return ErrorCertificate(kl, tot, tier, bits, srcs, (), tot, ())
+        # Canonical associative/commutative monoid composition:
+        # correlated_rmse sums in l1; same Walsh-row buckets sum in l1; distinct Walsh-row buckets combine in l2.
+        corr = float(self.correlated_rmse or 0.0) + float(other.correlated_rmse or 0.0)
+        buckets: dict[int, float] = {}
+        for r, v in (*self.row_rmse_buckets, *other.row_rmse_buckets):
+            if float(v) > 0.0:
+                buckets[int(r)] = buckets.get(int(r), 0.0) + float(v)
+        b_sorted = tuple(sorted(buckets.items()))
+        indep_l2 = math.sqrt(sum(v * v for _, v in b_sorted)) if b_sorted else 0.0
+        tot = corr + indep_l2
+        w_rows = tuple(dict.fromkeys((*self.walsh_rows, *other.walsh_rows)))
+        return ErrorCertificate(kl, tot, tier, bits, srcs, w_rows, corr, b_sorted)
 
     def _budget_breaches(self, b: ErrorBudget) -> list[str]:
         out: list[str] = []

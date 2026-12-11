@@ -80,7 +80,7 @@ class QuantEncodeOp:
     bitwidth: int; packing: str; block_size: int = 64; row_scale_buf: str | None = None; global_scale_mode: str = "none"
     lut_entries: int = 16; bias: int = 0
     ozaki_moduli: tuple[int, ...] = (); ozaki_mantissa_bits: int = 16; ozaki_unsigned: bool = False; ozaki_phase_bits: int = 1; ozaki_is_complex: bool = False
-    lane_offset: int = 0; stratum_width: int = 64
+    lane_offset: int = 0; stratum_width: int = 64; qmax_override: float = 0.0
 
 @dataclass(frozen=True)
 class SparseSelectOp:
@@ -103,16 +103,21 @@ class RadixPackOp:
     out: str; src: str; out_buf: str; scale_buf: str | None
     row_pack: int = 1; col_pack: int = 2; base_a: int = 1; base_w: int = 64
     q_a_max: int = 1; q_w_max: int = 1; k_window: int = 64
+    scale_fmt: str = "f32"; hw_w_bits: int = 8
 
 @dataclass(frozen=True)
 class RadixUnpackOp:
     out: str; src: str; row_pack: int = 1; col_pack: int = 2; base_a: int = 1; base_w: int = 64
     slot_u: int = 0; slot_v: int = 0
 
+@dataclass(frozen=True)
+class MmseGainOp:
+    out: str; orig_src: str; recon_src: str; gain_buf: str; fixed_unit: bool = False
+
 CodecMicroOp = (
     LoadBitsOp | DequantAtomOp | ScaleApplyOp | DiagonalGaugeOp | OrthoTransformOp
     | CombineStrataOp | QuantEncodeOp | SparseSelectOp | ResidualSubOp | SliceStratumOp
-    | RadixPackOp | RadixUnpackOp
+    | RadixPackOp | RadixUnpackOp | MmseGainOp
 )
 
 @dataclass(frozen=True)
@@ -525,10 +530,19 @@ class _LowerBuilder:
             ))
             return qo
         if isinstance(expr, MixedRadixPack):
-            ob, rsb, ro = f"{pfx}data", f"{pfx}rscale", self.next_ssa("rpack")
+            ob, ro = f"{pfx}data", self.next_ssa("rpack")
+            if not expr.carry_free_mma:
+                cb = int(expr.hw_w_bits)
+                dt, bb = ("u8", 64) if cb <= 8 else (("u16", 128) if cb <= 16 else ("u32", 256))
+                mr_sb = f"{pfx}scale"
+                self.add_output(BufferSpec(ob, dt, "output", bb, read_only=False))
+                self.add_output(BufferSpec(mr_sb, "f16", "scale", 2, read_only=False))
+                self.ops.append(RadixPackOp(ro, src, ob, mr_sb, int(expr.row_pack), int(expr.col_pack), int(expr.base_a), int(expr.base_w), int(expr.q_a_max), int(expr.q_w_max), int(expr.k_window), scale_fmt="fp16", hw_w_bits=cb))
+                return ro
+            rsb = f"{pfx}rscale"
             self.add_output(BufferSpec(ob, "i8", "output", 64, read_only=False))
             self.add_output(BufferSpec(rsb, "f32", "row_scale", 4, read_only=False))
-            self.ops.append(RadixPackOp(ro, src, ob, rsb, int(expr.row_pack), int(expr.col_pack), int(expr.base_a), int(expr.base_w), int(expr.q_a_max), int(expr.q_w_max), int(expr.k_window)))
+            self.ops.append(RadixPackOp(ro, src, ob, rsb, int(expr.row_pack), int(expr.col_pack), int(expr.base_a), int(expr.base_w), int(expr.q_a_max), int(expr.q_w_max), int(expr.k_window), scale_fmt="f32", hw_w_bits=8))
             return ro
         if isinstance(expr, OrthoWrap):
             rec = self.lower_encode(expr.inner, self._emit_ortho(expr, src, is_encode=True), pfx, need_recon=need_recon)
@@ -609,13 +623,38 @@ class _LowerBuilder:
             ov = self.next_ssa("bsplit_enc")
             self.ops.append(CombineStrataOp(ov, tuple(recs), "add", tuple(ranges), kind="block_split"))
             return ov
-        for cls, fb, fr, pb, pr, tag in ((ResidualCode, "base", "residual", "base_", "res_", "rem"), (RecurrentCarryCodec, "base", "carry", "base_", "carry_", "carry_err")):
-            if isinstance(expr, cls):
-                b_expr = getattr(expr, fb)
-                b_rec = self.lower_encode(b_expr, src, f"{pfx}{pb}", need_recon=True)
-                rem = self.next_ssa(tag)
-                self.ops.append(ResidualSubOp(rem, src, b_rec))
-                return self.lower_encode(getattr(expr, fr), rem, f"{pfx}{pr}", need_recon=need_recon)
+        if isinstance(expr, ResidualCode):
+            b_rec = self.lower_encode(expr.base, src, f"{pfx}base_", need_recon=True)
+            rem = self.next_ssa("rem")
+            self.ops.append(ResidualSubOp(rem, src, b_rec))
+            need_sum = bool(need_recon or expr.mmse_gauge)
+            r_rec = self.lower_encode(expr.residual, rem, f"{pfx}res_", need_recon=need_sum)
+            if expr.rank_r > 0:
+                rsb = f"{pfx}res_scale"
+                self.add_output(BufferSpec(rsb, "f32", "global_scale", 4, read_only=False))
+                rs_out = self.next_ssa("res_scale_st")
+                self.ops.append(MmseGainOp(rs_out, r_rec, r_rec, rsb, fixed_unit=True))
+                r_rec = rs_out
+            if not need_sum:
+                return r_rec
+            sum_rec = self.next_ssa("res_rec")
+            self.ops.append(CombineStrataOp(sum_rec, (b_rec, r_rec), "add", kind="residual"))
+            if expr.mmse_gauge:
+                gb, ov = f"{pfx}mmse_gain", self.next_ssa("mmse_enc")
+                self.add_output(BufferSpec(gb, "f32", "global_scale", 4, read_only=False))
+                self.ops.append(MmseGainOp(ov, src, sum_rec, gb))
+                return ov
+            return sum_rec
+        if isinstance(expr, RecurrentCarryCodec):
+            b_rec = self.lower_encode(expr.base, src, f"{pfx}base_", need_recon=True)
+            rem = self.next_ssa("carry_err")
+            self.ops.append(ResidualSubOp(rem, src, b_rec))
+            c_rec = self.lower_encode(expr.carry, rem, f"{pfx}carry_", need_recon=need_recon)
+            if not need_recon:
+                return c_rec
+            ov = self.next_ssa("carry_rec")
+            self.ops.append(CombineStrataOp(ov, (b_rec, c_rec), "add", kind="recurrent_carry"))
+            return ov
         for cls2, fa, fb, pa, pb in ((SubspaceSplitSum, "subspace", "complement", "sub_", "comp_"), (KVCacheCodec, "hot", "cold", "hot_", "cold_")):
             if isinstance(expr, cls2):
                 self.lower_encode(getattr(expr, fa), src, f"{pfx}{pa}")
@@ -826,6 +865,7 @@ class CodecMicroEmitter:
             elif isinstance(op, SliceStratumOp): vmap[op.dst] = be.slice_stratum(op, vmap[op.src], target_name, q, out)
             elif isinstance(op, RadixPackOp): vmap[op.out] = be.radix_pack(op, vmap[op.src], target_name, q, out)
             elif isinstance(op, RadixUnpackOp): vmap[op.out] = be.radix_unpack(op, vmap[op.src], q, out)
+            elif isinstance(op, MmseGainOp): vmap[op.out] = be.mmse_gain(op, vmap[op.orig_src], vmap[op.recon_src], q, out)
             else: raise NotImplementedError(f"Unsupported CodecMicroOp {type(op).__name__} in {type(be).__name__}")
         return be.finish(prog, target_name, vmap, out)
 
@@ -918,7 +958,28 @@ class AirSsaBackend:
         return (f"%{q}_a", f"%{q}_b")
 
     def radix_pack(self, op: RadixPackOp, src: tuple[str, str], p: str, q: str, out: list[str]) -> tuple[str, str]:
-        return self._qenc(QuantEncodeOp(op.out, op.src, op.out_buf, op.scale_buf, "INT8", "f32" if op.scale_buf else "none", 8, "byte", 64), src, p, q, out)
+        sfmt = (op.scale_fmt if op.scale_buf else "none")
+        pk = "u16" if int(op.hw_w_bits) == 16 else ("u32" if int(op.hw_w_bits) > 16 else "byte")
+        qmax_ov = float(max(1, int(op.q_w_max)))
+        return self._qenc(QuantEncodeOp(op.out, op.src, op.out_buf, op.scale_buf, "INT8", sfmt, int(op.hw_w_bits), pk, 64, qmax_override=qmax_ov), src, p, q, out)
+
+    def mmse_gain(self, op: MmseGainOp, orig: tuple[str, str], recon: tuple[str, str], q: str, out: list[str]) -> tuple[str, str]:
+        (oa, ob), (ra, rb) = orig, recon
+        if op.fixed_unit:
+            self._emit_store_scale_blk64("1.000000e+00", op.gain_buf, "f32", q, out)
+            return recon
+        out.append(
+            f"  %{q}_n0 = fmul fast float {oa}, {ra}\n  %{q}_n1 = fmul fast float {ob}, {rb}\n"
+            f"  %{q}_nl = fadd fast float %{q}_n0, %{q}_n1\n  %{q}_num = call fast float @air.simd_sum.f32(float %{q}_nl) #15\n"
+            f"  %{q}_d0 = fmul fast float {ra}, {ra}\n  %{q}_d1 = fmul fast float {rb}, {rb}\n"
+            f"  %{q}_dl = fadd fast float %{q}_d0, %{q}_d1\n  %{q}_den = call fast float @air.simd_sum.f32(float %{q}_dl) #15\n"
+            f"  %{q}_ok = fcmp fast ogt float %{q}_den, {_air_f32_hex(1e-12)}\n"
+            f"  %{q}_ds = select i1 %{q}_ok, float %{q}_den, float 1.000000e+00\n"
+            f"  %{q}_g0 = fdiv fast float %{q}_num, %{q}_ds\n  %{q}_g = select i1 %{q}_ok, float %{q}_g0, float 1.000000e+00"
+        )
+        self._emit_store_scale_blk64(f"%{q}_g", op.gain_buf, "f32", q, out)
+        out.append(f"  %{q}_a = fmul fast float {ra}, %{q}_g\n  %{q}_b = fmul fast float {rb}, %{q}_g")
+        return (f"%{q}_a", f"%{q}_b")
 
     def radix_unpack(self, op: RadixUnpackOp, src: tuple[str, str], q: str, out: list[str]) -> tuple[str, str]:
         sa, sb = src
@@ -2134,6 +2195,10 @@ class AirSsaBackend:
             return (recs[0], recs[1])
         if ak in ("INT8", "INT6", "INT4", "MIXED_RADIX_I8"):
             qmax, mask_bits, bias_add = _sym_int_quant_params(ak, int(op.bias))
+            if float(op.qmax_override) > 0.0:
+                qmax = float(op.qmax_override)
+                mask_bits = 0xFFFFFFFF if pk == "u32" else (0xFFFF if pk == "u16" else 0xFF)
+                bias_add = 0
             hqm, hmqm, hinv_qm = _air_f32_hex(qmax), _air_f32_hex(-qmax), _air_f32_hex(1.0 / qmax)
             bm, _ = self._emit_pair_absmax(sa, sb, q, out, simd_max=True)
             out.append(
@@ -2989,8 +3054,25 @@ class CudaBackend:
     def radix_pack(self, op: RadixPackOp, src: tuple[str, str], p: str, q: str, out: list[str]) -> tuple[str, str]:
         _ = p
         va, vb = f"{q}_a", f"{q}_b"
-        self._sym_quant(src[0], src[1], va, vb, q, float(max(1, int(op.q_w_max))), op.scale_buf, "f32", out)
-        out.append(f"    {op.out_buf}[lane * 2u] = (int8_t){q}_i0; {op.out_buf}[lane * 2u + 1u] = (int8_t){q}_i1;")
+        sfmt = op.scale_fmt if op.scale_buf else "none"
+        self._sym_quant(src[0], src[1], va, vb, q, float(max(1, int(op.q_w_max))), op.scale_buf, sfmt, out)
+        cty = "uint32_t" if int(op.hw_w_bits) > 16 else ("uint16_t" if int(op.hw_w_bits) == 16 else "int8_t")
+        out.append(f"    {op.out_buf}[lane * 2u] = ({cty}){q}_i0; {op.out_buf}[lane * 2u + 1u] = ({cty}){q}_i1;")
+        return (va, vb)
+
+    def mmse_gain(self, op: MmseGainOp, orig: tuple[str, str], recon: tuple[str, str], q: str, out: list[str]) -> tuple[str, str]:
+        (oa, ob), (ra, rb) = orig, recon
+        va, vb = f"{q}_a", f"{q}_b"
+        if op.fixed_unit:
+            out.append(f"    if (lane == 0u) {{ {op.gain_buf}[0] = 1.0f; }}")
+            return recon
+        out.append(
+            f"    float {q}_num = {oa} * {ra} + {ob} * {rb}, {q}_den = {ra} * {ra} + {rb} * {rb};\n"
+            f"    for (int _off = 16; _off > 0; _off >>= 1) {{ {q}_num += __shfl_xor_sync(0xFFFFFFFFu, {q}_num, _off); {q}_den += __shfl_xor_sync(0xFFFFFFFFu, {q}_den, _off); }}\n"
+            f"    float {q}_g = ({q}_den > 1e-12f) ? ({q}_num / {q}_den) : 1.0f;\n"
+            f"    if (lane == 0u) {{ {op.gain_buf}[0] = {q}_g; }}\n"
+            f"    float {va} = {ra} * {q}_g, {vb} = {rb} * {q}_g;"
+        )
         return (va, vb)
 
     def radix_unpack(self, op: RadixUnpackOp, src: tuple[str, str], q: str, out: list[str]) -> tuple[str, str]:
@@ -3676,12 +3758,17 @@ def pack_waterfilling_breakpoint_table(table: Any) -> bytes:
 def emit_waterfilling_dispatch_air_ssa(
     table: Any,
     fn_name: str = "mesh_waterfill_dispatch",
+    *,
+    page_bytes: int = 4096,
 ) -> tuple[str, tuple[tuple[str, str, str], ...]]:
-    """Emit standalone AIR64 LLVM IR kernel executing online energy-based ``WaterfillingBreakpointTable`` dispatch.
+    """Emit fused AIR64 LLVM IR kernel executing online ``WaterfillingBreakpointTable`` selection AND activation encoding.
 
-    Each 32-lane SIMD threadgroup handles one 64-element activation block: reduces live block L2 energy
-    ``e_b = sum_{j=0}^{63} x_j^2``, evaluates ``eff_lam = lam_scale * e_b``, performs branchless
-    piecewise-constant breakpoint selection over the compiled table, and writes ``(out_codec_ids[blk], out_energy[blk])``.
+    Each 32-lane SIMD threadgroup handles one 64-element activation block:
+      1. Computes live block L2 energy ``e_b = sum_{j=0}^{63} x_j^2`` via ``@air.simd_sum.f32``.
+      2. Evaluates ``eff_lam = max(0, lam_scale * e_b)`` and selects ``sel_cid`` from ``bp_lam_hi/bp_codec_ids``.
+      3. Writes ``(out_codec_ids[blk], out_energy[blk])`` and broadcasts ``sel_cid`` across all 32 SIMD lanes.
+      4. Switches on ``sel_cid`` into the compiled ``emit_codec_air_ssa`` encoder for that breakpoint's ``CodecExpr``,
+         writing the quantized payload & scale streams directly into ``out_pages + blk * page_bytes``.
     """
     bps = tuple(getattr(table, "breakpoints", ()) or ())
     nb = len(bps)
@@ -3694,6 +3781,7 @@ def emit_waterfilling_dispatch_air_ssa(
         ("buf_w", "i32", "out_codec_ids"),
         ("buf_w", "float", "out_energy"),
         ("buf_r", "float", "lam_scale_buf"),
+        ("buf_rw", "u8", "out_pages"),
         ("group_u1", "", "blk"),
         ("lane", "", "lane"),
     )
@@ -3701,10 +3789,12 @@ def emit_waterfilling_dispatch_air_ssa(
         f"define void @{fn_name}("
         "float addrspace(1)* %X, float addrspace(1)* %bp_lam_hi, i32 addrspace(1)* %bp_codec_ids, "
         "i32 addrspace(1)* %out_codec_ids, float addrspace(1)* %out_energy, float addrspace(1)* %lam_scale_buf, "
-        "i32 %blk, i32 %lane) #0 {",
+        "i8 addrspace(1)* %out_pages, i32 %blk, i32 %lane) #0 {",
         "entry:",
         "  %blk64 = zext i32 %blk to i64",
         "  %base = shl nuw i64 %blk64, 6",
+        f"  %page_off = mul nuw i64 %blk64, {int(page_bytes)}",
+        "  %page_ptr = getelementptr inbounds i8, i8 addrspace(1)* %out_pages, i64 %page_off",
         "  %l2 = shl nuw i32 %lane, 1",
         "  %l2_1 = or i32 %l2, 1",
         "  %l2_64 = zext i32 %l2 to i64",
@@ -3719,9 +3809,6 @@ def emit_waterfilling_dispatch_air_ssa(
         "  %sq1 = fmul fast float %x1, %x1",
         "  %psq = fadd fast float %sq0, %sq1",
         "  %eb = call fast float @air.simd_sum.f32(float %psq) #15",
-        "  %is_l0 = icmp eq i32 %lane, 0",
-        "  br i1 %is_l0, label %select_bp, label %done",
-        "select_bp:",
         "  %lam = load float, float addrspace(1)* %lam_scale_buf, align 4",
         "  %eff0 = fmul fast float %lam, %eb",
         "  %pos = fcmp fast ogt float %eff0, 0.000000e+00",
@@ -3741,33 +3828,75 @@ def emit_waterfilling_dispatch_air_ssa(
         ])
         cur_cid = f"%sel{bi}"
     lines.extend([
+        f"  %sel_bc = call i32 @air.simd_shuffle.i32(i32 {cur_cid}, i16 0) #15",
+        "  %is_l0 = icmp eq i32 %lane, 0",
+        "  br i1 %is_l0, label %write_meta, label %dispatch_enc",
+        "write_meta:",
         "  %oc_p = getelementptr inbounds i32, i32 addrspace(1)* %out_codec_ids, i64 %blk64",
-        f"  store i32 {cur_cid}, i32 addrspace(1)* %oc_p, align 4",
+        "  store i32 %sel_bc, i32 addrspace(1)* %oc_p, align 4",
         "  %oe_p = getelementptr inbounds float, float addrspace(1)* %out_energy, i64 %blk64",
         "  store float %eb, float addrspace(1)* %oe_p, align 4",
-        "  br label %done",
-        "done:",
-        "  ret void",
-        "}",
+        "  br label %dispatch_enc",
+        "dispatch_enc:",
     ])
+    # Deduplicate breakpoints by codec_idx and emit a switch over every selected codec's encode micro-program.
+    seen_cids: list[tuple[int, Any]] = []
+    seen_set: set[int] = set()
+    for bp in bps:
+        cid_i = int(bp.codec_idx)
+        if cid_i not in seen_set:
+            seen_set.add(cid_i)
+            seen_cids.append((cid_i, bp.codec))
+    sw_arms = " ".join(f"i32 {cid_i}, label %enc_c{cid_i}" for cid_i, _ in seen_cids)
+    lines.append(f"  switch i32 %sel_bc, label %done [ {sw_arms} ]")
+    for cid_i, c_expr in seen_cids:
+        lines.append(f"enc_c{cid_i}:")
+        enc_prog = lower_codec_expr(c_expr, direction="encode", skip_fwht=True, wire_page_mode=True)
+        lay = codec_page_layout(enc_prog, page_bytes=page_bytes)
+        bmap: dict[str, str] = {}
+        bty: dict[str, str] = {}
+        for nm, _dt, _bb, off, _al in lay.stream_specs:
+            p_nm = f"%wf_p{cid_i}_{nm}"
+            lines.append(f"  {p_nm} = getelementptr inbounds i8, i8 addrspace(1)* %page_ptr, i64 {off}")
+            bmap[nm], bty[nm] = p_nm, "i8"
+        lines.append(emit_codec_air_ssa(enc_prog, f"wf_c{cid_i}", lane_var="%lane", in_pair=("%x0", "%x1"), buf_map=bmap, buf_types=bty))
+        lines.append("  br label %done")
+    lines.extend(["done:", "  ret void", "}"])
     return "\n".join(lines) + "\n", dyn_args
 
 
 def emit_waterfilling_dispatch_cuda(
     table: Any,
     fn_name: str = "sm120_waterfill_dispatch",
+    *,
+    page_bytes: int = 4096,
 ) -> str:
-    """Emit CUDA kernel executing online energy-based ``WaterfillingBreakpointTable`` dispatch on SM120."""
+    """Emit fused CUDA kernel executing online ``WaterfillingBreakpointTable`` selection AND activation encoding on SM120."""
     bps = tuple(getattr(table, "breakpoints", ()) or ())
     nb = len(bps)
     if nb == 0:
         raise ValueError("Cannot emit CUDA waterfilling dispatch for empty WaterfillingBreakpointTable")
-    return f"""extern "C" __global__ void {fn_name}(
+    seen_cids: list[tuple[int, Any]] = []
+    seen_set: set[int] = set()
+    for bp in bps:
+        cid_i = int(bp.codec_idx)
+        if cid_i not in seen_set:
+            seen_set.add(cid_i)
+            seen_cids.append((cid_i, bp.codec))
+    helpers: list[str] = []
+    cases: list[str] = []
+    for cid_i, c_expr in seen_cids:
+        h_fn = f"{fn_name}_enc_c{cid_i}"
+        helpers.append(emit_codec_page_pack_cuda(c_expr, h_fn, page_bytes=page_bytes, skip_fwht=True))
+        cases.append(f"        case {cid_i}: {h_fn}(x0, x1, page_ptr, 0u, lane); break;")
+    return "\n".join(helpers) + f"""
+extern "C" __global__ void {fn_name}(
     const float* __restrict__ X,
     const float* __restrict__ bp_lam_hi,
     const int32_t* __restrict__ bp_codec_ids,
     int32_t* __restrict__ out_codec_ids,
     float* __restrict__ out_energy,
+    uint8_t* __restrict__ out_pages,
     float lam_scale,
     int32_t n_blocks
 ) {{
@@ -3779,23 +3908,29 @@ def emit_waterfilling_dispatch_cuda(
     const float x1 = X[base + (int64_t)(lane * 2u + 1u)];
     float eb = x0 * x0 + x1 * x1;
     for (int off = 16; off > 0; off >>= 1) eb += __shfl_xor_sync(0xFFFFFFFFu, eb, off);
+    int32_t sel = bp_codec_ids[{nb - 1}];
+    const float eff = fmaxf(0.0f, lam_scale * eb);
+    #pragma unroll
+    for (int i = {nb - 2}; i >= 0; --i) {{
+        if (eff < bp_lam_hi[i]) sel = bp_codec_ids[i];
+    }}
+    sel = __shfl_sync(0xFFFFFFFFu, sel, 0);
     if (lane == 0u) {{
-        const float eff = fmaxf(0.0f, lam_scale * eb);
-        int32_t sel = bp_codec_ids[{nb - 1}];
-        #pragma unroll
-        for (int i = {nb - 2}; i >= 0; --i) {{
-            if (eff < bp_lam_hi[i]) sel = bp_codec_ids[i];
-        }}
         out_codec_ids[blk] = sel;
         out_energy[blk] = eb;
     }}
-}}
+    uint8_t* page_ptr = out_pages + (int64_t)blk * {int(page_bytes)}LL;
+    switch (sel) {{
+""" + "\n".join(cases) + """
+        default: break;
+    }
+}
 """
 
 
 __all__ = [
     "AirSsaBackend", "AppleNaxSramLayout", "BufferSpec", "CodecMicroEmitter", "CodecMicroOp", "CodecMicroProgram",
-    "CodecPageLayout", "CodecTransducerSpec", "CombineStrataOp", "CudaBackend", "DequantAtomOp", "DiagonalGaugeOp", "LoadBitsOp", "OrthoTransformOp",
+    "CodecPageLayout", "CodecTransducerSpec", "CombineStrataOp", "CudaBackend", "DequantAtomOp", "DiagonalGaugeOp", "LoadBitsOp", "MmseGainOp", "OrthoTransformOp",
     "QuantEncodeOp", "RadixPackOp", "RadixUnpackOp", "ResidualSubOp", "ScaleApplyOp", "SliceStratumOp",
     "SparseSelectOp", "TransducerFootprint", "TransducerStratum", "codec_page_layout", "compute_apple_nax_sram_layout",
     "describe_transducer_footprint", "emit_codec_air_ssa", "emit_codec_cuda", "emit_codec_page_pack_cuda",
