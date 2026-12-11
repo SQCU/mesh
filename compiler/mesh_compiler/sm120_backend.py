@@ -524,7 +524,7 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
         )
         n_stages = max(1, len(stages))
         last_lane = lane
-        elem_b_sm = 4 if (is_custom_or_matrix_ir or (combine_ir is not None and mid in (int(TileMonoidOp.C1_ONLINE_SOFTMAX), int(TileMonoidOp.C1_ONLINE_LSE), int(TileMonoidOp.C1_WELFORD), int(TileMonoidOp.C2_AFFINE_SCAN)))) else 2
+        elem_b_sm = 4 if (is_custom_or_matrix_ir or str(wc).strip().lower() in ("fp32", "f32")) else 2
         row_b_sm = max(1, int(cols) * elem_b_sm)
         is_sharded_coll = tx_kind in ("reducescatter", "all_to_all")
         is_gather_coll = tx_kind == "allgather"
