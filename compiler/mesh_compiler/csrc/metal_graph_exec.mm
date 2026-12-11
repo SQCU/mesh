@@ -30,6 +30,11 @@ static inline int64_t mesh_wait_timeout_ms() {
     return kMs;
 }
 
+static inline bool seq_reached(uint32_t done, uint32_t seq) {
+    return (done - seq) < (UINT32_MAX / 2u + 1u);
+}
+
+template <bool Wrap = false>
 static inline bool wait_atomic_ge_bounded(
     std::atomic<uint32_t> *p,
     uint32_t target,
@@ -39,7 +44,9 @@ static inline bool wait_atomic_ge_bounded(
     const auto t0 = std::chrono::steady_clock::now();
     uint32_t spins = 0;
     bool signaled_abort = false;
-    while (p->load(std::memory_order_acquire) < target) {
+    while (true) {
+        uint32_t done = p->load(std::memory_order_acquire);
+        if (Wrap ? seq_reached(done, target) : done >= target) return true;
         if ((++spins & 4095u) == 0u) {
             const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now() - t0
@@ -52,7 +59,6 @@ static inline bool wait_atomic_ge_bounded(
         }
         __asm__ volatile("yield");
     }
-    return true;
 }
 
 enum MeshMetalTransport {
@@ -389,16 +395,13 @@ static inline uint32_t next_live_seq(uint32_t s) {
     return s;
 }
 
-static inline bool seq_reached(uint32_t done, uint32_t seq) {
-    return (done - seq) < (UINT32_MAX / 2u + 1u);
-}
-
 static inline uint64_t align256(uint64_t x) { return (x + 255ull) & ~255ull; }
 
 static inline void wait_slot_feedback(const std::shared_ptr<FeedbackState> &fb, int slot, uint32_t seq) {
     if (!fb || slot < 0 || slot >= fb->gen_slots || seq == 0) return;
     for (int spins = 0; spins < 2000000; spins++) {
-        if (fb->seq[slot].load(std::memory_order_acquire) >= seq) return;
+        uint32_t done = fb->seq[slot].load(std::memory_order_acquire);
+        if (done && seq_reached(done, seq)) return;
         __asm__ volatile("yield");
     }
 }
@@ -1200,7 +1203,7 @@ static inline int copy_host_inputs(MeshMetalGraph *g, int g_slot, int n_inputs, 
 
 static int direct_wait_impl(MeshMetalGraph *g, uint32_t seq, int g_slot) {
     (void)g_slot;
-    return wait_atomic_ge_bounded(g->done_flag_ptr, seq, mesh_wait_timeout_ms()) ? 0 : -5;
+    return wait_atomic_ge_bounded<true>(g->done_flag_ptr, seq, mesh_wait_timeout_ms()) ? 0 : -5;
 }
 
 static double direct_slot_gpu_us_impl(MeshMetalGraph *g, int g_slot) {
@@ -1214,6 +1217,16 @@ static int direct_shutdown_impl(MeshMetalGraph *g) {
     return g->next_seq ? direct_wait_impl(g, g->next_seq, -1) : 0;
 }
 
+static int direct_next_seq(MeshMetalGraph *g, uint32_t &seq) {
+    seq = next_live_seq(g->next_seq);
+    if (seq == 1 && g->next_seq != 0) {
+        if (int rc = direct_shutdown_impl(g)) return rc;
+        g->done_flag_ptr->store(0, std::memory_order_release);
+    }
+    g->next_seq = seq;
+    return 0;
+}
+
 static int mtl4_single_submit_impl(
     MeshMetalGraph *g, int g_slot, uint64_t step_gen, int n_inputs,
     const void *const *in_cpu_ptrs, const uint64_t *in_nbytes,
@@ -1222,7 +1235,8 @@ static int mtl4_single_submit_impl(
 ) {
     (void)step_gen;
     if (int rc = copy_host_inputs(g, g_slot, n_inputs, in_cpu_ptrs, in_nbytes, use_input_blits); rc != 0) return rc;
-    uint32_t seq = ++g->next_seq;
+    uint32_t seq;
+    if (int rc = direct_next_seq(g, seq)) return rc;
     g->slot_seq[g_slot] = seq;
     MeshMetalTimestampHandle *th = g->slot_handles[g_slot];
     th->_seq = seq;
@@ -1336,7 +1350,8 @@ static int mtl4_multi_submit_impl(
     uint32_t *out_seq, void **out_timing_handle
 ) {
     if (int rc = copy_host_inputs(g, g_slot, n_inputs, in_cpu_ptrs, in_nbytes, use_input_blits); rc != 0) return rc;
-    uint32_t seq = ++g->next_seq;
+    uint32_t seq;
+    if (int rc = direct_next_seq(g, seq)) return rc;
     g->slot_seq[g_slot] = seq;
     MeshMetalTimestampHandle *th = g->slot_handles[g_slot];
     th->_seq = seq;
@@ -1484,7 +1499,8 @@ static int mtl3_single_submit_impl(
     uint32_t *out_seq, void **out_timing_handle
 ) {
     if (int rc = copy_host_inputs(g, g_slot, n_inputs, in_cpu_ptrs, in_nbytes, use_input_blits); rc != 0) return rc;
-    uint32_t seq = ++g->next_seq;
+    uint32_t seq;
+    if (int rc = direct_next_seq(g, seq)) return rc;
     g->slot_seq[g_slot] = seq;
     MeshMetalTimestampHandle *th = g->slot_handles[g_slot];
     th->_seq = seq;
@@ -1574,7 +1590,8 @@ static int mtl3_multi_submit_impl(
     uint32_t *out_seq, void **out_timing_handle
 ) {
     if (int rc = copy_host_inputs(g, g_slot, n_inputs, in_cpu_ptrs, in_nbytes, use_input_blits); rc != 0) return rc;
-    uint32_t seq = ++g->next_seq;
+    uint32_t seq;
+    if (int rc = direct_next_seq(g, seq)) return rc;
     g->slot_seq[g_slot] = seq;
     MeshMetalTimestampHandle *th = g->slot_handles[g_slot];
     th->_seq = seq;
