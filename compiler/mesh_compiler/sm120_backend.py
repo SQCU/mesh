@@ -148,6 +148,39 @@ class _Sm120CuFuncEntry:
     indirect_grid: IndirectGridSpec | None = None; launch_contract: Any = None
     kernel_source: Any = None; compiled_kernel: Any = None; owned_cubin_module: int = 0; driver: Any = None
 
+def _make_vc_seq_bump_kernel_source() -> Any:
+    """Tiny 1-thread CUDA kernel that advances ``dev_seq[vc_id]`` after a sender-only TILE_PUBLISH."""
+    import hashlib
+    from .sm120_jit_codegen import Sm120JitKernelSource
+
+    src = (
+        'extern "C" __global__ void sm120_vc_seq_bump(\n'
+        '    unsigned int* __restrict__ dev_seq,\n'
+        '    const void* __restrict__ _keep_out,\n'
+        '    int vc_id\n'
+        ') {\n'
+        '    (void)_keep_out;\n'
+        '    if (blockIdx.x == 0 && threadIdx.x == 0) {\n'
+        '        dev_seq[vc_id] = dev_seq[vc_id] + 1u;\n'
+        '    }\n'
+        '}\n'
+    )
+    return Sm120JitKernelSource(
+        kernel_name="sm120_vc_seq_bump",
+        cuda_source=src,
+        source_sha256=hashlib.sha256(src.encode("utf-8")).hexdigest(),
+        program_kind="vc_seq_bump",
+        monoid_kind="overwrite",
+        epilogue_ops=(),
+        param_names=("dev_seq", "_keep_out", "vc_id"),
+        param_ctypes=("ptr", "ptr", "i32"),
+        default_block=(1, 1, 1),
+        smem_bytes=0,
+        features=("vc_seq_bump",),
+        stage_role="vc_seq_bump",
+    )
+
+
 def _make_op_desc(op_kind: int, *, flags: int = 0, in_slots: Sequence[int] = (), out_slots: Sequence[int] = (), u: Sequence[int] = (), f: Sequence[float] = ()) -> Any:
     desc = Sm120OpDesc()
     desc.op_kind, desc.flags, desc.num_in, desc.num_out = int(op_kind), int(flags), len(in_slots), len(out_slots)
@@ -569,14 +602,6 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
             st_src_stage = int(getattr(st_obj, "src_stage_idx", -1)) if st_obj is not None else (-1 if st_idx == 0 else st_idx - 1)
             st_in_s = in_s if (st_idx == 0 or st_src_stage < 0) else out_s
             st_aux_in_s = aux_in_s if (st_idx == 0 or st_src_stage < 0 or aux_out_s < 0) else aux_out_s
-            st_pub_in = [st_in_s, -1, -1, seq_slot, -1, st_aux_in_s] if st_aux_in_s >= 0 else [st_in_s, -1, -1, seq_slot]
-            st_pub_out = [out_s, peer_tx_s, peer_flag_s, aux_peer_tx_s] if st_aux_in_s >= 0 else [out_s, peer_tx_s, peer_flag_s]
-            st_fold_in = (
-                [-1 if st_is_relay else st_in_s, peer_rx_s, -1, -1, -1, local_flag_s, seq_slot]
-                if st_aux_in_s < 0
-                else [-1 if st_is_relay else st_in_s, peer_rx_s, st_aux_in_s, aux_peer_rx_s, -1, local_flag_s, seq_slot]
-            )
-            st_fold_out = [out_s, aux_out_s] if aux_out_s >= 0 else [out_s]
             is_col_axis = (st_cur_axis == "col")
             if is_col_axis:
                 n_emit_strips = min(st_strip_cnt, max(1, int(cols))) if (st_strip_cnt > 1 and int(cols) >= st_strip_cnt) else 1
@@ -597,6 +622,7 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                     src_bo = st_tx_roff * row_b_sm + elem_bo
                     dst_bo = st_rx_roff * row_b_sm + elem_bo
                     peer_bo = st_peer_roff * row_b_sm + elem_bo
+                    aux_src_bo = aux_dst_bo = aux_peer_bo = 0
                 else:
                     s_r0 = s_i * rows_per_strip
                     s_rows = min(rows_per_strip, max(0, st_eff_rows - s_r0))
@@ -606,24 +632,46 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                     src_bo = (st_tx_roff + s_r0) * row_b_sm
                     dst_bo = (st_rx_roff + s_r0) * row_b_sm
                     peer_bo = (st_peer_roff + s_r0) * row_b_sm
+                    aux_src_bo = (st_tx_roff + s_r0) * aux_row_bytes
+                    aux_dst_bo = (st_rx_roff + s_r0) * aux_row_bytes
+                    aux_peer_bo = (st_peer_roff + s_r0) * aux_row_bytes
+                s_aux_bytes = max(4, s_rows * max(4, aux_row_bytes))
+                if st_aux_in_s >= 0:
+                    s_aux_in = st_aux_in_s if aux_src_bo == 0 else ensure_slot(f"{sop.op_id}__st{st_idx}_s{s_i}__aux_in", alias_base=st_aux_in_s, alias_off=aux_src_bo, nbytes=s_aux_bytes)
+                    s_aux_out = aux_out_s if (aux_out_s < 0 or aux_dst_bo == 0) else ensure_slot(f"{sop.op_id}__st{st_idx}_s{s_i}__aux_out", alias_base=aux_out_s, alias_off=aux_dst_bo, nbytes=s_aux_bytes)
+                    s_aux_ptx = aux_peer_tx_s if aux_dst_bo == 0 else ensure_slot(f"{sop.op_id}__st{st_idx}_s{s_i}__aux_ptx", alias_base=aux_peer_tx_s, alias_off=aux_dst_bo, nbytes=s_aux_bytes)
+                    s_aux_prx = aux_peer_rx_s if aux_peer_bo == 0 else ensure_slot(f"{sop.op_id}__st{st_idx}_s{s_i}__aux_prx", alias_base=aux_peer_rx_s, alias_off=aux_peer_bo, nbytes=s_aux_bytes)
+                    st_pub_in = [st_in_s, -1, -1, seq_slot, -1, s_aux_in]
+                    st_pub_out = [out_s, peer_tx_s, peer_flag_s, s_aux_ptx]
+                    st_fold_in = [-1 if st_is_relay else st_in_s, peer_rx_s, s_aux_in, s_aux_prx, -1, local_flag_s, seq_slot]
+                    st_fold_out = [out_s, s_aux_out] if s_aux_out >= 0 else [out_s]
+                else:
+                    s_aux_in = -1
+                    st_pub_in = [st_in_s, -1, -1, seq_slot]
+                    st_pub_out = [out_s, peer_tx_s, peer_flag_s]
+                    st_fold_in = [-1 if st_is_relay else st_in_s, peer_rx_s, -1, -1, -1, local_flag_s, seq_slot]
+                    st_fold_out = [out_s, aux_out_s] if aux_out_s >= 0 else [out_s]
                 s_lane = ((lane - 1 + s_i) % SM120_GRAPH_MAX_AUX_STREAMS) + 1
                 last_lane = s_lane
                 prev_stage_mask |= 1 << (s_lane - 1)
                 vc_eff = (vc + st_idx * n_emit_strips + s_i) & 0xFF
                 if st_use_nic:
                     if is_stage_sender:
-                        descs.append(_make_op_desc(int(Sm120GraphOpKind.NIC_PUBLISH), flags=pack_sm120_tile_fold_op_flags(wire_codec=cid, index_mode=SM120_TILE_IDX_CONTIG, monoid_op=st_mid, vc_id=vc_eff, tile_flags=tile_flags, stream_lane=s_lane, explicit_join=False), in_slots=[st_in_s, aux_in_s] if aux_in_s >= 0 else [st_in_s], out_slots=st_fold_out, u=[s_rows, s_cols, aux_row_bytes, s_i & 1, 0, cid, s_lane]))
+                        descs.append(_make_op_desc(int(Sm120GraphOpKind.NIC_PUBLISH), flags=pack_sm120_tile_fold_op_flags(wire_codec=cid, index_mode=SM120_TILE_IDX_CONTIG, monoid_op=st_mid, vc_id=vc_eff, tile_flags=tile_flags, stream_lane=s_lane, explicit_join=False), in_slots=[st_in_s, s_aux_in] if s_aux_in >= 0 else [st_in_s], out_slots=st_fold_out, u=[s_rows, s_cols, aux_row_bytes, s_i & 1, 0, cid, s_lane]))
                     if is_stage_receiver:
                         if monoid_fold_ksrc is not None:
                             peer_unpacked_s = alloc_staging_slot(f"{sop.op_id}__monoid_peer_unpacked_st{st_idx}_s{s_i}", max(4, s_rows * max(1, s_cols) * elem_b_sm))
                             descs.append(_make_op_desc(int(Sm120GraphOpKind.NIC_AWAIT_FOLD), flags=pack_sm120_tile_fold_op_flags(wire_codec=cid, index_mode=SM120_TILE_IDX_CONTIG, monoid_op=int(TileMonoidOp.OVERWRITE), vc_id=vc_eff, tile_flags=tile_flags, stream_lane=s_lane, explicit_join=False), in_slots=[-1, peer_rx_s], out_slots=[peer_unpacked_s], u=[s_rows, s_cols, aux_row_bytes, s_i & 1, 0, int(TileMonoidOp.OVERWRITE), s_lane]))
                             descs.append(self._build_cu_func_op_desc(monoid_fold_ksrc, grid=(max(1, s_rows), 1, 1), args=[0, 0, 0, max(1, s_rows), 1 if local_is_left else 0], in_slot_params=[(st_in_s, 0), (peer_unpacked_s, 1)], out_slot_params=[(out_s, 2)], stream_lane=s_lane))
                         else:
-                            descs.append(_make_op_desc(int(Sm120GraphOpKind.NIC_AWAIT_FOLD), flags=pack_sm120_tile_fold_op_flags(wire_codec=cid, index_mode=SM120_TILE_IDX_CONTIG, monoid_op=st_mid, vc_id=vc_eff, tile_flags=tile_flags, stream_lane=s_lane, explicit_join=False), in_slots=[(-1 if st_is_relay else st_in_s), aux_in_s] if aux_in_s >= 0 else ([-1] if st_is_relay else [st_in_s]), out_slots=st_fold_out, u=[s_rows, s_cols, aux_row_bytes, s_i & 1, 0, st_mid, s_lane]))
+                            descs.append(_make_op_desc(int(Sm120GraphOpKind.NIC_AWAIT_FOLD), flags=pack_sm120_tile_fold_op_flags(wire_codec=cid, index_mode=SM120_TILE_IDX_CONTIG, monoid_op=st_mid, vc_id=vc_eff, tile_flags=tile_flags, stream_lane=s_lane, explicit_join=False), in_slots=[(-1 if st_is_relay else st_in_s), s_aux_in] if s_aux_in >= 0 else ([-1] if st_is_relay else [st_in_s]), out_slots=st_fold_out, u=[s_rows, s_cols, aux_row_bytes, s_i & 1, 0, st_mid, s_lane]))
                 else:
                     if is_stage_sender:
-                        pub_aux_bytes = (s_rows * aux_row_bytes) if (st_aux_in_s >= 0 and aux_row_bytes > 0) else 0
+                        pub_aux_bytes = (s_rows * aux_row_bytes) if (s_aux_in >= 0 and aux_row_bytes > 0) else 0
                         descs.append(_make_op_desc(SM120_GRAPH_OP_TILE_PUBLISH, flags=pack_sm120_tile_publish_op_flags(wire_codec=cid, index_mode=SM120_TILE_IDX_CONTIG, vc_id=vc_eff, tile_flags=tile_flags, stream_lane=s_lane, explicit_join=False), in_slots=st_pub_in, out_slots=st_pub_out, u=[s_rows, s_cols, st_eff_rows, pub_aux_bytes, src_bo, dst_bo, s_lane]))
+                        if not is_stage_receiver:
+                            # Sender-only stage has no local TILE_AWAIT_FOLD to advance dev_seq[vc_eff]; bump it in-stream so graph replays increment 1, 2, ...
+                            descs.append(self._build_cu_func_op_desc(_make_vc_seq_bump_kernel_source(), grid=(1, 1, 1), block=(1, 1, 1), args=[0, 0, int(vc_eff)], in_slot_params=[(seq_slot, 0)], out_slot_params=[(out_s, 1)], stream_lane=s_lane))
                     if is_stage_receiver:
                         if monoid_fold_ksrc is not None:
                             peer_unpacked_s = alloc_staging_slot(f"{sop.op_id}__monoid_peer_unpacked_st{st_idx}_s{s_i}", max(4, s_rows * max(1, s_cols) * elem_b_sm))

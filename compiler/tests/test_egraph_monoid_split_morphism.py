@@ -1773,3 +1773,173 @@ def test_codex_round2_counterexamples_04() -> None:
         assert int(d.in_slots[3]) >= 0, "Broadcast TILE_PUBLISH missing dev_seq slot"
     for d in (*await_bc1, *await_r3):
         assert int(d.in_slots[6]) >= 0, "Broadcast TILE_AWAIT_FOLD missing dev_seq slot"
+
+    # --- Codex Round-7 counterexample probes (including live 2-GPU SM120 replay & 2-strip aux checks) ---
+    # (L17g) Downstream consumer of 2nd transfer output `z` (FP32 (8, 1)) preserves shape & dtype without target_out
+    g_proj_ds = MeshIRGraph(
+        values={
+            "a": IRValue("a", (8, 64), 0, 1024, buf_kind=1),
+            "b": IRValue("b", (8, 1), 2, 32, buf_kind=1),
+            "y": IRValue("y", (8, 64), 0, 1024, buf_kind=1),
+            "z": IRValue("z", (8, 1), 2, 32, buf_kind=1),
+            "w": IRValue("w", (8, 1), 2, 32, buf_kind=1),
+        },
+        nodes=[
+            IRNode(
+                kind=MG_OP_ALLREDUCE, mg_dtype=0, inputs=["a", "b"], outputs=["y", "z"], u=[512, 0, 0, 0, 0, 0, 0, 0],
+                attrs={"node_id": "ar_2out", "collective_kind": "allreduce"},
+                op=TransferOp(collective_kind="allreduce"),
+            ),
+            IRNode(
+                kind=MG_OP_ELEMENTWISE, mg_dtype=2, inputs=["z"], outputs=["w"], u=[0, 8, 0, 0, 0, 0, 0, 0],
+                attrs={"node_id": "sc_z", "op_kind": "softcap", "softcap": 30.0},
+                op=PointwiseOp(expr=ScalarBinary("mul", ScalarConst(30.0), ScalarUnary("tanh", ScalarBinary("div", ScalarVar("x"), ScalarConst(30.0))))),
+            ),
+        ],
+    )
+    eg_pd, ve_pd, nm_pd = mesh_ir_to_egraph(g_proj_ds)
+    cm_pd = FabricCodecCostModel(default_world_size=2, node_arch=M5_MAX_NODE)
+    _, ext_pd_w, _ = eg_pd.extract_with_model(ve_pd["w"], cm_pd)
+    _, ext_pd_y, _ = eg_pd.extract_with_model(ve_pd["y"], cm_pd)
+    g_pd_out = extracted_expr_to_mesh_ir({"y": ext_pd_y, "w": ext_pd_w}, g_proj_ds, node_map=nm_pd, world_size=2)
+    tx_pd = [n for n in g_pd_out.nodes if isinstance(n.op, TransferOp)]
+    assert len(tx_pd) == 1 and len(tx_pd[0].outputs) == 2
+    z_out_nm = tx_pd[0].outputs[1]
+    assert z_out_nm is not None and g_pd_out.values[z_out_nm].shape == (8, 1) and g_pd_out.values[z_out_nm].mg_dtype == 2
+
+    # (L21f) Two RoPE nodes at same nonzero pos=1 with DIFFERENT frequency bases (100 vs 10000) must NOT cancel!
+    g_diff_base = MeshIRGraph(
+        values={
+            "q": IRValue("q", (1, 4), 2, 16, buf_kind=1),
+            "k": IRValue("k", (1, 4), 2, 16, buf_kind=1),
+            "rq": IRValue("rq", (1, 4), 2, 16, buf_kind=1),
+            "rk": IRValue("rk", (1, 4), 2, 16, buf_kind=1),
+            "s": IRValue("s", (1, 1), 2, 4, buf_kind=1),
+        },
+        nodes=[
+            IRNode(kind=MG_OP_HEAD_NORM_ROPE, mg_dtype=2, inputs=["q"], outputs=["rq"], u=[1, 4, 0, 0, 0, 0, 0, 0], attrs={"node_id": "rq_b1", "rope_pos": 1, "rope_base": 100.0, "theta_id": "b100"}, op=FrameCastOp(src_basis="id", dst_basis="rope")),
+            IRNode(kind=MG_OP_HEAD_NORM_ROPE, mg_dtype=2, inputs=["k"], outputs=["rk"], u=[1, 4, 0, 0, 0, 0, 0, 0], attrs={"node_id": "rk_b2", "rope_pos": 1, "rope_base": 10000.0, "theta_id": "b10000"}, op=FrameCastOp(src_basis="id", dst_basis="rope")),
+            IRNode(kind=MG_OP_LINEAR, mg_dtype=2, inputs=["rq", "rk"], outputs=["s"], u=[1, 1, 4, 0, 0, 0, 0, 0], attrs={"node_id": "dk_db", "op": "dot_qk"}, op=ContractOp()),
+        ],
+    )
+    rep_db = canonicalize_graph_via_egraph(g_diff_base, node=M5_MAX_NODE, cost_model=FabricCodecCostModel(default_world_size=1, node_arch=M5_MAX_NODE))
+    assert not any(n.attrs.get("op_kind") == "dot_rel_rope" for n in rep_db.graph.nodes), "RoPE with different bases cancelled!"
+
+    # (L22f) Lifting affine_scan_fwd preserves op name 'affine_scan_fwd' and responds to DmaDriverCaps.doorbell_alpha_us
+    g_aff_cost = MeshIRGraph(
+        values={"x": IRValue("x", (16, 64), 0, 2048, buf_kind=1), "y": IRValue("y", (16, 64), 0, 2048, buf_kind=1)},
+        nodes=[
+            IRNode(
+                kind=MG_OP_ALLREDUCE, mg_dtype=0, inputs=["x"], outputs=["y"], u=[1024, 0, 0, 0, 0, 0, 0, 0],
+                attrs={"node_id": "aff_c", "collective_kind": "affine_scan_fwd", "world_size": 2},
+                op=TransferOp(collective_kind="affine_scan_fwd", combine=AFFINE_SCAN_COMBINE_IR),
+            )
+        ],
+    )
+    rep_aff1 = canonicalize_graph_via_egraph(g_aff_cost, node=M5_MAX_NODE, transport_profile=tp_prof, dma_caps=DmaDriverCaps(doorbell_alpha_us=1.0, page_bytes=4096))
+    rep_aff100 = canonicalize_graph_via_egraph(g_aff_cost, node=M5_MAX_NODE, transport_profile=tp_prof, dma_caps=DmaDriverCaps(doorbell_alpha_us=100.0, page_bytes=4096))
+    assert rep_aff1.extracted_root_ops[0][1] == "affine_scan_fwd"
+    assert rep_aff100.extracted_root_ops[0][2] > rep_aff1.extracted_root_ops[0][2] + 50.0
+
+    # (L27f) extracted_expr_to_mesh_ir preserves explicit carrier_shapes=((6,),) on TransferOp attrs
+    g_cs_ext = MeshIRGraph(
+        values={"x": IRValue("x", (2, 3), 2, 24, buf_kind=1), "y": IRValue("y", (2, 3), 2, 24, buf_kind=1)},
+        nodes=[
+            IRNode(
+                kind=MG_OP_ALLREDUCE, mg_dtype=2, inputs=["x"], outputs=["y"], u=[6, 0, 0, 0, 0, 0, 0, 0],
+                attrs={"node_id": "ar_cs", "collective_kind": "allreduce", "carrier_shapes": ((6,),)},
+                op=TransferOp(collective_kind="allreduce", combine=SUM_COMBINE_IR),
+            )
+        ],
+    )
+    eg_cs, ve_cs, nm_cs = mesh_ir_to_egraph(g_cs_ext)
+    _, ext_cs, _ = eg_cs.extract_with_model(ve_cs["y"], FabricCodecCostModel(default_world_size=2, node_arch=M5_MAX_NODE))
+    g_cs_out = extracted_expr_to_mesh_ir(ext_cs, g_cs_ext, root_outputs=("y",), node_map=nm_cs, world_size=2)
+    assert g_cs_out.nodes[0].attrs.get("carrier_shapes") == ((6,),)
+
+    # (L29d + L30d) Multi-strip C2 affine scan offsets aux pointers per strip, AND sender-only broadcast bumps dev_seq for replays
+    from dataclasses import replace as _dc_replace
+    # Force 2 strips on solved_c2_r0 / solved_c2_r1 stage 0 to verify strip 1 aux pointer aliasing (offset = 4 rows * 4B = 16B)
+    def _force_2_strips(sg_obj: Any) -> Any:
+        led = sg_obj.solver_ledger
+        for op_s in sg_obj.ops:
+            cex_o = led.get("collective_execution", op_s.op_id)
+            if cex_o is not None and cex_o.stages:
+                st0_2 = _dc_replace(cex_o.stages[0], strip_count=2)
+                new_cex = _dc_replace(cex_o, strip_count=2, stages=(st0_2, *cex_o.stages[1:]))
+                led = led.with_property("collective_execution", op_s.op_id, new_cex, producer="test_force_2_strips", allow_refine=True)
+        return _dc_replace(sg_obj, solver_ledger=led)
+
+    cg_c2_2s_r0 = CompiledSM120MeshGraph(_force_2_strips(solved_c2_r0), node=SM120_NODE, world_size=2, rank=0)
+    cg_c2_2s_r1 = CompiledSM120MeshGraph(_force_2_strips(solved_c2_r1), node=SM120_NODE, world_size=2, rank=1)
+    pub_2s = [d for d in cg_c2_2s_r0.op_descs if int(d.op_kind) == SM120_GRAPH_OP_TILE_PUBLISH]
+    await_2s = [d for d in cg_c2_2s_r1.op_descs if int(d.op_kind) == SM120_GRAPH_OP_TILE_AWAIT_FOLD]
+    assert len(pub_2s) == 2 and len(await_2s) == 2
+    assert int(pub_2s[0].out_slots[3]) != int(pub_2s[1].out_slots[3])
+    assert cg_c2_2s_r0.slot_alias_offset[int(pub_2s[1].in_slots[5])] == 16
+    assert cg_c2_2s_r0.slot_alias_offset[int(pub_2s[1].out_slots[3])] == 16
+    assert cg_c2_2s_r1.slot_alias_offset[int(await_2s[1].in_slots[2])] == 16
+    assert cg_c2_2s_r1.slot_alias_offset[int(await_2s[1].in_slots[3])] == 16
+    assert cg_c2_2s_r1.slot_alias_offset[int(await_2s[1].out_slots[1])] == 16
+
+    # Sender-only broadcast stage emits sm120_vc_seq_bump CU_FUNCTION after TILE_PUBLISH
+    bump_descs_r0 = [e for e in cg_c2_2s_r0._cu_func_entries if getattr(e, "kernel_name", "") == "sm120_vc_seq_bump"]
+    assert len(bump_descs_r0) == 2, f"Expected 2 sm120_vc_seq_bump ops for 2 sender-only strips, got {len(bump_descs_r0)}"
+    assert any(getattr(e, "kernel_name", "") == "sm120_vc_seq_bump" for e in cg_bc4._cu_func_entries), "Broadcast sender-only stage missing sm120_vc_seq_bump op"
+
+    # Live 2-GPU RTX 5090 execution: (a) 2-strip C2 affine scan across GPU 0 -> GPU 1 verifying rows 0..7 (both strips!),
+    # and (b) 2-replay sender-only broadcast across GPU 0 -> GPU 1 with distinct payloads verifying replay 2 observes new data!
+    if torch.cuda.is_available() and torch.cuda.device_count() >= 2:
+        import concurrent.futures
+        with allow_compiler_frontend("test_04_r7_live_2gpu"):
+            d0, d1 = torch.device("cuda", 0), torch.device("cuda", 1)
+            b0_t = torch.arange(1, 8 * 64 + 1, dtype=torch.bfloat16, device=d0).reshape(8, 64) * 0.01
+            a0_t = torch.tensor([0.5, 0.6, 0.7, 0.8, 0.25, 0.35, 0.45, 0.55], dtype=torch.float32, device=d0).reshape(8, 1)
+            b1_t = torch.ones((8, 64), dtype=torch.bfloat16, device=d1) * 0.25
+            a1_t = torch.tensor([0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2], dtype=torch.float32, device=d1).reshape(8, 1)
+        cg_c2_2s_r1._ensure_native_handle(d1)
+        cg_c2_2s_r0.peer_ptrs = {1: int(cg_c2_2s_r1.shared_page_table_buf.data_ptr())}
+        cg_c2_2s_r0._ensure_native_handle(d0)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+            f0 = ex.submit(lambda: cg_c2_2s_r0(b0_t, a0_t))
+            f1 = ex.submit(lambda: cg_c2_2s_r1(b1_t, a1_t))
+            _ = f0.result()
+            bo1_out, ao1_out = f1.result()
+        with allow_compiler_frontend("test_04_r7_live_2gpu_chk"):
+            torch.cuda.synchronize(d0); torch.cuda.synchronize(d1)
+            exp_ao = a0_t.cpu() * a1_t.cpu()
+            exp_bo = a1_t.cpu() * b0_t.cpu().float() + b1_t.cpu().float()
+            assert float((ao1_out.cpu() - exp_ao).abs().max()) < 1e-4, f"2-strip aux mismatch: got {ao1_out.cpu().flatten().tolist()} vs {exp_ao.flatten().tolist()}"
+            assert float((bo1_out.cpu().float() - exp_bo).abs().max()) < 0.05, "2-strip affine scan payload mismatch"
+        cg_c2_2s_r0.close(); cg_c2_2s_r1.close()
+
+        # 2-replay sender-only 2-rank broadcast (GPU 0 -> GPU 1)
+        g_bc2 = MeshIRGraph(
+            values={"x": IRValue("x", (8, 64), 0, 8 * 64 * 2, buf_kind=1), "y": IRValue("y", (8, 64), 0, 8 * 64 * 2, buf_kind=1)},
+            nodes=[IRNode(kind=MG_OP_ALLREDUCE, mg_dtype=0, inputs=["x"], outputs=["y"], u=[8, 64, 0, 0, 0, 0, 0, 0], attrs={"node_id": "bc2", "collective_kind": "broadcast", "root_rank": 0, "wire_codec": "bf16"}, op=TransferOp(collective_kind="broadcast"))],
+        )
+        sb2_r0 = compile_to_solved_tile_graph(g_bc2, SM120_NODE, input_names=["x"], output_names=["y"], fabric=fab2, world_size=2, rank=0, participants=parts2)
+        sb2_r1 = compile_to_solved_tile_graph(g_bc2, SM120_NODE, input_names=["x"], output_names=["y"], fabric=fab2, world_size=2, rank=1, participants=parts2)
+        cb2_r0 = CompiledSM120MeshGraph(sb2_r0, node=SM120_NODE, world_size=2, rank=0)
+        cb2_r1 = CompiledSM120MeshGraph(sb2_r1, node=SM120_NODE, world_size=2, rank=1)
+        cb2_r1._ensure_native_handle(d1)
+        cb2_r0.peer_ptrs = {1: int(cb2_r1.shared_page_table_buf.data_ptr())}
+        cb2_r0._ensure_native_handle(d0)
+        with allow_compiler_frontend("test_04_r7_bc2_replay"):
+            x_r0_buf = torch.full((8, 64), 1.5, dtype=torch.bfloat16, device=d0)
+            x_r1_z = torch.zeros((8, 64), dtype=torch.bfloat16, device=d1)
+        for rep_val in (1.5, -3.25, 4.75):
+            with allow_compiler_frontend("test_04_r7_bc2_fill"):
+                x_r0_buf.fill_(rep_val)
+                torch.cuda.synchronize(d0)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+                f0 = ex.submit(lambda: cb2_r0(x_r0_buf))
+                f1 = ex.submit(lambda: cb2_r1(x_r1_z))
+                _ = f0.result()
+                y_r1 = f1.result()
+            if isinstance(y_r1, (tuple, list)):
+                y_r1 = y_r1[0]
+            with allow_compiler_frontend("test_04_r7_bc2_chk"):
+                torch.cuda.synchronize(d0); torch.cuda.synchronize(d1)
+                assert float((y_r1.cpu().float() - rep_val).abs().max()) < 1e-2, f"Broadcast replay expected {rep_val}, got {float(y_r1.cpu().float().mean())}"
+        cb2_r0.close(); cb2_r1.close()

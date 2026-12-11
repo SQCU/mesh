@@ -312,7 +312,7 @@ class FabricCodecCostModel:
             return _wire_stage_us(wire_b, max(1, math.ceil(math.log2(max(2, p)))), codec_alu_us, stage_elems=max(1, int(round(max(1.0, n_b * tk) / raw_eb)))) + kl_pen
         if op == "p2p":
             return _wire_stage_us(wire_b, 1, codec_alu_us, stage_elems=max(1, int(round(max(1.0, n_b * tk) / raw_eb)))) + kl_pen
-        if op in ("affine_scan_fwd", "affine_scan_rev", "online_softmax_cp", "c0_sum_dq_rs_dkv"):
+        if op in ("affine_scan_fwd", "affine_scan_rev", "online_softmax_cp", "c0_sum_dq_rs_dkv", "matrix_scan"):
             h_cnt = 2 * max(1, math.ceil(math.log2(max(2, p)))) if op.startswith("affine_") else ring_hops
             return _wire_stage_us(ring_bytes, h_cnt, 0.0) + kl_pen
         if op in _QUANT_CODEC_OPS:
@@ -497,20 +497,32 @@ class EGraph:
                                     if ck.op != "rope" or len(ck.children) != 1:
                                         continue
                                     pk = _payload_to_dict(ck.payload)
+                                    bq, bk = pq.get("rope_base"), pk.get("rope_base")
+                                    tq_id, tk_id = str(pq.get("theta_id", "default")), str(pk.get("theta_id", "default"))
+                                    same_sched = (bq == bk) and (tq_id == tk_id)
                                     rp_d = dict(_payload_to_dict(pay))
                                     if "rope_angle_rad" in pq and "rope_angle_rad" in pk:
-                                        rel_a = float(pq["rope_angle_rad"]) - float(pk["rope_angle_rad"])
+                                        aq, ak = float(pq["rope_angle_rad"]), float(pk["rope_angle_rad"])
+                                        if not same_sched and not (aq == 0.0 and ak == 0.0):
+                                            continue
+                                        rel_a = aq - ak
                                         rp_d["rel_angle_rad"] = rel_a
                                         rp_d["same_pos"] = (rel_a == 0.0)
                                     elif "rope_pos" in pq and "rope_pos" in pk:
-                                        rel_p = int(pq["rope_pos"]) - int(pk["rope_pos"])
+                                        pos_q, pos_k = int(pq["rope_pos"]), int(pk["rope_pos"])
+                                        if not same_sched and not (pos_q == 0 and pos_k == 0):
+                                            continue
+                                        rel_p = pos_q - pos_k
                                         rp_d["rel_pos"] = rel_p
                                         rp_d["same_pos"] = (rel_p == 0)
                                     else:
-                                        tq_id, tk_id = str(pq.get("theta_id", "")), str(pk.get("theta_id", ""))
+                                        if not same_sched:
+                                            continue
                                         rp_d["q_theta_id"] = tq_id
                                         rp_d["k_theta_id"] = tk_id
                                         rp_d["same_pos"] = bool(tq_id and tq_id == tk_id and tq_id != "default")
+                                    if bq is not None:
+                                        rp_d["rope_base"] = float(bq)
                                     pending.append((cid, ENode("dot_rel_rope", (cq.children[0], ck.children[0]), tuple(sorted(rp_d.items()))), "egraph:rope_rel_dot"))
                         elif op == "adjoint" and len(ch) == 1: pending.extend((cid, ENode("rope_inv" if c.op == "rope" else "rope", (self.add(ENode("adjoint", (c.children[0],))),), c.payload), f"egraph:adjoint_{c.op}_to_{'rope_inv' if c.op == 'rope' else 'rope'}") for c in c0 if c.op in ("rope", "rope_inv") and len(c.children) == 1)
                     if en["diag_gauge"]:
@@ -710,6 +722,10 @@ def mesh_ir_to_egraph(
                     rp_items.append(("rope_pos", int(ad["rope_pos"])))
                 elif ad.get("pos") is not None:
                     rp_items.append(("rope_pos", int(ad["pos"])))
+                for bk_key in ("rope_base", "theta_base", "freq_base", "base"):
+                    if ad.get(bk_key) is not None:
+                        rp_items.append(("rope_base", float(ad[bk_key])))
+                        break
                 pay = tuple(sorted(rp_items))
             elif (
                 sb != db
@@ -777,6 +793,14 @@ def mesh_ir_to_egraph(
                 en_op = "allreduce_sum"
             elif ck == "reduce_scatter" and mk in ("c0_add", "c0_sum", "sum", "add"):
                 en_op = "reducescatter_sum"
+            elif ck in ("affine_scan_fwd", "affine_scan_rev", "online_softmax_cp", "matrix_scan"):
+                en_op = ck
+            elif ck in ("online_softmax", "c1_online_softmax", "hier_softmax_reduce"):
+                en_op = "online_softmax_cp"
+            elif ck in ("affine_scan", "c2_affine_scan", "prefix_scan", "c2_scan", "c2_prefix_scan"):
+                en_op = "affine_scan_rev" if str(ad.get("scan_direction", "forward")).strip().lower() == "reverse" else "affine_scan_fwd"
+            elif ck == "suffix_scan":
+                en_op = "affine_scan_rev"
             else:
                 en_op = ck.replace("_", "")
             ceff_grp = getattr(getattr(getattr(nd, "effects", None), "collective", None), "group_name", None)
@@ -1008,6 +1032,10 @@ def extracted_expr_to_mesh_ir(
                     cur_outs[oi] = out_nm_p
                     p_nd.outputs = cur_outs
                 orig_p = orig_by_out.get(target_out) if target_out else None
+                if orig_p is None:
+                    orig_p = orig_by_out.get(base_out)
+                if orig_p is None and expr.children[0].eclass_id in orig_by_eclass and orig_by_eclass[expr.children[0].eclass_id]:
+                    orig_p = orig_by_eclass[expr.children[0].eclass_id][0]
                 ref_p = orig_values.get(target_out) if (target_out and target_out in orig_values) else (
                     orig_values.get(orig_p.outputs[oi]) if (orig_p is not None and oi < len(orig_p.outputs) and orig_p.outputs[oi] in orig_values) else _val_template(base_out)
                 )
@@ -1037,13 +1065,14 @@ def extracted_expr_to_mesh_ir(
         in0_dt = int(getattr(in0_v, "mg_dtype", nir.MG_DTYPE_BF16))
 
         out_nm = _fresh(expr.op, target_out=target_out)
-        if expr.op in ("reducescatter_sum", "reducescatter", "allgather", "allreduce_sum", "allreduce", "ep_dispatch", "alltoall", "alltoall_t", "broadcast", "affine_scan_fwd", "affine_scan_rev", "online_softmax_cp"):
+        if expr.op in ("reducescatter_sum", "reducescatter", "allgather", "allreduce_sum", "allreduce", "ep_dispatch", "alltoall", "alltoall_t", "broadcast", "affine_scan_fwd", "affine_scan_rev", "online_softmax_cp", "matrix_scan"):
             ck_map = {
                 "reducescatter_sum": "reduce_scatter", "reducescatter": "reduce_scatter",
                 "allgather": "all_gather", "allreduce_sum": "all_reduce", "allreduce": "all_reduce",
                 "ep_dispatch": "all_to_all", "alltoall": "all_to_all", "alltoall_t": "all_to_all",
                 "broadcast": "broadcast", "affine_scan_fwd": "affine_scan_fwd",
                 "affine_scan_rev": "affine_scan_rev", "online_softmax_cp": "online_softmax",
+                "matrix_scan": "matrix_scan",
             }
             ck = ck_map[expr.op]
             # Derive exact post-collective shape (shard rows on reduce_scatter, gather rows on all_gather)
@@ -1089,6 +1118,13 @@ def extracted_expr_to_mesh_ir(
                     "rank_row_counts",
                     "combine_ir",
                     "monoid_combine_ir",
+                    "carrier_shapes",
+                    "wy_rank",
+                    "mat_k",
+                    "carrier_vec_len",
+                    "is_block_scalar_gain",
+                    "scan_direction",
+                    "lse_base_e",
                     "scan_gain_mode",
                     "egraph_wire_hadamard_legal",
                 )
