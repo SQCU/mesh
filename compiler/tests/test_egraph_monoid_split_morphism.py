@@ -691,7 +691,7 @@ def test_multi_rank_monoid_fold_air_and_sm120_descriptors_04_l29() -> None:
 
     for ck, cir, exp_mid, exp_flag, test_rank, check_flag_set in (
         ("allreduce", ONLINE_SOFTMAX_COMBINE_IR, int(TileMonoidOp.C1_ONLINE_SOFTMAX), int(TileFlags.LSE_BASE_E), 0, True),
-        ("prefix_scan", AFFINE_SCAN_COMBINE_IR, int(TileMonoidOp.C2_AFFINE_SCAN), int(TileFlags.C2_LOCAL_LEFT), 1, False),
+        ("prefix_scan", AFFINE_SCAN_COMBINE_IR, int(TileMonoidOp.C2_AFFINE_SCAN), int(TileFlags.C2_LOCAL_LEFT), 1, True),
     ):
         g = MeshIRGraph(
             values={
@@ -1183,7 +1183,8 @@ def test_codex_round1_soundness_and_silicon_probes_04() -> None:
     assert cg_ms.collective_bindings[0].monoid_fold_kernel is not None
     assert "mat_k:2" in cg_ms.collective_bindings[0].monoid_fold_kernel.features
 
-    # (L29 SM120) C2_AFFINE_SCAN on rank=1 with peer=0 must NOT set C2_LOCAL_LEFT (peer is left, local is right!)
+    # (L29 SM120) C2_AFFINE_SCAN on rank=1 receiving peer=0 in forward scan composes M_local @ M_peer = (a_1*a_0, a_1*b_0 + b_1),
+    # so C2_LOCAL_LEFT MUST be set (matching sm120_affine_scan_combine outer-composition convention)!
     g_af1 = MeshIRGraph(
         values={"x": IRValue("x", (8, 32), 2, 8 * 32 * 4, buf_kind=1), "y": IRValue("y", (8, 32), 2, 8 * 32 * 4, buf_kind=1)},
         nodes=[IRNode(kind=MG_OP_ALLREDUCE, mg_dtype=2, inputs=["x"], outputs=["y"], u=[8 * 32, 8, 32, 0, 0, 0, 0, 0], attrs={"node_id": "af_tx", "collective_kind": "prefix_scan", "monoid_kind": "affine_scan", "combine_ir": AFFINE_SCAN_COMBINE_IR, "world_size": 2, "wire_codec": "fp32"}, op=TransferOp(collective_kind="prefix_scan", combine=AFFINE_SCAN_COMBINE_IR))],
@@ -1191,7 +1192,7 @@ def test_codex_round1_soundness_and_silicon_probes_04() -> None:
     solved_af1 = compile_to_solved_tile_graph(g_af1, SM120_NODE, input_names=("x",), output_names=("y",), world_size=2, rank=1, fabric=fab2, participants=(Placement(0), Placement(1)))
     cg_af1 = CompiledSM120MeshGraph(solved_af1, node=SM120_NODE, world_size=2, rank=1)
     fold_descs_af1 = [d for d in cg_af1.op_descs if int(d.op_kind) == int(Sm120GraphOpKind.TILE_AWAIT_FOLD)]
-    assert fold_descs_af1 and (unpack_sm120_tile_fold_op_flags(int(fold_descs_af1[0].flags))["tile_flags"] & int(TileFlags.C2_LOCAL_LEFT)) == 0
+    assert fold_descs_af1 and (unpack_sm120_tile_fold_op_flags(int(fold_descs_af1[0].flags))["tile_flags"] & int(TileFlags.C2_LOCAL_LEFT)) != 0
 
     # (L30) 4-rank ring allreduce: distinct row_count, tx_row_offset, row_offset, src_stage_idx, and peer_bo in u[4]
     w4 = 4

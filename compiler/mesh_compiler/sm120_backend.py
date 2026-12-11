@@ -590,7 +590,8 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
             tile_flags = base_tile_flags
             peer_for_ord = rx_peer_rank if is_stage_receiver else tx_peer_rank
             local_is_left = (self.rank < peer_for_ord) if is_fwd_scan else (self.rank > peer_for_ord)
-            if st_mid == int(TileMonoidOp.C2_AFFINE_SCAN) and local_is_left:
+            if st_mid == int(TileMonoidOp.C2_AFFINE_SCAN) and (not local_is_left):
+                # sm120_affine_scan_combine uses local_left to mean outer composition f_local(f_peer(x)) = a_local * b_peer + b_local
                 tile_flags |= int(TileFlags.C2_LOCAL_LEFT)
             st_use_nic = bool(
                 getattr(self, "_nic_rail_handle", None) is not None
