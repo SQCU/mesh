@@ -1437,7 +1437,7 @@ def _certify_single_program(
                 y_out = None
                 t_warm0 = time.perf_counter()
                 w_iters = 0
-                while w_iters < 2 or ((time.perf_counter() - t_warm0) < 0.06 and w_iters < 256):
+                while w_iters < 2 or ((time.perf_counter() - t_warm0) < 0.45 and w_iters < 16384):
                     y_out = exe.run(compute_x)
                     w_iters += 1
                 snr_db = _compute_snr_db(y_out, compute_ref)

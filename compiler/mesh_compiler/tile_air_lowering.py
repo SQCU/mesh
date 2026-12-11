@@ -55,6 +55,7 @@ from .tile_monoid_ir import (
     SplitReductionPlan,
     TileMonoidProgram,
     TileOpExpr,
+    TileRegion,
     derive_row_reduce_xor_masks_from_morphism,
     resolve_canonical_epilogue,
 )
@@ -72,6 +73,7 @@ _AIR_CODEC_UNOFFSET_ROLES = frozenset({"global_scale", "lut", "codebook", "rans_
 _AIR_CODEC_LUT_PRELOAD_ROLES = frozenset({"lut", "codebook"})
 _RMS_NORM_ALLOWED_OP_KINDS = frozenset({"fwht64", "ifwht64", "quant_i8"})
 _ACTIVE_STRICT_IEEE: bool = False
+_ACTIVE_UNIFORM_VALUES: frozenset[str] = frozenset()
 
 
 def _prog_requires_strict_ieee(prog: TileMonoidProgram) -> bool:
@@ -83,7 +85,9 @@ def _prog_requires_strict_ieee(prog: TileMonoidProgram) -> bool:
 
 def _prog_interior_unmasked(prog: TileMonoidProgram) -> bool:
     dps = prog.fold.domain_partitions
-    return bool(dps) and all(not dp.needs_mask for dp in dps)
+    return bool(dps) and all(
+        dp.region == TileRegion.INTERIOR and (not dp.needs_mask) for dp in dps
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -185,13 +189,20 @@ def _log2_pow2(val: int) -> int:
 class _AirFuncEmitter:
     """Composable AIR SSA IR builder with automatic naming, structured loops/ifs, and SG8x8 ops."""
 
-    def __init__(self, kernel_name: str, *, strict_ieee: bool | None = None) -> None:
+    def __init__(
+        self,
+        kernel_name: str,
+        *,
+        strict_ieee: bool | None = None,
+        uniform_values: Sequence[str] | frozenset[str] | None = None,
+    ) -> None:
         self.kernel_name = kernel_name
         self._id = 0
         self.globals: list[str] = []
         self.lines: list[str] = []
         self.cur_block: str = "entry"
         self.strict_ieee: bool = _ACTIVE_STRICT_IEEE if strict_ieee is None else bool(strict_ieee)
+        self.uniform_values: frozenset[str] = _ACTIVE_UNIFORM_VALUES if uniform_values is None else frozenset(uniform_values)
 
     def ssa(self, pfx: str = "v") -> str:
         self._id += 1
@@ -249,12 +260,24 @@ class _AirFuncEmitter:
         if self.strict_ieee:
             return self.f32_add(acc, self.f32_mul(a, b, f"{pfx}_p", fast=False), f"{pfx}_s", fast=False)
         return self.op(pfx, f"call contract float @air.fma.f32(float {a}, float {b}, float {acc}) #11")
-    def air_f32(self, fn: str, arg: str, *, attr: str = "#11", pfx: str = "af") -> str: return self.op(pfx, f"call fast float @air.{fn}.f32(float {arg}) {attr}")
-    def air_fmax(self, a: str, b: str, pfx: str = "fmx") -> str: return self.op(pfx, f"call fast float @air.fast_fmax.f32(float {a}, float {b}) #11")
-    def air_shfl_xor(self, val: str, mask: int, pfx: str = "sx") -> str: return self.op(pfx, f"call fast float @air.simd_shuffle_xor.f32(float {val}, i16 {mask}) #15")
+    def air_f32(self, fn: str, arg: str, *, attr: str = "#11", pfx: str = "af") -> str:
+        fmf = "" if self.strict_ieee else "fast "
+        return self.op(pfx, f"call {fmf}float @air.{fn}.f32(float {arg}) {attr}")
+
+    def air_fmax(self, a: str, b: str, pfx: str = "fmx") -> str:
+        fmf = "" if self.strict_ieee else "fast "
+        return self.op(pfx, f"call {fmf}float @air.fast_fmax.f32(float {a}, float {b}) #11")
+
+    def air_fclamp(self, val: str, lo: str, hi: str, pfx: str = "cl") -> str:
+        fmf = "" if self.strict_ieee else "fast "
+        return self.op(pfx, f"call {fmf}float @air.fast_clamp.f32(float {val}, float {lo}, float {hi}) #11")
+
+    def air_shfl_xor(self, val: str, mask: int, pfx: str = "sx") -> str:
+        fmf = "" if self.strict_ieee else "fast "
+        return self.op(pfx, f"call {fmf}float @air.simd_shuffle_xor.f32(float {val}, i16 {mask}) #15")
 
     def scalar_expr(self, expr: ScalarExpr, env: Mapping[str, str], pfx: str = "se") -> str:
-        ir_s, out_v = emit_scalar_expr_air_ssa(expr, env, pfx=self.ssa(pfx)[1:])
+        ir_s, out_v = emit_scalar_expr_air_ssa(expr, env, pfx=self.ssa(pfx)[1:], strict_ieee=self.strict_ieee)
         if ir_s:
             self.emit_block(ir_s)
         return out_v
@@ -296,8 +319,21 @@ class _AirFuncEmitter:
     def load_slot(self, slot: str, pfx: str = "sl") -> str: return self.op(pfx, f"load float, float* {slot}, align 4")
     def store_slot(self, slot: str, val: str) -> None: self.emit(f"  store float {val}, float* {slot}, align 4")
 
-    def load_g_i32(self, buf: str, idx64: str, pfx: str = "li") -> str:
-        return self.op(pfx, f"load i32, i32 addrspace(1)* {self.op(f'{pfx}_p', f'getelementptr inbounds i32, i32 addrspace(1)* {buf}, i64 {idx64}')}, align 4")
+    def load_g_i32(self, buf: str, idx64: str, pfx: str = "li", *, invariant: bool = False) -> str:
+        inv = ", !invariant.load !10" if invariant else ""
+        return self.op(pfx, f"load i32, i32 addrspace(1)* {self.op(f'{pfx}_p', f'getelementptr inbounds i32, i32 addrspace(1)* {buf}, i64 {idx64}')}, align 4{inv}")
+
+    def load_uniform_g_i32(self, buf: str, idx64: str, sym_name: str, pfx: str = "uli") -> str:
+        if sym_name and sym_name in self.uniform_values:
+            raw_l0 = self.emit_if_val(
+                self.i32_cmp("eq", "%lane", 0, f"{pfx}_l0"),
+                lambda: self.load_g_i32(buf, idx64, f"{pfx}_ld", invariant=True),
+                default_val="0",
+                ty="i32",
+                pfx=f"{pfx}_u",
+            )
+            return self.op(f"{pfx}_bc", f"call i32 @air.simd_shuffle.i32(i32 {raw_l0}, i16 0) #15")
+        return self.load_g_i32(buf, idx64, pfx)
 
     def load_g_u8(self, buf: str, idx64: str, pfx: str = "lb") -> str:
         return self.op(pfx, f"load i8, i8 addrspace(1)* {self.op(f'{pfx}_p', f'getelementptr inbounds i8, i8 addrspace(1)* {buf}, i64 {idx64}')}, align 1")
@@ -317,7 +353,7 @@ class _AirFuncEmitter:
         if atom == TensorAtom.FP32:
             self.emit(f"  store float {val_f32}, float addrspace(1)* {ptr}, align 4")
         elif atom == TensorAtom.FP8_E4M3:
-            b = self.op(f"{pfx}_b", f"bitcast float {self.op(f'{pfx}_cl', f'call fast float @air.fast_clamp.f32(float {val_f32}, float {_f32_llvm_hex(-448.0)}, float {_f32_llvm_hex(448.0)}) #11')} to i32")
+            b = self.op(f"{pfx}_b", f"bitcast float {self.air_fclamp(val_f32, _f32_llvm_hex(-448.0), _f32_llvm_hex(448.0), f'{pfx}_cl')} to i32")
             sgn, er, mn = self.i32_and(self.i32_lshr(b, 24, f"{pfx}_sr"), 128, f"{pfx}_sg"), self.i32_and(self.i32_lshr(b, 23, f"{pfx}_er0"), 255, f"{pfx}_er"), self.i32_and(self.i32_lshr(b, 20, f"{pfx}_mn0"), 7, f"{pfx}_mn")
             ea = self.i32_sub(er, 120, f"{pfx}_ea", flags="")
             ec = self.i32_sel(self.i32_cmp("ugt", ea, 15, f"{pfx}_ug"), 15, ea, f"{pfx}_ec")
@@ -325,7 +361,7 @@ class _AirFuncEmitter:
             o8 = self.i32_or(sgn, nb, f"{pfx}_o")
             self.emit(f"  store i8 {self.op(f'{pfx}_t', f'trunc i32 {o8} to i8')}, i8 addrspace(1)* {ptr}, align 1")
         elif lty == "i8":
-            rn = self.air_f32("fast_rint", self.op(f"{pfx}_cl", f"call fast float @air.fast_clamp.f32(float {val_f32}, float -1.270000e+02, float 1.270000e+02) #11"), pfx=f"{pfx}_rn")
+            rn = self.air_f32("fast_rint", self.air_fclamp(val_f32, "-1.270000e+02", "1.270000e+02", f"{pfx}_cl"), pfx=f"{pfx}_rn")
             self.emit(f"  store i8 {self.op(f'{pfx}_q', f'call i8 @air.convert.s.i8.f.f32(float {rn}) #11')}, i8 addrspace(1)* {ptr}, align 1")
         else:
             bf = self.op(f"{pfx}_bf", f"fptrunc float {val_f32} to bfloat")
@@ -518,7 +554,7 @@ def _emit_affine_guard_i1(
     if guard.kind == "always_true":
         return "true"
     if guard.kind == "bounds":
-        if interior_unmasked or (k_bound_known is not None and int(k_bound_known) <= int(guard.k_limit)):
+        if k_bound_known is not None and int(k_bound_known) <= int(guard.k_limit):
             return "true"
         return em.i32_cmp("slt", k_var, int(guard.k_limit), f"{pfx}_bnd")
     if guard.kind == "causal":
@@ -1308,7 +1344,7 @@ def _lower_indirect_paged_kv_kernel(
     hkv_idx = _emit_udiv_urem_const(em, hq_idx, gqa_ratio, "gqa")[0] if gqa_ratio > 1 else hq_idx
     q_base, o_base, pt_b_base = em.linear_offset_i64([("%bh_idx", Q_len * D_k), ("%q_idx", D_k)], "qb"), em.linear_offset_i64([("%bh_idx", Q_len * D_v), ("%q_idx", D_v)], "ob"), em.linear_offset_i64([(b_seq, max_pages)], "ptb")
 
-    sl_raw = em.load_g_i32("%SEQ_LENS", em.zext32(b_seq, "b64"), "slraw")
+    sl_raw = em.load_uniform_g_i32("%SEQ_LENS", em.zext32(b_seq, "b64"), ind.ragged_extent.counts_buf, "slraw")
     sl_p0 = em.i32_sel(em.i32_cmp("sgt", sl_raw, 0, "slpos"), sl_raw, 0, "slp0")
     seq_len = em.i32_sel(em.i32_cmp("ule", sl_p0, S_max, "slle"), sl_p0, S_max, "seqlen")
     q_abs = em.i32_add("%q_idx", em.i32_sel(em.i32_cmp("uge", seq_len, Q_len, "geq"), em.i32_sub(seq_len, Q_len, "slsq", flags=""), 0, "bpos"), "qabs")
@@ -1330,7 +1366,7 @@ def _lower_indirect_paged_kv_kernel(
     pg_end = em.i32_sel(pg_has, em.i32_add(pg_last, 1, "pgp1"), pg_start, "pgend")
 
     def _page_step(pg_phi: str, _: tuple[str, ...]) -> None:
-        phys_pg = em.load_g_i32("%BLOCK_TABLES", em.i64_offset(pt_b_base, pg_phi, 1, "pti"), "physpg")
+        phys_pg = em.load_uniform_g_i32("%BLOCK_TABLES", em.i64_offset(pt_b_base, pg_phi, 1, "pti"), ind.page_table_buf or "", "physpg")
         pg_kbase, slot_pg_base = em.i32_mul(pg_phi, P, "pgkb"), em.linear_offset_i64([(phys_pg, Hkv * P), (hkv_idx, P)], "spgb")
         def _slot_step(po_phi: str, __: tuple[str, ...]) -> None:
             k_pos = em.i32_add(pg_kbase, po_phi, "kpos")
@@ -1381,7 +1417,8 @@ def _lower_indirect_ragged_ep_kernel(prog: TileMonoidProgram, kernel_name: str, 
 
     if is_disp:
         r64 = em.zext32("%r_idx", "r64")
-        s_start, s_end = em.load_g_i32("%RANK_OFFSETS", r64, "sstart"), em.load_g_i32("%RANK_OFFSETS", em.i64_add(r64, 1, "rp1"), "send")
+        s_start = em.load_uniform_g_i32("%RANK_OFFSETS", r64, ind.ragged_extent.offsets_buf, "sstart")
+        s_end = em.load_uniform_g_i32("%RANK_OFFSETS", em.i64_add(r64, 1, "rp1"), ind.ragged_extent.offsets_buf, "send")
         def _disp_step(s_phi: str, _: tuple[str, ...]) -> None:
             s64 = em.zext32(s_phi, "s64")
             src_tok = em.load_g_i32("%DISPATCH_IDX", s64, "srctok")
@@ -1601,8 +1638,8 @@ def _emit_va_deref_bf16(em: _AirFuncEmitter, va_buf: str = "%X", out_ptr: str = 
 
 def _emit_ternary_quant_pack_i8(em: _AirFuncEmitter, y0: str, inv_thr0: str, y1: str, inv_thr1: str, has_r1: str, pfx: str, *, base_a: int = 8) -> tuple[str, str, str, str, str]:
     neg1, pos1 = _f32_llvm_hex(-1.0), _F32_ONE
-    q0_f = em.op(f"{pfx}_q0f", f"call fast float @air.fast_clamp.f32(float {em.air_f32('fast_rint', em.f32_mul(y0, inv_thr0, f'{pfx}_s0'), pfx=f'{pfx}_r0')}, float {neg1}, float {pos1}) #11")
-    q1_raw = em.op(f"{pfx}_q1r", f"call fast float @air.fast_clamp.f32(float {em.air_f32('fast_rint', em.f32_mul(y1, inv_thr1, f'{pfx}_s1'), pfx=f'{pfx}_r1')}, float {neg1}, float {pos1}) #11")
+    q0_f = em.air_fclamp(em.air_f32("fast_rint", em.f32_mul(y0, inv_thr0, f"{pfx}_s0"), pfx=f"{pfx}_r0"), neg1, pos1, f"{pfx}_q0f")
+    q1_raw = em.air_fclamp(em.air_f32("fast_rint", em.f32_mul(y1, inv_thr1, f"{pfx}_s1"), pfx=f"{pfx}_r1"), neg1, pos1, f"{pfx}_q1r")
     q1_f = em.f32_sel(has_r1, q1_raw, _F32_ZERO, f"{pfx}_q1f")
     q0_i = em.op(f"{pfx}_q0i", f"call i8 @air.convert.s.i8.f.f32(float {q0_f}) #11")
     q1_i = em.op(f"{pfx}_q1i", f"call i8 @air.convert.s.i8.f.f32(float {q1_f}) #11")
@@ -1831,7 +1868,7 @@ def _emit_row_quant_or_fwht_tail(
             em.barrier()
         def _tp2(k: str, c: tuple[str, ...]) -> tuple[str, str]:
             yv = _emit_deadzone_f32(em, eval_col(k, "t2"), deadzone_thresh, "td2")
-            qf = em.op("qf", f"call fast float @air.fast_clamp.f32(float {em.air_f32('fast_rint', em.f32_mul(yv, inv_thr, 'qs'), pfx='qr')}, float {neg1}, float {_F32_ONE}) #11")
+            qf = em.air_fclamp(em.air_f32("fast_rint", em.f32_mul(yv, inv_thr, "qs"), pfx="qr"), neg1, _F32_ONE, "qf")
             qi = em.op("qi", f"call i8 @air.convert.s.i8.f.f32(float {qf}) #11")
             em.emit(f"  store i8 {qi}, i8 addrspace(1)* {em.op('yp', f'getelementptr inbounds i8, i8 addrspace(1)* {out_buf}, i64 {em.i64_offset(rbase, k, 1, chr(121)+chr(105))}')}, align 1")
             if skip_mask_block > 0:
@@ -1889,7 +1926,7 @@ def _emit_row_quant_or_fwht_tail(
                 _emit_store_pair_opt(em, c0, c1, z0, z1, ok0, ok1, lambda col, v, p: em.tg_store_f32(sm_buf, k_span, em.zext32(em.i32_sub(col, col_off, f"{p}_l") if col_off > 0 else col, f"{p}_bi"), v, f"{p}_sb"), "st")
             if skip_mask_block > 0:
                 m0_sk = em.air_fmax(em.air_f32("fast_fabs", z0, pfx="a0s"), em.air_f32("fast_fabs", z1, pfx="a1s"), "m0s")
-                _emit_warp_skip_mask_or(em, col=em.i32_sub(c0, col_off, "kmc") if col_off > 0 else c0, active_i1=em.op("kma", f"fcmp fast ogt float {m0_sk}, {_F32_ZERO}"), km_row64=km_row64, k_span=k_span, skip_mask_block=skip_mask_block, pfx="qkm")
+                _emit_warp_skip_mask_or(em, col=em.i32_sub(c0, col_off, "kmc") if col_off > 0 else c0, active_i1=em.f32_cmp("ogt", m0_sk, _F32_ZERO, "kma"), km_row64=km_row64, k_span=k_span, skip_mask_block=skip_mask_block, pfx="qkm")
             if use_rms_q:
                 st_n = em.f32_fma(em.f32_fma(c[0], z0, z0, "sq0"), z1, z1, "sq1")
             else:
@@ -1918,7 +1955,7 @@ def _emit_row_quant_or_fwht_tail(
         qa_lo_h, qa_hi_h = _f32_llvm_hex(-float(q_a_max)), _f32_llvm_hex(float(q_a_max))
         def _q_clamp(v: str, p: str) -> str:
             qv = em.f32_mul(v, inv_sc, f"{p}_qs")
-            return em.op(f"{p}_qc", f"call fast float @air.fast_clamp.f32(float {qv}, float {qa_lo_h}, float {qa_hi_h}) #11") if use_rms_q else qv
+            return em.air_fclamp(qv, qa_lo_h, qa_hi_h, f"{p}_qc") if use_rms_q else qv
         if use_tg_cache:
             em.emit_for_loop(t_init, k_span, t_step, lambda j, _: em.store_elem_f32(out_buf, em.i64_offset(rbase, em.i32_add(j, col_off, "colj") if col_off > 0 else j, 1, "y2i"), _q_clamp(em.tg_load_f32(sm_buf, k_span, em.zext32(j, "j64"), "lb"), "tg"), out_atom, "stq"), pfx="pr2", done_lbl=ret_blk)
         else:
@@ -2486,7 +2523,7 @@ def _lower_recurrent_carry(prog: TileMonoidProgram, kname: str, plan: CanonicalE
     inv_sc, lo_c, hi_c = em.f32_div(_F32_ONE, new_sc, "isc"), _f32_llvm_hex(-127.0), _f32_llvm_hex(127.0)
     for ok, eidx, rem, tg in ((ok0, eidx0, rem0, "0"), (ok1, eidx1, rem1, "1")):
         def _st_q(ei: str = eidx, rv: str = rem, t: str = tg) -> None:
-            qc = em.op(f"qc{t}", f"call fast float @air.fast_clamp.f32(float {em.air_f32('fast_rint', em.f32_mul(rv, inv_sc, f'qf{t}'), pfx=f'qr{t}')}, float {lo_c}, float {hi_c}) #11")
+            qc = em.air_fclamp(em.air_f32("fast_rint", em.f32_mul(rv, inv_sc, f"qf{t}"), pfx=f"qr{t}"), lo_c, hi_c, f"qc{t}")
             em.emit(f"  store i8 {em.op(f'qi{t}', f'call i8 @air.convert.s.i8.f.f32(float {qc}) #11')}, i8 addrspace(1)* {em.op(f'cp{t}', f'getelementptr inbounds i8, i8 addrspace(1)* %H_carry_out, i64 {ei}')}, align 1")
         em.emit_if(ok, _st_q, pfx=f"wq{tg}")
     em.br(ret)
@@ -2706,9 +2743,11 @@ def _lower_program_into_builder(
 
     from .tile_monoid_ir import reject_dense_int8_materialization
     reject_dense_int8_materialization(prog)
-    global _ACTIVE_STRICT_IEEE
+    global _ACTIVE_STRICT_IEEE, _ACTIVE_UNIFORM_VALUES
     prev_strict = _ACTIVE_STRICT_IEEE
+    prev_uniform = _ACTIVE_UNIFORM_VALUES
     _ACTIVE_STRICT_IEEE = _prog_requires_strict_ieee(prog)
+    _ACTIVE_UNIFORM_VALUES = frozenset(prog.uniform_values)
     try:
         ind = prog.indirect_domain
         if split_stage == 1:
@@ -2762,6 +2801,7 @@ def _lower_program_into_builder(
             raise ValueError(f"Unsupported TileMonoidProgram monoid: alg_class={alg_cls}, combine_ir={cir!r}")
     finally:
         _ACTIVE_STRICT_IEEE = prev_strict
+        _ACTIVE_UNIFORM_VALUES = prev_uniform
 
     xor_masks = _resolve_row_reduce_xor_masks(32)
     mb._register(spec, fn_ir)

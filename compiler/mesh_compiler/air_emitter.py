@@ -79,9 +79,12 @@ def _format_air_sig(
     args_schema: Sequence[Tuple[str, str, str]],
     *,
     buf_contracts: Optional[Mapping[str, Tuple[int, int, bool]]] = None,
+    proven_noalias: bool = False,
 ) -> str:
     """Format an LLVM/AIR64 function parameter list directly from a canonical ``dyn_args`` schema."""
     bc_map = buf_contracts or {}
+    na_pfx = "noalias " if proven_noalias else ""
+    na_attr = ' "air-buffer-no-alias"' if proven_noalias else ""
     parts: List[str] = []
     for ak, aty, anm in args_schema:
         if ak in ("buf_r", "buf_w", "buf_rw"):
@@ -97,7 +100,7 @@ def _format_air_sig(
                         extra += f" nonnull dereferenceable({int(sz_b)})"
                     if al_b > 1:
                         extra += f" align {int(al_b)}"
-                q = f'noalias nocapture noundef{acc}{extra} "air-buffer-no-alias"'
+                q = f"{na_pfx}nocapture noundef{acc}{extra}{na_attr}"
             parts.append(f"{ir_ty} addrspace(1)* {q} %{anm}")
         elif ak == "const_buf":
             ir_ty = "i8" if aty == "u8" else aty
@@ -108,9 +111,9 @@ def _format_air_sig(
                     extra += f" nonnull dereferenceable({int(sz_b)})"
                 if al_b > 1:
                     extra += f" align {int(al_b)}"
-            parts.append(f'{ir_ty} addrspace(2)* noalias nocapture noundef readonly{extra} "air-buffer-no-alias" %{anm}')
+            parts.append(f"{ir_ty} addrspace(2)* {na_pfx}nocapture noundef readonly{extra}{na_attr} %{anm}")
         elif ak == "const_f32":
-            parts.append(f'float addrspace(2)* noalias nocapture noundef readonly align 4 dereferenceable(4) "air-buffer-no-alias" %{anm}')
+            parts.append(f"float addrspace(2)* {na_pfx}nocapture noundef readonly align 4 dereferenceable(4){na_attr} %{anm}")
         else:
             parts.append(f"{_SYS_META[ak][0]} noundef %{anm}")
     return ", ".join(parts)
@@ -205,13 +208,16 @@ def _emit_batch_decode(
     return "\n".join(lines), out
 
 
-def emit_scalar_expr_air_ssa(expr: Any, val_var: Any, pfx: str = "se") -> Tuple[str, str]:
+def emit_scalar_expr_air_ssa(
+    expr: Any, val_var: Any, pfx: str = "se", *, strict_ieee: bool = False,
+) -> Tuple[str, str]:
     """Lower any ``ScalarExpr`` directly to FP32 AIR SSA instructions."""
     from .algebra import ScalarBinary, ScalarConst, ScalarSelect, ScalarUnary, ScalarVar
 
     env: Optional[Dict[str, str]] = dict(val_var) if isinstance(val_var, dict) else None
     lines: List[str] = []
     ctr = [0]
+    fmf = "" if strict_ieee else "fast "
 
     def _tmp(tag: str) -> str:
         ctr[0] += 1
@@ -225,75 +231,75 @@ def emit_scalar_expr_air_ssa(expr: Any, val_var: Any, pfx: str = "se") -> Tuple[
         if isinstance(e, ScalarUnary):
             v, op = _emit(e.x), e.op
             if op == "exp":
-                o = _tmp("exp"); lines.append(f"  {o} = call fast float @air.fast_exp.f32(float {v}) #11"); return o
+                o = _tmp("exp"); lines.append(f"  {o} = call {fmf}float @air.fast_exp.f32(float {v}) #11"); return o
             if op == "exp2":
-                o = _tmp("e2"); lines.append(f"  {o} = call fast float @air.fast_exp2.f32(float {v}) #11"); return o
+                o = _tmp("e2"); lines.append(f"  {o} = call {fmf}float @air.fast_exp2.f32(float {v}) #11"); return o
             if op == "log":
                 from .algebra import SCALAR_POS_EPS
                 m, o = _tmp("lm"), _tmp("log")
-                lines.extend([f"  {m} = call fast float @air.fast_fmax.f32(float {v}, float {_f32_llvm_hex(SCALAR_POS_EPS)}) #11", f"  {o} = call fast float @air.fast_log.f32(float {m}) #11"])
+                lines.extend([f"  {m} = call {fmf}float @air.fast_fmax.f32(float {v}, float {_f32_llvm_hex(SCALAR_POS_EPS)}) #11", f"  {o} = call {fmf}float @air.fast_log.f32(float {m}) #11"])
                 return o
             if op == "log2":
                 from .algebra import SCALAR_POS_EPS
                 m, lg, o = _tmp("l2m"), _tmp("l2l"), _tmp("l2")
                 lines.extend([
-                    f"  {m} = call fast float @air.fast_fmax.f32(float {v}, float {_f32_llvm_hex(SCALAR_POS_EPS)}) #11",
-                    f"  {lg} = call fast float @air.fast_log.f32(float {m}) #11",
-                    f"  {o} = fmul fast float {lg}, {_f32_llvm_hex(1.4426950408889634)}",
+                    f"  {m} = call {fmf}float @air.fast_fmax.f32(float {v}, float {_f32_llvm_hex(SCALAR_POS_EPS)}) #11",
+                    f"  {lg} = call {fmf}float @air.fast_log.f32(float {m}) #11",
+                    f"  {o} = fmul {fmf}float {lg}, {_f32_llvm_hex(1.4426950408889634)}",
                 ])
                 return o
             if op == "rsqrt":
                 from .algebra import SCALAR_POS_EPS
                 m, o = _tmp("rsm"), _tmp("rsq")
-                lines.extend([f"  {m} = call fast float @air.fast_fmax.f32(float {v}, float {_f32_llvm_hex(SCALAR_POS_EPS)}) #11", f"  {o} = call fast float @air.fast_rsqrt.f32(float {m}) #11"])
+                lines.extend([f"  {m} = call {fmf}float @air.fast_fmax.f32(float {v}, float {_f32_llvm_hex(SCALAR_POS_EPS)}) #11", f"  {o} = call {fmf}float @air.fast_rsqrt.f32(float {m}) #11"])
                 return o
             if op == "sqrt":
                 cl, cm, r, pr, z, o = _tmp("sqm"), _tmp("sqc"), _tmp("sqr"), _tmp("sqv"), _tmp("sqz"), _tmp("sq")
                 lines.extend([
-                    f"  {cl} = call fast float @air.fast_fmax.f32(float {v}, float 0.000000e+00) #11",
-                    f"  {cm} = call fast float @air.fast_fmax.f32(float {cl}, float {_f32_llvm_hex(1.0e-30)}) #11",
-                    f"  {r} = call fast float @air.fast_rsqrt.f32(float {cm}) #11",
-                    f"  {pr} = fmul fast float {cl}, {r}",
+                    f"  {cl} = call {fmf}float @air.fast_fmax.f32(float {v}, float 0.000000e+00) #11",
+                    f"  {cm} = call {fmf}float @air.fast_fmax.f32(float {cl}, float {_f32_llvm_hex(1.0e-30)}) #11",
+                    f"  {r} = call {fmf}float @air.fast_rsqrt.f32(float {cm}) #11",
+                    f"  {pr} = fmul {fmf}float {cl}, {r}",
                     f"  {z} = fcmp ogt float {cl}, 0.000000e+00",
                     f"  {o} = select i1 {z}, float {pr}, float 0.000000e+00",
                 ])
                 return o
             if op == "abs":
-                o = _tmp("abs"); lines.append(f"  {o} = call fast float @air.fast_fabs.f32(float {v}) #11"); return o
+                o = _tmp("abs"); lines.append(f"  {o} = call {fmf}float @air.fast_fabs.f32(float {v}) #11"); return o
             if op == "neg":
-                o = _tmp("neg"); lines.append(f"  {o} = fneg fast float {v}"); return o
+                o = _tmp("neg"); lines.append(f"  {o} = fneg {fmf}float {v}"); return o
             if op == "tanh":
-                o = _tmp("th"); lines.append(f"  {o} = call fast float @air.fast_tanh.f32(float {v}) #11"); return o
+                o = _tmp("th"); lines.append(f"  {o} = call {fmf}float @air.fast_tanh.f32(float {v}) #11"); return o
             if op == "relu":
-                o = _tmp("rl"); lines.append(f"  {o} = call fast float @air.fast_fmax.f32(float {v}, float 0.000000e+00) #11"); return o
+                o = _tmp("rl"); lines.append(f"  {o} = call {fmf}float @air.fast_fmax.f32(float {v}, float 0.000000e+00) #11"); return o
             if op == "sigmoid":
                 nv, ev, dv, o = _tmp("sn"), _tmp("se"), _tmp("sd"), _tmp("sg")
-                lines.extend([f"  {nv} = fneg fast float {v}", f"  {ev} = call fast float @air.fast_exp.f32(float {nv}) #11", f"  {dv} = fadd fast float 1.000000e+00, {ev}", f"  {o} = fdiv fast float 1.000000e+00, {dv}"])
+                lines.extend([f"  {nv} = fneg {fmf}float {v}", f"  {ev} = call {fmf}float @air.fast_exp.f32(float {nv}) #11", f"  {dv} = fadd {fmf}float 1.000000e+00, {ev}", f"  {o} = fdiv {fmf}float 1.000000e+00, {dv}"])
                 return o
             if op == "silu":
                 nv, ev, dv, o = _tmp("sln"), _tmp("sle"), _tmp("sld"), _tmp("sl")
-                lines.extend([f"  {nv} = fneg fast float {v}", f"  {ev} = call fast float @air.fast_exp.f32(float {nv}) #11", f"  {dv} = fadd fast float 1.000000e+00, {ev}", f"  {o} = fdiv fast float {v}, {dv}"])
+                lines.extend([f"  {nv} = fneg {fmf}float {v}", f"  {ev} = call {fmf}float @air.fast_exp.f32(float {nv}) #11", f"  {dv} = fadd {fmf}float 1.000000e+00, {ev}", f"  {o} = fdiv {fmf}float {v}, {dv}"])
                 return o
             if op == "gelu":
                 x2, x3, cx3, gs0, gin, gth, gp1, ghx, o = (_tmp(k) for k in ("g2", "g3", "gc", "ga", "gi", "gt", "gp", "gh", "gl"))
                 lines.extend([
-                    f"  {x2} = fmul fast float {v}, {v}", f"  {x3} = fmul fast float {x2}, {v}",
-                    f"  {cx3} = fmul fast float {x3}, {_f32_llvm_hex(0.044715)}", f"  {gs0} = fadd fast float {v}, {cx3}",
-                    f"  {gin} = fmul fast float {gs0}, {_f32_llvm_hex(0.7978845608028654)}",
-                    f"  {gth} = call fast float @air.fast_tanh.f32(float {gin}) #11",
-                    f"  {gp1} = fadd fast float {gth}, 1.000000e+00", f"  {ghx} = fmul fast float {v}, 5.000000e-01",
-                    f"  {o} = fmul fast float {ghx}, {gp1}",
+                    f"  {x2} = fmul {fmf}float {v}, {v}", f"  {x3} = fmul {fmf}float {x2}, {v}",
+                    f"  {cx3} = fmul {fmf}float {x3}, {_f32_llvm_hex(0.044715)}", f"  {gs0} = fadd {fmf}float {v}, {cx3}",
+                    f"  {gin} = fmul {fmf}float {gs0}, {_f32_llvm_hex(0.7978845608028654)}",
+                    f"  {gth} = call {fmf}float @air.fast_tanh.f32(float {gin}) #11",
+                    f"  {gp1} = fadd {fmf}float {gth}, 1.000000e+00", f"  {ghx} = fmul {fmf}float {v}, 5.000000e-01",
+                    f"  {o} = fmul {fmf}float {ghx}, {gp1}",
                 ])
                 return o
             if op == "recip":
-                o = _tmp("rcp"); lines.append(f"  {o} = fdiv fast float 1.000000e+00, {v}"); return o
+                o = _tmp("rcp"); lines.append(f"  {o} = fdiv {fmf}float 1.000000e+00, {v}"); return o
             raise ValueError(f"Unsupported AIR ScalarUnary op={op!r}")
         if isinstance(e, ScalarBinary):
             a, b, bop = _emit(e.a), _emit(e.b), e.op
             if bop in ("add", "sub", "mul", "div"):
-                o = _tmp(bop); lines.append(f"  {o} = f{bop} fast float {a}, {b}"); return o
+                o = _tmp(bop); lines.append(f"  {o} = f{bop} {fmf}float {a}, {b}"); return o
             if bop == "max":
-                o = _tmp("max"); lines.append(f"  {o} = call fast float @air.fast_fmax.f32(float {a}, float {b}) #11"); return o
+                o = _tmp("max"); lines.append(f"  {o} = call {fmf}float @air.fast_fmax.f32(float {a}, float {b}) #11"); return o
             if bop == "min":
                 c, o = _tmp("mnc"), _tmp("min")
                 lines.extend([f"  {c} = fcmp olt float {a}, {b}", f"  {o} = select i1 {c}, float {a}, float {b}"])
@@ -301,10 +307,10 @@ def emit_scalar_expr_air_ssa(expr: Any, val_var: Any, pfx: str = "se") -> Tuple[
             if bop == "pow":
                 m, lg, ex, o = _tmp("pwm"), _tmp("pwl"), _tmp("pwe"), _tmp("pow")
                 lines.extend([
-                    f"  {m} = call fast float @air.fast_fmax.f32(float {a}, float {_f32_llvm_hex(1.0e-30)}) #11",
-                    f"  {lg} = call fast float @air.fast_log.f32(float {m}) #11",
-                    f"  {ex} = fmul fast float {b}, {lg}",
-                    f"  {o} = call fast float @air.fast_exp.f32(float {ex}) #11",
+                    f"  {m} = call {fmf}float @air.fast_fmax.f32(float {a}, float {_f32_llvm_hex(1.0e-30)}) #11",
+                    f"  {lg} = call {fmf}float @air.fast_log.f32(float {m}) #11",
+                    f"  {ex} = fmul {fmf}float {b}, {lg}",
+                    f"  {o} = call {fmf}float @air.fast_exp.f32(float {ex}) #11",
                 ])
                 return o
             raise ValueError(f"Unsupported AIR ScalarBinary op={bop!r}")
