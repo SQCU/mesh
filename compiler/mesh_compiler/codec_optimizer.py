@@ -1015,8 +1015,9 @@ def _pack_streams_recursive(wf: torch.Tensor, expr: CodecExpr, pfx: str, out: di
         return (w_hat_scaled / d.unsqueeze(0)).contiguous()
     if isinstance(expr, ca.OrthoWrap):
         if not absorb_fwht64: return _pack_streams_recursive(wf, expr.inner, pfx, out, fixed_rscale=fixed_rscale, absorb_fwht64=False, per_row_i8=per_row_i8, act_rms=act_rms)
-        wt_hat = _pack_streams_recursive(_apply_ortho_torch(wf, expr.basis), expr.inner, pfx, out, fixed_rscale=fixed_rscale, absorb_fwht64=True, per_row_i8=per_row_i8, act_rms=act_rms)
-        return _apply_ortho_torch(wt_hat, expr.basis, inverse=True)
+        tr_inv = bool(expr.is_transposed)
+        wt_hat = _pack_streams_recursive(_apply_ortho_torch(wf, expr.basis, inverse=tr_inv), expr.inner, pfx, out, fixed_rscale=fixed_rscale, absorb_fwht64=True, per_row_i8=per_row_i8, act_rms=act_rms)
+        return _apply_ortho_torch(wt_hat, expr.basis, inverse=not tr_inv)
     if isinstance(expr, ca.StreamLutCode):
         if expr.entropy_wrap in ("rans", "mealy_rans"):
             is_mealy = expr.entropy_wrap == "mealy_rans"
@@ -1150,7 +1151,12 @@ def _pack_streams_recursive(wf: torch.Tensor, expr: CodecExpr, pfx: str, out: di
             slice_w = wb[..., pos : pos + w_s]
             # Handle inner OrthoWrap strictly inside the w_s-lane stratum (never inflating to 64 lanes).
             unw_b = bstr.codec.unwrap_transforms()
-            inner_bases = tuple(b for b in unw_b.ortho_bases if b != ca.IDENTITY_BASIS and b.kind != OrthoKind.NONE)
+            inner_ortho_wraps = tuple(
+                (tr.basis, bool(tr.is_transposed))
+                for tr in unw_b.outer_to_inner
+                if isinstance(tr, ca.OrthoWrap) and tr.basis != ca.IDENTITY_BASIS and tr.basis.kind != OrthoKind.NONE
+            )
+            inner_bases = tuple(b for b, _tr in inner_ortho_wraps)
             if inner_bases and w_s < 64 and ((w_s & (w_s - 1)) != 0 or w_s < 2):
                 raise ValueError(f"BlockSplitSum inner Hadamard OrthoWrap requires power-of-two stratum width >= 2, got width={w_s}")
             if isinstance(unw_b.core, ca.OzakiCrtCode) and w_s < 64:
@@ -1174,13 +1180,15 @@ def _pack_streams_recursive(wf: torch.Tensor, expr: CodecExpr, pfx: str, out: di
                             cur_pfx = f"{cur_pfx}dg_"
                     elif isinstance(tr, ca.OrthoWrap) and absorb_fwht64:
                         if tr.basis != ca.IDENTITY_BASIS and tr.basis.kind != OrthoKind.NONE:
-                            oz_in = _apply_ortho_torch(oz_in, tr.basis, inverse=False)
-                            inv_steps.append(("ortho", tr.basis))
+                            tr_inv = bool(tr.is_transposed)
+                            oz_in = _apply_ortho_torch(oz_in, tr.basis, inverse=tr_inv)
+                            inv_steps.append(("ortho", (tr.basis, tr_inv)))
                 oz_hat_flat, oz_sl_flat, oz_sc_flat = pack_ozaki_iii_2d(oz_in.reshape(n * nb, w_s).contiguous(), unw_b.core)
                 oz_hat = oz_hat_flat.reshape(n, nb, w_s)
                 for kind_inv, obj_inv in reversed(inv_steps):
                     if kind_inv == "ortho":
-                        oz_hat = _apply_ortho_torch(oz_hat, obj_inv, inverse=True)
+                        b_inv, tr_inv = obj_inv
+                        oz_hat = _apply_ortho_torch(oz_hat, b_inv, inverse=not tr_inv)
                     else:
                         oz_hat = (oz_hat / obj_inv.unsqueeze(0)).contiguous()
                 hat[..., pos : pos + w_s] = oz_hat
@@ -1189,9 +1197,9 @@ def _pack_streams_recursive(wf: torch.Tensor, expr: CodecExpr, pfx: str, out: di
                 out[f"{cur_pfx}rscale"] = oz_sc_flat.contiguous()
                 pos += w_s
                 continue
-            if absorb_fwht64 and inner_bases:
-                for b_in in inner_bases:
-                    slice_w = _apply_ortho_torch(slice_w, b_in, inverse=False)
+            if absorb_fwht64 and inner_ortho_wraps:
+                for b_in, tr_in in inner_ortho_wraps:
+                    slice_w = _apply_ortho_torch(slice_w, b_in, inverse=tr_in)
                 inner_expr = bstr.codec
                 while isinstance(inner_expr, ca.OrthoWrap):
                     inner_expr = inner_expr.inner
@@ -1199,8 +1207,8 @@ def _pack_streams_recursive(wf: torch.Tensor, expr: CodecExpr, pfx: str, out: di
                 sub[..., :w_s] = slice_w
                 rec_sub = _pack_streams_recursive(sub.reshape(n, k), inner_expr, spfx, s_out, absorb_fwht64=False, per_row_i8=per_row_i8)
                 rec_w = rec_sub.reshape(n, nb, 64)[..., :w_s]
-                for b_in in reversed(inner_bases):
-                    rec_w = _apply_ortho_torch(rec_w, b_in, inverse=True)
+                for b_in, tr_in in reversed(inner_ortho_wraps):
+                    rec_w = _apply_ortho_torch(rec_w, b_in, inverse=not tr_in)
                 hat[..., pos : pos + w_s] = rec_w
             else:
                 sub = torch.zeros_like(wb)

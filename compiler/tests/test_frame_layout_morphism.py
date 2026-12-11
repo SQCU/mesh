@@ -58,9 +58,45 @@ def _run_air_encode_only_vec64(expr: ca.CodecExpr, x64: torch.Tensor) -> torch.T
     return torch.tensor(u16_vals, dtype=torch.uint16).view(torch.bfloat16).to(torch.float32)
 
 
+def _run_sm120_encode_only_vec64(cu_fn_src: str, fn_name: str, x64: torch.Tensor) -> torch.Tensor:
+    """Compile and execute emitted SM120 CUDA codec device function on live CUDA GPU and read 64 BF16 output lanes."""
+    from mesh_compiler.sm120_nvrtc_runtime import (
+        CudaDriverBinding,
+        NvrtcBinding,
+        pack_kernel_args,
+    )
+
+    src = (
+        '#include "sm120_monoid_common.cuh"\n\n'
+        + cu_fn_src
+        + f'\nextern "C" __global__ void run_{fn_name}(const float* __restrict__ x, uint16_t* __restrict__ out) {{\n'
+        + "    unsigned int lane = threadIdx.x & 31U;\n"
+        + "    float a = x[2U * lane], b = x[2U * lane + 1U];\n"
+        + f"    {fn_name}(a, b, out, lane);\n"
+        + "}\n"
+    )
+    nvrtc = NvrtcBinding()
+    drv = CudaDriverBinding()
+    drv.ensure_context()
+    cubin = nvrtc.compile_to_cubin(src, arch="sm_120a")
+    mod, fn = drv.load_module_data(cubin, f"run_{fn_name}")
+    try:
+        with allow_compiler_frontend("test_02_l20_cuda"):
+            x_d = x64.to(device="cuda", dtype=torch.float32).contiguous()
+            out_d = torch.zeros((64,), device="cuda", dtype=torch.uint16)
+            drv.launch_kernel(fn, (1, 1, 1), (32, 1, 1), pack_kernel_args(("ptr", "ptr"), (x_d, out_d)), smem_bytes=0)
+            torch.cuda.synchronize()
+            return out_d.view(torch.bfloat16).to(torch.float32).cpu()
+    finally:
+        drv.unload_module(mod)
+
+
 def test_rademacher_fwht_adjoint_inner_product_duality_02_l20() -> None:
-    """Verify <(HS)x, y> == <x, (SH)y> and (HS)x != (SH)x across randomized non-constant rad_sign_mask on host, live AIR GPU, and CUDA codegen."""
-    torch.manual_seed(20260220)
+    """Verify <(HS)x, y> == <x, (SH)y> and (HS)x != (SH)x across randomized non-constant rad_sign_mask on host, live AIR GPU, and live SM120 CUDA."""
+    has_mps = bool(hasattr(torch.backends, "mps") and torch.backends.mps.is_available())
+    has_cuda = bool(torch.cuda.is_available())
+    with allow_compiler_frontend("test_02_l20_seed"):
+        torch.manual_seed(20260220)
     masks = [
         int(RAD_FWHT64_BASIS.rad_sign_mask),
         int(RAD_FWHT64_BASIS.rad_sign_mask) ^ ca.walsh_row_mask64(7),
@@ -78,27 +114,30 @@ def test_rademacher_fwht_adjoint_inner_product_duality_02_l20() -> None:
         adj_expr = ca.adjoint_codec_expr(fwd_expr)
         assert isinstance(adj_expr, ca.OrthoWrap) and adj_expr.is_transposed is True
 
-        x = torch.randn(64, dtype=torch.float32)
-        y = torch.randn(64, dtype=torch.float32)
-        # 1. Host reference inner-product duality <(HS)x, y> == <x, (SH)y> & non-symmetry witness
-        hs_x_ref = co._apply_ortho_torch(x, basis, inverse=False)
-        sh_y_ref = co._apply_ortho_torch(y, basis, inverse=True)
-        sh_x_ref = co._apply_ortho_torch(x, basis, inverse=True)
-        ip_lhs_ref = float(torch.dot(hs_x_ref, y).item())
-        ip_rhs_ref = float(torch.dot(x, sh_y_ref).item())
-        scale_xy = max(1.0, float(x.norm().item() * y.norm().item()))
-        assert abs(ip_lhs_ref - ip_rhs_ref) < 1e-4 * scale_xy
-        # Non-symmetry witness: (HS)x MUST differ materially from (SH)x for non-constant masks.
-        assert float((hs_x_ref - sh_x_ref).norm().item()) > 0.1 * float(x.norm().item())
+        with allow_compiler_frontend("test_02_l20_host"):
+            x = torch.randn(64, dtype=torch.float32)
+            y = torch.randn(64, dtype=torch.float32)
+            # 1. Host reference inner-product duality <(HS)x, y> == <x, (SH)y> & non-symmetry witness
+            hs_x_ref = co._apply_ortho_torch(x, basis, inverse=False)
+            sh_y_ref = co._apply_ortho_torch(y, basis, inverse=True)
+            sh_x_ref = co._apply_ortho_torch(x, basis, inverse=True)
+            ip_lhs_ref = float(torch.dot(hs_x_ref, y).item())
+            ip_rhs_ref = float(torch.dot(x, sh_y_ref).item())
+            scale_xy = max(1.0, float(x.norm().item() * y.norm().item()))
+            assert abs(ip_lhs_ref - ip_rhs_ref) < 1e-4 * scale_xy
+            # Non-symmetry witness: (HS)x MUST differ materially from (SH)x for non-constant masks.
+            assert float((hs_x_ref - sh_x_ref).norm().item()) > 0.1 * float(x.norm().item())
 
-        # 2. Live M5 Max Metal GPU AIR64 forward (HS) vs adjoint (SH)
-        hs_x_gpu = _run_air_encode_only_vec64(fwd_expr, x)
-        sh_y_gpu = _run_air_encode_only_vec64(adj_expr, y)
-        assert torch.allclose(hs_x_gpu, hs_x_ref, atol=3e-2, rtol=3e-2)
-        assert torch.allclose(sh_y_gpu, sh_y_ref, atol=3e-2, rtol=3e-2)
-        ip_lhs_gpu = float(torch.dot(hs_x_gpu, y).item())
-        ip_rhs_gpu = float(torch.dot(x, sh_y_gpu).item())
-        assert abs(ip_lhs_gpu - ip_rhs_gpu) < 2e-2 * scale_xy
+        # 2. Live Apple Metal GPU AIR64 forward (HS) vs adjoint (SH)
+        if has_mps:
+            hs_x_gpu = _run_air_encode_only_vec64(fwd_expr, x)
+            sh_y_gpu = _run_air_encode_only_vec64(adj_expr, y)
+            with allow_compiler_frontend("test_02_l20_mps_check"):
+                assert torch.allclose(hs_x_gpu, hs_x_ref, atol=3e-2, rtol=3e-2)
+                assert torch.allclose(sh_y_gpu, sh_y_ref, atol=3e-2, rtol=3e-2)
+                ip_lhs_gpu = float(torch.dot(hs_x_gpu, y).item())
+                ip_rhs_gpu = float(torch.dot(x, sh_y_gpu).item())
+                assert abs(ip_lhs_gpu - ip_rhs_gpu) < 2e-2 * scale_xy
 
         # 3. CUDA SM120 emission distinguishes pre-butterfly (HS) vs post-butterfly (SH) sign twist
         # Use identical function name so comparison checks emitted body ordering, not symbol name.
@@ -108,6 +147,19 @@ def test_rademacher_fwht_adjoint_inner_product_duality_02_l20() -> None:
         # Forward (HS): sign twist appears BEFORE butterfly; Adjoint (SH): sign twist appears AFTER butterfly.
         assert cu_fwd.index("sm120_rad_sign_flip_pair") < cu_fwd.index("fwht64_warp_pair")
         assert cu_adj.index("sm120_rad_sign_flip_pair") > cu_adj.index("fwht64_warp_pair")
+
+        # 4. Live SM120 CUDA NVRTC execution of the exact emitted kernels verifies <(HS)x, y> == <x, (SH)y> and (HS)x != (SH)x
+        if has_cuda:
+            hs_x_cu = _run_sm120_encode_only_vec64(cu_fwd, "orth_fn", x)
+            sh_y_cu = _run_sm120_encode_only_vec64(cu_adj, "orth_fn", y)
+            sh_x_cu = _run_sm120_encode_only_vec64(cu_adj, "orth_fn", x)
+            with allow_compiler_frontend("test_02_l20_cuda_check"):
+                assert torch.allclose(hs_x_cu, hs_x_ref, atol=3e-2, rtol=3e-2)
+                assert torch.allclose(sh_y_cu, sh_y_ref, atol=3e-2, rtol=3e-2)
+                ip_lhs_cu = float(torch.dot(hs_x_cu, y).item())
+                ip_rhs_cu = float(torch.dot(x, sh_y_cu).item())
+                assert abs(ip_lhs_cu - ip_rhs_cu) < 2e-2 * scale_xy
+                assert float((hs_x_cu - sh_x_cu).norm().item()) > 0.1 * float(x.norm().item())
 
 
 def test_unified_algebraic_frame_lossless_roundtrip_02_l24() -> None:
@@ -146,13 +198,16 @@ def test_unified_algebraic_frame_lossless_roundtrip_02_l24() -> None:
     assert isinstance(plain_bt, Fwht64Basis) and plain_bt.is_self_adjoint is True and plain_bt.is_transposed is False
     assert adjoint_basis(plain_bt) == plain_bt
 
-    # 4. RoPE transposed adjoint AND PERM / ROTATION round-trip losslessly via RopeBasis / GeneralOrthoBasis
-    rope_ob = OrthoBasis(OrthoKind.ROPE, -1, 2, 0, "theta_q", 0, 1.0)
-    rope_fwd_bt = rope_ob.to_basis_type(is_transposed=False)
-    rope_adj_bt = rope_ob.to_basis_type(is_transposed=True)
-    assert basis_type_to_ortho_basis(rope_fwd_bt) == (rope_ob, False)
-    assert basis_type_to_ortho_basis(rope_adj_bt) == (rope_ob, True)
-    assert adjoint_basis(rope_fwd_bt) == rope_adj_bt and adjoint_basis(rope_adj_bt) == rope_fwd_bt
+    # 4. RoPE transposed adjoint (including non-default block_size=32) AND PERM / ROTATION round-trip losslessly
+    for rope_bs in (2, 32):
+        rope_ob = OrthoBasis(OrthoKind.ROPE, -1, rope_bs, 0, "theta_q", 0, 1.0)
+        rope_fwd_bt = rope_ob.to_basis_type(is_transposed=False)
+        rope_adj_bt = rope_ob.to_basis_type(is_transposed=True)
+        assert isinstance(rope_fwd_bt, RopeBasis) and rope_fwd_bt.block_size == rope_bs
+        assert isinstance(rope_adj_bt, RopeBasis) and rope_adj_bt.block_size == rope_bs
+        assert basis_type_to_ortho_basis(rope_fwd_bt) == (rope_ob, False)
+        assert basis_type_to_ortho_basis(rope_adj_bt) == (rope_ob, True)
+        assert adjoint_basis(rope_fwd_bt) == rope_adj_bt and adjoint_basis(rope_adj_bt) == rope_fwd_bt
     for gen_ob in (
         OrthoBasis(OrthoKind.PERM, -1, 64, 7, "perm_0", 0, 1.0),
         OrthoBasis(OrthoKind.ROTATION, -1, 32, 13, "rot_0", 0, 1.0),
@@ -482,6 +537,30 @@ def test_shared_weight_multi_consumer_frame_coherence_order_independent_02_l39_l
     fk_sh = _consumer_weight_frame_key(STD_BF16_STATE, st_sh, None, None, LoweringISA.APPLE_NAX)
     fk_b32 = _consumer_weight_frame_key(STD_BF16_STATE, st_b32, None, None, LoweringISA.APPLE_NAX)
     assert len({fk_hs, fk_sh, fk_b32}) == 3, "Frame key must distinguish (is_transposed, block_size) on FWHT frames"
+
+    # Verify quantized packing honors OrthoWrap.is_transposed (distinct packed images, both accurately dequantizing W)
+    with allow_compiler_frontend("test_02_l39_orthowrap_transpose"):
+        torch.manual_seed(3901)
+        w_tr = torch.randn(64, 64, dtype=torch.float32)
+        c_fwd = ca.OrthoWrap(RAD_FWHT64_BASIS, ca.ATOM_INT4, is_transposed=False)
+        c_adj = ca.OrthoWrap(RAD_FWHT64_BASIS, ca.ATOM_INT4, is_transposed=True)
+        buf_fwd, _ = co.pack_codec_streams_for_micro_ir(w_tr, c_fwd)
+        buf_adj, _ = co.pack_codec_streams_for_micro_ir(w_tr, c_adj)
+        assert not torch.equal(buf_fwd, buf_adj), "OrthoWrap(is_transposed=False) and (is_transposed=True) must pack distinct bytes"
+        rec_fwd, _ = co.dequant_packed_codec_expr(w_tr, c_fwd)
+        rec_adj, _ = co.dequant_packed_codec_expr(w_tr, c_adj)
+        assert float((rec_fwd - w_tr).norm() / w_tr.norm()) < 0.15
+        assert float((rec_adj - w_tr).norm() / w_tr.norm()) < 0.15
+        # Also verify BlockSplitSum inner OrthoWrap respects is_transposed
+        bs_fwd = ca.BlockSplitSum((ca.BlockStratum(0, 32, ca.OrthoWrap(RAD_FWHT64_BASIS, ca.ATOM_INT4, is_transposed=False)), ca.BlockStratum(32, 32, ca.ATOM_INT4)))
+        bs_adj = ca.BlockSplitSum((ca.BlockStratum(0, 32, ca.OrthoWrap(RAD_FWHT64_BASIS, ca.ATOM_INT4, is_transposed=True)), ca.BlockStratum(32, 32, ca.ATOM_INT4)))
+        b_bs_fwd, _ = co.pack_codec_streams_for_micro_ir(w_tr, bs_fwd)
+        b_bs_adj, _ = co.pack_codec_streams_for_micro_ir(w_tr, bs_adj)
+        assert not torch.equal(b_bs_fwd, b_bs_adj), "BlockSplitSum inner OrthoWrap must honor is_transposed"
+        r_bs_fwd, _ = co.dequant_packed_codec_expr(w_tr, bs_fwd)
+        r_bs_adj, _ = co.dequant_packed_codec_expr(w_tr, bs_adj)
+        assert float((r_bs_fwd - w_tr).norm() / w_tr.norm()) < 0.15
+        assert float((r_bs_adj - w_tr).norm() / w_tr.norm()) < 0.15
 
 
 def test_layout_morphism_swizzle_and_strided_lowering_sm120_and_air_02_l45() -> None:

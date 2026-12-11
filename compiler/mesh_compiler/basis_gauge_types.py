@@ -75,7 +75,7 @@ class OrthoBasis:
             return IDENTITY_BASIS_TYPE
         if self.kind == OrthoKind.ROPE:
             eff_sign: Literal[1, -1] = (-1 if rope_sign == 1 else 1) if is_transposed else rope_sign
-            return RopeBasis(self.perm_id or theta_id, eff_sign)
+            return RopeBasis(self.perm_id or theta_id, eff_sign, block_size=max(1, int(self.block_size) or 2))
         if self.kind in (OrthoKind.PLAIN_FWHT, OrthoKind.RADEMACHER_FWHT):
             bs = int(self.block_size) or 64
             rm = int(self.rad_sign_mask) & ((1 << 64) - 1)
@@ -178,13 +178,15 @@ class Fwht64Basis:
 
 @dataclass(frozen=True)
 class RopeBasis:
-    theta_id: str = "default"; sign: Literal[1, -1] = 1; kind: Literal["rope"] = "rope"
+    theta_id: str = "default"; sign: Literal[1, -1] = 1; block_size: int = 2; kind: Literal["rope"] = "rope"
     def __post_init__(self) -> None:
         if self.sign not in (1, -1): raise ValueError(f"RopeBasis.sign must be +1 or -1, got {self.sign!r}")
     def adjoint(self) -> RopeBasis:
         inv: Literal[1, -1] = -1 if self.sign == 1 else 1
-        return RopeBasis(self.theta_id, inv)
-    def pretty(self) -> str: return f"RoPE({self.theta_id}, {'+' if self.sign == 1 else '-'}1)"
+        return RopeBasis(self.theta_id, inv, block_size=self.block_size)
+    def pretty(self) -> str:
+        bs_s = f",bs={self.block_size}" if self.block_size != 2 else ""
+        return f"RoPE({self.theta_id}, {'+' if self.sign == 1 else '-'}1{bs_s})"
 
 @dataclass(frozen=True)
 class GeneralOrthoBasis:
@@ -227,7 +229,7 @@ def basis_type_to_ortho_basis(basis: BasisType, *, axis: int = -1) -> tuple[Orth
     if isinstance(basis, Fwht64Basis):
         return basis.to_ortho_basis(axis=axis)
     if isinstance(basis, RopeBasis):
-        return OrthoBasis(OrthoKind.ROPE, axis, 2, 0, basis.theta_id, 0, 1.0), (basis.sign == -1)
+        return OrthoBasis(OrthoKind.ROPE, axis, int(basis.block_size), 0, basis.theta_id, 0, 1.0), (basis.sign == -1)
     if isinstance(basis, GeneralOrthoBasis):
         return basis.to_ortho_basis(axis=None)
     assert_never(basis)
