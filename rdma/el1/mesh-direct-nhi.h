@@ -128,6 +128,7 @@ int mesh_nhi_pin_arena(struct mesh_nhi_chan *ch, void *arena_va, uint64_t arena_
  * before replacing or unpinning a slot. */
 int mesh_nhi_init_arena(struct mesh_nhi_chan *ch, void *arena_va, uint64_t arena_bytes, uint64_t extent_bytes);
 int mesh_nhi_pin_extent_dir(struct mesh_nhi_chan *ch, uint32_t slot, uint32_t dir);
+int mesh_nhi_pin_rx_boundary(struct mesh_nhi_chan *ch, uint32_t slot, uint64_t boundary, uint64_t *iova);
 int mesh_nhi_attach_extent(struct mesh_nhi_chan *ch, uint32_t slot, uint64_t extent_handle, uint32_t dir);
 int mesh_nhi_unpin_slot(struct mesh_nhi_chan *ch, uint32_t slot);
 /* Keep the buffer and owner live while consumers use it. Owner retirement
@@ -339,9 +340,9 @@ static inline void mesh_nhi_post_tx_aot(struct mesh_nhi_chan *ch,
 	ch->tx_prod = (uint16_t)((p + 1u) & m);
 }
 
-static inline void mesh_nhi_post_rx_aot(struct mesh_nhi_chan *ch,
+static inline void mesh_nhi_post_rx_aot_iova(struct mesh_nhi_chan *ch,
                                         uint64_t payload_off, uint32_t n_pages,
-                                        uint64_t tail_off) {
+                                        uint64_t tail_iova) {
 	const uint16_t m = ch->mask;
 	uint16_t p = ch->rx_prod;
 	if (n_pages > 0u) {
@@ -369,10 +370,15 @@ static inline void mesh_nhi_post_rx_aot(struct mesh_nhi_chan *ch,
 		}
 	}
 	volatile struct mesh_nhi_desc *dt = &ch->rx_ring[p];
-	dt->iova = mesh_nhi_rx_iova(ch, tail_off);
+	dt->iova = tail_iova;
 	dt->ctrl = MESH_NHI_CTRL_RS;
 	dt->err = 0u;
 	ch->rx_prod = (uint16_t)((p + 1u) & m);
+}
+
+static inline void mesh_nhi_post_rx_aot(struct mesh_nhi_chan *ch, uint64_t payload_off,
+                                        uint32_t n_pages, uint64_t tail_off) {
+	mesh_nhi_post_rx_aot_iova(ch, payload_off, n_pages, mesh_nhi_rx_iova(ch, tail_off));
 }
 
 static inline bool mesh_nhi_poll_rx_2frag(struct mesh_nhi_chan *ch,

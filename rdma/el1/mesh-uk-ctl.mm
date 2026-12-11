@@ -10,6 +10,7 @@
 #include <math.h>
 #include <mach/mach_time.h>
 #include <signal.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <mach-o/dyld.h>
 #include <fcntl.h>
@@ -1767,13 +1768,34 @@ struct volume_call {
 	int rc = 0;
 };
 
-static bool volume_io(int fd, volume_call &call, bool send) {
+static uint64_t volume_deadline() { return clock_gettime_nsec_np(CLOCK_MONOTONIC) + 5000000000ULL; }
+
+static int remaining_ms(uint64_t deadline) {
+	uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+	return now >= deadline ? 0 : int((deadline - now + 999999) / 1000000);
+}
+
+static bool volume_timeout(const char *what) {
+	fprintf(stderr, "shared-volume timeout waiting for %s\n", what);
+	errno = ETIMEDOUT;
+	return false;
+}
+
+static bool volume_io(int fd, volume_call &call, bool writing, uint64_t deadline, bool idle = false) {
 	char *p = reinterpret_cast<char *>(&call);
 	size_t left = sizeof(call);
 	while (left) {
-		ssize_t n = send ? write(fd, p, left) : read(fd, p, left);
-		if (n < 0 && errno == EINTR) continue;
-		if (n <= 0) return false;
+		int ms = remaining_ms(deadline);
+		pollfd ready = {fd, short(writing ? POLLOUT : POLLIN), 0};
+		int rc = ms ? poll(&ready, 1, ms) : 0;
+		if (!rc && idle && left == sizeof(call)) { deadline = volume_deadline(); continue; }
+		if (!rc) return volume_timeout(writing ? "socket write" : "socket read");
+		if (rc < 0 && errno == EINTR) continue;
+		if (rc < 0) return false;
+		ssize_t n = writing ? send(fd, p, left, MSG_DONTWAIT) : recv(fd, p, left, MSG_DONTWAIT);
+		if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+		if (n <= 0) { if (!n) errno = 0; return false; }
+		if (idle && left == sizeof(call)) deadline = volume_deadline();
 		left -= n;
 		p += n;
 	}
@@ -1811,9 +1833,10 @@ static int volume_worker_main(bool owner_role, uint64_t ctrl) {
 		if (!rc) rc = mesh_nhi_start_map(&ch);
 		if (!rc) rc = mesh_nhi_init_arena(&ch, nullptr, volume_bytes, volume_bytes);
 	}
-	if (rc) return 1;
-	volume_call call;
-	while (volume_io(3, call, false)) {
+	volume_call call = {inspect, 0, 0, ch.local_tx_hop, ch.local_rx_hop, rc};
+	if (!volume_io(3, call, true, volume_deadline()) || rc) return 1;
+	int failure = 0;
+	while (volume_io(3, call, false, volume_deadline(), true)) {
 		if (owner_role && call.action == publish)
 			call.rc = mesh_nhi_volume_pin(&owner, 0, buf, volume_bytes, &call.handle);
 		else if (owner_role && call.action == retire)
@@ -1824,19 +1847,21 @@ static int volume_worker_main(bool owner_role, uint64_t ctrl) {
 			call.rc = call.action == attach ? mesh_nhi_attach_extent(&ch, 0, call.handle, call.dir) : 0;
 			if (!call.rc) call.rc = inspect_binding(ch, call);
 		} else call.rc = kIOReturnBadArgument;
-		if (!volume_io(3, call, true)) break;
+		if (!volume_io(3, call, true, volume_deadline())) { failure = 1; break; }
 	}
+	failure |= errno != 0;
 	mesh_nhi_close(&ch);
 	mesh_nhi_volume_close(&owner);
 	if (buf) munmap(buf, volume_bytes);
-	return 0;
+	return failure;
 }
 
 struct volume_process {
 	int fd = -1;
 	pid_t pid = -1;
+	volume_call opened = {inspect};
 
-	bool start(const char *image, const char *role, const char *ctrl) {
+	bool start(const char *image, const char *role, const char *ctrl, uint64_t deadline = volume_deadline()) {
 		int pair[2];
 		if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair)) return false;
 		// Earlier workers' coordinator endpoints must disappear on exec so EOF is reliable.
@@ -1853,27 +1878,36 @@ struct volume_process {
 		}
 		close(pair[1]);
 		fd = pair[0];
-		return pid > 0;
+		return pid > 0 && volume_io(fd, opened, false, deadline) && !opened.rc;
 	}
 
 	bool rpc(volume_call &call, int expected = 0) {
-		if (volume_io(fd, call, true) && volume_io(fd, call, false) && call.rc == expected) return true;
+		uint64_t deadline = volume_deadline();
+		if (volume_io(fd, call, true, deadline) && volume_io(fd, call, false, deadline) && call.rc == expected) return true;
 		fprintf(stderr, "volume worker %d action %u expected %#x, rc %#x\n", pid, call.action, expected, call.rc);
 		return false;
 	}
 
-	bool finish(bool abrupt = false) {
+	bool finish(bool abrupt = false, uint64_t deadline = volume_deadline()) {
 		if (abrupt && (pid <= 0 || kill(pid, SIGKILL))) return false;
 		if (fd >= 0) { close(fd); fd = -1; }
 		if (pid <= 0) return !abrupt;
 		int status;
 		pid_t got;
-		do { got = waitpid(pid, &status, 0); } while (got < 0 && errno == EINTR);
+		for (;;) {
+			got = waitpid(pid, &status, WNOHANG);
+			if (got > 0 || (got < 0 && errno != EINTR)) break;
+			if (!remaining_ms(deadline)) {
+				fprintf(stderr, "shared-volume pid %d: ", pid);
+				return volume_timeout("worker exit");
+			}
+			usleep(1000);
+		}
 		pid = -1;
 		return got > 0 && (abrupt ? WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL :
 		                            WIFEXITED(status) && WEXITSTATUS(status) == 0);
 	}
-	~volume_process() { finish(); }
+	~volume_process() { if (!finish() && pid > 0) finish(true); }
 };
 
 static bool pinned_bytes(io_connect_t conn, uint64_t &bytes) {
@@ -1906,6 +1940,17 @@ static bool volume_cycle(const char *image, const char *ctrl, io_connect_t statu
 	t.dir = r.dir = MESH_NHI_DIR_TXRX;
 	if (!tx.rpc(t) || !rx.rpc(r) || t.tx != tx_base || r.rx != rx_base ||
 	    !await_bytes(status, base + volume_bytes) || !tx.finish(true)) return false;
+	volume_process replacement;
+	uint64_t reopen_deadline = volume_deadline();
+	for (;;) {
+		if (replacement.start(image, "ring", ctrl, reopen_deadline) && replacement.opened.tx == tx.opened.tx &&
+		    replacement.opened.rx == tx.opened.rx) break;
+		replacement.finish(false, reopen_deadline);
+		if (replacement.pid > 0) return false;
+		if (!remaining_ms(reopen_deadline)) return volume_timeout("dead child TX/RX ring slots");
+		usleep(1000);
+	}
+	if (!replacement.finish()) return false;
 	r.action = inspect;
 	if (!rx.rpc(r) || r.rx != rx_base || !await_bytes(status, base + volume_bytes)) return false;
 	volume_call drop = {detach}, unpin = {retire, 0, pin.handle};
@@ -1919,13 +1964,14 @@ static bool volume_cycle(const char *image, const char *ctrl, io_connect_t statu
 	if (!rx.rpc(r) || !await_bytes(status, base + volume_bytes) || !owner.finish(true)) return false;
 	// clientDied may complete asynchronously. A live dependent UC rejects guarded methods after quiesce.
 	r.action = inspect;
-	for (int i = 0; i < 500; i++) {
-		if (!volume_io(rx.fd, r, true) || !volume_io(rx.fd, r, false)) return false;
+	uint64_t deadline = volume_deadline();
+	while (remaining_ms(deadline)) {
+		if (!volume_io(rx.fd, r, true, deadline) || !volume_io(rx.fd, r, false, deadline)) return false;
 		if (r.rc == kIOReturnNotReady) return await_bytes(status, base) && rx.finish() && await_bytes(status, base);
 		if (r.rc && r.rc != kIOReturnNotFound && r.rc != kIOReturnAborted) return false;
 		usleep(10000);
 	}
-	return false;
+	return volume_timeout("owner quiesce");
 }
 
 static bool metal_volume(uint64_t ctrl, io_connect_t status, uint64_t base) {
@@ -1952,6 +1998,44 @@ static bool metal_volume(uint64_t ctrl, io_connect_t status, uint64_t base) {
 	return ok && await_bytes(status, base);
 }
 
+static int metal_volume_worker(uint64_t ctrl) {
+	volume_call call = {inspect};
+	if (!volume_io(3, call, true, volume_deadline()) || !volume_io(3, call, false, volume_deadline())) return 1;
+	io_connect_t status = open_mesh_uk();
+	call.rc = status && metal_volume(ctrl, status, call.handle) ? 0 : kIOReturnError;
+	if (status) IOServiceClose(status);
+	return volume_io(3, call, true, volume_deadline()) && !call.rc ? 0 : 1;
+}
+
+// Resolve the driver's cable/index selector once. Every ring allocation then names the same controller.
+static uint64_t volume_controller(uint64_t selector) {
+	if (selector >= 0x100000000ULL) return selector;
+	io_service_t service = IO_OBJECT_NULL;
+	if (selector == 99) {
+		service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleThunderboltRDMAPeerInterface"));
+		while (service && !IOObjectConformsTo(service, "IOThunderboltController")) {
+			io_registry_entry_t parent = IO_OBJECT_NULL;
+			IORegistryEntryGetParentEntry(service, kIOServicePlane, &parent);
+			IOObjectRelease(service);
+			service = parent;
+		}
+	} else {
+		io_iterator_t it;
+		if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOThunderboltController"), &it)) return 0;
+		for (uint64_t i = 0; (service = IOIteratorNext(it)); ++i) {
+			if (i == selector) break;
+			IOObjectRelease(service);
+		}
+		IOObjectRelease(it);
+	}
+	uint64_t id = 0;
+	if (service) {
+		IORegistryEntryGetRegistryEntryID(service, &id);
+		IOObjectRelease(service);
+	}
+	return id;
+}
+
 static int shared_volume_test(const char *ctrl, int cycles) {
 	char image[PATH_MAX];
 	uint32_t size = sizeof(image);
@@ -1959,9 +2043,16 @@ static int shared_volume_test(const char *ctrl, int cycles) {
 	signal(SIGPIPE, SIG_IGN);
 	io_connect_t status = open_mesh_uk();
 	uint64_t base;
-	bool ok = status && pinned_bytes(status, base);
-	for (int i = 0; ok && i < cycles; i++) ok = volume_cycle(image, ctrl, status, base);
-	if (ok) ok = metal_volume(strtoull(ctrl, nullptr, 0), status, base);
+	uint64_t id = volume_controller(strtoull(ctrl, nullptr, 0));
+	char controller[32];
+	snprintf(controller, sizeof(controller), "%llu", id);
+	bool ok = status && id && pinned_bytes(status, base);
+	for (int i = 0; ok && i < cycles; i++) ok = volume_cycle(image, controller, status, base);
+	if (ok) {
+		volume_process metal;
+		volume_call check = {inspect, 0, base};
+		ok = metal.start(image, "metal", controller) && metal.rpc(check) && metal.finish() && await_bytes(status, base);
+	}
 	if (status) IOServiceClose(status);
 	printf("shared-volume (%d cycles): %s\n", cycles, ok ? "PASS" : "FAIL");
 	return ok ? 0 : 1;
@@ -1970,8 +2061,10 @@ static int shared_volume_test(const char *ctrl, int cycles) {
 int main(int argc, char **argv) {
 	@autoreleasepool {
 		const char *mode = (argc >= 2) ? argv[1] : "all";
-		if (strcmp(mode, "--volume-worker") == 0 && argc == 4)
+		if (strcmp(mode, "--volume-worker") == 0 && argc == 4) {
+			if (!strcmp(argv[2], "metal")) return metal_volume_worker(strtoull(argv[3], nullptr, 0));
 			return volume_worker_main(strcmp(argv[2], "owner") == 0, strtoull(argv[3], nullptr, 0));
+		}
 		if (strcmp(mode, "shared-volume") == 0)
 			return shared_volume_test(argc > 2 ? argv[2] : "99", argc > 3 ? atoi(argv[3]) : 1);
 		if (strcmp(mode, "sigkill") == 0) {

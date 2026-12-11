@@ -1503,6 +1503,10 @@ static struct mesh_nhi_volume_owner volume_owner;
 static uint64_t extent_handles[MESH_NHI_MAX_EXTENTS];
 static uint64_t volume_extent;
 static pthread_mutex_t volume_lock=PTHREAD_MUTEX_INITIALIZER;
+static uint8_t slot_state[MESH_NHI_MAX_EXTENTS];
+static pthread_cond_t volume_cond=PTHREAD_COND_INITIALIZER;
+struct volume_peer { int fd; struct volume_peer *next; };
+static struct volume_peer *volume_peers;
 static pthread_mutex_t rpc_lock=PTHREAD_MUTEX_INITIALIZER;
 static int broker_fd=-1;
 
@@ -1517,25 +1521,46 @@ static int broker_io(int fd,void *data,size_t size,int writing){
   return 0;
 }
 static void *volume_worker(void *arg){
-  int fd=(int)(intptr_t)arg;
+  struct volume_peer *peer=arg;
+  int fd=peer->fd;
   uint32_t slot;
   while(!broker_io(fd,&slot,sizeof slot,0)){
     uint64_t handle=0;
     if(slot<volume_owner.caps.max_extents && slot<=(wire.length-1)/volume_extent){
       uint64_t off=slot*volume_extent;
       pthread_mutex_lock(&volume_lock);
-      if(!extent_handles[slot]){
+      while(slot_state[slot]==1)pthread_cond_wait(&volume_cond,&volume_lock);
+      if(slot_state[slot]==0){
+        slot_state[slot]=1;
+        pthread_mutex_unlock(&volume_lock);
         int rc=mesh_nhi_volume_pin(&volume_owner,slot,wire.data+off,
-                                   MIN(wire.length-off,volume_extent),&extent_handles[slot]);
+                                   MIN(wire.length-off,volume_extent),&handle);
         if(rc)say("volume pin slot %u failed: %#x\n",slot,rc);
+        pthread_mutex_lock(&volume_lock);
+        extent_handles[slot]=rc?0:handle;
+        slot_state[slot]=rc?0:2;
+        pthread_cond_broadcast(&volume_cond);
       }
       handle=extent_handles[slot];
       pthread_mutex_unlock(&volume_lock);
     }
     if(broker_io(fd,&handle,sizeof handle,1))break;
   }
-  close(fd);
+  pthread_mutex_lock(&volume_lock);
+  struct volume_peer **at=&volume_peers;
+  while(*at!=peer)at=&(*at)->next;
+  *at=peer->next;
+  close(fd);free(peer);
+  pthread_cond_broadcast(&volume_cond);
+  pthread_mutex_unlock(&volume_lock);
   return NULL;
+}
+static void volume_stop(void){
+  pthread_mutex_lock(&volume_lock);
+  for(struct volume_peer *p=volume_peers;p;p=p->next)shutdown(p->fd,SHUT_RDWR);
+  while(volume_peers)pthread_cond_wait(&volume_cond,&volume_lock);
+  pthread_mutex_unlock(&volume_lock);
+  mesh_nhi_volume_close(&volume_owner);
 }
 static int volume_socket(void){
   if(!volume_owner.conn)return -1;
@@ -1544,9 +1569,25 @@ static int volume_socket(void){
     say("volume broker socket: %s; child will pin privately\n",strerror(errno));
     return -1;
   }
+  struct timeval timeout={.tv_sec=1,.tv_usec=500000};
+  if(fcntl(pair[0],F_SETFD,FD_CLOEXEC)<0 || fcntl(pair[1],F_SETFD,FD_CLOEXEC)<0 ||
+     setsockopt(pair[1],SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof timeout) ||
+     setsockopt(pair[1],SOL_SOCKET,SO_SNDTIMEO,&timeout,sizeof timeout)){
+    say("volume broker setup: %s; child will pin privately\n",strerror(errno));
+    close(pair[0]);close(pair[1]);return -1;
+  }
   pthread_t worker;
-  int error=pthread_create(&worker,NULL,volume_worker,(void *)(intptr_t)pair[0]);
+  struct volume_peer *peer=malloc(sizeof *peer);
+  pthread_mutex_lock(&volume_lock);
+  int error=ENOMEM;
+  if(peer){
+    *peer=(struct volume_peer){pair[0],volume_peers};
+    error=pthread_create(&worker,NULL,volume_worker,peer);
+    if(!error)volume_peers=peer;
+  }
+  pthread_mutex_unlock(&volume_lock);
   if(error){
+    free(peer);
     say("volume broker worker: %s; child will pin privately\n",strerror(error));
     close(pair[0]);close(pair[1]);return -1;
   }
@@ -1555,16 +1596,19 @@ static int volume_socket(void){
 }
 static int nhi_require_slot(struct mesh_nhi_chan *ch,uint32_t slot,uint32_t dir){
   if((ch->extent_dir[slot]&dir)==dir)return 0;
-  if(broker_fd<0)return mesh_nhi_pin_extent_dir(ch,slot,dir)?EIO:0;
+  if(broker_fd<0 || (!ch->extent_handle[slot] && ch->extent_dir[slot]))return mesh_nhi_pin_extent_dir(ch,slot,dir)?EIO:0;
   uint64_t handle=ch->extent_handle[slot];
   if(!handle){
     pthread_mutex_lock(&rpc_lock);
     int rc=broker_io(broker_fd,&slot,sizeof slot,1);
     if(!rc)rc=broker_io(broker_fd,&handle,sizeof handle,0);
+    if(rc)shutdown(broker_fd,SHUT_RDWR);
     pthread_mutex_unlock(&rpc_lock);
-    if(rc || !handle)return rc?rc:EIO;
+    if(rc || !handle)return mesh_nhi_pin_extent_dir(ch,slot,dir)?EIO:0;
   }
-  return mesh_nhi_attach_extent(ch,slot,handle,dir)?EIO:0;
+  if(!mesh_nhi_attach_extent(ch,slot,handle,dir))return 0;
+  if(ch->extent_dir[slot])return EIO;
+  return mesh_nhi_pin_extent_dir(ch,slot,dir)?EIO:0;
 }
 static int nhi_require_range(struct mesh_nhi_chan *ch,uint64_t off,uint64_t len,uint32_t dir){
   if(!len)return 0;
@@ -1576,10 +1620,15 @@ static int nhi_require_range(struct mesh_nhi_chan *ch,uint64_t off,uint64_t len,
   }
   return 0;
 }
+static uint64_t nhi_extent_size(struct mesh_nhi_caps caps){
+  uint64_t size=MESH_NHI_DEFAULT_EXTENT;
+  while((wire.length-1)/size>(caps.max_extents-1u)/2u && size<=caps.max_extent_bytes/2u)size*=2;
+  return size;
+}
 static int nhi_connect_arena(struct mesh_nhi_chan *ch,int control){
   const uint64_t features=MESH_NHI_FEAT_DIR_PIN|MESH_NHI_FEAT_SHARED_VOL;
   if((ch->caps.features&features)!=features)return mesh_nhi_pin_arena(ch,wire.data,wire.length);
-  int rc=mesh_nhi_init_arena(ch,wire.data,wire.length,MESH_NHI_DEFAULT_EXTENT);
+  int rc=mesh_nhi_init_arena(ch,wire.data,wire.length,nhi_extent_size(ch->caps));
   return !rc && control?nhi_require_slot(ch,0,MESH_NHI_DIR_TXRX):rc;
 }
 static int aot_require_op(struct mesh_nhi_chan *ch,uint32_t page,uint32_t pages,
@@ -1593,9 +1642,30 @@ static int aot_require_op(struct mesh_nhi_chan *ch,uint32_t page,uint32_t pages,
   if(!rc)rc=nhi_require_range(ch,off,len,dir);
   if(rc)return rc;
   /* One tail descriptor can only span adjacent IOVAs. */
-  const uint64_t *bases=dir==MESH_NHI_DIR_TX?ch->tx_iova:ch->rx_iova;
   uint32_t first=(uint32_t)(off>>ch->ext_shift),last=(uint32_t)((off+len-1)>>ch->ext_shift);
-  return first!=last && bases[first]+ch->extent_bytes!=bases[last]?ERANGE:0;
+  return dir==MESH_NHI_DIR_TX && first!=last && ch->tx_iova[first]+ch->extent_bytes!=ch->tx_iova[last]?ERANGE:0;
+}
+struct rx_boundaries {
+  uint32_t count,extent[MESH_AOT_MAX_RX_OPS];
+  uint64_t iova[MESH_AOT_MAX_RX_OPS];
+};
+static int nhi_rx_tail(struct mesh_nhi_chan *ch,struct rx_boundaries *windows,uint64_t off,uint64_t *iova){
+  uint32_t first=(uint32_t)(off>>ch->ext_shift);
+  uint64_t boundary=((uint64_t)first+1u)<<ch->ext_shift;
+  if(off+MESH_PAGE_BYTES<=boundary || ch->rx_iova[first]+ch->extent_bytes==ch->rx_iova[first+1u]){
+    *iova=mesh_nhi_rx_iova(ch,off);
+    return 0;
+  }
+  uint32_t i=0;
+  while(i<windows->count && windows->extent[i]!=first)i++;
+  if(i==windows->count){
+    if(ch->num_extents+i>=ch->caps.max_extents)return ENOSPC;
+    if(mesh_nhi_pin_rx_boundary(ch,ch->num_extents+i,boundary,&windows->iova[i]))return EIO;
+    windows->extent[i]=first;
+    windows->count++;
+  }
+  *iova=windows->iova[i]-(boundary-off);
+  return 0;
 }
 static inline void aot_drain_tx_ring(struct mesh_nhi_chan *ch,const uint16_t *tx_nf,uint32_t *tx_qh,uint32_t tx_qt){
   const uint16_t mask=ch->mask;
@@ -1632,6 +1702,24 @@ static int nhi_hold_rx(struct link *l,const struct mesh_aot_rx_op *op){
   while(n)mesh_page_release(M,op->dst_page+--n);
   nhi_release_holds(l);
   return EINVAL;
+}
+static inline __attribute__((always_inline)) uint32_t nhi_rx_refill(struct link *l,const uint16_t *frags,
+    uint32_t count,uint32_t *next,uint32_t *armed,uint32_t limit){
+  struct mesh_nhi_chan *ch=&l->nhi_aot;
+  uint32_t rx_post_idx=*next,rx_armed_ops=*armed;
+  uint32_t posted_f=0u;
+  while(rx_armed_ops<count){
+    const uint32_t nf=frags[rx_post_idx];
+    const uint32_t armed_f=(uint32_t)(((uint16_t)(ch->rx_prod-ch->rx_cons))&ch->mask);
+    if(armed_f+nf>limit)break;
+    const struct mesh_aot_rx_op rop=l->local_rx_ops[rx_post_idx];
+    mesh_nhi_post_rx_aot_iova(ch,(uint64_t)rop.dst_page*MESH_PAGE_BYTES,rop.n_pages,l->rx_tail_iova[rx_post_idx]);
+    rx_post_idx=(rx_post_idx+1u==count)?0u:(rx_post_idx+1u);
+    rx_armed_ops++;
+    posted_f+=nf;
+  }
+  *next=rx_post_idx;*armed=rx_armed_ops;
+  return posted_f;
 }
 static void *aot_nhi_loop(struct link *l){
   struct mesh_switch *sw=switch_of();
@@ -1716,18 +1804,9 @@ static void *aot_nhi_loop(struct link *l){
           reclaimed++;
         }
         if(reclaimed){
-          uint32_t posted_f=0u;
-          while(rx_armed_ops<rx_count){
-            const uint32_t nf=rx_op_frags[rx_post_idx];
-            const uint32_t armed_f=(uint32_t)(((uint16_t)(ch->rx_prod-ch->rx_cons))&mask);
-            if(armed_f+nf>MIN(MESH_AOT_RX_WINDOW,mask))break;
-            const struct mesh_aot_rx_op rop=local_rx_ops[rx_post_idx];
-            mesh_nhi_post_rx_aot(ch,(uint64_t)rop.dst_page*MESH_PAGE_BYTES,rop.n_pages,
-                                 (uint64_t)rop.tail_page*MESH_PAGE_BYTES+rop.tail_off);
-            rx_post_idx=(rx_post_idx+1u==rx_count)?0u:(rx_post_idx+1u);
-            rx_armed_ops++;
-            posted_f+=nf;
-          }
+          uint32_t posted_f=mask>=MESH_AOT_RX_WINDOW?
+            nhi_rx_refill(l,rx_op_frags,rx_count,&rx_post_idx,&rx_armed_ops,MESH_AOT_RX_WINDOW):
+            nhi_rx_refill(l,rx_op_frags,rx_count,&rx_post_idx,&rx_armed_ops,2047u);
           if(posted_f){
             rx_unrung+=posted_f;
             const uint32_t armed_f=(uint32_t)(((uint16_t)(ch->rx_prod-ch->rx_cons))&mask);
@@ -1760,6 +1839,8 @@ static void *aot_nhi_loop(struct link *l){
         }
         const uint32_t rem=(uint32_t)(((uint16_t)(ch->rx_prod-ch->rx_cons))&mask);
         atomic_store_explicit(&ap->rx_armed,rem,memory_order_release);
+        if(tx_qh!=tx_qt)st=-ETIMEDOUT;
+        else if(!rem)nhi_release_holds(l);
       }else if(cmd==MESH_AOT_CMD_FLUSH){
         active=0u;
         atomic_store_explicit(&ap->active,0u,memory_order_release);
@@ -1805,9 +1886,12 @@ static void *aot_nhi_loop(struct link *l){
             const struct mesh_aot_tx_op *op=&l->local_tx_ops[i];
             st=-aot_require_op(ch,op->src_page,op->n_pages,op->tail_page,op->tail_off,MESH_NHI_DIR_TX);
           }
+          struct rx_boundaries windows;
+          windows.count=0;
           for(uint32_t i=0;!st && i<rx_count;i++){
             const struct mesh_aot_rx_op *op=&local_rx_ops[i];
             st=-aot_require_op(ch,op->dst_page,op->n_pages,op->tail_page,op->tail_off,MESH_NHI_DIR_RX);
+            if(!st)st=-nhi_rx_tail(ch,&windows,(uint64_t)op->tail_page*MESH_PAGE_BYTES+op->tail_off,&l->rx_tail_iova[i]);
             rx_op_frags[i]=(uint16_t)(op->n_pages+1u);
           }
           for(uint32_t i=0;!st && i<rx_count;i++)st=-nhi_hold_rx(l,&local_rx_ops[i]);
@@ -1816,18 +1900,9 @@ static void *aot_nhi_loop(struct link *l){
           tx_cursor=0;
           memset(tx_ready,0,tx_count);
           rx_post_idx=0u;rx_cons_idx=0u;rx_armed_ops=0u;rx_unrung=0u;
-          uint32_t posted_f=0u;
-          while(rx_armed_ops<rx_count){
-            const uint32_t nf=rx_op_frags[rx_post_idx];
-            const uint32_t armed_f=(uint32_t)(((uint16_t)(ch->rx_prod-ch->rx_cons))&mask);
-            if(armed_f+nf>MIN(MESH_AOT_RX_WINDOW,mask))break;
-            const struct mesh_aot_rx_op rop=local_rx_ops[rx_post_idx];
-            mesh_nhi_post_rx_aot(ch,(uint64_t)rop.dst_page*MESH_PAGE_BYTES,rop.n_pages,
-                                 (uint64_t)rop.tail_page*MESH_PAGE_BYTES+rop.tail_off);
-            rx_post_idx=(rx_post_idx+1u==rx_count)?0u:(rx_post_idx+1u);
-            rx_armed_ops++;
-            posted_f+=nf;
-          }
+          uint32_t posted_f=mask>=MESH_AOT_RX_WINDOW?
+            nhi_rx_refill(l,rx_op_frags,rx_count,&rx_post_idx,&rx_armed_ops,MESH_AOT_RX_WINDOW):
+            nhi_rx_refill(l,rx_op_frags,rx_count,&rx_post_idx,&rx_armed_ops,2047u);
           if(posted_f)mesh_nhi_ring_rx(ch);
           atomic_store_explicit(&ap->rx_armed,posted_f,memory_order_release);
           active=1u;
@@ -2025,6 +2100,8 @@ static void *aot_ibv_loop(struct link *l){
         while(rx_armed_wrs>0u && (rn=l->aot_ibv_rx_cq->context->ops.poll_cq(l->aot_ibv_rx_cq,64,rwc))>0)
           rx_armed_wrs=(uint32_t)rn>=rx_armed_wrs?0u:(rx_armed_wrs-(uint32_t)rn);
         atomic_store_explicit(&ap->rx_armed,rx_armed_wrs,memory_order_release);
+        if(tx_inflight)st=-ETIMEDOUT;
+        else if(!rx_armed_wrs){aot_release_held(held_rx,held_cnt);held_cnt=0u;}
       }else if(cmd==MESH_AOT_CMD_FLUSH){
         active=0u;
         atomic_store_explicit(&ap->active,0u,memory_order_release);
@@ -2040,12 +2117,13 @@ static void *aot_ibv_loop(struct link *l){
           while(rx_armed_wrs>0u && (rn=l->aot_ibv_rx_cq->context->ops.poll_cq(l->aot_ibv_rx_cq,64,rwc))>0)
             rx_armed_wrs=(uint32_t)rn>=rx_armed_wrs?0u:(rx_armed_wrs-(uint32_t)rn);
         }
-        if(held_cnt){aot_release_held(held_rx,held_cnt);held_cnt=0u;}
         rx_count=0u;rx_post_idx=0u;rx_cons_idx=0u;rx_armed_ops=0u;rx_op_done_wrs=0u;
         atomic_store_explicit(&ap->rx_armed,rx_armed_wrs,memory_order_release);
-        if(rx_armed_wrs!=0u || sent<carg)st=-ETIMEDOUT;
+        if(rx_armed_wrs || tx_inflight || sent<carg)st=-ETIMEDOUT;
+        else {aot_release_held(held_rx,held_cnt);held_cnt=0u;}
       }else if(cmd==MESH_AOT_CMD_ARM){
-        if(rx_armed_wrs!=0u){
+        if(tx_inflight)tx_inflight=aot_ibv_drain_tx(l,tx_inflight);
+        if(active || rx_armed_wrs || tx_inflight){
           st=-EBUSY;
         }else{
           if(held_cnt){aot_release_held(held_rx,held_cnt);held_cnt=0u;}
@@ -2096,6 +2174,7 @@ static void *aot_port_loop(void *arg){
 }
 /* ---- Edge transport driver: direct-nhi (control HopID 12/13 + AOT static HopID 16/17) ---- */
 static void nhi_close(struct link *l){
+  if(broker_fd>=0)shutdown(broker_fd,SHUT_RDWR);
   if(l->aot_started){
     atomic_store_explicit(&l->aot_stop,1u,memory_order_release);
     pthread_join(l->aot_thread,NULL);
@@ -3585,6 +3664,7 @@ static void end_step(struct link *l,enum end_event event,uint64_t until){
       ending.state=END_ALONE;
     }
     else if(ending.state==END_NONE)ending.state=END_ENDING;
+    if(broker_fd>=0)shutdown(broker_fd,SHUT_RDWR);
     child_halt(l,0);
     const uint64_t at=clock_ns(),due=event==END_HALT?MAX(at,until):at+MESH_PLATFORM_NS;
     ending.due=MAX(ending.due,due);
@@ -4099,8 +4179,8 @@ int main(int argc,char **argv){
   if(wire_map(&wire,M,fd))die("transport page aliases");
   close(fd);
   if(mesh_nhi_volume_open(&volume_owner)==0){
-    volume_extent=MESH_NHI_DEFAULT_EXTENT;
-    while((wire.length-1)/volume_extent>=volume_owner.caps.max_extents)volume_extent*=2;
+    atexit(volume_stop);
+    volume_extent=nhi_extent_size(volume_owner.caps);
   }
   bridge.M=M;
   say("bridge node %u: configuration %s, region %llu bytes, arena %llu pages, page table %u entries\n",node.id,name,

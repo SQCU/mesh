@@ -171,6 +171,7 @@ struct link {
   struct mesh_nhi_chan nhi[1];
   struct mesh_nhi_chan nhi_aot;
   struct mesh_aot_tx_op local_tx_ops[MESH_AOT_MAX_TX_OPS];
+  uint64_t rx_tail_iova[MESH_AOT_MAX_RX_OPS];
   struct mesh_aot_rx_op local_rx_ops[MESH_AOT_MAX_RX_OPS];
   uint32_t nhi_held_count;
   struct ibv_cq *aot_ibv_tx_cq,*aot_ibv_rx_cq;

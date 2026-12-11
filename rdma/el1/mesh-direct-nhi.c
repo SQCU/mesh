@@ -372,6 +372,19 @@ int mesh_nhi_pin_extent_dir(struct mesh_nhi_chan *ch, uint32_t slot, uint32_t di
 	return bind_slot(ch, slot, 0, dir);
 }
 
+int mesh_nhi_pin_rx_boundary(struct mesh_nhi_chan *ch, uint32_t slot, uint64_t boundary, uint64_t *iova) {
+	const uint64_t page = 16384;
+	if (!ch || !iova || !ch->arena_cpu || slot < ch->num_extents || slot >= ch->caps.max_extents ||
+	    boundary < page || boundary > ch->arena_bytes || ch->arena_bytes - boundary < page)
+		return kIOReturnBadArgument;
+	uint64_t in[] = {slot, (uintptr_t)ch->arena_cpu + boundary - page, 2 * page, MESH_NHI_DIR_RX}, out[4];
+	int rc = scalars(ch->conn, kNHISelPinExtentDir, in, 4, out, 4);
+	if (rc) return rc;
+	if (out[2] != 1 || out[3] != 2 * page) return kIOReturnUnderrun;
+	*iova = out[1] + page;
+	return 0;
+}
+
 int mesh_nhi_attach_extent(struct mesh_nhi_chan *ch, uint32_t slot, uint64_t handle, uint32_t dir) {
 	return handle ? bind_slot(ch, slot, handle, dir) : kIOReturnBadArgument;
 }
