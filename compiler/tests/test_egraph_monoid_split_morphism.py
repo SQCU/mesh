@@ -2439,10 +2439,22 @@ def test_codex_round2_counterexamples_04() -> None:
         for cg in bc_cgs
     ]
     assert len(set(sched_sigs)) == 1, f"Ranks disagreed on 4-rank broadcast schedule: {sched_sigs}"
-    # Root rank 0 must emit IPC TILE_PUBLISH for 0->1 AND NIC_PUBLISH for 0->2 (and 0->3 via RoCE)
+    # Root rank 0 must emit IPC TILE_PUBLISH for 0->1 AND distinct (vc_id, rail_idx) NIC_PUBLISH for 0->2 and 0->3
     r0_kinds = [int(d.op_kind) for d in bc_cgs[0].op_descs]
     assert SM120_GRAPH_OP_TILE_PUBLISH in r0_kinds and int(Sm120GraphOpKind.NIC_PUBLISH) in r0_kinds, f"Root rank 0 mixed broadcast ops wrong: {r0_kinds}"
-    # Rank 1 receives via IPC TILE_AWAIT_FOLD; Rank 2 & Rank 3 receive via NIC_AWAIT_FOLD matching sender!
+    r0_nic_pubs = [d for d in bc_cgs[0].op_descs if int(d.op_kind) == int(Sm120GraphOpKind.NIC_PUBLISH)]
+    r0_vc_rails = [((int(d.flags) >> 12) & 0xFF, int(d.u[3])) for d in r0_nic_pubs]
+    assert len(r0_vc_rails) == 2 and len(set(r0_vc_rails)) == 2 and r0_vc_rails == [(0, 0), (1, 1)], f"Root NIC publishes collided on (vc, rail): {r0_vc_rails}"
+    # Rank 1 receives via IPC TILE_AWAIT_FOLD; Rank 2 awaits (vc=0, rail=0) and Rank 3 awaits (vc=1, rail=1) symmetrically!
     assert any(int(d.op_kind) == SM120_GRAPH_OP_TILE_AWAIT_FOLD for d in bc_cgs[1].op_descs), f"Rank 1 should await IPC: {[int(d.op_kind) for d in bc_cgs[1].op_descs]}"
-    assert any(int(d.op_kind) == int(Sm120GraphOpKind.NIC_AWAIT_FOLD) and int(d.u[4]) == dummy_h for d in bc_cgs[2].op_descs), f"Rank 2 should await NIC: {[int(d.op_kind) for d in bc_cgs[2].op_descs]}"
-    assert any(int(d.op_kind) == int(Sm120GraphOpKind.NIC_AWAIT_FOLD) and int(d.u[4]) == dummy_h for d in bc_cgs[3].op_descs), f"Rank 3 should await NIC: {[int(d.op_kind) for d in bc_cgs[3].op_descs]}"
+    r2_aw = [d for d in bc_cgs[2].op_descs if int(d.op_kind) == int(Sm120GraphOpKind.NIC_AWAIT_FOLD)]
+    r3_aw = [d for d in bc_cgs[3].op_descs if int(d.op_kind) == int(Sm120GraphOpKind.NIC_AWAIT_FOLD)]
+    assert len(r2_aw) == 1 and int(r2_aw[0].u[4]) == dummy_h and (((int(r2_aw[0].flags) >> 12) & 0xFF), int(r2_aw[0].u[3])) == (0, 0)
+    assert len(r3_aw) == 1 and int(r3_aw[0].u[4]) == dummy_h and (((int(r3_aw[0].flags) >> 12) & 0xFF), int(r3_aw[0].u[3])) == (1, 1)
+    # Per-peer NIC handle mapping binds distinct handles {2: h2, 3: h3} cleanly onto each NIC_PUBLISH
+    c0_map = CompiledSM120MeshGraph(
+        compile_to_solved_tile_graph(g_bc_mix4, SM120_NODE, input_names=["x"], output_names=["y"], fabric=fab_mix4, world_size=4, rank=0, participants=parts4_mix),
+        node=SM120_NODE, world_size=4, rank=0, nic_rail_handle={2: 0x22220000, 3: 0x33330000},
+    )
+    map_handles = [int(d.u[4]) for d in c0_map.op_descs if int(d.op_kind) == int(Sm120GraphOpKind.NIC_PUBLISH)]
+    assert map_handles == [0x22220000, 0x33330000], f"Per-peer NIC handle mapping wrong: {map_handles}"
