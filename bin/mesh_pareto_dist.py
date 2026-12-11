@@ -741,12 +741,12 @@ def _sm120_4gpu_rank_proc(
             Sm120TilePublishDesc,
         )
         from mesh_compiler.eager_guard import allow_compiler_frontend
-        from mesh_compiler.sm120_ep_ipc import load_sm120_ep_ipc_lib
+        from mesh_compiler.sm120_backend import get_libcudart, load_sm120_ep_ipc_lib
 
         torch.cuda.set_device(local_gpu)
         dev = torch.device(f"cuda:{local_gpu}")
         ep = load_sm120_ep_ipc_lib()
-        cudart = ctypes.CDLL("libcudart.so")
+        cudart = get_libcudart()
         peer_gpu = 1 - local_gpu
         with torch.cuda.device(dev):
             rc_p2p = int(cudart.cudaDeviceEnablePeerAccess(peer_gpu, 0))
@@ -1226,7 +1226,7 @@ def run_metal_tcp_dist_worker(
         def _tensor_to_bytes(t: Any) -> bytes:
             with allow_compiler_frontend():
                 tc = t.contiguous()
-                return bytes(memoryview(tc.untyped_storage())[: tc.numel() * tc.element_size()])
+                return ctypes.string_at(int(tc.data_ptr()), int(tc.numel() * tc.element_size()))
 
         def _bytes_to_bf16(raw: bytes | bytearray, n_r: int) -> Any:
             with allow_compiler_frontend():
