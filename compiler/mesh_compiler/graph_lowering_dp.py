@@ -2045,6 +2045,17 @@ def _compute_edge_nbytes(num_elems: int, state: PhysicalEdgeRepr) -> int:
     if isinstance(core, OzakiCrtCode):
         # Ozaki data edges carry slice-expanded (total_slices, *shape) i8 payloads; scales live in __row_scale.
         return _align_up_256(n)
+    if isinstance(core, BlockSplitSum):
+        active_st = [s for s in core.strata if int(s.width) > 0]
+        sum_w = sum(int(s.width) for s in active_st)
+        if sum_w > 64 and active_st:
+            # K-axis BlockSplitSum partitions K into disjoint strata of width w_s; sum each stratum's exact byte extent.
+            tot_k_bytes = 0
+            for s in active_st:
+                n_s = max(1, (n * int(s.width) + sum_w - 1) // sum_w)
+                tot_k_bytes += _compute_edge_nbytes(n_s, PhysicalEdgeRepr.from_codec(s.codec))
+            unpacked_min_bs = (n * 4) if state.is_f32 else ((n * 2) if state.is_bf16 else (n if (state.is_i8 or state.is_fp8) else 0))
+            return _align_up_256(max(tot_k_bytes, unpacked_min_bs))
     lay = codec_page_layout(state.codec)
     # Exact unpacked codomain floor for runtime seam/compute kernels (e.g. ATOM_INT6 stored in unpacked i8 slots).
     unpacked_min = (n * 4) if state.is_f32 else ((n * 2) if state.is_bf16 else (n if (state.is_i8 or state.is_fp8) else 0))
