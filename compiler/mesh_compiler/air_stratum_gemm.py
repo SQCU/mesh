@@ -214,8 +214,21 @@ def emit_stratum_gemm(
         ),
         default=0,
     )
-    exchange = scratch("exchange", bm * bn) if max_planes else None
-    if max_planes and sram_bytes is not None and 4 * (bm * bn + max_planes * (bm + bn)) > sram_bytes:
+    # A software FP32 sum can occupy the same lane-local four-byte slots
+    # as an INT32 product. Use that exact descriptor unless BF16 MMA
+    # itself needs to write the accumulator.
+    if "bf16" in kinds:
+        acc_ct = _CtCfg(bm, bn, _BK_FULL, dc["bf16"], dc["bf16"], dc["f32"], mode=1)
+    else:
+        acc_ct = _CtCfg(bm, bn, _BK_FULL, dc["i8"], dc["i8"], dc["i32"])
+    needs_exchange = any(
+        ts.strata[p.a_stratum].stratum_kind != "bf16"
+        and ("bf16" in kinds or (p.radix_spec and (p.radix_spec.row_pack, p.radix_spec.col_pack) != (1, 1)))
+        for p in ts.products
+    )
+    exchange_count = bm * bn if needs_exchange else 0
+    exchange = scratch("exchange", exchange_count) if needs_exchange else None
+    if sram_bytes is not None and 4 * (exchange_count + max_planes * (bm + bn)) > sram_bytes:
         raise ValueError("Per-stratum accumulator and scales exceed solved threadgroup memory")
     scales = {side: scratch(side, size * max_planes) for side, size in (("a", bm), ("w", bn)) if max_planes}
     b.emit("  %tsz = call i64 @mesh_tensor_size() #11")
@@ -244,7 +257,6 @@ def emit_stratum_gemm(
             ext = b.value(f"select i1 {short}, i32 {rem}, i32 {tile}")
         axes[side] = (origin, ext, tile, dim)
 
-    acc_ct = _CtCfg(bm, bn, _BK_FULL, dc["bf16"], dc["bf16"], dc["f32"], mode=1)
     acc_desc = f"@{name}_acc_desc"
     acc_size = f"@{name}_acc_size"
     defs.extend((acc_ct.desc_const(acc_desc), acc_ct.sz_fn(acc_size, _log2_exact(nsg))))
@@ -475,7 +487,7 @@ def emit_stratum_gemm(
                                 val = b.value(f"{op} float {val}, {pair}")
                         if gain is not None:
                             val = b.value(f"fmul float {val}, {gain}")
-                        if atom == "bf16":
+                        if atom == "bf16" or ct == acc_ct:
                             ptr = acc_ptr(tag + "_gain", i)
                             prev = b.value(f"load float, float* {ptr}, align 4")
                             total = b.value(f"fadd float {prev}, {val}")
@@ -498,7 +510,7 @@ def emit_stratum_gemm(
                 b.label(tag + "_skip")
 
             b.loop(tag + "_el", 0, f"%{tag}_nel32", 1, lambda i: valid_fold(b.value(f"trunc i32 {i} to i16")))
-            if atom != "bf16":
+            if atom != "bf16" and ct != acc_ct:
                 b.barrier()
 
                 def gather(lr, lc, ptr):
@@ -510,6 +522,7 @@ def emit_stratum_gemm(
                     b.emit(f"  store float {total}, float* {ptr}, align 4")
 
                 visit_acc(tag + "_gather", gather)
+            if atom != "bf16":
                 b.barrier()
             return width
 
