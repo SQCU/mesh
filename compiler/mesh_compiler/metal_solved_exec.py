@@ -875,6 +875,15 @@ class _MetalKernelDispatch:
     high_stratum: bool = False
     dispatch_kind: DispatchKind = DispatchKind.COMPUTE
 
+
+def _dispatch_indices_by_op(dispatches: Sequence[_MetalKernelDispatch]) -> dict[str, list[int]]:
+    groups: dict[str, list[int]] = {}
+    for i, d in enumerate(dispatches):
+        owner = d.op_id if d.parent_op_id is None else d.parent_op_id
+        groups.setdefault(owner, []).append(i)
+    return groups
+
+
 @dataclass
 class MetalPendingStep:
     step_gen: int; g_slot: int; cmd: MetalPendingCommandBuffer; extra_cmds: tuple[MetalPendingCommandBuffer, ...] = ()
@@ -1539,9 +1548,7 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
                     from .solver_dispatch import _emit_with_split_stage
                     tile_by_op = {oid: (bm, bn, bk) for oid, bm, bn, bk in kplan.op_tile_shapes}
                     mega_dispatches: list[_MetalKernelDispatch] = []
-                    disp_by_op: dict[str, list[_MetalKernelDispatch]] = {}
-                    for d_i in self._dispatches:
-                        disp_by_op.setdefault(d_i.op_id.split("__stage")[0], []).append(d_i)
+                    disp_by_op = _dispatch_indices_by_op(self._dispatches)
                     mega_ok = True
                     need_coh_out_all = bool(
                         kplan.domain_partitioned
@@ -1550,7 +1557,7 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
                     )
                     coh_out_edges = set(kplan.cross_domain_edges) | set(self.output_names) | {s for s, _d, sz in self._layout_writeback_pairs if sz > 0}
                     for op_m in live_ops:
-                        cur_ds = disp_by_op.get(op_m.op_id, [])
+                        cur_ds = [self._dispatches[i] for i in disp_by_op.get(op_m.op_id, ())]
                         t_bm, t_bn, t_bk = tile_by_op.get(op_m.op_id, (0, 0, 0))
                         has_non_gid = any(
                             not any(ak in ("gid_u1", "gid_u2") for ak, _, _ in d_i.arg_schema)
@@ -1733,9 +1740,7 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
                 wb_edges: set[str] = {s for s, _d, sz in self._layout_writeback_pairs if sz > 0} | {d for _s, d, sz in self._layout_writeback_pairs if sz > 0}
                 in_edge_set = set(self.user_input_names)
                 out_edge_set = set(self.output_names)
-                disp_idx_by_op: dict[str, list[int]] = {}
-                for di, d_cur in enumerate(icb_dispatches):
-                    disp_idx_by_op.setdefault(d_cur.op_id.split("__stage")[0], []).append(di)
+                disp_idx_by_op = _dispatch_indices_by_op(icb_dispatches)
                 op_by_out: dict[str, list[SolvedTileOp]] = {}
                 ops_by_in: dict[str, list[SolvedTileOp]] = {}
                 for op_c in live_ops_icb:
@@ -2084,11 +2089,7 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
         all_sids = (0, *sec)
         self._stream_events = {sid: self.device.new_shared_event() for sid in all_sids}
         edge_prod = {oe: op.op_id for op in solved.ops for oe in op.out_edges}
-        spans: dict[str, tuple[int, int]] = {}
-        for i, d in enumerate(dispatches):
-            owner = d.op_id if d.parent_op_id is None else d.parent_op_id
-            first = spans[owner][0] if owner in spans else i
-            spans[owner] = (first, i)
+        spans = {owner: (ids[0], ids[-1]) for owner, ids in _dispatch_indices_by_op(dispatches).items()}
         for oid, span in op_span.items():
             spans.setdefault(oid, span)
         q_rel_pairs = {(src_q, dst_q) for dst_q, src_q, _g in (getattr(self._execution_schedule, "quotient_release_deps", ()) or ())}
@@ -2136,18 +2137,12 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
 
     def _init_direct_ring(self, node: NodeArch, graph_sig: str, total_crossings: int) -> Any:
         from .metal_direct_ring import Mesh0AotSession
-        slab_sz_map: dict[str, int] = {}
-        for sl in (getattr(self.solved_tile_graph, "slab_lifetimes", ()) or ()):
-            if hasattr(sl, "slab_id"):
-                sid_m = str(sl.slab_id)
-                slab_sz_map[sid_m] = int(sl.size_bytes)
-                slab_sz_map[f"main::{sid_m}"] = int(sl.size_bytes)
+        from .page_table_ir import bind_op_slabs
         self._direct_ring = Mesh0AotSession(
             self.device, rank=self.rank, world_size=self.world_size, comm_id=self._comm_id,
             graph_sig=graph_sig, gpu_cores=max(8, int(node.total_cus)), gen_slots=self._gen_slots,
             total_crossings=total_crossings,
-            slab_offsets=self._layout_slab_offsets,
-            slab_sizes=slab_sz_map,
+            op_slabs=bind_op_slabs(self.solved_tile_graph.slab_lifetimes, self.program_id, self._layout_slab_offsets),
             page_table_buf=self.shared_page_table_buf,
         )
         return self._direct_ring
@@ -2314,10 +2309,10 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
                     p_d0 = dispatches[p_idx0]
                     rm0 = p_d0.isa in (LoweringISA.APPLE_NAX, LoweringISA.APPLE_SIMT)
                     gx0, gy0 = (int(p_d0.grid[0]), int(p_d0.grid[1])) if rm0 else (int(p_d0.grid[1]), int(p_d0.grid[0]))
-                    cr = session.register_crossing(op_id=st_id, stage_plan=st_eff, fused_producer_op_id=fused0_id, total_elems=max(1, sh_bytes // elem_b), dtype_str=dtype_str, monoid_kind=mk, grid_x=gx0, grid_y=gy0, in_bytes=sh_bytes, out_bytes=sh_bytes, participants=cexec.participants)
+                    cr = session.register_crossing(owner_op_id=op.op_id, op_id=st_id, stage_plan=st_eff, fused_producer_op_id=fused0_id, total_elems=max(1, sh_bytes // elem_b), dtype_str=dtype_str, monoid_kind=mk, grid_x=gx0, grid_y=gy0, in_bytes=sh_bytes, out_bytes=sh_bytes, participants=cexec.participants)
                     self._patch_producer_publish(dispatches, p_idx0, p_op0, ctx, session, cr, is_chained=False)
                 else:
-                    cr = session.register_crossing(op_id=st_id, stage_plan=st_eff, fused_producer_op_id=None, total_elems=max(1, sh_bytes // elem_b), dtype_str=dtype_str, monoid_kind=mk, grid_x=int(st_eff.shard_pages), grid_y=1, in_bytes=sh_bytes, out_bytes=sh_bytes, participants=cexec.participants)
+                    cr = session.register_crossing(owner_op_id=op.op_id, op_id=st_id, stage_plan=st_eff, fused_producer_op_id=None, total_elems=max(1, sh_bytes // elem_b), dtype_str=dtype_str, monoid_kind=mk, grid_x=int(st_eff.shard_pages), grid_y=1, in_bytes=sh_bytes, out_bytes=sh_bytes, participants=cexec.participants)
                 st_crossings.append(cr)
                 st_meta.append((st, st_id, sh_bytes, rx_off_b, tx_off_b, st_wc, use_f0))
             chain_next = {st_i: int(st.chain_to_stage) for st_i, st in enumerate(cexec.stages) if 0 <= int(getattr(st, "chain_to_stage", -1)) < n_st}
@@ -2396,7 +2391,7 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
             fused_id, gx, gy = None, max(1, int(st0.shard_pages)), 1
         st0_wc, chain_pub = dx_wc or st0.wire_codec or wire_codec, op.op_id in self._chain_pub_ops
         st0_eff = replace(st0, wire_codec=st0_wc) if (dx_wc and st0.wire_codec != st0_wc) else st0
-        crossing = session.register_crossing(op_id=op.op_id, stage_plan=st0_eff, fused_producer_op_id=fused_id, total_elems=total_elems, dtype_str=dtype_str, monoid_kind=mk, grid_x=gx, grid_y=gy, in_bytes=in_b.nbytes, out_bytes=reg_out_bytes, participants=cexec.participants)
+        crossing = session.register_crossing(owner_op_id=op.op_id, op_id=op.op_id, stage_plan=st0_eff, fused_producer_op_id=fused_id, total_elems=total_elems, dtype_str=dtype_str, monoid_kind=mk, grid_x=gx, grid_y=gy, in_bytes=in_b.nbytes, out_bytes=reg_out_bytes, participants=cexec.participants)
         if patch_info is not None:
             self._patch_producer_publish(dispatches, patch_info[0], patch_info[1], ctx, session, crossing, is_chained=patch_info[2])
         local_in_off = (

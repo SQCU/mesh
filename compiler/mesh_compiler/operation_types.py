@@ -145,12 +145,6 @@ class PointwiseKind(StrEnum):
     POINTWISE_BWD = "pointwise_bwd"
 
 
-POINTWISE_ADJOINTS = {
-    f"{op.value}_bwd": op for op in PointwiseKind
-    if op not in (PointwiseKind.BIAS, PointwiseKind.BIAS_BWD, PointwiseKind.POINTWISE_BWD)
-}
-
-
 class IndexMapKind(StrEnum):
     TRANSPOSE = "transpose"
     CONCAT = "concat"

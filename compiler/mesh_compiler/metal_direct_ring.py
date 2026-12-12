@@ -35,7 +35,7 @@ from .air_emitter import (
     compile_air_metallib,
 )
 from .hardware_model import AirCapability
-from .page_table_ir import CooperativePageTablePlan, PersistentStatePort, ProgramPageTableEntry, pack_cooperative_page_table
+from .page_table_ir import SlabOwnership, CooperativePageTablePlan, PersistentStatePort, ProgramPageTableEntry, pack_cooperative_page_table
 from .solved_graph_executor import bind_cdll_symbols
 
 _MTL_PAGE_ALIGN = 16384
@@ -313,8 +313,7 @@ class Mesh0AotSession:
         gen_slots: int = _K_GEN_SLOTS,
         total_crossings: int = 1,
         timeout_ms: int = 30000,
-        slab_offsets: Mapping[str, int] | None = None,
-        slab_sizes: Mapping[str, int] | None = None,
+        op_slabs: Mapping[str, SlabOwnership] | None = None,
         page_table_buf: Any | None = None,
     ) -> None:
         if device._mesh0 is None or not device._mesh0._attached:
@@ -323,8 +322,7 @@ class Mesh0AotSession:
         self._lib, self._ctx = self._alloc._lib, self._alloc._ctx
         self.rank, self.world_size = int(rank), int(world_size)
         self.gen_slots, self.total_crossings, self.timeout_ms = max(2, int(gen_slots)), max(1, int(total_crossings)), int(timeout_ms)
-        self.slab_offsets: dict[str, int] = {str(k): int(v) for k, v in (slab_offsets or {}).items()}
-        self.slab_sizes: dict[str, int] = {str(k): int(v) for k, v in (slab_sizes or {}).items()}
+        self.op_slabs = dict(op_slabs or {})
         self.page_table_buf: Any | None = page_table_buf
         self._bound_slab_keys: set[str] = set()
         self._slab_cursors: dict[str, int] = {}
@@ -509,6 +507,7 @@ class Mesh0AotSession:
         self,
         *,
         op_id: str,
+        owner_op_id: str,
         stage_plan: Any,
         fused_producer_op_id: str | None,
         total_elems: int,
@@ -673,27 +672,15 @@ class Mesh0AotSession:
             (ProgramPageTableEntry(f"crossing_{len(self.crossings)}_{op_id}", 0, (), (), tuple(ports)),),
             page_bytes=_MESH_PAGE_BYTES,
         )
-        base_op_id = op_id.split("__s", 1)[0]
-        def _find_slab_key(oid: str) -> str | None:
-            for cand in (f"__slab_{oid}", f"main::__slab_{oid}"):
-                if cand in self.slab_offsets:
-                    return cand
-            sfx = f"::__slab_{oid}"
-            for k in self.slab_offsets:
-                if k.endswith(sfx):
-                    return k
-            return None
-        slab_key = _find_slab_key(op_id) or _find_slab_key(base_op_id)
-        bound_slab_off: int | None = int(self.slab_offsets[slab_key]) if slab_key is not None else None
-        alloc_slab_sz: int = int(self.slab_sizes.get(slab_key, 0)) if slab_key is not None else 0
+        slab = self.op_slabs.get(owner_op_id)
         req_bytes = int(pt_plan.total_page_table_bytes)
         if (
-            slab_key is not None
-            and bound_slab_off is not None
+            slab is not None
             and self.page_table_buf is not None
             and getattr(self.page_table_buf, "mesh0_base_page", None) is not None
-            and (bound_slab_off % _MESH_PAGE_BYTES) == 0
+            and (slab.offset % _MESH_PAGE_BYTES) == 0
         ):
+            slab_key, bound_slab_off, alloc_slab_sz = slab.slab_id, slab.offset, slab.size_bytes
             cur_off = int(self._slab_cursors.get(slab_key, bound_slab_off))
             cur_off = ((cur_off + _MESH_PAGE_BYTES - 1) // _MESH_PAGE_BYTES) * _MESH_PAGE_BYTES
             slab_end = bound_slab_off + alloc_slab_sz

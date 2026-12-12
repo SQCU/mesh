@@ -296,7 +296,7 @@ class _ReverseModeEmitter:
             max(1, _u(nd, 2) or (int(xsh[-1]) if xsh else (int(wsh[1]) if len(wsh) >= 2 else 1))),
         )
 
-    def _pw(self, inps: list[str | None], base: str, tmpl: str, sub: int, op: PointwiseKind, *, alpha: float = 1.0, beta: float = 0.0, expr: ScalarExpr | None = None, is_bwd: bool = False, bwd_of: str = "", extra: NodeAnnotations = NodeAnnotations(), stem: str | None = None) -> str:
+    def _pw(self, inps: list[str | None], base: str, tmpl: str, sub: int, op: PointwiseKind, *, alpha: float = 1.0, beta: float = 0.0, expr: ScalarExpr | None = None, is_bwd: bool = False, bwd_of: PointwiseKind | None = None, extra: NodeAnnotations = NodeAnnotations(), stem: str | None = None) -> str:
         out = self.reg(base, tmpl); v = self.values[out]; nel, r, c = _shape_rc(v.shape, 1); at = _mg_atom(v.mg_dtype)
         self._emit_bwd(IRNode(nir.MG_OP_ELEMENTWISE, v.mg_dtype, inps, [out], [nel, sub, 0, 0, 0, 0, 0, 0], [float(alpha), float(beta), 0.0, 0.0], attrs=extra.updated(ad_phase=ADPhase.BACKWARD, op_kind=op, node_id=self._nid(stem or f"{op}_{out}"), tile_program=tmi.lift_pointwise_to_tile_ir(nel, op, rows=r, cols=c, in_atom=at, out_atom=at, alpha=alpha, beta=beta, expr=expr, is_bwd=is_bwd, bwd_of=bwd_of))))
         return out
@@ -411,7 +411,7 @@ class _ReverseModeEmitter:
     def _bias(self, dy: str, b: str, r: int, c: int, dt: int) -> str:
         db = self.reg(f"d_{b}", b, shape=(c,), dtype=dt)
         tp = tmi.lift_pointwise_to_tile_ir(c, PointwiseKind.BIAS_BWD, rows=1, cols=c, in_atom=_mg_atom(self.values[dy].mg_dtype if dy in self.values else dt), out_atom=_mg_atom(self.values[db].mg_dtype))
-        self._emit_bwd(IRNode(nir.MG_OP_ELEMENTWISE, self.values[db].mg_dtype, [dy], [db], [c, nir.MG_EW_ADD, r, 0, 0, 0, 0, 0], attrs=NodeAnnotations(ad_phase=ADPhase.BACKWARD, op_kind="bias_bwd", reduce_rows=r, cols=c, node_id=self._nid(f"bias_bwd_{b}"), tile_program=tp)))
+        self._emit_bwd(IRNode(nir.MG_OP_ELEMENTWISE, self.values[db].mg_dtype, [dy], [db], [c, nir.MG_EW_ADD, r, 0, 0, 0, 0, 0], attrs=NodeAnnotations(ad_phase=ADPhase.BACKWARD, op_kind=PointwiseKind.BIAS_BWD, reduce_rows=r, cols=c, node_id=self._nid(f"bias_bwd_{b}"), tile_program=tp)))
         return db
 
     def _xfer_all(self, fwd: IRNode, ig: str, tmpl: str, base: str, suf: str, *, dck: str = "", sov: tuple[int, int] | None = None) -> tuple[str, ...]:
@@ -528,7 +528,7 @@ class _ReverseModeEmitter:
 
     def _vjp_scalar_expr(
         self, e: ScalarExpr, dy: str, var_to_edge: Mapping[str, str], *,
-        label: str, alpha_v: float = 1.0, active_vars: Mapping[str, bool] | None = None,
+        label: PointwiseKind, alpha_v: float = 1.0, active_vars: Mapping[str, bool] | None = None,
     ) -> dict[str, str]:
         grads: dict[str, str] = {}
         full_env = {"dy": dy, **var_to_edge}
@@ -580,8 +580,7 @@ class _ReverseModeEmitter:
             up = self._ct(nir.MG_OP_LINEAR, "linear", x, wu, f"{out}_up_recomp", out, (m, k), (n, k), (m, n), (m, n, k), False, True, dt, f"up_recomp_{out}", fwd_contract=fwd_ec, fwd_attrs=u_attrs)
         act_k = ActivationKind((nd.attrs.act_kind if nd.attrs.act_kind is not None else ActivationKind.SILU if _u(nd, 3, 1) == 1 else ActivationKind.GELU))
         glu_expr = ScalarBinary(ScalarBinaryOp.MUL, ScalarUnary(ScalarUnaryOp.GELU if act_k in (ActivationKind.GELU, ActivationKind.GEGLU) else ScalarUnaryOp.SILU, ScalarVar("x")), ScalarVar("y"))
-        act_u = ActivationKind.GELU if act_k in (ActivationKind.GELU, ActivationKind.GEGLU) else ActivationKind.SILU
-        grads = self._vjp_scalar_expr(glu_expr, dy, {"x": gate, "y": up}, label=f"{act_u}_glu", active_vars={"x": nx or nwg, "y": nx or nwu})
+        grads = self._vjp_scalar_expr(glu_expr, dy, {"x": gate, "y": up}, label=PointwiseOp(glu_expr).kind, active_vars={"x": nx or nwg, "y": nx or nwu})
         for tag, gr, wn, nw, br_a in (("gate", grads.get("x"), wg, nwg, g_attrs), ("up", grads.get("y"), wu, nwu, u_attrs)):
             if gr and nx: self.accum(x, self._ct(nir.MG_OP_LINEAR_DX, "linear_dx", gr, wn, f"d_{x}_{tag}", x, (m, n), (n, k), (m, k), (m, k, n), False, False, dt, f"{tag}_dx_{x}", fwd_contract=fwd_ec, fwd_attrs=br_a, adjoint_codec=True))
             if gr and nw: self.accum(wn, self._ct(nir.MG_OP_LINEAR_DW, "linear_dw", gr, x, f"d_{wn}", wn, (m, n), (m, k), (n, k), (n, k, m), True, False, dt, f"{tag}_dw_{wn}", fwd_contract=fwd_ec, fwd_attrs=br_a, adjoint_codec=True))
@@ -631,7 +630,7 @@ class _ReverseModeEmitter:
                 dx = self.reg(f"d_{nm}_slice", nm, shape=iv.shape if iv else osh, dtype=self.values[od[1]].mg_dtype if od[1] in self.values else int(nd.mg_dtype))
                 dxv = self.values[dx]; nel, r, c = _shape_rc(dxv.shape, max(1, sz)); at = _mg_atom(dxv.mg_dtype)
                 tp_s = dc_replace(tmi.lift_pointwise_to_tile_ir(nel, PointwiseKind.SLICE, rows=r, cols=c, in_atom=at, out_atom=at), op=IndexMapOp(kind=IndexMapKind.SLICE, concat_dim=cd))
-                self._emit_bwd(IRNode(nir.MG_OP_ELEMENTWISE, dxv.mg_dtype, [od[1]], [dx], [nel, nir.MG_EW_COPY, off, sz, cd, 0, 0, 0], attrs=NodeAnnotations(ad_phase=ADPhase.BACKWARD, op_kind="slice", bwd_of="concat", concat_dim=cd, slice_dim=cd, slice_offset=off, slice_size=sz, node_id=self._nid(f"concat_slice_{nm}"), tile_program=tp_s)), fwd=nd)
+                self._emit_bwd(IRNode(nir.MG_OP_ELEMENTWISE, dxv.mg_dtype, [od[1]], [dx], [nel, nir.MG_EW_COPY, off, sz, cd, 0, 0, 0], attrs=NodeAnnotations(ad_phase=ADPhase.BACKWARD, op_kind="slice", bwd_of=IndexMapKind.CONCAT, concat_dim=cd, slice_dim=cd, slice_offset=off, slice_size=sz, node_id=self._nid(f"concat_slice_{nm}"), tile_program=tp_s)), fwd=nd)
                 self.accum(nm, dx)
             off += sz
 
@@ -838,7 +837,7 @@ class _ReverseModeEmitter:
                 if lift_e == ScalarVar("x"):
                     self.accum(x, bcast_dy)
                 else:
-                    grads_rf = self._vjp_scalar_expr(lift_e, bcast_dy, {"x": x}, label=f"row_sum_lift_{mp.canonical_name}", active_vars={"x": True})
+                    grads_rf = self._vjp_scalar_expr(lift_e, bcast_dy, {"x": x}, label=PointwiseKind.SCALAR_EXPR, active_vars={"x": True})
                     if "x" in grads_rf:
                         self.accum(x, grads_rf["x"])
                 return
@@ -1229,7 +1228,7 @@ def _decompose_dual_gate_up_act_fwd(nodes: list[IRNode], values: dict[str, IRVal
                 op=PointwiseOp(expr=glu_expr),
                 region_id=int(nd.region_id), branch_id=int(nd.branch_id),
                 numerics=nd.numerics, cert=nd.cert,
-                attrs=NodeAnnotations(ad_phase=ADPhase.FORWARD, op_kind=f"{act_u}_glu", node_id=gnid, tile_program=tp_glu),
+                attrs=NodeAnnotations(ad_phase=ADPhase.FORWARD, op_kind=tp_glu.op.kind, node_id=gnid, tile_program=tp_glu),
             )
         )
     return out_nodes

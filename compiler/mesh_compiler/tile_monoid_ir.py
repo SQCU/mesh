@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from .tile_morphism_ir import CtaTraversalSpec
 
-from .operation_types import POINTWISE_ADJOINTS, GainMode, IndirectDirection, TokenOp, GuardKind, PointwiseKind
+from .operation_types import GainMode, IndirectDirection, TokenOp, GuardKind, PointwiseKind
 
 from .operation_types import CollectiveAlgebra, ActivationKind, ScalarUnaryOp
 
@@ -716,16 +716,22 @@ def lift_rms_norm_to_tile_ir(rows: int, dim: int, eps: float = 1e-6, *, gemma_of
     fold = MonoidFoldNode("rms_sum_sq_fold", "k_blk", D, min(64, D), sum_monoid(R, 1), (MapCoordNode("rms_norm_sq", "X", ("row_idx", "k_idx"), "rms_norm", (("eps", float(eps)), ("gemma_offset", bool(gemma_offset))), AffineGuard.bounds(D)),))
     ep = EpilogueNode("rms_norm_ep", ("acc", "X", "W"), "rms_norm_scale", (("eps", float(eps)), ("gemma_offset", bool(gemma_offset)), ("epilogue_ops", eops), ("epilogue_op_kinds", ek)), _uniform_tensor("Y", (1, R, D), oa))
     meta = (("map_kind", "rms_norm"), ("eps", float(eps)), ("gemma_offset", bool(gemma_offset)), ("dim", D), ("epilogue_ops", eops), ("epilogue_op_kinds", ek)) + ((("ad_phase", "bwd"),) if is_bwd else ())
-    return TileMonoidProgram(name or f"rms_norm{'_bwd' if is_bwd else ''}_r{R}_d{D}", "rms_norm_bwd" if is_bwd else "rms_norm", 1, R, D, D, (_uniform_tensor("X", (1, R, D), ia), _uniform_tensor("W", (D,), ia)), fold, ep, RowFoldOp(combine=RMS_SQ_SUM_COMBINE_IR, has_affine_weight=True, is_bwd=bool(is_bwd)), metadata=meta, ad_phase=ADPhase.BACKWARD if is_bwd else None, epilogue_op_kinds=tuple(map(PointwiseKind, ek)))
+    kind = "rms_norm_bwd" if is_bwd else "rms_norm"
+    return TileMonoidProgram(name or f"{kind}_r{R}_d{D}", kind, 1, R, D, D, (_uniform_tensor("X", (1, R, D), ia), _uniform_tensor("W", (D,), ia)), fold, ep, RowFoldOp(combine=RMS_SQ_SUM_COMBINE_IR, has_affine_weight=True, is_bwd=bool(is_bwd)), metadata=meta, ad_phase=ADPhase.BACKWARD if is_bwd else None, epilogue_op_kinds=tuple(map(PointwiseKind, ek)))
 
-def lift_pointwise_to_tile_ir(numel: int, op_kind: PointwiseKind = PointwiseKind.ADD, *, rows: int = 1, cols: int | None = None, in_atom: TensorAtom = TensorAtom.BF16, out_atom: TensorAtom = TensorAtom.BF16, alpha: float = 1.0, beta: float = 0.0, epilogue_ops: tuple[EpilogueNode, ...] = (), expr: ScalarExpr | None = None, broadcast_mod: int = 0, is_bwd: bool = False, bwd_of: str = "", name: str | None = None) -> TileMonoidProgram:
+def lift_pointwise_to_tile_ir(numel: int, op_kind: PointwiseKind = PointwiseKind.ADD, *, rows: int = 1, cols: int | None = None, in_atom: TensorAtom = TensorAtom.BF16, out_atom: TensorAtom = TensorAtom.BF16, alpha: float = 1.0, beta: float = 0.0, epilogue_ops: tuple[EpilogueNode, ...] = (), expr: ScalarExpr | None = None, broadcast_mod: int = 0, is_bwd: bool = False, bwd_of: PointwiseKind | None = None, name: str | None = None) -> TileMonoidProgram:
     R, C = max(1, int(rows)), max(1, int(cols) if cols is not None else int(numel))
     ia, oa, eops = validate_library_compute_atom(in_atom), validate_library_compute_atom(out_atom), tuple(epilogue_ops)
-    forward = POINTWISE_ADJOINTS.get(op_kind)
-    op = PointwiseKind.POINTWISE_BWD if forward is not None else PointwiseKind(op_kind)
-    pw_expr = expr if expr is not None else scalar_expr_from_op(op_kind, alpha=float(alpha), beta=float(beta))
+    op = PointwiseKind(op_kind)
     eff_bwd = is_bwd or op in (PointwiseKind.POINTWISE_BWD, PointwiseKind.BIAS_BWD)
-    eff_bwd_of = bwd_of or forward or (PointwiseKind.BIAS if op == PointwiseKind.BIAS_BWD else "")
+    forward = PointwiseKind.BIAS if op is PointwiseKind.BIAS_BWD else op
+    eff_bwd_of = (bwd_of or forward) if eff_bwd else None
+    if expr is not None:
+        pw_expr = expr
+    elif eff_bwd_of is PointwiseKind.BIAS:
+        pw_expr = scalar_expr_from_op(PointwiseKind.COPY)
+    else:
+        pw_expr = scalar_expr_from_op(eff_bwd_of or op, is_bwd=eff_bwd, alpha=float(alpha), beta=float(beta))
     if eff_bwd:
         op = PointwiseKind.POINTWISE_BWD
     eff_bmod = int(broadcast_mod) if int(broadcast_mod) > 0 else (C if op == PointwiseKind.BIAS_ADD else 0)

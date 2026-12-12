@@ -6,7 +6,7 @@ from dataclasses import dataclass, replace
 from enum import IntEnum, StrEnum
 from typing import TYPE_CHECKING
 
-from .operation_types import ActivationKind, CollectiveAlgebra, GainMode, MonoidKind, PointwiseKind, RewriteOp, ScanDirection, TransportKind
+from .operation_types import ActivationKind, CollectiveAlgebra, GainMode, IndexMapKind, MonoidKind, PointwiseKind, RewriteOp, ScanDirection, TransportKind
 
 if TYPE_CHECKING:
     import torch
@@ -248,7 +248,7 @@ class NodeAnnotations:
     axis: int | None = None
     bias_add: bool | None = None
     bilinear_pair: BilinearPairSpec | None = None
-    bwd_of: str | None = None
+    bwd_of: PointwiseKind | IndexMapKind | None = None
     bwd_scalar_expr: ScalarExpr | None = None
     lift_diffs: tuple[ScalarExpr, ...] | None = None
     finalize_diffs: tuple[ScalarExpr, ...] | None = None

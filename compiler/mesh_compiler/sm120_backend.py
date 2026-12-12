@@ -1353,31 +1353,13 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
 
         self._bound_ipc_slab_offsets: dict[str, int] = {}
         self._op_slab_cursors: dict[str, int] = {}
-        slab_sizes_by_key: dict[str, int] = {}
-        for s in (getattr(solved, "slab_lifetimes", ()) or ()):
-            if hasattr(s, "slab_id"):
-                sid_s = str(s.slab_id)
-                slab_sizes_by_key[sid_s] = int(s.size_bytes)
-                if self.program_id:
-                    slab_sizes_by_key[f"{self.program_id}::{sid_s}"] = int(s.size_bytes)
-
-        def _find_sm120_slab_key(oid: str | None) -> str | None:
-            if oid is None:
-                return None
-            cands = [f"__slab_{oid}"]
-            if self.program_id:
-                cands.insert(0, f"{self.program_id}::__slab_{oid}")
-            for c in cands:
-                if c in self.page_table_slab_offsets:
-                    return c
-            return None
+        from .page_table_ir import bind_op_slabs
+        op_slabs = bind_op_slabs(solved.slab_lifetimes, self.program_id, self.page_table_slab_offsets)
 
         def _carve_from_op_slab(slab_op_id: str | None, nbytes: int) -> int | None:
-            slab_key = _find_sm120_slab_key(slab_op_id)
-            if slab_key is None or slab_key not in self.page_table_slab_offsets:
+            if slab_op_id is None or (slab := op_slabs.get(slab_op_id)) is None:
                 return None
-            base_off = int(self.page_table_slab_offsets[slab_key])
-            slab_sz = int(slab_sizes_by_key.get(slab_key, 0))
+            slab_key, base_off, slab_sz = slab.slab_id, slab.offset, slab.size_bytes
             sz = max(64, align_up(int(nbytes)))
             cur_off = align_up(self._op_slab_cursors.get(slab_key, base_off))
             end_off = cur_off + sz
@@ -1387,7 +1369,7 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                     f"[{cur_off}, {end_off}) exceeds [{base_off}, {base_off + slab_sz}) ({slab_sz}B)"
                 )
             self._op_slab_cursors[slab_key] = end_off
-            if slab_op_id is not None and slab_op_id not in self._bound_ipc_slab_offsets:
+            if slab_op_id not in self._bound_ipc_slab_offsets:
                 self._bound_ipc_slab_offsets[slab_op_id] = base_off
             slot_bytes[self._shared_pt_slot] = max(slot_bytes[self._shared_pt_slot], end_off)
             return cur_off

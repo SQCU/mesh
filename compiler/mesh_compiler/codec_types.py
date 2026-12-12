@@ -24,6 +24,17 @@ class ExecCodomain(_Token):
     I64 = "i64"
 
 
+class IndexDtype(Enum):
+    NONE = None
+    I32 = ExecCodomain.I32
+    U32 = ExecCodomain.U32
+    I64 = ExecCodomain.I64
+
+    @property
+    def byte_width(self) -> int:
+        return 0 if self is IndexDtype.NONE else 8 if self is IndexDtype.I64 else 4
+
+
 class StratumKind(_Token):
     BF16 = "bf16"
     FP16 = "fp16"
@@ -153,6 +164,12 @@ class BufferDtype(StrEnum):
     F32 = "f32"
     FP8 = "fp8"
     U32_SCALAR = "u32_scalar"
+
+    @property
+    def byte_width(self) -> int:
+        if self in (BufferDtype.F32, BufferDtype.I32, BufferDtype.U32, BufferDtype.U32_SCALAR):
+            return 4
+        return 2 if self in (BufferDtype.F16, BufferDtype.BF16, BufferDtype.U16) else 1
 
 
 class SparseValDtype(StrEnum):

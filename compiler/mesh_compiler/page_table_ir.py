@@ -128,11 +128,32 @@ class WaveSlabLifetime:
     max_peer_retire_wave: int
     vc_id: int = 0
     peer_mask: int = 0
+    owner_op_id: str | None = None
+
+    def qualified_id(self, program_id: str) -> str:
+        return f"{program_id}::{self.slab_id}"
 
     def __post_init__(self) -> None:
         if not self.slab_id or int(self.max_peer_retire_wave) < int(self.publish_wave):
             raise ValueError(f"Invalid WaveSlabLifetime {self.slab_id!r}")
         _nonneg("WaveSlabLifetime.size_bytes", self.size_bytes)
+
+
+@dataclass(frozen=True)
+class SlabOwnership:
+    slab_id: str
+    offset: int
+    size_bytes: int
+
+
+def bind_op_slabs(slabs: Sequence[WaveSlabLifetime], program_id: str | None,
+                  offsets: Mapping[str, int]) -> dict[str, SlabOwnership]:
+    bound: dict[str, SlabOwnership] = {}
+    for slab in slabs:
+        key = slab.qualified_id(program_id) if program_id is not None else slab.slab_id
+        if slab.owner_op_id is not None and key in offsets:
+            bound[slab.owner_op_id] = SlabOwnership(key, offsets[key], slab.size_bytes)
+    return bound
 
 
 @dataclass(frozen=True)
@@ -440,7 +461,7 @@ def pack_cooperative_page_table(
             shifted_uses = tuple(ps + int(u) for u in b.use_steps) if b.use_steps else ()
             g_bufs.append(replace(b, buf_id=gid, def_step=ps + int(b.def_step), last_use_step=ps + int(b.last_use_step), use_steps=shifted_uses))
         for s in prog.slab_lifetimes:
-            sh = replace(s, slab_id=f"{prog.program_id}::{s.slab_id}", publish_wave=ps + int(s.publish_wave), max_peer_retire_wave=ps + int(s.max_peer_retire_wave))
+            sh = replace(s, slab_id=s.qualified_id(prog.program_id), publish_wave=ps + int(s.publish_wave), max_peer_retire_wave=ps + int(s.max_peer_retire_wave))
             if sh.slab_id in s_by_id:
                 raise ValueError(f"Duplicate slab {sh.slab_id!r}")
             g_slabs.append(sh)

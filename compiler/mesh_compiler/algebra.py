@@ -12,7 +12,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
 import math
-from .operation_types import (ActivationKind, MonoidKind, MonoidOp, POINTWISE_ADJOINTS, ScalarUnaryOp, ScalarBinaryOp, ScalarCmpOp, PointwiseKind, IndexMapKind, ScanDirection, CollectiveAlgebra)
+from .operation_types import (ActivationKind, MonoidKind, MonoidOp, ScalarUnaryOp, ScalarBinaryOp, ScalarCmpOp, PointwiseKind, IndexMapKind, ScanDirection, CollectiveAlgebra)
 
 from .operation_types import ALG_C0_COMM, ALG_C1_LIFTED, ALG_C2_INTERVAL, ALG_NONE, PureMonoid, PURE_MONOIDS
 from .abi_schema import (
@@ -749,10 +749,10 @@ def scalar_expr_diff(expr: ScalarExpr, var: str) -> ScalarExpr:
     raise ValueError(f"Unsupported symbolic derivative for unary op={uop!r}")
 
 
-def scalar_expr_from_op(op_name: PointwiseKind, *, alpha: float = 1.0, beta: float = 0.0) -> ScalarExpr:
+def scalar_expr_from_op(op_name: PointwiseKind, *, is_bwd: bool = False, alpha: float = 1.0, beta: float = 0.0) -> ScalarExpr:
     """Construct the literal ``ScalarExpr`` AST for a standard pointwise operator."""
-    if (forward := POINTWISE_ADJOINTS.get(op_name)) is not None:
-        return ScalarBinary(ScalarBinaryOp.MUL, ScalarVar("dy"), scalar_expr_diff(scalar_expr_from_op(forward, alpha=alpha, beta=beta), "x"))
+    if is_bwd:
+        return ScalarBinary(ScalarBinaryOp.MUL, ScalarVar("dy"), scalar_expr_diff(scalar_expr_from_op(op_name, alpha=alpha, beta=beta), "x"))
     k = PointwiseKind(op_name)
     x, y = ScalarVar("x"), ScalarVar("y")
     if k in (PointwiseKind.ADD, PointwiseKind.C0_ADD, PointwiseKind.RESIDUAL_ADD, PointwiseKind.ELEMWISE_ADD, PointwiseKind.BIAS_ADD):
@@ -917,7 +917,7 @@ class PointwiseOp:
     expr: ScalarExpr = ScalarVar("x")
     broadcast_mod: int = 0
     is_bwd: bool = False
-    bwd_of: str = ""
+    bwd_of: PointwiseKind | None = None
 
     @property
     def kind(self) -> PointwiseKind:
@@ -1065,7 +1065,6 @@ def tile_op_label(op: TileOp) -> str:
     if isinstance(op, FrameCastOp): return "rope" if op.is_rope else "repr_convert"
     if isinstance(op, IndexMapOp): return op.kind
     if isinstance(op, TransferOp): return "transfer"
-    if op.is_bwd: return f"{op.bwd_of}_bwd" if op.bwd_of else "pointwise_bwd"
     return op.kind.value
 
 

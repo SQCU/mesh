@@ -17,7 +17,7 @@ from .operation_types import ActivationKind, IndexMapKind, PointwiseKind, Scalar
 
 from .operation_types import CollectiveAlgebra
 
-from .codec_types import ScaleGranularity, MicroAtom, KernelExecutionMode, Direction, ExecCodomain, ExecutionMode, StratumKind, StreamRole
+from .codec_types import IndexDtype, ScaleGranularity, MicroAtom, KernelExecutionMode, Direction, ExecCodomain, ExecutionMode, StratumKind, StreamRole
 
 import hashlib
 import math
@@ -269,11 +269,11 @@ def _leaf_atom_and_scales(leaf: CodecExpr) -> tuple[TensorAtom, int, bool, bool]
 
 
 def _default_streams_for_codec(
-    codec: CodecExpr, *, is_zero: bool = False, index_dtype: str = "",
+    codec: CodecExpr, *, is_zero: bool = False, index_dtype: IndexDtype = IndexDtype.NONE,
     row_scaled: bool | None = None, blk64_scaled: bool = False,
     q_max: int | None = None, hi_k: int = 0,
 ) -> tuple[PhysicalStreamSpec, ...]:
-    if index_dtype:
+    if index_dtype is not IndexDtype.NONE:
         return (PhysicalStreamSpec(StreamRole.DATA, TensorAtom.FP32, "elem"),)
     if _is_zero_codec_expr(codec, is_zero_flag=is_zero):
         return (PhysicalStreamSpec(StreamRole.DATA, TensorAtom.ZERO, "elem"),)
@@ -310,7 +310,7 @@ class PhysicalEdgeRepr:
     gauge: GaugeType = UNIT_GAUGE_TYPE
     codec: CodecExpr = ATOM_WIRE_BF16
     streams: tuple[PhysicalStreamSpec, ...] = (PhysicalStreamSpec(StreamRole.DATA, TensorAtom.BF16, "elem"),)
-    index_dtype: str = ""
+    index_dtype: IndexDtype = IndexDtype.NONE
     radix_pack: tuple[int, int] = (1, 1)
     skip_mask_block: int = 0
     active_block_frac: float = 1.0
@@ -318,6 +318,8 @@ class PhysicalEdgeRepr:
     def __post_init__(self) -> None:
         if not isinstance(self.codec, CodecExpr):
             raise TypeError("PhysicalEdgeRepr requires a CodecExpr")
+        if not isinstance(self.index_dtype, IndexDtype):
+            raise TypeError("PhysicalEdgeRepr requires an IndexDtype")
         raw_st: Any = self.streams
         if not isinstance(raw_st, tuple) or not raw_st:
             raise ValueError(f"PhysicalEdgeRepr.streams must be a non-empty tuple of PhysicalStreamSpec, got {raw_st!r}")
@@ -338,19 +340,19 @@ class PhysicalEdgeRepr:
     @classmethod
     def from_codec(
         cls, codec: CodecExpr, *, basis: BasisType | None = None, gauge: GaugeType | None = None,
-        is_measure_zero: bool = False, index_dtype: str = "",
+        is_measure_zero: bool = False, index_dtype: IndexDtype = IndexDtype.NONE,
         streams: tuple[PhysicalStreamSpec, ...] | None = None,
         row_scaled: bool | None = None, blk64_scaled: bool = False,
         q_max: int | None = None, hi_k: int = 0,
         radix_pack: tuple[int, int] = (1, 1),
         skip_mask_block: int = 0, active_block_frac: float = 1.0,
     ) -> PhysicalEdgeRepr:
-        if index_dtype:
+        if index_dtype is not IndexDtype.NONE:
             st = streams if streams is not None else _default_streams_for_codec(ATOM_FP32, index_dtype=index_dtype)
             return cls(IDENTITY_BASIS_TYPE, UNIT_GAUGE_TYPE, ATOM_FP32, st, index_dtype, radix_pack, skip_mask_block, active_block_frac)
         if _is_zero_codec_expr(codec, is_zero_flag=is_measure_zero):
             st = streams if streams is not None else _default_streams_for_codec(ATOM_ZERO, is_zero=True)
-            return cls(IDENTITY_BASIS_TYPE, UNIT_GAUGE_TYPE, ATOM_ZERO, st, "", radix_pack, skip_mask_block, active_block_frac)
+            return cls(IDENTITY_BASIS_TYPE, UNIT_GAUGE_TYPE, ATOM_ZERO, st, IndexDtype.NONE, radix_pack, skip_mask_block, active_block_frac)
         _, in_had, unfolded_diag = _codec_basis_and_gauge(codec)
         st = streams if streams is not None else _default_streams_for_codec(codec, row_scaled=row_scaled, blk64_scaled=blk64_scaled, q_max=q_max, hi_k=hi_k)
         def _collect_bases_and_gauges(expr: Any) -> tuple[list[Any], list[Any]]:
@@ -398,7 +400,7 @@ class PhysicalEdgeRepr:
         return cls(
             eff_basis,
             eff_gauge,
-            codec, st, "", radix_pack, skip_mask_block, active_block_frac,
+            codec, st, IndexDtype.NONE, radix_pack, skip_mask_block, active_block_frac,
         )
 
     @property
@@ -420,18 +422,17 @@ class PhysicalEdgeRepr:
 
     @property
     def tensor_atom(self) -> TensorAtom:
-        return TensorAtom.FP32 if self.index_dtype else self.data_stream.atom
+        return TensorAtom.FP32 if self.is_index else self.data_stream.atom
 
     @property
     def exec_codomain(self) -> ExecCodomain:
-        return ExecCodomain(self.index_dtype) if self.index_dtype else self.data_stream.storage_dtype or _TENSOR_ATOM_INFO[self.data_stream.atom][0]
+        return self.index_dtype.value if self.is_index else self.data_stream.storage_dtype or _TENSOR_ATOM_INFO[self.data_stream.atom][0]
 
     @property
     def bytes_per_elem(self) -> float:
+        if self.is_index: return float(self.index_dtype.byte_width)
         if self.data_stream.storage_dtype == ExecCodomain.F16: return 2.0
         if self.data_stream.storage_dtype == ExecCodomain.I8: return 1.0
-        if self.index_dtype == "i64": return 8.0
-        if self.index_dtype in ("i32", "u32"): return 4.0
         if self.radix_pack[0] > 1: return 1.0 / float(self.radix_pack[0])
         return _TENSOR_ATOM_INFO[self.data_stream.atom][1]
 
@@ -455,18 +456,18 @@ class PhysicalEdgeRepr:
     is_identity_basis = property(lambda self: isinstance(self.basis, IdentityBasis))
     is_fwht64 = property(lambda self: isinstance(self.basis, Fwht64Basis))
     is_rope = property(lambda self: isinstance(self.basis, RopeBasis))
-    is_index = property(lambda self: bool(self.index_dtype))
+    is_index = property(lambda self: self.index_dtype is not IndexDtype.NONE)
     is_radix_packed = property(lambda self: self.radix_pack != (1, 1))
     has_outlier_split = property(lambda self: self.outlier_split_k > 0)
     has_skip_mask = property(lambda self: self.skip_mask_block > 0)
-    codec_label = property(lambda self: self.index_dtype if self.index_dtype else self.codec.label())
-    is_zero = property(lambda self: not self.index_dtype and self.tensor_atom is TensorAtom.ZERO)
-    is_f32 = property(lambda self: not self.index_dtype and self.tensor_atom is TensorAtom.FP32)
-    is_bf16 = property(lambda self: not self.index_dtype and self.tensor_atom is TensorAtom.BF16)
-    is_fp8 = property(lambda self: not self.index_dtype and self.tensor_atom is TensorAtom.FP8_E4M3)
-    is_i8 = property(lambda self: not self.index_dtype and self.exec_codomain == ExecCodomain.I8)
-    is_subbyte_4b = property(lambda self: not self.index_dtype and self.exec_codomain in (ExecCodomain.I4, ExecCodomain.FP4))
-    is_quantized = property(lambda self: not self.index_dtype and (self.is_fp8 or self.is_i8 or self.is_subbyte_4b))
+    codec_label = property(lambda self: self.exec_codomain.value if self.is_index else self.codec.label())
+    is_zero = property(lambda self: not self.is_index and self.tensor_atom is TensorAtom.ZERO)
+    is_f32 = property(lambda self: not self.is_index and self.tensor_atom is TensorAtom.FP32)
+    is_bf16 = property(lambda self: not self.is_index and self.tensor_atom is TensorAtom.BF16)
+    is_fp8 = property(lambda self: not self.is_index and self.tensor_atom is TensorAtom.FP8_E4M3)
+    is_i8 = property(lambda self: not self.is_index and self.exec_codomain == ExecCodomain.I8)
+    is_subbyte_4b = property(lambda self: not self.is_index and self.exec_codomain in (ExecCodomain.I4, ExecCodomain.FP4))
+    is_quantized = property(lambda self: not self.is_index and (self.is_fp8 or self.is_i8 or self.is_subbyte_4b))
 
     def pretty(self) -> str:
         st_s = "+".join(
@@ -479,7 +480,8 @@ class PhysicalEdgeRepr:
 
 
 STD_F32_STATE = PhysicalEdgeRepr.from_codec(ATOM_FP32)
-STD_I32_STATE = PhysicalEdgeRepr.from_codec(ATOM_FP32, index_dtype="i32")
+STD_I32_STATE = PhysicalEdgeRepr.from_codec(ATOM_FP32, index_dtype=IndexDtype.I32)
+STD_U32_STATE = PhysicalEdgeRepr.from_codec(ATOM_FP32, index_dtype=IndexDtype.U32)
 STD_BF16_STATE = PhysicalEdgeRepr.from_codec(ATOM_WIRE_BF16)
 _NAX_F16_STATE = PhysicalEdgeRepr.from_codec(ATOM_FP16, streams=(PhysicalStreamSpec(StreamRole.DATA, TensorAtom.FP16, storage_dtype=ExecCodomain.F16),))
 _NAX_I8_STATE = PhysicalEdgeRepr.from_codec(ATOM_INT8, streams=(PhysicalStreamSpec(StreamRole.DATA, TensorAtom.INT8_SYM, storage_dtype=ExecCodomain.I8),))
@@ -2128,7 +2130,8 @@ def _infer_external_value_state(val: IRValue) -> PhysicalEdgeRepr:
     if isinstance(ce := getattr(val, "codec_expr", None), CodecExpr) and not is_forbidden_dense_int8_codec(ce):
         if ce != ATOM_WIRE_BF16 and ce != ATOM_FP32:
             return PhysicalEdgeRepr.from_codec(ce)
-    if int(val.mg_dtype) in (3, 4): return STD_I32_STATE
+    if val.mg_dtype == MG_DTYPE_I32: return STD_I32_STATE
+    if val.mg_dtype == MG_DTYPE_U32: return STD_U32_STATE
     if int(val.mg_dtype) == 2: return STD_F32_STATE
     if (cd := getattr(val, "codec_descriptor", None)) is not None:
         desc_expr = cd.to_codec_expr()
@@ -2966,8 +2969,7 @@ def _compute_edge_nbytes(num_elems: int, state: PhysicalEdgeRepr) -> int:
     n = max(0, int(num_elems))
     if n == 0 or state.is_zero or state.bytes_per_elem <= 0.0: return 0
     if state.data_stream.storage_dtype: return int(n * state.bytes_per_elem)
-    if state.index_dtype == "i64": return n * 8
-    if state.index_dtype in ("i32", "u32"): return n * 4
+    if state.is_index: return n * state.index_dtype.byte_width
     if state.is_radix_packed: return _align_up_256(n)
     unw = state.codec.unwrap_transforms()
     core = unw.core
@@ -3572,7 +3574,7 @@ def _solve_collective_plans_into_ledger(
         root_r, src_r = int(ma.root_rank if ma.root_rank is not None else ma.root or 0), int(ma.src_rank if ma.src_rank is not None else ma.src or 0)
         dst_r = int(ma.dst_rank if ma.dst_rank is not None else ma.dst if ma.dst is not None else (src_r + 1) % len(eff_parts))
         st_in = in_e.state
-        elem_b = 8 if st_in.index_dtype == "i64" else (4 if (st_in.index_dtype in ("i32", "u32") or st_in.is_f32) else (2 if st_in.is_bf16 else (1 if st_in.is_quantized else (max(1, int(math.ceil(_mg_dtype_nbytes(int(op.orig_ir_node.mg_dtype))))) if (op.orig_ir_node is not None and hasattr(op.orig_ir_node, "mg_dtype")) else max(1, int(math.ceil(float(st_in.bytes_per_elem))))))))
+        elem_b = st_in.index_dtype.byte_width if st_in.is_index else (4 if st_in.is_f32 else (2 if st_in.is_bf16 else (1 if st_in.is_quantized else (max(1, int(math.ceil(_mg_dtype_nbytes(int(op.orig_ir_node.mg_dtype))))) if (op.orig_ir_node is not None and hasattr(op.orig_ir_node, "mg_dtype")) else max(1, int(math.ceil(float(st_in.bytes_per_elem))))))))
         in_b, out_b = max(elem_b, int(in_e.nbytes)), max(elem_b, int(out_e.nbytes))
         shp = in_e.shape if ck != CollectiveAlgebra.REDUCESCATTER else out_e.shape
         if len(shp) >= 2: rows, cols = max(1, int(math.prod(max(1, int(d)) for d in shp[:-1]))), max(1, int(shp[-1]))
@@ -3853,7 +3855,7 @@ def solve_dag_execution_schedule(
     page_table_plan: CooperativePageTablePlan | None = None,
     scratch_specs: Sequence[OpScratchSpec] = (),
     persistent_ports: Sequence[PersistentStatePort] = (),
-    slabs: Sequence[Any] = (),
+    slabs: Sequence[WaveSlabLifetime] = (),
 ) -> DagExecutionSchedule:
     """Universal backend-agnostic DAG concurrency, crossing epilogue absorption, and outer-axis fission schedule."""
     out_set = set(output_edges)
@@ -3953,19 +3955,16 @@ def solve_dag_execution_schedule(
             aux_bytes.setdefault(str(_pp.in_edge), _psz)
             aux_bytes.setdefault(str(_pp.out_edge), _psz)
         prog_ids_pt = tuple(getattr(page_table_plan, "program_ids", ()) or ()) or tuple((page_table_plan.program_buffer_offsets or {}).keys()) or ("main",)
-        for _sl in slabs:
-            _snm = str(getattr(_sl, "slab_id", getattr(_sl, "name", "")))
-            if _snm:
-                _ssz = max(1, int(getattr(_sl, "size_bytes", getattr(_sl, "nbytes", 0)) or 0))
-                aux_bytes[_snm] = _ssz
-                for _pid_s in prog_ids_pt:
-                    aux_bytes[f"{_pid_s}::{_snm}"] = _ssz
-                _pw = int(getattr(_sl, "publish_wave", -1))
-                _rw = int(getattr(_sl, "max_peer_retire_wave", _pw))
-                if _pw >= 0:
-                    for _oi, _op_s in enumerate(final_ops):
-                        if _pw <= _oi <= max(_pw, _rw):
-                            op_slabs.setdefault(_op_s.op_id, []).append(_snm)
+        slab_names: dict[str, str] = {}
+        for slab in slabs:
+            aux_bytes[slab.slab_id] = slab.size_bytes
+            for pid in prog_ids_pt:
+                key = slab.qualified_id(pid)
+                slab_names[key] = slab.slab_id
+                aux_bytes[key] = slab.size_bytes
+            for oi, op_s in enumerate(final_ops):
+                if slab.publish_wave <= oi <= slab.max_peer_retire_wave:
+                    op_slabs.setdefault(op_s.op_id, []).append(slab.slab_id)
         pt_offs: dict[str, int] = {}
         for _pid, pmap in (page_table_plan.program_buffer_offsets or {}).items():
             for _nm, _off in pmap.items():
@@ -3981,8 +3980,8 @@ def solve_dag_execution_schedule(
         for _nm, _off in (page_table_plan.slab_offsets or {}).items():
             _k_s = str(_nm)
             pt_offs.setdefault(_k_s, int(_off))
-            if "::" in _k_s:
-                pt_offs.setdefault(_k_s.split("::", 1)[1], int(_off))
+            if _k_s in slab_names:
+                pt_offs.setdefault(slab_names[_k_s], int(_off))
         total_pt = max(1, int(getattr(page_table_plan, "total_page_table_bytes", 0) or 0))
         for _nm, _off in pt_offs.items():
             _se = final_edges.get(_nm)
@@ -3990,8 +3989,6 @@ def solve_dag_execution_schedule(
                 _nb = int(_se.nbytes)
             elif _nm in aux_bytes:
                 _nb = aux_bytes[_nm]
-            elif "::" in _nm and (_suf := _nm.split("::", 1)[1]) in aux_bytes:
-                _nb = aux_bytes[_suf]
             else:
                 # Fail-closed upper bound: extend to end of page table if extent metadata is absent
                 _nb = max(256, total_pt - _off)
@@ -5473,7 +5470,7 @@ def _compile_physical_graph(
                 if se_nm in extra_outs:
                     continue
                 sb_map[sb_key] = se_nm
-                eb_sp = 4 if bsp.dtype in ("f32", "u32", "i32") else (2 if bsp.dtype in ("f16", "bf16", "u16") else 1)
+                eb_sp = bsp.dtype.byte_width
                 if bsp.name in oz_scale_ops:
                     oz_op = oz_scale_ops[bsp.name]
                     k_oz = max(1, (s_cols + (1 << max(0, int(oz_op.ozaki_phase_bits) - 1)) - 1) // (1 << max(0, int(oz_op.ozaki_phase_bits) - 1))) if (oz_op.ozaki_is_complex and int(oz_op.ozaki_phase_bits) > 1) else s_cols
@@ -6005,7 +6002,7 @@ def _compile_physical_graph(
         st, nel, val = estate[nm], eelems.get(nm, 0), mg.values.get(nm)
         if st.is_zero or st.bytes_per_elem <= 0.0 or _val_is_zero(val): nb = 0
         elif nm in w_set and val is not None and val.nbytes > 0: nb = int(val.nbytes) if (w_has_codec.get(nm, False) or not _val_is_plain_bf16(val)) else _compute_edge_nbytes(nel, st)
-        elif val is not None and val.nbytes > 0 and (int(val.mg_dtype) in (3, 4) or st.is_index or st == _infer_external_value_state(val)): nb = int(val.nbytes)
+        elif val is not None and val.nbytes > 0 and (val.mg_dtype in (MG_DTYPE_I32, MG_DTYPE_U32) or st.is_index or st == _infer_external_value_state(val)): nb = int(val.nbytes)
         else: nb = _compute_edge_nbytes(nel, st)
         enbytes[nm] = nb
         if nm not in in_set and nm not in out_set and nm not in w_set and nm not in pers_set:
@@ -6048,7 +6045,7 @@ def _compile_physical_graph(
                 cex_s = cex_ledger.get("collective_execution", sop.op_id) if cex_ledger is not None else None
                 tx_bytes = _compute_transfer_slab_bytes(sop, cex_s)
                 if tx_bytes > 0:
-                    slabs_l.append(WaveSlabLifetime(f"__slab_{sop.op_id}", tx_bytes, si, si + 1, vc_id=len(slabs_l) & 0xFF))
+                    slabs_l.append(WaveSlabLifetime(f"__slab_{sop.op_id}", tx_bytes, si, si + 1, vc_id=len(slabs_l) & 0xFF, owner_op_id=sop.op_id))
         lt_t = tuple(lifetimes) + scratch_specs_to_lifetimes(sc_l)
         sl_t = tuple(slabs_l)
         return sc_l, lt_t, sl_t, pack_cooperative_page_table(
@@ -6244,7 +6241,7 @@ __all__ = [
     "HAD64_BF16_STATE", "HAD64_FP8_STATE", "HAD64_I4_STATE", "HAD64_I6_STATE",
     "HAD64_I8_STATE", "HAD64_SEL2_I4_STATE", "LoweringResidual", "OpNodeLoweringChoice",
     "PhysicalEdgeRepr", "PhysicalStreamSpec", "RADIX2X8_I8_STATE",
-    "STD_BF16_STATE", "STD_F32_STATE", "STD_FP4_STATE", "STD_FP8_STATE", "STD_I32_STATE",
+    "STD_BF16_STATE", "STD_F32_STATE", "STD_FP4_STATE", "STD_FP8_STATE", "STD_I32_STATE", "STD_U32_STATE", "IndexDtype",
     "STD_I6_STATE", "STD_I8_STATE", "STD_ZERO_STATE", "SeamTransition",
     "SolvedTileEdge", "SolvedTileGraph", "SolvedTileOp",
     "check_op_state_legality", "compile_to_solved_tile_graph", "default_candidate_states_for_node",
