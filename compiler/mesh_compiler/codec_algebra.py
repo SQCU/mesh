@@ -2097,18 +2097,35 @@ def pareto_nondominated(
 ) -> list[_T]:
     """Return the exact N-dimensional Pareto-nondominated subset under an arbitrary cost-vector functor."""
     vecs = [tuple(float(v) for v in cost_fn(it)) for it in items]
-    keep: list[_T] = []
-    for i, vi in enumerate(vecs):
-        dominated = False
-        for j, vj in enumerate(vecs):
-            if i == j:
-                continue
-            if all(b <= a + eps for a, b in zip(vi, vj)) and any(b < a - eps for a, b in zip(vi, vj)):
-                dominated = True
-                break
-        if not dominated:
-            keep.append(items[i])
-    return keep
+    # Each bit identifies one possible dominator. Intersect weak inequalities
+    # across axes and union strict ones. Chunk only the bitsets to bound space.
+    axes = [(v, sorted((x, i) for i, x in enumerate(v) if not math.isnan(x)))
+            for v in zip(*vecs, strict=True)]
+    n = len(vecs)
+    survivors = list(range(n))
+    chunk = 4096
+    for base in range(0, n, chunk):
+        end = min(base + chunk, n)
+        weak = [(1 << (end - base)) - 1] * n
+        strict = [0] * n
+        for values, order in axes:
+            sources = [(x, 1 << (j - base)) for x, j in order if base <= j < end]
+            le = lt = le_mask = lt_mask = 0
+            for x, i in order:
+                while le < len(sources) and sources[le][0] <= x + eps:
+                    le_mask |= sources[le][1]
+                    le += 1
+                while lt < len(sources) and sources[lt][0] < x - eps:
+                    lt_mask |= sources[lt][1]
+                    lt += 1
+                weak[i] &= le_mask
+                strict[i] |= lt_mask
+            if len(order) != n:
+                for i, x in enumerate(values):
+                    if math.isnan(x):
+                        weak[i] = 0
+        survivors = [i for i in survivors if not (weak[i] & strict[i])]
+    return [items[i] for i in survivors]
 
 
 def select_by_cost_vector(
