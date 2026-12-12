@@ -8,6 +8,10 @@ Executes pre-solved graphs through ONE ``MTLCommandBuffer`` per step with
 
 from __future__ import annotations
 
+from .node_annotations import SplitStage
+from .physical_types import MegaBindingRole, KernelEffects, DispatchKind, DomainBindingRecipe, OperandSide, StreamBinding
+from .codec_types import StreamRole
+
 from .algebra import FrameCastOp
 from .operation_types import AwaitMode, StageRole, CollectiveAlgebra, MonoidKind
 
@@ -861,6 +865,11 @@ class _MetalKernelDispatch:
     arg_schema: tuple[tuple[str, str, str], ...] = (); stream_id: int = 0
     needs_barrier_before: bool = False; self_sync_prev: bool = False
     air_ir: str = ""; kernel_name: str = ""
+    parent_op_id: str = ""
+    effects: KernelEffects = KernelEffects()
+    stream_bindings: tuple[StreamBinding | None, ...] = ()
+    high_stratum: bool = False
+    dispatch_kind: DispatchKind = DispatchKind.COMPUTE
 
 @dataclass
 class MetalPendingStep:
@@ -908,24 +917,26 @@ class _DispatchContext:
     def scratch_binding(self, op: SolvedTileOp, purpose: str, nbytes: int) -> _BufBinding:
         for sid in op.scratch_ids:
             sp = self._scratch_by_id.get(sid)
-            if ((sp is not None and sp.purpose == purpose) or sid.endswith(f"_{purpose}")) and (b := self.scratch_bindings.get(sid)) is not None and b.nbytes >= nbytes:
+            if (sp is not None and sp.purpose == purpose) and (b := self.scratch_bindings.get(sid)) is not None and b.nbytes >= nbytes:
                 return b
         raise KeyError(f"Op {op.op_id!r} workspace demand {purpose!r} ({nbytes} B) missing from global page table (private scratch allocation forbidden; op.scratch_ids={op.scratch_ids!r})")
 
-    def bind_from_arg_schema(self, op: SolvedTileOp, arg_schema: Sequence[tuple[str, str, str]], *, named_overrides: Mapping[str, _BufBinding] | None = None) -> tuple[tuple[int, MetalBuffer, int], ...]:
-        ov, op_ad, in_c, out_c, buf_idx = named_overrides or {}, dict(op.attrs), 0, 0, 0
+    def bind_from_arg_schema(self, op: SolvedTileOp, arg_schema: Sequence[tuple[str, str, str]], *, streams: tuple[StreamBinding | None, ...] = (), high_stratum: bool = False, named_overrides: Mapping[str, _BufBinding] | None = None) -> tuple[tuple[int, MetalBuffer, int], ...]:
+        ov, op_ad, in_c, out_c, buf_idx = named_overrides or {}, op.attrs, 0, 0, 0
         bound: list[tuple[int, MetalBuffer, int]] = []
         w_edge, w_smap = resolve_weight_stream_map(op, self.packed_weights)
         w_edge_b = self.edge_binding(w_edge) if (w_edge and w_smap) else None
-        p_s = "s1" if "s1_data" in w_smap else "s0"
-        _ws = lambda suf: (f"{p_s}_{suf}", suf) if p_s == "s1" else (suf, f"s0_{suf}")
+        _ws = lambda suf: (f"s1_{suf}", suf) if high_stratum else (suf, f"s0_{suf}")
         w_lookup: dict[str, tuple[str, ...]] = {
             "W_hi": ("s0_data",), "W_data": _ws("data"), "W_pk": _ws("data"), "W_scale": _ws("scale"),
             "W_gscale": _ws("gscale"), "W_lut": _ws("lut"), "sW": _ws("rscale"), "SW": _ws("rscale"),
             "C": _ws("lut"), "P": _ws("data"),
         }
-        partial_edge_set = set(dict(op_ad.get("split_partial_edge_map") or ()).values())
-        for ak, aty, anm in arg_schema:
+        w_lookup.update((f"w_{key}", (key,)) for key in w_smap)
+        sidebands = {prefix + key: edge for key, edge in (op_ad.act_sideband_edges or ()) for prefix in ("", "act_", "A_", "a_")}
+        partial_edge_set = set(dict(op_ad.split_partial_edge_map or ()).values())
+        for slot, (ak, aty, anm) in enumerate(arg_schema):
+            ref = streams[slot] if streams else None
             if ak not in ("buf_r", "buf_w", "buf_rw", "const_f32"):
                 continue
             idx, buf_idx = buf_idx, buf_idx + 1
@@ -934,7 +945,7 @@ class _DispatchContext:
             if anm in ov:
                 b = ov[anm]
             elif ak == "buf_r" and anm == "A_hi":
-                if not isinstance(hi_e := (op_ad.get("act_hi_edge") or (op.in_edges[0] if op.in_edges else None)), str):
+                if not isinstance(hi_e := (op_ad.act_hi_edge or (op.in_edges[0] if op.in_edges else None)), str):
                     raise ValueError(f"Op {op.op_id!r} arg 'A_hi' missing BF16 activation edge")
                 b = self.edge_binding(hi_e)
             elif ak == "buf_r" and anm in ("A_lo", "X"):
@@ -942,15 +953,15 @@ class _DispatchContext:
                     raise ValueError(f"Op {op.op_id!r} arg {anm!r} missing activation edge")
                 b, in_c = self.edge_binding(op.in_edges[0]), max(in_c, 1)
             elif ak == "buf_r" and anm in ("sA", "SX", "SX_IN"):
-                sa_e = op_ad.get("act_scale_edge")
+                sa_e = op_ad.act_scale_edge
                 if not isinstance(sa_e, str):
-                    sb_m = dict(op_ad.get("act_sideband_edges") or ())
-                    sa_e = sb_m.get("row_scale") or sb_m.get("blk64_scale")
+                    sb_m = dict(op_ad.act_sideband_edges or ())
+                    sa_e = sb_m.get(StreamRole.ROW_SCALE) or sb_m.get(StreamRole.BLK64_SCALE)
                 if not isinstance(sa_e, str):
                     raise ValueError(f"Op {op.op_id!r} arg {anm!r} missing per-row activation scale edge (in_edges={op.in_edges!r})")
                 b = self.edge_binding(sa_e)
             elif anm == "K_MASK":
-                km_e = op_ad.get("skip_mask_edge")
+                km_e = op_ad.skip_mask_edge
                 if not isinstance(km_e, str):
                     if ak == "buf_rw" and out_c < len(op.out_edges):
                         km_e, out_c = op.out_edges[out_c], out_c + 1
@@ -963,16 +974,14 @@ class _DispatchContext:
                 b, in_c = w_edge_b, max(in_c, 2)
             elif ak == "buf_r" and anm == "packed_offsets":
                 b = self.weight_tables[op.op_id]
-            elif ak == "buf_r" and anm.startswith("w_blockmajor_") and w_edge_b is not None:
-                b, in_c = self._block_major_weights[w_edge, anm], max(in_c, 2)
-            elif ak == "buf_r" and w_edge_b is not None and (wk := next((k for k in (w_lookup[anm] if anm in w_lookup else ((anm[2:],) if anm.startswith("w_") else ())) if k in w_smap), None)) is not None:
+            elif ref is not None and ref.block_shape is not None:
+                b, in_c = self._block_major_weights[w_edge, ref], max(in_c, 2)
+            elif ak == "buf_r" and w_edge_b is not None and (wk := next((k for k in ((ref.stream,) if ref is not None and ref.side == OperandSide.W else w_lookup.get(anm, ())) if k in w_smap), None)) is not None:
                 soff, slen = w_smap[wk]
                 b, in_c = _BufBinding(w_edge_b.buf, w_edge_b.offset + soff, max(16, slen)), max(in_c, 2)
-            elif ak == "buf_r" and anm.startswith("w_") and (
-                anm.endswith("perm_indices") or (op.plan is not None and op.plan.exec_mode == ExecutionMode.PER_STRATUM_NAX)
-            ):
-                raise ValueError(f"Op {op.op_id!r} is missing packed weight stream {anm!r}")
-            elif ak == "buf_r" and (sb_m := dict(op_ad.get("act_sideband_edges") or ())) and (sb_e := next((sb_m[k] for k in (anm, anm.removeprefix("act_"), anm.removeprefix("A_"), anm.removeprefix("a_")) if k in sb_m), None)) is not None:
+            elif ref is not None and ref.side == OperandSide.W:
+                raise ValueError(f"Op {op.op_id!r} is missing packed weight stream {ref.stream!r}")
+            elif ak == "buf_r" and (sb_e := sidebands.get(anm)) is not None:
                 b = self.edge_binding(sb_e)
             elif ak == "buf_r":
                 while in_c < len(op.in_edges) and op.in_edges[in_c] in partial_edge_set:
@@ -1026,14 +1035,14 @@ def _build_contract_dispatches(op: SolvedTileOp, art: LoweredDispatchArtifact, p
             raise RuntimeError(f"Op {op.op_id!r} kernel {kname!r} missing emitter-owned launch_grid in KernelLaunchContract")
         tg = lc.required_block_dim or (32, 1, 1)
         ov: dict[str, _BufBinding] = dict(ind_ov)
-        pmap_op = dict(dict(getattr(op, "attrs", ()) or ()).get("split_partial_edge_map") or ())
+        pmap_op = dict(op.attrs.split_partial_edge_map or ())
         for arg_nm, sc_purpose, sc_bytes in lc.scratch_overrides:
             if sc_purpose in pmap_op and pmap_op[sc_purpose] in ctx.edge_bindings:
                 ov[arg_nm] = ctx.edge_binding(pmap_op[sc_purpose])
             else:
                 ov[arg_nm] = ctx.scratch_binding(op, sc_purpose, sc_bytes)
         if lc.arg_schema:
-            bindings = ctx.bind_from_arg_schema(op, lc.arg_schema, named_overrides=_with_pub_ov(lc.arg_schema, op, ctx, ov or None))
+            bindings = ctx.bind_from_arg_schema(op, lc.arg_schema, streams=lc.stream_bindings, high_stratum=lc.high_stratum, named_overrides=_with_pub_ov(lc.arg_schema, op, ctx, ov or None))
         else:
             bindings = _flat_io_bindings(op, ctx, all_outputs=lc.flat_io_all_outputs)
         ind_buf, ind_off = (None, 0)
@@ -1042,7 +1051,7 @@ def _build_contract_dispatches(op: SolvedTileOp, art: LoweredDispatchArtifact, p
             ind_buf, ind_off = ib.buf, ib.offset
         d_id = op.op_id if (n_k == 1 or ki == n_k - 1 and lc.indirect_args_purpose) else f"{op.op_id}__stage{ki + 1}"
         d_ir = str(art.air_ir_bodies[ki]) if ki < len(art.air_ir_bodies) else ""
-        out.append(_MetalKernelDispatch(d_id, art.isa, pipes[kname], lc.launch_grid, tg, bindings, arg_schema=tuple(lc.arg_schema), indirect_buffer=ind_buf, indirect_offset_bytes=ind_off, air_ir=d_ir, kernel_name=kname))
+        out.append(_MetalKernelDispatch(d_id, art.isa, pipes[kname], lc.launch_grid, tg, bindings, arg_schema=tuple(lc.arg_schema), indirect_buffer=ind_buf, indirect_offset_bytes=ind_off, air_ir=d_ir, kernel_name=kname, parent_op_id=op.op_id, effects=lc.effects, stream_bindings=lc.stream_bindings, high_stratum=lc.high_stratum, dispatch_kind=DispatchKind.FRAME_CAST if isinstance(prog.op, FrameCastOp) else lc.dispatch_kind))
     return out
 
 
@@ -1066,7 +1075,7 @@ def _build_coprocessor(op: SolvedTileOp, art: LoweredDispatchArtifact, prog: Til
     del pipes
     meta, m, n, k = dict(art.metadata), int(prog.m), int(prog.n), int(prog.k)
     x_b, w_b, y_b = ctx.edge_binding(op.in_edges[0]), ctx.edge_binding(op.in_edges[1]), ctx.edge_binding(op.out_edges[0])
-    streams = dict(dict(op.attrs).get("act_sideband_edges", ()))
+    streams = dict((op.attrs.act_sideband_edges if op.attrs.act_sideband_edges is not None else ()))
     if "a_data" in streams:
         x_b = ctx.edge_binding(streams["a_data"])
     dtype_tag = str(meta.get("dtype_tag", "fp16" if art.isa is LoweringISA.APPLE_ANE else "bf16"))
@@ -1219,7 +1228,7 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
             from .fx_lower import lift_fx_to_mesh_ir
             graph, _ = lift_fx_to_mesh_ir(graph)
         work_graph = graph.derive(
-            nodes=[replace(nd, inputs=list(nd.inputs), outputs=list(nd.outputs), u=list(nd.u), f=list(nd.f), attrs=dict(nd.attrs)) for nd in graph.nodes],
+            nodes=[replace(nd, inputs=list(nd.inputs), outputs=list(nd.outputs), u=list(nd.u), f=list(nd.f), attrs=nd.attrs) for nd in graph.nodes],
             values={k: (replace(v, metadata=dict(v.metadata)) if hasattr(v, "metadata") else replace(v)) for k, v in graph.values.items()},
             pass_name="CompiledMetalSolvedGraph.copy",
         )
@@ -1308,26 +1317,21 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
             weight, stream_map = resolve_weight_stream_map(op, self.packed_weights)
             # A permutation seam reads indices from the packed edge. Only a
             # reader of the same payload can require its canonical layout.
-            stream_contract = (dict(op.attrs).get("permutation_weight_edge") == weight
+            stream_contract = (op.attrs.permutation_weight_edge == weight
                                or op.plan and op.plan.exec_mode == ExecutionMode.PER_STRATUM_NAX)
             whole_weight_reads.update(edge for edge in op.in_edges if edge != weight or not stream_contract)
             if weight and stream_contract:
                 streams = dict(artifact.metadata).get("packed_weight_streams", ())
                 if streams:
-                    offsets = tuple(stream_map[key[2:]][0] for key in streams)
+                    offsets = tuple(stream_map[key][0] for key in streams)
                     tables.setdefault(weight, {})[offsets] = None
                     table_ops[op.op_id] = weight, offsets
                     for key in streams:
-                        layouts.setdefault((weight, key[2:]), set()).add("canonical")
+                        layouts.setdefault((weight, key), set()).add("canonical")
                 for contract in artifact.launch_contracts:
-                    for kind, _, arg in contract.arg_schema:
-                        if kind != "buf_r" or not arg.startswith("w_"):
-                            continue
-                        if arg.startswith("w_blockmajor_"):
-                            stream = arg.removeprefix("w_blockmajor_").split("_", 3)[3]
-                            layouts.setdefault((weight, stream), set()).add(arg)
-                        elif arg[2:] in stream_map:
-                            layouts.setdefault((weight, arg[2:]), set()).add("canonical")
+                    for ref in contract.stream_bindings:
+                        if ref is not None and ref.side == OperandSide.W:
+                            layouts.setdefault((weight, ref.stream), set()).add(ref if ref.block_shape else "canonical")
         transformed = {}
         self._resident_weight_bytes = 0
         self.extra_weight_layout_bytes = 0
@@ -1348,11 +1352,10 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
                 entry = getattr(self.packed_weights, "entries", {}).get(nm)
                 for stream, offset, size in getattr(entry, "stream_offsets", ()):
                     requested = layouts.get((nm, stream), set())
-                    names = sorted(requested - {"canonical"})
+                    names = sorted(requested - {"canonical"}, key=lambda ref: ref.block_shape)
                     in_primary = nm not in whole_weight_reads and "canonical" not in requested and not edges[nm].is_output
                     for index, name in enumerate(names):
-                        block, k, rows, _ = name.removeprefix("w_blockmajor_").split("_", 3)
-                        block, k, rows = int(block), int(k), int(rows)
+                        block, k, rows = name.block_shape
                         if size != rows * k:
                             raise ValueError(f"Block-major layout {name} requires {rows*k} bytes, got {size}")
                         shared = in_primary and index == 0
@@ -1525,7 +1528,7 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
             mega_in_bufs: tuple[tuple[MetalBuffer, ...], ...] | None = None
             mega_out_bufs: tuple[tuple[MetalBuffer, ...], ...] | None = None
             kplan = plan.persistent_kernel_plan
-            can_bound_mtl3_mega = bool(kplan is not None and kplan.domain_binding_recipe != "none" and kplan.domain_binding_ids)
+            can_bound_mtl3_mega = bool(kplan is not None and kplan.domain_binding_recipe != DomainBindingRecipe.NONE and kplan.domain_binding_ids)
             if requested is ExecutionTransport.PERSISTENT_MEGAKERNEL and (mtl_ver >= 4 or can_bound_mtl3_mega):
                 live_ops = tuple(op for op in self.solved_tile_graph.ops if op.op_id not in self._execution_schedule.absorbed_ops)
                 if kplan is not None and kplan.execution_mode in (KernelExecutionMode.SINGLE_DOMAIN, KernelExecutionMode.DIE_PARTITIONED, KernelExecutionMode.MULTI_DISPATCH_DOMAIN):
@@ -1564,7 +1567,7 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
                             has_non_gid
                             and op_m.plan is not None
                             and int(op_m.plan.split_factor) > 1
-                            and dict(op_m.attrs).get("split_stage") != 1
+                            and op_m.attrs.split_stage != SplitStage.PARTIAL
                             and int(kplan.grid_tgs) < int(op_m.plan.total_tgs)
                         )
                         need_coh_op = need_coh_out_all and (op_m.lowering_isa is LoweringISA.APPLE_NAX) and bool(set(op_m.out_edges) & coh_out_edges)
@@ -1609,8 +1612,8 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
                             if sop_t.tile_program is None:
                                 continue
                             md_t = dict(sop_t.tile_program.metadata)
-                            if md_t.get("cta_traversal") is not None:
-                                op_trav_map[sop_t.op_id] = md_t["cta_traversal"]
+                            if sop_t.tile_program.cta_traversal is not None:
+                                op_trav_map[sop_t.op_id] = sop_t.tile_program.cta_traversal
                             elif int(md_t.get("quotient_gm", 1) or 1) > 1 or int(md_t.get("quotient_gn", 1) or 1) > 1 or int(md_t.get("fission_epochs", 1) or 1) > 1 or md_t.get("fission_m_bounds") or md_t.get("quotient_m_extents") or md_t.get("quotient_n_extents"):
                                 from .tile_morphism_ir import solve_cta_swizzle_traversal
                                 bm_t = max(1, int(getattr(sop_t.plan, "bm", 64) or 64))
@@ -1664,21 +1667,17 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
                         for dom_idx in range(int(rep_doms)):
                             dom_reps[f"{rep_id}@{dom_idx}"] = self._alloc_owned(aligned_nb)
                     mb_binds: list[tuple[int, MetalBuffer, int]] = []
-                    for slot_i, (ak, anm) in enumerate(mega_art.arg_kind_names):
-                        if ak in ("ctrl", "ptr_tab"):
-                            continue
-                        if ak == "ring_in":
+                    for binding in mega_art.bindings:
+                        if binding.role is MegaBindingRole.RING_IN:
                             assert ring_in_buf is not None
-                            mb_binds.append((slot_i, ring_in_buf, 0))
-                        elif ak == "ring_out":
+                            mb_binds.append((binding.slot, ring_in_buf, 0))
+                        elif binding.role is MegaBindingRole.RING_OUT:
                             assert ring_out_buf is not None
-                            mb_binds.append((slot_i, ring_out_buf, 0))
-                        elif ak.startswith("l2_mirror:"):
-                            pt_sl = int(ak.split(":", 1)[1])
-                            mb_binds.append((pt_sl, l2_mirrors[anm], 0))
-                        elif ak.startswith("dom_rep:"):
-                            pt_sl = int(ak.split(":", 1)[1])
-                            mb_binds.append((pt_sl, dom_reps[anm], 0))
+                            mb_binds.append((binding.slot, ring_out_buf, 0))
+                        elif binding.role is MegaBindingRole.MIRROR:
+                            mb_binds.append((binding.slot, l2_mirrors[binding.symbol], 0))
+                        elif binding.role is MegaBindingRole.REPLICA:
+                            mb_binds.append((binding.slot, dom_reps[binding.symbol], 0))
                     for pt_sl, mb, mo in mega_art.bound_bufs:
                         mb_binds.append((int(pt_sl), mb, int(mo)))
                     if mega_art.const_slab_slot >= 0 and mega_art.const_slab_bytes:
@@ -2204,8 +2203,8 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
         fold_tg_x = 256 if (is_compressed_wire_codec(wire_codec) or fuse_rmsnorm) else 32
         eff_aw_gx = max(1, int(crossing.rows)) if (fuse_rmsnorm or is_gen_monoid) else await_grid_x
         return [
-            *([_MetalKernelDispatch(f"{op_id}__stage_kick", isa, pmap[kick_nm], (crossing.tx_pages, 1, 1), (kick_tg_x, 1, 1), kick_gen[0], label=f"aot_stage_kick_{role_tag}", gen_buffer_bindings=kick_gen)] if emit_kick else ()),
-            *([_MetalKernelDispatch(f"{op_id}__await_fold", isa, pmap[fold_nm], (eff_aw_gx, 1, 1), (fold_tg_x, 1, 1), fold_gen[0], label=f"aot_await_{role_tag}{'_norm' if fuse_rmsnorm else ('_res' if fuse_residual else '')}", gen_buffer_bindings=fold_gen, self_sync_prev=bool(wait_local_done and not emit_kick))] if emit_await else ()),
+            *([_MetalKernelDispatch(f"{op_id}__stage_kick", isa, pmap[kick_nm], (crossing.tx_pages, 1, 1), (kick_tg_x, 1, 1), kick_gen[0], label=f"aot_stage_kick_{role_tag}", dispatch_kind=DispatchKind.COLLECTIVE, gen_buffer_bindings=kick_gen)] if emit_kick else ()),
+            *([_MetalKernelDispatch(f"{op_id}__await_fold", isa, pmap[fold_nm], (eff_aw_gx, 1, 1), (fold_tg_x, 1, 1), fold_gen[0], label=f"aot_await_{role_tag}{'_norm' if fuse_rmsnorm else ('_res' if fuse_residual else '')}", dispatch_kind=DispatchKind.COLLECTIVE, gen_buffer_bindings=fold_gen, self_sync_prev=bool(wait_local_done and not emit_kick))] if emit_await else ()),
         ]
 
     def _patch_producer_publish(self, dispatches: list[_MetalKernelDispatch], p_idx: int, p_op: SolvedTileOp, ctx: _DispatchContext, session: Any, crossing: Any, *, is_chained: bool) -> None:
@@ -2227,7 +2226,7 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
                         if anm == "PARTIAL" and slot in b_by_idx:
                             ov["PARTIAL"] = _BufBinding(b_by_idx[slot][0], b_by_idx[slot][1], b_by_idx[slot][0].nbytes - b_by_idx[slot][1])
                         slot += 1
-                gb = ctx.bind_from_arg_schema(p_op, p_disp.arg_schema, named_overrides=ov)
+                gb = ctx.bind_from_arg_schema(p_op, p_disp.arg_schema, streams=p_disp.stream_bindings, high_stratum=p_disp.high_stratum, named_overrides=ov)
             gen_binds.append(gb)
         dispatches[p_idx] = replace(p_disp, buffer_bindings=gen_binds[0], gen_buffer_bindings=tuple(gen_binds))
 
@@ -2241,14 +2240,14 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
             if in_b.buf is out_b.buf and in_b.offset == out_b.offset:
                 return ([], edge)
             return ([_MetalKernelDispatch(op.op_id, op.lowering_isa, None, (1, 1, 1), (1, 1, 1), ((0, in_b.buf, in_b.offset), (1, out_b.buf, out_b.offset)), blit_step=_MetalBlitStep(in_b.buf, in_b.offset, out_b.buf, out_b.offset, min(in_b.nbytes, out_b.nbytes)), label=f"transfer_{ck}_blit")], edge)
-        op_attrs = dict(getattr(op, "attrs", ()) or ())
+        op_attrs = op.attrs
         tp_mon = getattr(getattr(op, "tile_program", None), "monoid", None)
         tx_combine_ir = (
             getattr(edge, "combine_ir", None)
-            or op_attrs.get("combine_ir")
+            or op_attrs.combine_ir
             or (getattr(tp_mon, "resolved_combine_ir", None) if tp_mon is not None else None)
         )
-        tx_vec_len = int(op_attrs.get("carrier_vec_len", 0) or 0)
+        tx_vec_len = int((op_attrs.carrier_vec_len if op_attrs.carrier_vec_len is not None else 0) or 0)
         cexec, raw_wc = discharge_transfer_receipt(receipt, op.op_id, world_size=self.world_size)
         dtype_str = "fp32" if edge_torch_dtype(op.in_state) == torch.float32 else "bf16"
         elem_b = edge_torch_dtype(op.in_state).itemsize

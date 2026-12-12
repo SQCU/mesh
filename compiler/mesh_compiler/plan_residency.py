@@ -46,7 +46,7 @@ def _record(value):
         return (tag, tuple((_record(k), _record(v)) for k, v in value.items()))
     if t is SolverLedger:
         return (tag, _record(value.items()), _record(value._remaps), _record(value._history))
-    if is_dataclass(t) and t.__module__.startswith(__package__ + "."):
+    if is_dataclass(t) and not isinstance(value, type):
         return (tag, tuple(_record(getattr(value, k)) for k in _record_fields(t)))
     if t.__module__ == "torch":
         torch = sys.modules.get("torch")

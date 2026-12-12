@@ -541,8 +541,8 @@ def type_check_program(
     raw_gm, is_block_scalar = meta.get("scan_gain_mode", meta.get("gain_mode", "")), meta.get("is_block_scalar_gain", True)
     for node in (getattr(fold, "body", ()) if fold is not None else ()):
         pdict = _raw_payload_to_dict(getattr(node, "params", None))
-        if not raw_gm and ("gain_mode" in pdict or "scan_gain_mode" in pdict):
-            raw_gm = str(pdict.get("scan_gain_mode", pdict.get("gain_mode", "")))
+        if not raw_gm:
+            raw_gm = pdict.get("scan_gain_mode", pdict.get("gain_mode", ""))
         if "is_block_scalar_gain" in pdict: is_block_scalar = bool(pdict["is_block_scalar_gain"])
     gm = parse_scan_gain_mode(raw_gm)
     if monoid == MonoidAlgebraClass.C2_AFFINE_SCAN and gm == ScanGainMode.SCALAR and not is_block_scalar: gm = ScanGainMode.DIAG
@@ -772,13 +772,13 @@ class SyncTypestateError(ValueError):
     """Raised when ``SolvedTileGraph.sync_edges`` violates causal or linear typestate."""
 
 
-def _sync_isa_value(op: Any) -> str:
-    raw = getattr(op, "lowering_isa", "")
-    return str(getattr(raw, "value", raw) or "").strip().lower()
+def _sync_engine(isa):
+    from .hardware_model import isa_engine_id
+    from .tile_monoid_ir import LoweringISA
+    if isa in (None, LoweringISA.PYTHON_REF):
+        return None
+    return isa_engine_id(isa), isa in (LoweringISA.SM120_TC, LoweringISA.SM120_SIMT)
 
-def _sync_engine_class(isa_val: str) -> str:
-    if isa_val in ("apple_ane", "apple_sme2"): return isa_val.split("_", 1)[1]
-    return "apple_gpu" if isa_val.startswith("apple_") else ("cuda_gpu" if isa_val.startswith("sm120_") else "")
 
 def _is_cross_rank_op(op: Any) -> bool:
     from .algebra import ContractOp, TransferOp
@@ -787,15 +787,14 @@ def _is_cross_rank_op(op: Any) -> bool:
         raise TypeError(f"SolvedTileOp {getattr(op, 'op_id', '?')!r} missing required tile_program")
     top = tp.op
     if isinstance(top, TransferOp) or (isinstance(top, ContractOp) and top.is_publish): return True
-    attrs = _raw_payload_to_dict(getattr(op, "attrs", ()))
-    orig_attrs = getattr(getattr(op, "orig_ir_node", None), "attrs", None)
-    if isinstance(orig_attrs, Mapping):
-        for k, v in orig_attrs.items(): attrs.setdefault(str(k), v)
-    return bool(attrs.get("collective") or attrs.get("transfer_edge"))
+    for source in (op, getattr(op, "orig_ir_node", None)):
+        if source is not None and (source.attrs.collective or source.attrs.transfer_edge):
+            return True
+    return False
 
-def _is_multi_stage_op(op: Any, isa_val: str) -> bool:
+
+def _is_multi_stage_op(op: Any) -> bool:
     from .algebra import ScanOp
-    del isa_val
     tp = getattr(op, "tile_program", None)
     if tp is None:
         raise TypeError(f"SolvedTileOp {getattr(op, 'op_id', '?')!r} missing required tile_program")
@@ -810,17 +809,17 @@ def derive_sync_edges_from_ops(ops: Sequence[Any], *, unified_memory_fabric: boo
     sync_edges: list[SyncEdge] = []
     seen: set[tuple[str, str, str, SyncDomainKind]] = set()
     for dst_idx, dst_op in enumerate(ops):
-        dst_id, dst_isa = str(getattr(dst_op, "op_id", "")), _sync_isa_value(dst_op)
-        dst_eng, dst_xr, dst_ms = _sync_engine_class(dst_isa), _is_cross_rank_op(dst_op), _is_multi_stage_op(dst_op, dst_isa)
+        dst_id, dst_isa = str(getattr(dst_op, "op_id", "")), dst_op.lowering_isa
+        dst_eng, dst_xr, dst_ms = _sync_engine(dst_isa), _is_cross_rank_op(dst_op), _is_multi_stage_op(dst_op)
         for raw_e in (getattr(dst_op, "in_edges", ()) or ()):
             prod = producer_by_edge.get(str(raw_e))
             if prod is None: continue
             src_idx, src_op = prod
             src_id = str(getattr(src_op, "op_id", ""))
             if src_idx >= dst_idx or not src_id or not dst_id or src_id == dst_id: continue
-            src_isa = _sync_isa_value(src_op)
-            src_eng, src_xr, src_ms = _sync_engine_class(src_isa), _is_cross_rank_op(src_op), _is_multi_stage_op(src_op, src_isa)
-            use_unified_sync = bool(unified_memory_fabric) or src_isa.startswith("apple_") or dst_isa.startswith("apple_")
+            src_isa = src_op.lowering_isa
+            src_eng, src_xr, src_ms = _sync_engine(src_isa), _is_cross_rank_op(src_op), _is_multi_stage_op(src_op)
+            use_unified_sync = bool(unified_memory_fabric) or any(e is not None and not e[1] for e in (src_eng, dst_eng))
             xeng, xrank = bool(src_eng and dst_eng and src_eng != dst_eng), src_xr or dst_xr
             dom: SyncDomainKind | None = (
                 SyncDomainKind.HOST_ENGINE_FENCE if xeng

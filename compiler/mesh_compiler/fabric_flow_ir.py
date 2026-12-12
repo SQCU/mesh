@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from .physical_types import DomainBindingRecipe, DomainSplitMode, MemorySpace
+
 from .operation_types import PointwiseKind, TokenOp
 
 from .operation_types import CollectiveAlgebra, StageRole, GainMode, ScanDirection, MonoidKind, TransportKind
@@ -43,7 +45,6 @@ class AliasSlice: space: str; name: str; byte_offset: int; byte_len: int; live_s
 
 DEFAULT_TRANSFER_CODEC: CodecExpr = OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT6)
 
-class MemorySpace(str, Enum): REG = "reg"; SMEM = "sram"; HBM = "hbm"; UNIFIED = "unified"
 @dataclass(frozen=True)
 class Placement: node_id: int = 0; device_id: int = 0; space: MemorySpace = MemorySpace.HBM; domain_id: int = 0
 class TileIndexMapKind(str, Enum): CONTIGUOUS = "contiguous"; GATHER = "gather"; SCATTER = "scatter"
@@ -651,10 +652,10 @@ class PersistentKernelPlan:
     domain_tg_counts: tuple[int, ...] = ()
     domain_partitioned: bool = False
     execution_mode: KernelExecutionMode = KernelExecutionMode.SINGLE_DOMAIN
-    domain_split_mode: str = "none"
+    domain_split_mode: DomainSplitMode = DomainSplitMode.NONE
     cross_domain_edges: tuple[str, ...] = ()
     sync_mode: str = "domain"
-    domain_binding_recipe: str = "none"
+    domain_binding_recipe: DomainBindingRecipe = DomainBindingRecipe.NONE
     domain_binding_ids: tuple[int, ...] = ()
     coherent_access_volatile: bool = True
     entry_probe_required: bool = False

@@ -96,12 +96,14 @@ def cuda_codec_spec_type(spec: BufferSpec) -> tuple[str, int]:
     return _CUDA_CODEC_SPEC_DTYPES[spec.dtype]
 def cuda_codec_params_and_call_args(
     micro: CodecMicroProgram, arg_prefix: str, blk_idx_expr: str, k_blk_expr: str, *, row_idx_expr: str = "0", ptr_overrides: Mapping[str, str] | None = None,
+    stream_paths: dict[str, str] | None = None, stream_path: str = "",
 ) -> tuple[list[tuple[str, str, str]], list[str]]:
     params: list[tuple[str, str, str]] = []; call_args: list[str] = []; overrides = ptr_overrides or {}
     for spec in micro.inputs:
         pname = f"{arg_prefix}{spec.name}"; cty, eb = cuda_codec_spec_type(spec)
         if spec.is_scalar: params.append((f"uint32_t {pname}", pname, "u32")); call_args.append(pname); continue
         params.append((f"const {cty}* __restrict__ {pname}", pname, "ptr"))
+        if stream_paths is not None: stream_paths[pname] = stream_path + spec.name
         if spec.name in overrides: call_args.append(overrides[spec.name]); continue
         epb = max(1, spec.block_bytes // eb)
         if spec.role == StreamRole.ROW_SCALE: call_args.append(f"{pname} + ({row_idx_expr})")

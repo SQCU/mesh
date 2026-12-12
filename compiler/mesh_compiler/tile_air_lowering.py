@@ -11,6 +11,8 @@ Recursively lowers the 4 orthogonal TileMonoidIR primitives:
 
 from __future__ import annotations
 
+from .node_annotations import ADPhase, SplitStage
+
 from .operation_types import IndirectDirection
 
 from .operation_types import MonoidKind, PointwiseKind
@@ -206,6 +208,7 @@ class _AirFuncEmitter:
         uniform_values: Sequence[str] | frozenset[str] | None = None,
     ) -> None:
         self.kernel_name = kernel_name
+        self.workgroup_barrier = False
         self._id = 0
         self.globals: list[str] = []
         self.lines: list[str] = []
@@ -238,6 +241,7 @@ class _AirFuncEmitter:
         self.emit(f"  br i1 {cond}, label %{t_lbl}, label %{f_lbl}")
 
     def barrier(self) -> None:
+        self.workgroup_barrier = True
         self.emit("  call void @air.wg.barrier(i32 2, i32 1) #15")
 
     def op(self, pfx: str, expr: str) -> str:
@@ -459,7 +463,7 @@ class _AirFuncEmitter:
 
     def finish_kernel(self, dyn_args: tuple[tuple[str, str, str], ...], ret_blk: str, *, max_wg: int = 32, fn_attr: str = "#0") -> tuple[AirKernelSpec, str]:
         self.label(ret_blk); self.emit("  ret void")
-        return AirKernelSpec(self.kernel_name, "air_dyn", max_wg, dyn_args, strict_ieee=self.strict_ieee), self.finalize_function(dyn_args, fn_attr=fn_attr)
+        return AirKernelSpec(self.kernel_name, "air_dyn", max_wg, dyn_args, strict_ieee=self.strict_ieee, workgroup_barrier=self.workgroup_barrier), self.finalize_function(dyn_args, fn_attr=fn_attr)
 
 
 # ---------------------------------------------------------------------------
@@ -1259,7 +1263,7 @@ def _lower_c2_affine_scan_kernel(prog: TileMonoidProgram, kernel_name: str, plan
 def _lower_c2_matrix_scan_kernel(prog: TileMonoidProgram, kernel_name: str, plan: CanonicalEpiloguePlan) -> tuple[AirKernelSpec, str]:
     meta = dict(prog.metadata)
     B, L, Dk, Dv = int(prog.batch), int(meta.get("seq_len", prog.fold.domain_extent)), int(meta.get("D_k", prog.m)), int(meta.get("D_v", prog.n))
-    wy_rank, is_rev = int(meta.get("wy_rank", 0)), prog.op.direction is ScanDirection.REVERSE
+    wy_rank, is_rev = prog.wy_rank, prog.op.direction is ScanDirection.REVERSE
     in_atom = prog.inputs[0].primary_atom if prog.inputs else TensorAtom.BF16
     o_atom = _out_atom(prog, in_atom)
     in_dty, o_dty = _atom_llvm_ty(in_atom)[1], _atom_llvm_ty(o_atom)[1]
@@ -2244,7 +2248,7 @@ def _lower_pointwise_kernel(prog: TileMonoidProgram, kernel_name: str, plan: Can
         scale_mode = meta.get("scale_mode", ScaleGranularity.PER_ROW if do_qi8 else ScaleGranularity.BLOCK64)
         args_rw = tuple(in_args + [("buf_w", _atom_llvm_ty(o_atom)[1], "Z")] + ([("buf_w", "float", "SX")] if do_qi8 else []) + ([("buf_w", "bfloat", "O_hi")] if outlier_split_k > 0 else []) + ([("buf_rw", "i32", "K_MASK")] if smb > 0 else []) + ([("tid", "", "tid"), ("group_u2", "", "group")] if pw_nsg > 1 else [("lane", "", "lane"), ("group_u2", "", "group")]))
         rad_m = int(plan.rad_sign_mask) & ((1 << 64) - 1)
-        is_inv_fwht_pw = any(op == PointwiseKind.IFWHT64 for op in (meta.get("epilogue_op_kinds") or ())) or any(
+        is_inv_fwht_pw = any(op == PointwiseKind.IFWHT64 for op in (prog.epilogue_op_kinds or ())) or any(
             getattr(ep, "expr_kind", "") == "ifwht64" for ep in (meta.get("epilogue_ops") or ())
         )
         vec_in = all_bf16 and ((C_pw % 64) == 0) and ((outlier_split_k % 2) == 0)
@@ -2310,7 +2314,7 @@ def _lower_rope_kernel(prog: TileMonoidProgram, kernel_name: str, plan: Canonica
     rows, head_dim, total_rows = max(1, int(meta.get("rows", 1))), max(2, int(meta.get("head_dim", int(prog.n)))), max(1, int(prog.m))
     num_heads, half_d = max(1, int(meta.get("num_heads", max(1, total_rows // rows)))), max(1, head_dim // 2)
     sign = float(meta.get("rope_sign", -1.0 if meta.get("inverse", False) else 1.0))
-    inline_tables = bool(meta.get("inline_rope_tables", False))
+    inline_tables = prog.rope is not None
     x_atom = prog.inputs[0].primary_atom if prog.inputs else TensorAtom.BF16
     o_atom = _out_atom(prog, x_atom)
     dyn_args: tuple[tuple[str, str, str], ...] = (
@@ -2321,11 +2325,11 @@ def _lower_rope_kernel(prog: TileMonoidProgram, kernel_name: str, plan: Canonica
     em = _AirFuncEmitter(kernel_name)
     ret_blk = em.extract_group_and_guard(2, (("pair_idx", half_d), ("rh_idx", total_rows)), do_pfx="do_rope")
     if inline_tables:
-        if meta.get("rope_angle_rad") is not None:
-            theta_v = _f32_llvm_hex(float(meta["rope_angle_rad"]))
+        if prog.rope.angle_rad is not None:
+            theta_v = _f32_llvm_hex(float(prog.rope.angle_rad))
         else:
-            r_pos = float(meta.get("rope_pos", 0))
-            r_base = max(1.0001, float(meta.get("rope_base", 10000.0)))
+            r_pos = float(prog.rope.position)
+            r_base = max(1.0001, float(prog.rope.base))
             ln_b_coeff = -2.0 * math.log(r_base) / float(max(2, head_dim))
             pj_f = em.op("pjf", "uitofp i32 %pair_idx to float")
             inv_f = em.air_f32("fast_exp", em.f32_mul(pj_f, _f32_llvm_hex(ln_b_coeff), "rlb"), pfx="rif")
@@ -2354,7 +2358,7 @@ def _lower_repr_convert_kernel(prog: TileMonoidProgram, kernel_name: str, plan: 
     q_atoms = (TensorAtom.INT8_SYM, TensorAtom.INT4_SYM, TensorAtom.FP8_E4M3)
     src_b_rc = str(meta.get("src_basis", "identity")).strip().lower()
     dst_b_rc = str(meta.get("dst_basis", "identity")).strip().lower()
-    is_inv_fwht = ("fwht" in src_b_rc and "fwht" not in dst_b_rc) or any(op == PointwiseKind.IFWHT64 for op in (meta.get("epilogue_op_kinds") or ()))
+    is_inv_fwht = ("fwht" in src_b_rc and "fwht" not in dst_b_rc) or any(op == PointwiseKind.IFWHT64 for op in (prog.epilogue_op_kinds or ()))
     src_q, dst_q = src_a in q_atoms, dst_a in q_atoms
     rad_m = int(meta.get("rad_sign_mask", plan.rad_sign_mask)) & ((1 << 64) - 1)
     dz_thr, smb, sm_bm = _parse_skip_deadzone_meta(meta, C)
@@ -2654,14 +2658,14 @@ def _compute_tile_air_launch_contract(
     cdiv = lambda a, d: (int(a) + int(d) - 1) // max(1, int(d))
     arg_schema = tuple(spec.dyn_args)
     scratch_ov: list[tuple[str, str, int]] = []
-    if split_stage == 1:
+    if split_stage == SplitStage.PARTIAL:
         if prog.monoid.resolved_combine_ir.has_vector_carrier:
             dv = max(1, int(p_meta.get("D_v", n)))
             scratch_ov = [("PARTIAL_O", "splitkv_partial", b * splits * m * dv * 4), ("PARTIAL_LSE", "splitkv_lse", b * splits * m * 4)]
         else:
             scratch_ov = [("PARTIAL_LSE", "splitkv_lse", b * splits * m * 4)]
         grid = (m, splits, b)
-    elif split_stage == 2:
+    elif split_stage == SplitStage.FINAL:
         if prog.monoid.resolved_combine_ir.has_vector_carrier:
             dv = max(1, int(p_meta.get("D_v", n)))
             scratch_ov = [("PARTIAL_O", "splitkv_partial", b * splits * m * dv * 4), ("PARTIAL_LSE", "splitkv_lse", b * splits * m * 4)]
@@ -2693,7 +2697,7 @@ def _compute_tile_air_launch_contract(
     else:
         grid = (cdiv(n, 64), b * m, 1)
     return KernelLaunchContract(
-        kernel_name=spec.name,
+        kernel_name=spec.name, effects=spec.effects,
         required_block_dim=(wg, 1, 1),
         min_smem_bytes=min_smem,
         min_ptr_align_bytes=16,
@@ -2738,7 +2742,7 @@ def _lower_program_into_builder(
     cir = prog.monoid.resolved_combine_ir
     mp = classify_monoid_algebra(cir)
     alg_cls, mk = int(prog.monoid.alg_class), prog.monoid.combine_kind
-    split_stage = int(meta.get("split_stage", 0))
+    split_stage = int(prog.split_stage or 0)
     op = prog.op
 
     eff_skip_fwht = bool(skip_fwht or ep_plan.skip_fwht or meta.get("skip_fwht", False))
@@ -2755,14 +2759,14 @@ def _lower_program_into_builder(
     _ACTIVE_UNIFORM_VALUES = frozenset(prog.uniform_values)
     try:
         ind = prog.indirect_domain
-        if split_stage == 1:
+        if split_stage == SplitStage.PARTIAL:
             if cir.is_standard_online_softmax():
                 spec, fn_ir = _emit_c1_online_softmax_streaming(prog, kname, None, kv_micro=kv_micro, is_split_stage1=True, tile_plan=eff_plan)
             elif cir == ONLINE_LSE_COMBINE_IR:
                 spec, fn_ir = _lower_split_c1_lse_stage1_kernel(prog, kname)
             else:
                 raise ValueError(f"Unsupported SplitReduction Stage 1 monoid: alg_class={alg_cls}, combine_ir={cir!r}")
-        elif split_stage == 2:
+        elif split_stage == SplitStage.FINAL:
             if cir.is_standard_online_softmax():
                 spec, fn_ir = _lower_split_c1_softmax_stage2_kernel(prog, kname, ep_plan)
             elif cir == ONLINE_LSE_COMBINE_IR:
@@ -2779,7 +2783,7 @@ def _lower_program_into_builder(
         elif isinstance(op, ScanOp) and op.is_single_step:
             spec, fn_ir = _lower_recurrent_carry(prog, kname, ep_plan, tile_plan=eff_plan)
         elif not contracts and isinstance(op, RowFoldOp) and (op.is_euclidean_norm or op.is_bwd):
-            is_bwd = op.is_bwd or str(meta.get("ad_phase", "")).strip().lower() == "bwd"
+            is_bwd = op.is_bwd or (prog is not None and prog.ad_phase == ADPhase.BACKWARD)
             spec, fn_ir = (_lower_rms_norm_bwd_kernel if is_bwd else _lower_rms_norm_kernel)(prog, kname, ep_plan, tile_plan=eff_plan)
         elif not contracts and isinstance(op, FrameCastOp) and op.is_rope:
             spec, fn_ir = _lower_rope_kernel(prog, kname, ep_plan, tile_plan=eff_plan)
@@ -2811,7 +2815,8 @@ def _lower_program_into_builder(
         _ACTIVE_UNIFORM_VALUES = prev_uniform
 
     xor_masks = _resolve_row_reduce_xor_masks(32)
-    mb._register(spec, fn_ir)
+    spec = mb._register(spec, fn_ir)
+    fn_ir = spec.air_ir
     min_smem = max(0, int(eff_plan.sram_bytes)) if eff_plan is not None else 0
     lc = _compute_tile_air_launch_contract(spec, prog, eff_plan, split_stage=split_stage, min_smem=min_smem)
     return _make_report(
@@ -2966,7 +2971,8 @@ def compile_chunked_c2_affine_scan_air_metallib(
     pfx, ep_plan = _sanitize_ident(kernel_prefix or f"air_tm_c2_chunked_{prog.name}_sp{eff_splits}"), resolve_canonical_epilogue(prog, epilogue_expr)
     (sp1, ir1), (sp2, ir2) = _lower_chunked_c2_affine_scan_air_pair(prog, eff_splits, pfx, ep_plan)
     mb = AirModuleBuilder(c, module_name="mesh_tile_monoid_c2_chunked_air")
-    mb._register(sp1, ir1); mb._register(sp2, ir2)
+    sp1, sp2 = mb._register(sp1, ir1), mb._register(sp2, ir2)
+    ir1, ir2 = sp1.air_ir, sp2.air_ir
     mlib = compile_air_metallib(mb.build_ir(), c)
     swz_bits, min_smem, xor_masks = (int(eff_plan.swizzle_bits) if eff_plan is not None else 0), (max(0, int(eff_plan.sram_bytes)) if eff_plan is not None else 0), _resolve_row_reduce_xor_masks(32)
     b_c2, n_c2 = max(1, int(prog.batch)), max(1, int(prog.n))
@@ -2977,7 +2983,7 @@ def compile_chunked_c2_affine_scan_air_metallib(
             sp, ir_t, "affine_scan", prog.monoid.alg_class, has_fwht64=ep_plan.has_fwht64, skip_fwht=ep_plan.skip_fwht,
             metallib_bytes=len(mlib), split_stage=si, min_smem=min_smem, xor_masks=xor_masks, swz_bits=swz_bits,
             launch_contract=KernelLaunchContract(
-                kernel_name=sp.name, required_block_dim=(32, 1, 1), min_smem_bytes=min_smem, min_ptr_align_bytes=16,
+                kernel_name=sp.name, effects=sp.effects, required_block_dim=(32, 1, 1), min_smem_bytes=min_smem, min_ptr_align_bytes=16,
                 launch_grid=c2_grid, arg_schema=tuple(sp.dyn_args), scratch_overrides=c2_sc,
             ),
         )

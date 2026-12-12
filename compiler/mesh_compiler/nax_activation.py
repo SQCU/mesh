@@ -52,7 +52,7 @@ def block_major_data(spec, st, rows, cacheline_bytes):
 
 
 def _streams(st: TransducerStratum, rows: int, spec: CodecTransducerSpec) -> StreamLayouts:
-    prefix = "a_" + st.stream_prefix.removeprefix("w_")
+    prefix = "a_" + st.stream_path
     k = st.k_len
     if st.stratum_kind == StratumKind.BF16:
         return ((prefix + "data", "bfloat", (rows, k)),)
@@ -90,7 +90,7 @@ def _coarse_streams(
     if st.residual_of is None or rad is None:
         return ()
     base = spec.strata[st.residual_of]
-    prefix = "a_" + base.stream_prefix.removeprefix("w_") + "coarse_"
+    prefix = "a_" + base.stream_path + "coarse_"
     _, scale = _streams(st, rows, spec)
     shape = ((rows + rad.row_pack - 1) // rad.row_pack, st.k_len)
     return (

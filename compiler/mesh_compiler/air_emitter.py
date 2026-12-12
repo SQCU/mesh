@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from .physical_types import StreamBinding, KernelEffects
+
 from .operation_types import ActivationKind, ScalarBinaryOp, ScalarCmpOp, ScalarUnaryOp
 
 from .codec_types import ExecCodomain, ScaleEncoding, StreamRole
@@ -136,7 +138,16 @@ class AirKernelSpec:
     strict_ieee: bool = False
     is_persistent: bool = False
     buf_contracts: Tuple[Tuple[str, int, int, bool], ...] = ()
+    workgroup_barrier: bool = False
+    cooperative_store: bool = False
+    embedded_traversal: bool = False
     packed_weight_streams: tuple[str, ...] = ()
+    stream_bindings: tuple[StreamBinding | None, ...] = ()
+    high_stratum: bool = False
+
+    @property
+    def effects(self) -> KernelEffects:
+        return KernelEffects(self.workgroup_barrier, self.cooperative_store, self.strict_ieee)
 
 
 # ---------------------------------------------------------------------------
@@ -1608,7 +1619,7 @@ class AirModuleBuilder:
                 f"  br label %g_pre\ng_pre:\n  br label %g_hdr\ng_hdr:\n  %g = phi i32 [ 0, %g_pre ], [ %g_n, %g_latch ]\n{phi_decls}  %g_dn = icmp uge i32 %g, {n_groups}\n  br i1 %g_dn, label %g_done, label %{g_hdr_tgt}\n"
                 f"{g_chk_ir}g_body:\n  %g64 = zext i32 %g to i64\n{stage1_ir}{''.join(stage2_lines)}  br label %g_latch\ng_latch:\n{''.join(latch_phis)}  %g_n = add nuw i32 %g, 1\n  br label %g_hdr, !llvm.loop !98\ng_done:\n{''.join(epi_lines)}  ret void\n}}\n"
             )
-            return self._register(AirKernelSpec(name, "air_dyn", max_wg, dyn_args=cb_args), ir)
+            return self._register(AirKernelSpec(name, "air_dyn", max_wg, dyn_args=cb_args, workgroup_barrier=True), ir)
 
         if ozaki_cfg is not None:
             from .ozaki_cyclotomic import build_ozaki_modulus_plans
@@ -1954,7 +1965,7 @@ class AirModuleBuilder:
                 f"{_ct_setup(ct_lo, '%c_raw', '%desc', desc_lo, '%nt', '%c_base', '%num_el', 'dlo')}\n{fhi_inits}{ntt_inits}{yacc_inits}"
                 f"{body_ir}done:\n  ret void\n}}\n"
             )
-            return self._register(AirKernelSpec(name, "air_dyn", max_wg, dyn_args=oz_args, strict_ieee=True), ir)
+            return self._register(AirKernelSpec(name, "air_dyn", max_wg, dyn_args=oz_args, strict_ieee=True, workgroup_barrier=True, embedded_traversal=True), ir)
 
         pwc = publish_wire_codec
         if pwc != ATOM_WIRE_BF16 and not _is_compressed_wire_codec(pwc):
@@ -2093,7 +2104,7 @@ class AirModuleBuilder:
                 for _sk0, _skl, w_arg, _sw_arg, _ba, _bw, _kw, _ga in eff_mr_strata:
                     dyn_args_list.append(("buf_r", "i8", w_arg))
             else:
-                w_mty = "bfloat" if is_bf16 else ("i8" if bnm["W_data"] == "W_pk" else "u8")
+                w_mty = "bfloat" if is_bf16 else ("i8" if is_mr else "u8")
                 dyn_args_list.append(("buf_r", w_mty, bnm["W_data"]))
         else:
             for _ks, _kl, micro, wpfx in eff_strata:
@@ -2209,6 +2220,7 @@ class AirModuleBuilder:
         lrow64, lcol64 = ("%lrow0_64" if row_pack > 1 else "%row0_64"), ("%lcol0_64" if col_pack > 1 else "%col0_64")
         out_col_v, out_col64 = ("%out_col0" if sparse_tiles else lcol_v), ("%out_col0_64" if sparse_tiles else lcol64)
         col_off_phys = n_col_offset // col_pack
+        use_nax_trav = False
         nax_qgrp_var: str | None = None
         if sparse_tiles:
             n_stride_phys = n_stride_w // col_pack
@@ -3047,7 +3059,12 @@ class AirModuleBuilder:
             f"{ct_lo.iter_loop('epi', '%epi_start', 'do_store', '%c_raw', '%num_el', '%nt', epi_body, ok_v='%ok')}\n"
             f"do_store:\n{do_store_ir}  ret void\n}}\n"
         )
-        return self._register(AirKernelSpec(name, eff_kind, max_wg, dyn_args=dyn_args), ir)
+        return self._register(AirKernelSpec(
+            name, eff_kind, max_wg, dyn_args=dyn_args, cooperative_store=eff_coop_store,
+            embedded_traversal=use_nax_trav, high_stratum=k_hi_i > 0, workgroup_barrier=bool(
+                tg_lut_preload or sparse_tiles or is_mr or has_tg_micro or slc_out or smb or uses_e4m3
+            ),
+        ), ir)
 
     def emit_splitk_reduce_f32_to_bf16(
         self, name: str, *, M: int, N: int, split_k: int,
@@ -3460,7 +3477,7 @@ class AirModuleBuilder:
             f"finalize:\n  br label %norm_hdr\n{ct_pv.iter_loop('norm', '%finalize', lse_done, '%o_raw', '%num_el_o', '%nt', norm_body, iv='%ni', ok_v='%nok')}\n"
             f"{lse_store_ir}\nexit:\n  ret void\n}}\n"
         )
-        return self._register(AirKernelSpec(name, kind, eff_wg, dyn_args=fa_args), ir)
+        return self._register(AirKernelSpec(name, kind, eff_wg, dyn_args=fa_args, workgroup_barrier=True), ir)
 
     def emit_monoid_split_combine(self, name: str, total_batch: int, Q_len: int, D_v: int, num_splits: int) -> AirKernelSpec:
         """L1 MonoidFold combine for ALG_C1_LIFTED (OnlineSoftmax) Split-KV partials."""

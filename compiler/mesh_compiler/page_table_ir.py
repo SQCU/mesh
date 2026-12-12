@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from .physical_types import BufferOwnership, BufferRef, BufferRole
+
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
@@ -69,7 +71,7 @@ def _nonneg(name: str, val: int) -> int:
 
 @dataclass(frozen=True)
 class BufferLifetime:
-    buf_id: str
+    buf_id: str | BufferRef
     size_bytes: int
     def_step: int
     last_use_step: int
@@ -296,10 +298,10 @@ def _allocate_compute_buffers(
     if not buffers:
         return {}, 0
     keys = (
-        (lambda b: (-b.aligned_size_bytes, -b.step_span, b.def_step, b.buf_id), True),
-        (lambda b: (b.def_step, -b.aligned_size_bytes, b.last_use_step, b.buf_id), False),
-        (lambda b: (b.def_step, -b.aligned_size_bytes, b.last_use_step, b.buf_id), True),
-        (lambda b: (-(b.aligned_size_bytes * max(1, b.step_span)), b.def_step, b.buf_id), True),
+        (lambda b: (-b.aligned_size_bytes, -b.step_span, b.def_step), True),
+        (lambda b: (b.def_step, -b.aligned_size_bytes, b.last_use_step), False),
+        (lambda b: (b.def_step, -b.aligned_size_bytes, b.last_use_step), True),
+        (lambda b: (-(b.aligned_size_bytes * max(1, b.step_span)), b.def_step), True),
     )
     return min((_pack_order(sorted(buffers, key=k), best_fit=bf, happens_before=happens_before) for k, bf in keys), key=lambda x: x[1])
 
@@ -315,7 +317,7 @@ def _select_remat_victim(active: Sequence[BufferLifetime], assigns: dict[str, tu
         or [b for b in elig if (a := assigns.get(b.buf_id)) is not None and a[0] + a[1] >= peak]
         or elig
     )
-    return min(contrib, key=lambda b: (float(b.remat_cost_us), -(b.aligned_size_bytes * max(1, b.step_span)), -b.aligned_size_bytes, b.buf_id))
+    return min(contrib, key=lambda b: (float(b.remat_cost_us), -(b.aligned_size_bytes * max(1, b.step_span)), -b.aligned_size_bytes))
 
 
 def _allocate_wave_slabs(slabs: Sequence[WaveSlabLifetime], *, retire_guard_waves: int, slab_align_bytes: int = 256) -> tuple[dict[str, tuple[int, int, int]], int, int]:
@@ -325,7 +327,7 @@ def _allocate_wave_slabs(slabs: Sequence[WaveSlabLifetime], *, retire_guard_wave
     free_at: list[int] = []
     max_sz: list[int] = []
     phys_of: dict[str, tuple[int, int]] = {}
-    for s in sorted(slabs, key=lambda x: (int(x.publish_wave), int(x.max_peer_retire_wave), -int(x.size_bytes), x.slab_id)):
+    for s in sorted(slabs, key=lambda x: (int(x.publish_wave), int(x.max_peer_retire_wave), -int(x.size_bytes))):
         pub, hor, sz = int(s.publish_wave), int(s.max_peer_retire_wave) + guard, _align_up(s.size_bytes, slab_align_bytes)
         nxt = max(hor, pub + 1)
         if (cands := [((0 if max_sz[i] >= sz else 1, abs(max_sz[i] - sz), i), i) for i, rdy in enumerate(free_at) if pub >= rdy]):
@@ -424,13 +426,13 @@ def pack_cooperative_page_table(
         cur = off + _align_up(p_sz[pid], p_al[pid]) if p_sz[pid] > 0 else cur
     p_bytes = _align_up(cur, page_sz)
     g_bufs: list[BufferLifetime] = []
-    b_orig: dict[str, tuple[str, str]] = {}
+    b_orig: dict[BufferRef, tuple[str, str]] = {}
     g_slabs: list[WaveSlabLifetime] = []
     s_by_id: dict[str, WaveSlabLifetime] = {}
     for prog in programs:
         ps = int(prog.phase_start)
         for b in prog.buffer_lifetimes:
-            gid = f"{prog.program_id}::{b.buf_id}"
+            gid = BufferRef(BufferOwnership.PROGRAM, prog.program_id, b.buf_id, BufferRole.TEMPORARY)
             if gid in b_orig:
                 raise ValueError(f"Duplicate buffer {gid!r}")
             b_orig[gid] = (prog.program_id, b.buf_id)
@@ -446,16 +448,16 @@ def pack_cooperative_page_table(
     guard = max(0, int(retire_guard_waves))
     # Joint spacetime arena: lower wave slabs as pinned BufferLifetimes so non-overlapping
     # compute buffers and transport slabs share arena offsets inside max_total_bytes.
-    slab_prefix = "__wave_slab__::"
+    slab_refs = {s.slab_id: BufferRef(BufferOwnership.WAVE, "", s.slab_id, BufferRole.SLAB) for s in g_slabs}
     slab_lts: list[BufferLifetime] = []
     for s in g_slabs:
         pub = int(s.publish_wave)
         ret = int(s.max_peer_retire_wave)
         end_w = max(pub, ret + guard - 1) if guard > 0 else max(pub, ret)
         slab_al = max(256, page_sz)
-        slab_lts.append(BufferLifetime(f"{slab_prefix}{s.slab_id}", max(slab_al, _align_up(s.size_bytes, slab_al)), pub, end_w, slab_al, pinned=True))
+        slab_lts.append(BufferLifetime(slab_refs[s.slab_id], max(slab_al, _align_up(s.size_bytes, slab_al)), pub, end_w, slab_al, pinned=True))
     all_joint = list(g_bufs) + slab_lts
-    active, remat = list(all_joint), list[str]()
+    active, remat = list(all_joint), list[BufferRef]()
     joint_assigns, peak = _allocate_compute_buffers(active, happens_before=happens_before)
     max_act_b = max(0, int(max_total_bytes) - p_bytes) if max_total_bytes is not None else None
     if max_act_b is not None:
@@ -463,11 +465,11 @@ def pack_cooperative_page_table(
             remat.append(victim.buf_id)
             active = [b for b in active if b.buf_id != victim.buf_id]
             joint_assigns, peak = _allocate_compute_buffers(active, happens_before=happens_before)
-    buf_assigns = {bid: v for bid, v in joint_assigns.items() if not bid.startswith(slab_prefix)}
+    buf_assigns = {bid: v for bid, v in joint_assigns.items() if bid.owner == BufferOwnership.PROGRAM}
     slab_off_to_idx: dict[int, int] = {}
     slab_assigns: dict[str, tuple[int, int, int]] = {}
     for s in g_slabs:
-        soff, _ssz = joint_assigns[f"{slab_prefix}{s.slab_id}"]
+        soff, _ssz = joint_assigns[slab_refs[s.slab_id]]
         pidx = slab_off_to_idx.setdefault(int(soff), len(slab_off_to_idx))
         slab_assigns[s.slab_id] = (pidx, int(soff), int(s.max_peer_retire_wave) + guard)
     n_phys = len(slab_off_to_idx)
@@ -488,7 +490,7 @@ def pack_cooperative_page_table(
         raise ValueError(f"CooperativePageTablePlan exceeded max_total_bytes ({total_pt} > {int(max_total_bytes)})")
     s_offs = {sid: p_bytes + int(off) for sid, (_pidx, off, _hor) in slab_assigns.items()}
     ratio = 1.0 if (unaliased == 0 and t_peak == 0) else float(unaliased) / float(max(1, t_peak))
-    remat_out = tuple(b_orig[gid][1] for gid in remat) if len(programs) == 1 else tuple(remat)
+    remat_out = tuple(b_orig[gid][1] for gid in remat) if len(programs) == 1 else tuple(f"{gid.program}::{gid.symbol}" for gid in remat)
     return CooperativePageTablePlan(tuple(p.program_id for p in programs), page_sz, p_bytes, t_peak, total_pt, unaliased, ratio, p_offs, pb_offs, s_offs, remat_out, n_phys, hor)
 
 

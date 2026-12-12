@@ -10,6 +10,9 @@ Single lowering & execution path::
 
 from __future__ import annotations
 
+from .node_annotations import SplitStage
+from .codec_types import StreamRole
+
 from .operation_types import BindingRole, CollectiveAlgebra, TransportKind
 
 from .operation_types import MonoidKind, StageRole, ScanDirection
@@ -352,17 +355,17 @@ def _infer_kernel_args(src: Any, sop: Any, solved: Any) -> list[Any]:
     if not pctypes and hasattr(src, "param_layout"):
         pctypes, pnames = tuple(_CUBIN_PARAM_CTYPE[p.kind] for p in src.param_layout.params), tuple(p.name for p in src.param_layout.params)
     tp, plan, tcfg = getattr(sop, "tile_program", None), getattr(sop, "plan", None), dict(getattr(src, "tile_config", ()) or ())
-    ep_p, meta, attrs = dict(getattr(getattr(tp, "epilogue", None), "params", ()) or ()), dict(getattr(tp, "metadata", ()) or ()), dict(getattr(sop, "attrs", ()) or ())
+    ep_p, meta, attrs = dict(getattr(getattr(tp, "epilogue", None), "params", ()) or ()), dict(getattr(tp, "metadata", ()) or ()), sop.attrs
     role = getattr(src, "stage_role", StageRole.NONE)
-    orig_tp = meta.get("split_original_prog") if int(meta.get("split_stage", 0) or 0) == 2 else None
+    orig_tp = tp.split_original_prog if tp is not None and tp.split_stage == SplitStage.FINAL else None
     dim_tp = orig_tp if orig_tp is not None else tp
     b, m, n, k = max(1, int(getattr(dim_tp, "batch", 1))), max(1, int(getattr(dim_tp, "m", 1))), max(1, int(getattr(dim_tp, "n", 1))), max(1, int(getattr(dim_tp, "k", 1)))
     sk = max(1, int(tcfg.get("split_k", tcfg.get("splits", getattr(plan, "split_factor", 1)))))
     nel = max(1, int(getattr(solved.edges.get(sop.out_edges[0]) if getattr(sop, "out_edges", ()) else None, "num_elems", b * m * n)))
     pn_low = {p.lower() for p in pnames}
-    rc_flags = int((attrs["flags"] if attrs.get("flags") is not None else meta.get("flags", (1 if meta.get("decay_aware", True) else 0) | (4 if meta.get("one_minus_decay", False) else 0))) or 0)
+    rc_flags = int((attrs.flags if attrs.flags is not None else meta.get("flags", (1 if meta.get("decay_aware", True) else 0) | (4 if meta.get("one_minus_decay", False) else 0))) or 0)
     def _fscalar(key: str, default: float, *aliases: str) -> float:
-        return next((float(sm[kc]) for kc in (key, *aliases) for sm in (ep_p, meta, attrs) if sm.get(kc) is not None), float(default))
+        return next((float(sm[kc]) for kc in (key, *aliases) for sm in (ep_p, meta) if sm.get(kc) is not None), float(next((getattr(attrs, k) for k in (key, *aliases) if getattr(attrs, k, None) is not None), default)))
     cep = resolve_canonical_epilogue(tp) if tp is not None else None
     in_l: Sequence[Any] = getattr(dim_tp, "inputs", ()) if dim_tp is not None else ()
     in0_s, in1_s = (getattr(in_l[0], "scale", None) if len(in_l) >= 1 else None), (getattr(in_l[1], "scale", None) if len(in_l) >= 2 else None)
@@ -383,12 +386,13 @@ def _infer_kernel_args(src: Any, sop: Any, solved: Any) -> list[Any]:
     if (idom := getattr(tp, "indirect_domain", None)) is not None:
         imode, gcnt = getattr(idom, "mode", ""), int(getattr(idom, "group_count", 1))
         if imode is IndirectMode.GROUPED_MOE: scalars["num_experts"] = gcnt
-        elif imode is IndirectMode.RAGGED_EP: scalars.update({"num_ranks": gcnt, "total_routed": int(m if (tr := attrs.get("total_routed", meta.get("total_routed", m))) is None else tr)})
+        elif imode is IndirectMode.RAGGED_EP: scalars.update({"num_ranks": gcnt, "total_routed": int(m if (tr := (attrs.total_routed if attrs.total_routed is not None else meta.get('total_routed', m))) is None else tr)})
         elif imode is IndirectMode.PAGED_KV:
-            scalars["batch_seqs"] = int(b if (bs := attrs.get("batch_seqs", meta.get("batch_seqs", b))) is None else bs)
-            if (mp := attrs.get("max_pages", meta.get("max_pages"))) is not None: scalars["max_pages"] = int(mp)
+            scalars["batch_seqs"] = int(b if (bs := (attrs.batch_seqs if attrs.batch_seqs is not None else meta.get('batch_seqs', b))) is None else bs)
+            if (mp := (attrs.max_pages if attrs.max_pages is not None else meta.get('max_pages'))) is not None: scalars["max_pages"] = int(mp)
     for ok in ("num_experts", "num_ranks", "total_routed", "batch_seqs", "max_pages", "vc_id", "sf_expert_stride", "slot_div_magic"):
-        if ok in attrs or (ok in meta and ok not in scalars): scalars[ok] = attrs[ok] if ok in attrs else meta[ok]
+        if (value := getattr(attrs, ok)) is not None: scalars[ok] = value
+        elif ok in meta and ok not in scalars: scalars[ok] = meta[ok]
     if (tx_e := extract_transfer_edge(sop)) is not None and "vc_id" not in scalars: scalars["vc_id"] = int(getattr(tx_e, "vc_id", 0))
     if len(in_l) >= 2 and getattr(in_l[1], "domain", None) is not None:
         for s_idx, spec in enumerate(getattr(in_l[1].domain, "strata", ()) or ()): scalars[f"k_s{s_idx}"] = int(getattr(spec, "col_extent", 0))
@@ -397,7 +401,7 @@ def _infer_kernel_args(src: Any, sop: Any, solved: Any) -> list[Any]:
         if ct == "ptr": args.append(0); continue
         raw_nm = pnames[idx] if idx < len(pnames) else ""
         if (nm := raw_nm.lower()) in scalars: val = scalars[nm]
-        elif raw_nm in attrs: val = attrs[raw_nm]
+        elif raw_nm in attrs.__dataclass_fields__ and getattr(attrs, raw_nm) is not None: val = getattr(attrs, raw_nm)
         elif raw_nm in meta: val = meta[raw_nm]
         else: raise UnsupportedMeshIROpError(f"Unknown SM120 scalar kernel parameter {raw_nm!r} (ctype={ct!r}) for op {getattr(sop, 'op_id', '?')!r} ({role!r})")
         args.append(float(val) if ct == "f32" else int(val))
@@ -496,9 +500,9 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
         pctypes = tuple(getattr(k_src, "param_ctypes", ()) or ())
         if pbinds := tuple(getattr(k_src, "ptr_bindings", ()) or ()):
             in_sp_b, out_sp_b = list[tuple[int, int]](), list[tuple[int, int]]()
-            op_attrs = dict(getattr(sop, "attrs", ()) or ())
-            partial_edge_map = dict(op_attrs.get("split_partial_edge_map") or ())
-            ep_in_edges = tuple(op_attrs.get("epilogue_in_edges") or ())
+            op_attrs = sop.attrs
+            partial_edge_map = dict(op_attrs.split_partial_edge_map or ())
+            ep_in_edges = tuple(op_attrs.epilogue_in_edges or ())
             w_edge, smap = resolve_weight_stream_map(sop, self.packed_weights)
             pidx_of = {nm: i for i, nm in enumerate(pnames)}
             max_in_idx = max((int(k) for _, r, k in pbinds if r == BindingRole.IN_EDGE), default=-1)
@@ -524,13 +528,13 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                         raise UnsupportedMeshIROpError(f"Op {sop.op_id!r} ptr_binding {pnm!r} needs scratch {key!r} but no resolve_scratch provided")
                     (in_sp_b if role == BindingRole.SCRATCH_IN else out_sp_b).append((sc_slot, pi))
                 elif role in (BindingRole.ACT_SCALE, BindingRole.ACT_SIDEBAND):
-                    sb_map = dict(op_attrs.get("act_sideband_edges") or ())
-                    sa_e = sb_map.get(key) or op_attrs.get(key)
+                    sb_map = dict(op_attrs.act_sideband_edges or ())
+                    sa_e = sb_map.get(key)
                     if not isinstance(sa_e, str) or not sa_e:
-                        if key in ("act_scale_edge", "row_scale"):
-                            sa_e = op_attrs.get("act_scale_edge") or sb_map.get("row_scale") or sb_map.get("blk64_scale")
-                        elif key in ("act_hi_edge", "hi_data"):
-                            sa_e = op_attrs.get("act_hi_edge") or sb_map.get("hi_data")
+                        if key in ("act_scale_edge", StreamRole.ROW_SCALE):
+                            sa_e = op_attrs.act_scale_edge or sb_map.get(StreamRole.ROW_SCALE) or sb_map.get(StreamRole.BLK64_SCALE)
+                        elif key in ("act_hi_edge", StreamRole.HI_DATA):
+                            sa_e = op_attrs.act_hi_edge or sb_map.get(StreamRole.HI_DATA)
                     if not isinstance(sa_e, str) or not sa_e:
                         raise UnsupportedMeshIROpError(f"Op {sop.op_id!r} ptr_binding {pnm!r} missing required sideband {key!r}")
                     in_sp_b.append((ensure_slot(sa_e), pi))
@@ -564,16 +568,16 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
             return in_sp_b[:8], out_sp_b[:4]
         ptr_idx = [i for i, ct in enumerate(pctypes) if ct == "ptr"] or list(range(len(s_in) + len(s_out)))
         out_p, weight_p = frozenset(getattr(k_src, "output_param_names", ()) or ()), frozenset(getattr(k_src, "weight_param_names", ()) or ())
-        w_cands = {pnames[pi] for pi in ptr_idx if pi < len(pnames) and pnames[pi].startswith("w_") and (not weight_p or pnames[pi] in weight_p)}
         w_edge, smap = resolve_weight_stream_map(sop, self.packed_weights)
+        w_cands = {f"w_{stream}": stream for stream in smap if not weight_p or f"w_{stream}" in weight_p}
         if w_edge is not None and w_cands and (smap or self.packed_weights is not None):
             in_sp_l, out_sp_l, ic, oc = list[tuple[int, int]](), list[tuple[int, int]](), 0, 0
             for pi in ptr_idx:
                 pnm = pnames[pi] if pi < len(pnames) else ""
                 is_out = (pnm in out_p) if out_p else (pnm in ("O", "Y", "partial", "out", "out_base", "out_carry_q", "out_carry_sc"))
-                if pnm in w_cands and pnm[2:] in smap:
-                    soff, slen = smap[pnm[2:]]
-                    st_slot = ensure_slot(f"{w_edge}__stream__{pnm[2:]}", alias_base=s_in[1], alias_off=soff)
+                if pnm in w_cands and w_cands[pnm] in smap:
+                    soff, slen = smap[w_cands[pnm]]
+                    st_slot = ensure_slot(f"{w_edge}__stream__{w_cands[pnm]}", alias_base=s_in[1], alias_off=soff)
                     slot_bytes[st_slot] = max(4, slen)
                     in_sp_l.append((st_slot, pi))
                     ic = max(ic, 2)
@@ -597,14 +601,14 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
         return in_sp[:8], out_sp
 
     def _emit_transfer_op(self, sop: Any, op_idx: int, tx: Any, solved: Any, receipt: Any, ensure_slot: Callable[..., int], alloc_staging_slot: Callable[..., int], alloc_peer_ipc_slot: Callable[..., tuple[dict[int, tuple[int, int]], int, int]], active_lanes: dict[int, int], op_lane: dict[str, int], join_mask: int, emit_join: Callable[[int], None], descs: list[Any], colls: list[SM120CollectiveBinding], *, op_plan: Any = None, epilogue_fusion: CrossingEpilogueFusion | None = None) -> None:
-        attrs = dict(getattr(sop, "attrs", ()) or ())
+        attrs = sop.attrs
         cex, solved_wc = discharge_transfer_receipt(receipt, sop.op_id, world_size=self.world_size)
         in_s = ensure_slot(sop.in_edges[0]) if sop.in_edges else 0
         out_s = ensure_slot(sop.out_edges[0]) if sop.out_edges else in_s
         self_sync = bool(getattr(op_plan, "self_sync_prev", False)) if op_plan is not None else False
         if not self_sync:
             emit_join(join_mask | ((1 << (active_lanes[in_s] - 1)) if in_s in active_lanes else 0))
-        wc = solved_wc if solved_wc is not None else (getattr(tx, "codec", None) or attrs.get("wire_codec_expr") or attrs.get("wire_codec"))
+        wc = solved_wc if solved_wc is not None else (getattr(tx, "codec", None) or attrs.wire_codec_expr or attrs.wire_codec)
         if wc is None:
             raise UnsupportedMeshIROpError(f"Transfer op {sop.op_id!r} missing solved wire_codec (got {wc!r}; silent bf16 fallback forbidden)")
         rows_pre, cols_pre = resolve_transfer_rows_cols(sop, solved, tx)
@@ -619,9 +623,9 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                 descs.append(self._build_cu_func_op_desc(_make_copy_bytes_kernel_source(), grid=(max(1, (cp_nb + 63) // 64), 1, 1), block=(64, 1, 1), args=[0, 0, int(cp_nb)], in_slot_params=[(in_s, 0)], out_slot_params=[(out_s, 1)], stream_lane=0))
             return
         transfer = sop.tile_program.op
-        raw_mon = transfer.reduction(attrs.get("monoid_kind"))
+        raw_mon = transfer.reduction(attrs.monoid_kind)
         tp_mon = getattr(getattr(sop, "tile_program", None), "monoid", None)
-        combine_ir = transfer.combine or getattr(tx, "combine_ir", None) or attrs.get("combine_ir") or (getattr(tp_mon, "resolved_combine_ir", None) if tp_mon is not None else None)
+        combine_ir = transfer.combine or getattr(tx, "combine_ir", None) or attrs.combine_ir or (getattr(tp_mon, "resolved_combine_ir", None) if tp_mon is not None else None)
         from .algebra import (
             AFFINE_SCAN_COMBINE_IR, MATRIX_SCAN_COMBINE_IR, MAX_COMBINE_IR, MIN_COMBINE_IR,
             ONLINE_LSE_COMBINE_IR, ONLINE_SOFTMAX_COMBINE_IR, OVERWRITE_COMBINE_IR,
@@ -636,11 +640,11 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
         if is_custom_or_matrix_ir:
             from .sm120_jit_codegen import emit_sm120_monoid_fold_cuda
             eff_cir = combine_ir if combine_ir is not None else MATRIX_SCAN_COMBINE_IR
-            mat_k_v = max(2, int(attrs.get("mat_k") or attrs.get("D_k") or rows)) if is_matrix_scan_ir else 0
-            if attrs.get("carrier_vec_len") is not None:
-                cvec_v = int(attrs["carrier_vec_len"])
-            elif is_matrix_scan_ir and attrs.get("D_v") is not None:
-                cvec_v = int(attrs["D_v"])
+            mat_k_v = max(2, int(attrs.mat_k or attrs.D_k or rows)) if is_matrix_scan_ir else 0
+            if attrs.carrier_vec_len is not None:
+                cvec_v = int(attrs.carrier_vec_len)
+            elif is_matrix_scan_ir and attrs.D_v is not None:
+                cvec_v = int(attrs.D_v)
             elif is_matrix_scan_ir and cols > mat_k_v * mat_k_v and ((cols - mat_k_v * mat_k_v) % mat_k_v) == 0:
                 cvec_v = (cols - mat_k_v * mat_k_v) // mat_k_v
             else:
@@ -659,17 +663,17 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
         aux_row_bytes = int(getattr(tp_mon, "aux_bytes_per_row", 0) or (getattr(combine_ir, "scalar_carrier_bytes", 0) if combine_ir is not None else 0))
         if aux_in_s >= 0 and aux_row_bytes <= 0:
             aux_row_bytes = 4
-        if mid == MonoidKind.AFFINE_SCAN and not bool(attrs.get("is_block_scalar_gain", True)):
+        if mid == MonoidKind.AFFINE_SCAN and not bool((attrs.is_block_scalar_gain if attrs.is_block_scalar_gain is not None else True)):
             aux_row_bytes = max(aux_row_bytes, int(cols) * 4)
-        is_fwd_scan = str(attrs.get("scan_direction", "forward")).lower() != ScanDirection.REVERSE
+        is_fwd_scan = str((attrs.scan_direction if attrs.scan_direction is not None else 'forward')).lower() != ScanDirection.REVERSE
         base_tile_flags = 0
         if mid == MonoidKind.AFFINE_SCAN:
-            if not bool(attrs.get("is_block_scalar_gain", True)):
+            if not bool((attrs.is_block_scalar_gain if attrs.is_block_scalar_gain is not None else True)):
                 base_tile_flags |= int(TileFlags.C2_DIAG_GAIN)
         elif mid in (MonoidKind.ONLINE_SOFTMAX, MonoidKind.ONLINE_LSE):
-            if bool(attrs.get("lse_base_e", True)):
+            if bool((attrs.lse_base_e if attrs.lse_base_e is not None else True)):
                 base_tile_flags |= int(TileFlags.LSE_BASE_E)
-        vc = int(getattr(tx, "vc_id", attrs.get("vc_id", op_idx)) or 0)
+        vc = int(getattr(tx, "vc_id", (attrs.vc_id if attrs.vc_id is not None else op_idx)) or 0)
         plan_sid = int(getattr(op_plan, "stream_id", 0) or 0) if op_plan is not None else 0
         lane = ((plan_sid - 1) % SM120_GRAPH_MAX_AUX_STREAMS) + 1 if plan_sid > 0 else ((vc % SM120_GRAPH_MAX_AUX_STREAMS) + 1)
         tx_kind = transfer.collective_kind.canonical
@@ -716,7 +720,7 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
             or (discharged_xport if isinstance(discharged_xport, str) else "")
             or ""
         ).strip().lower()
-        sop_attrs_d = dict(getattr(sop, "attrs", ()) or ())
+        sop_attrs_d = sop.attrs
         fab_links = tuple(getattr(getattr(solved, "fabric", None), "links", ()) or ())
         solved_parts = tuple(getattr(solved, "participants", ()) or ())
         def _rank_nd(r: int) -> tuple[int, int]:
@@ -759,7 +763,7 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
             return None
         explicit_op_nic = bool(
             TransportKind(getattr(tx, "transport_kind", "")) in _nic_transports
-            or TransportKind(sop_attrs_d.get("transport_kind", "")) in _nic_transports
+            or TransportKind((sop_attrs_d.transport_kind if sop_attrs_d.transport_kind is not None else '')) in _nic_transports
             or TransportKind(dx_kind) in _nic_transports
         )
         any_stage_used_nic = False
@@ -1365,10 +1369,6 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
             for c in cands:
                 if c in self.page_table_slab_offsets:
                     return c
-            sfx = f"::__slab_{oid}"
-            for k in self.page_table_slab_offsets:
-                if k.endswith(sfx):
-                    return k
             return None
 
         def _carve_from_op_slab(slab_op_id: str | None, nbytes: int) -> int | None:
@@ -1480,10 +1480,10 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
             self._execution_schedule: DagExecutionSchedule = sched
             self._concurrent_overlaps: int = int(sched.concurrent_overlaps)
             for op_idx, sop in enumerate(solved.ops):
-                tx, op_attrs = extract_transfer_edge(sop), dict(getattr(sop, "attrs", ()) or ())
+                tx, op_attrs = extract_transfer_edge(sop), sop.attrs
                 op_plan = sched.op_plans.get(str(sop.op_id))
                 plan_sid = int(getattr(op_plan, "stream_id", 0) or 0) if op_plan is not None else 0
-                dst_lane = (((plan_sid - 1) % SM120_GRAPH_MAX_AUX_STREAMS) + 1 if plan_sid > 0 else ((int(getattr(tx, "vc_id", op_attrs.get("vc_id", op_idx)) or 0) % SM120_GRAPH_MAX_AUX_STREAMS) + 1)) if tx is not None else ((((plan_sid - 1) % SM120_GRAPH_MAX_AUX_STREAMS) + 1) if plan_sid > 0 else 0)
+                dst_lane = (((plan_sid - 1) % SM120_GRAPH_MAX_AUX_STREAMS) + 1 if plan_sid > 0 else ((int(getattr(tx, "vc_id", (op_attrs.vc_id if op_attrs.vc_id is not None else op_idx)) or 0) % SM120_GRAPH_MAX_AUX_STREAMS) + 1)) if tx is not None else ((((plan_sid - 1) % SM120_GRAPH_MAX_AUX_STREAMS) + 1) if plan_sid > 0 else 0)
                 join_mask = 0
                 if op_plan is not None:
                     for ws_id in op_plan.wait_streams:

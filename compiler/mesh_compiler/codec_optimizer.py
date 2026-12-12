@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from .physical_types import TransformSide, PanelLayout
+
 from .codec_types import Direction, ExecCodomain, ExecutionMode, StreamRole
 
 import heapq, math, os, tempfile, time
@@ -1989,18 +1991,18 @@ def measure_nax_contraction_moments(
     inputs = a, w
     for side, x in enumerate(inputs):
         rows = max(1, workspace // (4*k))
-        for layout in ("source",) if identity else ("source", "ordered"):
+        for layout in (PanelLayout.SOURCE,) if identity else (PanelLayout.SOURCE, PanelLayout.ORDERED):
             base = reserve(len(x)*k*4)
             offsets[layout, side, 0] = base
             for start in range(0, len(x), rows):
                 raw = x[start:start+rows].float()
-                host = (raw if layout == "source" else raw.index_select(1, perm)).contiguous().cpu()
+                host = (raw if layout == PanelLayout.SOURCE else raw.index_select(1, perm)).contiguous().cpu()
                 region(base + start*k*4, host.numel()*4)[:] = memoryview(host.numpy()).cast("B")
                 del raw, host
 
     def source(side, row, rows, sorted_k):
         end = min(len(inputs[side]), row+rows)
-        key = "ordered" if sorted_k and not identity else "source"
+        key = PanelLayout.ORDERED if sorted_k and not identity else PanelLayout.SOURCE
         return fetch((key, side, 0), (end-row, k), row*k)
 
     # For each K block concatenate the bilinear error factors along K.
@@ -2351,10 +2353,10 @@ def measure_operand_moments(
     return measure_2d_operand_moments(t2, norm_weight=norm_weight, act_rms=act_rms, sample_rows=sample_rows)
 
 
-def absorb_fwht64_into_linear_weight(weight: torch.Tensor, *, side: str = "in", norm_weight: torch.Tensor | None = None, allow_high_dr_fold: bool = False, max_norm_dynamic_range: float = 16.0) -> torch.Tensor:
+def absorb_fwht64_into_linear_weight(weight: torch.Tensor, *, side: TransformSide = TransformSide.IN, norm_weight: torch.Tensor | None = None, allow_high_dr_fold: bool = False, max_norm_dynamic_range: float = 16.0) -> torch.Tensor:
     from .eager_guard import allow_compiler_frontend
-    if weight.ndim < 2 or side not in ("in", "out", "both"): raise ValueError(f"Invalid weight.ndim={weight.ndim} or side={side!r}")
-    if norm_weight is not None and side == "out": raise ValueError("norm_weight requires side in ('in', 'both')")
+    if weight.ndim < 2 or side not in (TransformSide.IN, TransformSide.OUT, TransformSide.BOTH): raise ValueError(f"Invalid weight.ndim={weight.ndim} or side={side!r}")
+    if norm_weight is not None and side == TransformSide.OUT: raise ValueError("norm_weight requires side in ('in', 'both')")
     with allow_compiler_frontend("codec_optimizer.absorb_linear"):
         w = weight.float()
         if norm_weight is not None:
@@ -2369,8 +2371,8 @@ def absorb_fwht64_into_linear_weight(weight: torch.Tensor, *, side: str = "in", 
                         "price via measure_2d_operand_moments / solve_compositional_codec_dp or keep norm unfolded in LogRangeCode"
                     )
             w = w * nw_f.reshape((1,) * (w.ndim - 1) + (w.shape[-1],))
-        if side in ("in", "both"): w = fwht64_blocks(w, dim=-1)
-        if side in ("out", "both"): w = fwht64_blocks(w, dim=-2)
+        if side in (TransformSide.IN, TransformSide.BOTH): w = fwht64_blocks(w, dim=-1)
+        if side in (TransformSide.OUT, TransformSide.BOTH): w = fwht64_blocks(w, dim=-2)
         return w.to(weight.dtype).contiguous()
 
 def pack_weights_for_solved_graph(
@@ -2473,8 +2475,8 @@ def pack_weights_for_solved_graph(
             if w_raw.ndim == 2 and out_axis_len >= 64 and (out_axis_len % 64) == 0:
                 consumer_out_bases: list[tuple[OrthoBasis, bool] | None] = []
                 for op in solved.ops:
-                    op_a = dict(op.attrs)
-                    eff_out_edges = tuple(op_a.get("split_final_out_edges") or op.out_edges)
+                    op_a = op.attrs
+                    eff_out_edges = tuple(op_a.split_final_out_edges or op.out_edges)
                     if ename in op.in_edges and eff_out_edges and (oe := solved.edges.get(eff_out_edges[0])) is not None:
                         if oe.state.is_fwht64:
                             if isinstance(oe.state.basis, Fwht64Basis):
@@ -2497,7 +2499,7 @@ def pack_weights_for_solved_graph(
                         w_raw = _apply_ortho_torch(w_raw.float().transpose(0, 1).contiguous(), out_ob, inverse=out_tr).transpose(0, 1).contiguous().to(w_raw.dtype)
             cexpr = (
                 ((codec_exprs.get(ename) or codec_exprs.get(rec_sd_key)) if codec_exprs else None)
-                or next((ce for op in solved.ops if ename in op.in_edges for ce in (getattr(op.tile_program, "weight_codec", None), dict(op.attrs).get("weight_codec"), dict(op.attrs).get("codec_expr"), getattr(op.orig_ir_node, "attrs", {}).get("weight_codec") if op.orig_ir_node else None, getattr(op.orig_ir_node, "attrs", {}).get("codec_expr") if op.orig_ir_node else None) if isinstance(ce, CodecExpr)), None)
+                or next((ce for op in solved.ops if ename in op.in_edges for ce in (getattr(op.tile_program, "weight_codec", None), op.attrs.weight_codec, op.attrs.codec_expr, op.orig_ir_node.attrs.weight_codec if op.orig_ir_node else None, op.orig_ir_node.attrs.codec_expr if op.orig_ir_node else None) if isinstance(ce, CodecExpr)), None)
                 or (st.codec if isinstance(st.codec, CodecExpr) else None)
             )
             is_plain_atom = cexpr is None or (isinstance((unw_c := cexpr.unwrap_transforms()).core, ca.CodecAtom) and unw_c.core.kind in (AtomKind.ZERO, AtomKind.BF16, AtomKind.FP32) and not any(not g.folded_into_norm for g in unw_c.gauges))
@@ -2583,7 +2585,7 @@ def pack_weights_for_solved_graph(
                                 ww_f = _apply_ortho_torch(ww_f, b_in, inverse=b_tr)
                         ww, did_fwht = ww_f.to(w_raw.dtype).contiguous(), True
                     else:
-                        ww, did_fwht = (absorb_fwht64_into_linear_weight(w_raw, side="out" if all_tb_false else "in") if w_raw.ndim >= 2 else fwht64_blocks(w_raw, dim=-1)), True
+                        ww, did_fwht = (absorb_fwht64_into_linear_weight(w_raw, side=TransformSide.OUT if all_tb_false else TransformSide.IN) if w_raw.ndim >= 2 else fwht64_blocks(w_raw, dim=-1)), True
                 else:
                     ww, did_fwht = w_raw, bool(out_had_basis is not None)
                 if did_fwht: fwht_edges.append(ename)

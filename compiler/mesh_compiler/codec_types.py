@@ -50,6 +50,8 @@ class ExecutionMode(_Token):
 class StreamRole(_Token):
     DATA = "data"
     HI_DATA = "hi_data"
+    NV4_DATA = "act_nv4_data"
+    NV4_SCALE = "act_nv4_scale"
     BLK64_SCALE = "blk64_scale"
     ROW_SCALE = "row_scale"
     SCALE = "scale"

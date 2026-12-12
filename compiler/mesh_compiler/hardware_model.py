@@ -5,6 +5,8 @@ and closed-form roofline, tiling, and transport solvers.
 
 from __future__ import annotations
 
+from .physical_types import MappingKind, MemoryModel, DomainBindingRecipe, EngineKind
+
 import glob, hashlib, json, math, os, subprocess, sys
 from collections import deque
 from collections.abc import Mapping, Sequence
@@ -14,7 +16,7 @@ from functools import lru_cache, wraps
 from pathlib import Path
 from typing import Any
 
-from .operation_types import CollectiveAlgebra
+from .operation_types import CollectiveAlgebra, TransportKind
 from .topology import DirectedLink, TopologyGraph
 
 def _to_json_val(v: Any) -> Any:
@@ -28,12 +30,14 @@ def _dc_to_dict(obj: Any) -> dict[str, Any]:
 
 def _dc_from_dict(cls: type, data: Mapping[str, Any], extra: Mapping[str, Any] | None = None) -> Any:
     casts: dict[str, Any] = {
+        "memory_model": MemoryModel, "mapping_kind": MappingKind, "domain_binding_recipe": DomainBindingRecipe,
+        "engine_id": EngineKind, "src_engine": EngineKind, "dst_engine": EngineKind,
         "operand": HwOperand, "accum_operand": HwOperand, "cu": ComputeUnitArch.from_dict,
         "mma_units": lambda v: tuple(MmaUnitSpec.from_dict(m) for m in v), "dies": lambda v: tuple(DieArch.from_dict(d) for d in v),
         "inter_die_links": lambda v: tuple(DirectedLink(lk["src"], lk["dst"], int(lk["cables"]), float(lk["rate_gbs"]), float(lk["latency_us"])) for lk in v),
         "max_grid_dims": lambda v: (int(v[0]), int(v[1]), int(v[2])), "engines": lambda v: tuple(EngineSpec.from_dict(e) for e in v),
-        "handoff_matrix": lambda v: tuple(EngineHandoffSpec.from_dict(h) for h in v), "direct_doorbell_targets": lambda v: tuple(str(x) for x in v),
-        "direct_doorbell_edges": lambda v: tuple((str(a), str(b)) for a, b in v),
+        "handoff_matrix": lambda v: tuple(EngineHandoffSpec.from_dict(h) for h in v), "direct_doorbell_targets": lambda v: tuple(EngineKind(x) for x in v),
+        "direct_doorbell_edges": lambda v: tuple((EngineKind(a), EngineKind(b)) for a, b in v),
         "die_fabric": DieFabricCaps.from_dict, "die_dma_affinity": lambda v: tuple(int(x) for x in v),
         "tg_placement": TGPlacementLaw.from_dict, "cycle": lambda v: tuple(int(x) for x in v),
         "execution_contract": ExecutionContract.from_dict,
@@ -82,7 +86,7 @@ class ComputeUnitArch:
 class DieArch:
     cu: ComputeUnitArch; cus_per_die: int; subdivisions: int; l2_partitions: int; l2_bytes: int; l2_bw_gbs: float
     coherence_line_bytes: int; dram_bytes: int; dram_bw_gbs: float; clock_ghz: float
-    memory_model: str = "unified_zero_copy"; host_dma_bw_gbs: float = 0.0; l2_latency_ns: float = 28.0; l2_compute_overlap: bool = True
+    memory_model: MemoryModel = MemoryModel.UNIFIED_ZERO_COPY; host_dma_bw_gbs: float = 0.0; l2_latency_ns: float = 28.0; l2_compute_overlap: bool = True
     slc_bytes: int = 0; slc_bw_gbs: float = 0.0; slc_latency_ns: float = 42.0; dram_latency_ns: float = 95.0
     p_cores: int = 0; e_cores: int = 0; cpu_clock_ghz: float = 4.0
     cpu_l1d_bytes: int = 131072; cpu_l1d_latency_ns: float = 1.0; cpu_l2_bytes: int = 16777216; cpu_l2_latency_ns: float = 5.0
@@ -103,26 +107,29 @@ class DieArch:
 
 @dataclass(frozen=True)
 class EngineSpec:
-    engine_id: str; peak_fp16_tflops: float; peak_i8_tops: float; dram_bw_eff: float; launch_alpha_us: float; direct_doorbell_targets: tuple[str, ...] = ()
+    engine_id: EngineKind; peak_fp16_tflops: float; peak_i8_tops: float; dram_bw_eff: float; launch_alpha_us: float; direct_doorbell_targets: tuple[EngineKind, ...] = ()
     to_dict = _dc_to_dict
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> EngineSpec: return _dc_from_dict(cls, data)
 
 @dataclass(frozen=True)
 class EngineHandoffSpec:
-    src_engine: str; dst_engine: str; alpha_us: float; bw_gbs: float = math.inf; sync_domain: str = "compute_barrier"
+    src_engine: EngineKind; dst_engine: EngineKind; alpha_us: float; bw_gbs: float = math.inf; sync_domain: str = "compute_barrier"
     to_dict = _dc_to_dict
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> EngineHandoffSpec: return _dc_from_dict(cls, data)
 
-def isa_engine_id(isa: Any) -> str:
-    v = str(getattr(isa, "value", isa) or "").strip().lower()
-    if v == "python_ref": return "python"
-    return "ane" if "ane" in v else ("sme2" if ("sme2" in v or "sme" in v) else "gpu")
+def isa_engine_id(isa: Any) -> EngineKind:
+    from .tile_monoid_ir import LoweringISA
+    return {
+        LoweringISA.APPLE_ANE: EngineKind.ANE,
+        LoweringISA.APPLE_SME2: EngineKind.SME2,
+        LoweringISA.PYTHON_REF: EngineKind.PYTHON,
+    }.get(isa, EngineKind.GPU)
 
 @dataclass(frozen=True)
 class TGPlacementLaw:
-    mapping_kind: str = "uniform"
+    mapping_kind: MappingKind = MappingKind.UNIFORM
     block_tgs: int = 1
     cycle: tuple[int, ...] = (0,)
     phase_blocks: int = 0
@@ -135,23 +142,23 @@ class TGPlacementLaw:
 
     def domain_of_tg(self, tg_id: int, grid_tgs: int, coherence_domains: int) -> int:
         doms = max(1, int(coherence_domains))
-        if doms <= 1 or self.mapping_kind == "uniform":
+        if doms <= 1 or self.mapping_kind == MappingKind.UNIFORM:
             return 0
         t = max(0, int(tg_id))
-        if self.mapping_kind == "block_cycle":
+        if self.mapping_kind == MappingKind.BLOCK_CYCLE:
             b = max(1, int(self.block_tgs))
             cyc = self.cycle if self.cycle else tuple(range(doms))
             return int(cyc[((t // b) + int(self.phase_blocks)) % len(cyc)]) % doms
-        if self.mapping_kind == "hardware_probe":
+        if self.mapping_kind == MappingKind.HARDWARE_PROBE:
             b = max(1, int(self.block_tgs))
             if int(grid_tgs) <= b:
                 cyc = self.cycle if self.cycle else tuple(range(doms))
                 return int(cyc[int(self.phase_blocks) % len(cyc)]) % doms
             return -1
-        if self.mapping_kind == "contiguous":
+        if self.mapping_kind == MappingKind.CONTIGUOUS:
             chunk = max(1, (max(1, int(grid_tgs)) + doms - 1) // doms)
             return min(doms - 1, t // chunk)
-        if self.mapping_kind == "explicit_affinity":
+        if self.mapping_kind == MappingKind.EXPLICIT_AFFINITY:
             cyc = self.cycle if self.cycle else tuple(range(doms))
             return int(cyc[t % len(cyc)]) % doms
         return -1
@@ -159,12 +166,12 @@ class TGPlacementLaw:
     def domain_tg_counts(self, grid_tgs: int, coherence_domains: int) -> tuple[int, ...]:
         doms = max(1, int(coherence_domains))
         g = max(0, int(grid_tgs))
-        if doms <= 1 or self.mapping_kind == "uniform":
+        if doms <= 1 or self.mapping_kind == MappingKind.UNIFORM:
             return (g,) + (0,) * (doms - 1)
         counts = [0] * doms
         if g <= 0:
             return tuple(counts)
-        if self.mapping_kind == "block_cycle":
+        if self.mapping_kind == MappingKind.BLOCK_CYCLE:
             b = max(1, int(self.block_tgs))
             cyc = self.cycle if self.cycle else tuple(range(doms))
             clen = len(cyc)
@@ -179,7 +186,7 @@ class TGPlacementLaw:
             if rem > 0:
                 counts[int(cyc[(ph + rem_blocks) % clen]) % doms] += rem
             return tuple(counts)
-        if self.mapping_kind == "contiguous":
+        if self.mapping_kind == MappingKind.CONTIGUOUS:
             chunk = max(1, (g + doms - 1) // doms)
             left = g
             for d_id in range(doms):
@@ -187,7 +194,7 @@ class TGPlacementLaw:
                 counts[d_id] = take
                 left -= take
             return tuple(counts)
-        if self.mapping_kind == "explicit_affinity":
+        if self.mapping_kind == MappingKind.EXPLICIT_AFFINITY:
             cyc = self.cycle if self.cycle else tuple(range(doms))
             clen = len(cyc)
             q, r = divmod(g, clen)
@@ -197,7 +204,7 @@ class TGPlacementLaw:
             for j in range(r):
                 counts[int(cyc[j]) % doms] += 1
             return tuple(counts)
-        if self.mapping_kind == "hardware_probe":
+        if self.mapping_kind == MappingKind.HARDWARE_PROBE:
             b = max(1, int(self.block_tgs))
             cyc = self.cycle if self.cycle else tuple(range(doms))
             clen = len(cyc)
@@ -218,11 +225,11 @@ class TGPlacementLaw:
 
     def max_single_domain_tgs(self, coherence_domains: int) -> int:
         doms = max(1, int(coherence_domains))
-        if doms <= 1 or self.mapping_kind in ("uniform", "explicit_affinity"):
+        if doms <= 1 or self.mapping_kind in (MappingKind.UNIFORM, MappingKind.EXPLICIT_AFFINITY):
             return 0
-        if self.mapping_kind == "hardware_probe":
+        if self.mapping_kind == MappingKind.HARDWARE_PROBE:
             return max(1, int(self.block_tgs))
-        if self.mapping_kind == "block_cycle":
+        if self.mapping_kind == MappingKind.BLOCK_CYCLE:
             b = max(1, int(self.block_tgs))
             cyc = self.cycle if self.cycle else tuple(range(doms))
             clen = len(cyc)
@@ -235,7 +242,7 @@ class TGPlacementLaw:
                 else:
                     break
             return 0 if run >= clen else (run * b)
-        if self.mapping_kind == "contiguous":
+        if self.mapping_kind == MappingKind.CONTIGUOUS:
             return 0 if self.controllable_via_api else 1
         return 1
 
@@ -245,14 +252,14 @@ class ExecutionContract:
     single_dispatch_spans_domains: bool = True
     concurrent_overlap_permitted: bool = True
     cross_dispatch_coresidency_guaranteed: bool = False
-    domain_binding_recipe: str = "none"
+    domain_binding_recipe: DomainBindingRecipe = DomainBindingRecipe.NONE
     domain_cluster_group_ids: tuple[int, ...] = ()
     cluster_groups_per_domain: int = 1
     to_dict = _dc_to_dict
 
     @property
     def supports_domain_binding(self) -> bool:
-        return self.bindable_domains == "single_domain" and self.domain_binding_recipe != "none" and bool(self.domain_cluster_group_ids)
+        return self.bindable_domains == "single_domain" and self.domain_binding_recipe != DomainBindingRecipe.NONE and bool(self.domain_cluster_group_ids)
 
     @property
     def supports_independent_domain_megakernels(self) -> bool:
@@ -372,7 +379,7 @@ class NodeArch:
     inter_die_links: tuple[DirectedLink, ...] = (); inter_die_coherence_penalty_us: float = 0.0; inter_die_bw_efficiency: float = 0.85
     launch_alpha_us: float = 2.0; mem_bw_efficiency: float = 0.86
     max_grid_dims: tuple[int, int, int] = (0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF); fwht_quantum: int = 64
-    direct_doorbell_edges: tuple[tuple[str, str], ...] = (("gpu", "gpu"), ("gpu", "dma_nhi"), ("dma_nhi", "gpu"))
+    direct_doorbell_edges: tuple[tuple[EngineKind, EngineKind], ...] = ((EngineKind.GPU, EngineKind.GPU), (EngineKind.GPU, EngineKind.DMA_NHI), (EngineKind.DMA_NHI, EngineKind.GPU))
     os_dispatch_trap_us: float = 140.0; engines: tuple[EngineSpec, ...] = (); handoff_matrix: tuple[EngineHandoffSpec, ...] = ()
     die_fabric: DieFabricCaps = DieFabricCaps()
     supported_isas: tuple[str, ...] = ("python_ref",)
@@ -399,22 +406,22 @@ class NodeArch:
     def supports_mma(self, operand: HwOperand) -> bool: return self.mma_tflops(operand) > 0.0
     def best_mma_operand(self, candidates: Sequence[HwOperand]) -> HwOperand | None:
         return max(sup, key=self.mma_tflops) if (sup := [op for op in candidates if self.supports_mma(op)]) else None
-    def engine_spec(self, engine_id: str) -> EngineSpec | None:
-        eid = str(engine_id).strip().lower()
+    def engine_spec(self, engine_id: EngineKind) -> EngineSpec | None:
+        eid = engine_id
         if (explicit := next((e for e in self.engines if e.engine_id == eid), None)) is not None: return explicit
-        if eid == "gpu":
+        if eid == EngineKind.GPU:
             f16 = self.mma_tflops(HwOperand.BF16) or self.mma_tflops(HwOperand.F16) or self.alu_f32_tflops
-            return EngineSpec("gpu", f16, self.mma_tflops(HwOperand.I8) or f16, self.mem_bw_efficiency, self.launch_alpha_us, tuple(d for s, d in self.direct_doorbell_edges if s == "gpu"))
-        if eid == "ane" and (f16 := sum(d.ane_fp16_tflops for d in self.dies)) > 0.0:
-            return EngineSpec("ane", f16, sum(d.ane_i8_tops for d in self.dies), 0.55, self.os_dispatch_trap_us * 0.75, ("ane",))
-        if eid == "sme2" and (f16 := sum(d.sme_bf16_tflops for d in self.dies)) > 0.0:
-            return EngineSpec("sme2", f16, sum(d.sme_i8_tops for d in self.dies), 0.45, self.primary_die.cpu_l2_latency_ns * 1e-3 + 4.0, ("sme2",))
+            return EngineSpec(EngineKind.GPU, f16, self.mma_tflops(HwOperand.I8) or f16, self.mem_bw_efficiency, self.launch_alpha_us, tuple(d for s, d in self.direct_doorbell_edges if s == EngineKind.GPU))
+        if eid == EngineKind.ANE and (f16 := sum(d.ane_fp16_tflops for d in self.dies)) > 0.0:
+            return EngineSpec(EngineKind.ANE, f16, sum(d.ane_i8_tops for d in self.dies), 0.55, self.os_dispatch_trap_us * 0.75, (EngineKind.ANE,))
+        if eid == EngineKind.SME2 and (f16 := sum(d.sme_bf16_tflops for d in self.dies)) > 0.0:
+            return EngineSpec(EngineKind.SME2, f16, sum(d.sme_i8_tops for d in self.dies), 0.45, self.primary_die.cpu_l2_latency_ns * 1e-3 + 4.0, (EngineKind.SME2,))
         return None
-    def engine_supports_doorbell(self, src_engine: str, dst_engine: str) -> bool:
-        s, d = str(src_engine).strip().lower(), str(dst_engine).strip().lower()
+    def engine_supports_doorbell(self, src_engine: EngineKind, dst_engine: EngineKind) -> bool:
+        s, d = src_engine, dst_engine
         return (s == d) or ((s, d) in self.direct_doorbell_edges)
-    def engine_handoff_us(self, src_engine: str, dst_engine: str, nbytes: int = 0) -> float:
-        s, d = str(src_engine).strip().lower(), str(dst_engine).strip().lower()
+    def engine_handoff_us(self, src_engine: EngineKind, dst_engine: EngineKind, nbytes: int = 0) -> float:
+        s, d = src_engine, dst_engine
         if s == d: return float(self.primary_cu.barrier_latency_cycles) / (max(0.5, float(self.primary_die.clock_ghz)) * 1e3)
         if (s, d) in self.direct_doorbell_edges: return float(self.primary_die.dram_latency_ns) * 1e-3
         return float(self.os_dispatch_trap_us) + float(self.primary_die.dram_latency_ns) * 2e-3 + ((float(nbytes) / (max(1.0, self.total_dram_bw_gbs) * 1e3)) if nbytes > 0 else 0.0)
@@ -428,8 +435,11 @@ DEFAULT_NODE_CAPABILITIES_PATH = Path(__file__).resolve().parents[2] / "etc" / "
 
 @dataclass(frozen=True)
 class TransportProfile:
-    name: str; kind: str; rate_gbs: float; latency_us: float; doorbell_alpha_us: float = 0.015; lane_wr_depth: int = 254; max_qp: int = 9; max_wr_bytes: int = 33554432
+    name: str; kind: TransportKind; rate_gbs: float; latency_us: float; doorbell_alpha_us: float = 0.015; lane_wr_depth: int = 254; max_qp: int = 9; max_wr_bytes: int = 33554432
     zero_copy: bool = True; gpu_ring: bool = True; cpu_dram_amplification: float = 1.0; bandwidth_bps: int = 0; hop_alpha_us: float = 0.0; db_gather_alpha_us: float = 8.0; fdx_rate_gbs: float = 0.0
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "kind", TransportKind(self.kind))
+
     eff_hop_alpha_us = property(lambda self: float(self.hop_alpha_us) if self.hop_alpha_us > 0.0 else float(self.latency_us))
     effective_bw_gbs = property(lambda self: float(self.rate_gbs))
     post_alpha_us = property(lambda self: float(self.doorbell_alpha_us))
@@ -914,7 +924,7 @@ def rebalance_cluster_from_observations(
 
 TRANSPORT_DIRECT_RING = 2
 
-def _match_fleet_profile(kinds: tuple[str, ...], bw: float) -> TransportProfile | None:
+def _match_fleet_profile(kinds: tuple[TransportKind, ...], bw: float) -> TransportProfile | None:
     """Select closest declarative TransportProfile from loaded capabilities by (kind, bandwidth_bps)."""
     cands = [p for p in FLEET_TRANSPORT_PROFILES.values() if p.kind in kinds and p.bandwidth_bps > 0]
     if not cands:
@@ -925,6 +935,33 @@ def _match_fleet_profile(kinds: tuple[str, ...], bw: float) -> TransportProfile 
     return best if (0.5 * float(best.bandwidth_bps) <= bw <= 1.5 * float(best.bandwidth_bps)) else None
 
 
+_TRANSPORT_ALIASES = {
+    "roce": TransportKind.ROCE_RDMA,
+    "rocev2": TransportKind.ROCE_RDMA,
+    "roce_v2": TransportKind.ROCE_RDMA,
+    "roce_staged": TransportKind.ROCE_RDMA_STAGED,
+    "rocev2_staged": TransportKind.ROCE_RDMA_STAGED,
+    "ib_staged": TransportKind.INFINIBAND_RDMA_STAGED,
+    "infiniband_staged": TransportKind.INFINIBAND_RDMA_STAGED,
+    "connectx_staged": TransportKind.INFINIBAND_RDMA_STAGED,
+    "ib": TransportKind.INFINIBAND_RDMA,
+    "infiniband": TransportKind.INFINIBAND_RDMA,
+    "connectx": TransportKind.INFINIBAND_RDMA,
+    "cx": TransportKind.INFINIBAND_RDMA,
+    "mlx": TransportKind.INFINIBAND_RDMA,
+    "mlx5": TransportKind.INFINIBAND_RDMA,
+    "direct_nhi": TransportKind.NHI_ALIAS,
+    "nhi": TransportKind.NHI_ALIAS,
+    "el0_nhi": TransportKind.NHI_ALIAS,
+    "tb_ip": TransportKind.IP,
+    "tb4_ip": TransportKind.IP,
+    "tb5_ip": TransportKind.IP,
+    "tb4_ip_mtu9000": TransportKind.IP,
+    "eth": TransportKind.TCP,
+    "ethernet": TransportKind.TCP,
+    "switch": TransportKind.TCP,
+}
+
 def resolve_transport_profile(bandwidth_bps: int | float, transport: str = "ibv", *, name: str | None = None) -> TransportProfile:
     for cand in (name, transport):
         if cand:
@@ -933,34 +970,35 @@ def resolve_transport_profile(bandwidth_bps: int | float, transport: str = "ibv"
             if key in FLEET_TRANSPORT_PROFILES: return FLEET_TRANSPORT_PROFILES[key]
     tr_key = str(transport or "ibv").strip().lower().replace("-", "_")
     if tr_key in _DIRECT_PROFILE_ALIASES: return FLEET_TRANSPORT_PROFILES[_DIRECT_PROFILE_ALIASES[tr_key]]
+    kind = _TRANSPORT_ALIASES.get(tr_key) or TransportKind(tr_key)
     bw, bw_i = float(bandwidth_bps), max(0, int(round(float(bandwidth_bps))))
     nom_gbs, g_lbl = max(0.05, (bw / 8e9) * 0.948), max(1, int(round(bw / 1e9)))
-    if tr_key in ("roce", "rocev2", "roce_v2", "roce_rdma"):
-        if (m := _match_fleet_profile(("roce_rdma",), bw)) is not None: return m
-        return TransportProfile(f"roce_{g_lbl}g", "roce_rdma", nom_gbs, 4.0, 0.090, 512, 128, 134217728, True, True, 1.0, bw_i, 4.0, 6.0)
-    if tr_key in ("roce_staged", "rocev2_staged", "roce_rdma_staged"):
-        if (m := _match_fleet_profile(("roce_rdma_staged",), bw)) is not None: return m
-        return TransportProfile(f"roce_{g_lbl}g_staged", "roce_rdma_staged", nom_gbs * 0.9, 5.2, 0.10, 512, 256, 134217728, False, False, 2.0, bw_i, 5.2, 9.5)
-    if tr_key in ("ib_staged", "infiniband_staged", "infiniband_rdma_staged", "connectx_staged"):
-        if (m := _match_fleet_profile(("infiniband_rdma_staged",), bw)) is not None: return m
-        return TransportProfile(f"cx_ib_{g_lbl}g_staged", "infiniband_rdma_staged", nom_gbs * 0.9, 4.2, 0.08, 512, 256, 134217728, False, False, 2.0, bw_i, 4.2, 8.5)
-    if tr_key in ("ib", "infiniband", "infiniband_rdma", "connectx", "cx", "mlx", "mlx5", "rdma"):
-        kinds = ("infiniband_rdma", "point_to_point_rdma") if tr_key == "rdma" else ("infiniband_rdma",)
+    if kind == TransportKind.ROCE_RDMA:
+        if (m := _match_fleet_profile((TransportKind.ROCE_RDMA,), bw)) is not None: return m
+        return TransportProfile(f"roce_{g_lbl}g", TransportKind.ROCE_RDMA, nom_gbs, 4.0, 0.090, 512, 128, 134217728, True, True, 1.0, bw_i, 4.0, 6.0)
+    if kind == TransportKind.ROCE_RDMA_STAGED:
+        if (m := _match_fleet_profile((TransportKind.ROCE_RDMA_STAGED,), bw)) is not None: return m
+        return TransportProfile(f"roce_{g_lbl}g_staged", TransportKind.ROCE_RDMA_STAGED, nom_gbs * 0.9, 5.2, 0.10, 512, 256, 134217728, False, False, 2.0, bw_i, 5.2, 9.5)
+    if kind == TransportKind.INFINIBAND_RDMA_STAGED:
+        if (m := _match_fleet_profile((TransportKind.INFINIBAND_RDMA_STAGED,), bw)) is not None: return m
+        return TransportProfile(f"cx_ib_{g_lbl}g_staged", TransportKind.INFINIBAND_RDMA_STAGED, nom_gbs * 0.9, 4.2, 0.08, 512, 256, 134217728, False, False, 2.0, bw_i, 4.2, 8.5)
+    if kind in (TransportKind.INFINIBAND_RDMA, TransportKind.RDMA):
+        kinds = (TransportKind.INFINIBAND_RDMA, TransportKind.POINT_TO_POINT_RDMA) if kind == TransportKind.RDMA else (TransportKind.INFINIBAND_RDMA,)
         if (m := _match_fleet_profile(kinds, bw)) is not None: return m
-        return TransportProfile(f"cx_ib_{g_lbl}g", "infiniband_rdma", nom_gbs, 1.80, 0.060, 512, 256, 134217728, True, True, 1.0, bw_i, 1.80, 3.0)
-    if tr_key in ("direct_nhi", "nhi", "el0_nhi"):
-        if (m := _match_fleet_profile(("point_to_point_el0_nhi",), bw)) is not None: return m
-        return TransportProfile(f"direct_nhi_{g_lbl}g", "point_to_point_el0_nhi", nom_gbs, 3.0, 0.015, 254, 9, 33554432, True, True, 1.0, bw_i, 3.0, 2.5)
-    if tr_key in ("tb_ip", "tb4_ip", "tb5_ip", "tb4_ip_mtu9000", "ip"):
-        if bw <= 0.0 or (m := _match_fleet_profile(("point_to_point_ip",), bw)) is not None:
+        return TransportProfile(f"cx_ib_{g_lbl}g", TransportKind.INFINIBAND_RDMA, nom_gbs, 1.80, 0.060, 512, 256, 134217728, True, True, 1.0, bw_i, 1.80, 3.0)
+    if kind == TransportKind.NHI_ALIAS:
+        if (m := _match_fleet_profile((TransportKind.POINT_TO_POINT_EL0_NHI,), bw)) is not None: return m
+        return TransportProfile(f"direct_nhi_{g_lbl}g", TransportKind.POINT_TO_POINT_EL0_NHI, nom_gbs, 3.0, 0.015, 254, 9, 33554432, True, True, 1.0, bw_i, 3.0, 2.5)
+    if kind == TransportKind.IP:
+        if bw <= 0.0 or (m := _match_fleet_profile((TransportKind.POINT_TO_POINT_IP,), bw)) is not None:
             return FLEET_TRANSPORT_PROFILES["tb_ip_mtu9000"] if bw <= 0.0 else m  # type: ignore[return-value]
-        return TransportProfile(f"tb_ip_{g_lbl}g", "point_to_point_ip", nom_gbs, 44.3, 12.0, 256, 0, 1048576, False, False, 2.0, bw_i, 44.3, 48.0)
-    if tr_key in ("eth", "ethernet", "switch", "tcp"):
-        if (m := _match_fleet_profile(("port_capacitated_switch",), bw)) is not None: return m
+        return TransportProfile(f"tb_ip_{g_lbl}g", TransportKind.POINT_TO_POINT_IP, nom_gbs, 44.3, 12.0, 256, 0, 1048576, False, False, 2.0, bw_i, 44.3, 48.0)
+    if kind == TransportKind.TCP:
+        if (m := _match_fleet_profile((TransportKind.PORT_CAPACITATED_SWITCH,), bw)) is not None: return m
         lat, db_a, dbg_a = (25.0, 12.0, 48.0) if bw >= 10e9 else (294.0, 40.0, 120.0)
-        return TransportProfile(f"eth_{g_lbl}g", "port_capacitated_switch", nom_gbs, lat, db_a, 128, 0, 1048576, False, False, 2.0, bw_i, lat, dbg_a)
-    if (m := _match_fleet_profile(("infiniband_rdma", "point_to_point_rdma"), bw)) is not None: return m
-    return TransportProfile(f"{tr_key or 'eth'}_{g_lbl}g", "point_to_point_ip", nom_gbs, 12.0, 0.250, 256, 0, 1048576, False, False, 2.0, bw_i, 12.0, 12.0)
+        return TransportProfile(f"eth_{g_lbl}g", TransportKind.PORT_CAPACITATED_SWITCH, nom_gbs, lat, db_a, 128, 0, 1048576, False, False, 2.0, bw_i, lat, dbg_a)
+    if (m := _match_fleet_profile((TransportKind.INFINIBAND_RDMA, TransportKind.POINT_TO_POINT_RDMA), bw)) is not None: return m
+    return TransportProfile(f"{tr_key or 'eth'}_{g_lbl}g", TransportKind.POINT_TO_POINT_IP, nom_gbs, 12.0, 0.250, 256, 0, 1048576, False, False, 2.0, bw_i, 12.0, 12.0)
 
 @dataclass(frozen=True)
 class DmaDriverCaps:

@@ -239,7 +239,7 @@ def execute_dyadic(graph, tensors):
         elif isinstance(op, alg.IndexMapOp) and op.kind == IndexMapKind.TRANSPOSE:
             y = Ball(a.q.T, a.r)
         elif isinstance(op, alg.IndexMapOp) and op.kind == IndexMapKind.SLICE:
-            start = node.attrs["slice_offset"]
+            start = node.attrs.slice_offset
             width = graph.values[node.outputs[0]].shape[1]
             y = Ball(a.q[:, start:start+width], a.r)
         elif isinstance(op, alg.FrameCastOp):

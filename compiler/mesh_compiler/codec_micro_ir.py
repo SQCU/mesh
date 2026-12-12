@@ -3773,19 +3773,27 @@ class TransducerStratum:
     stratum_name: str = ""
     uses_e4m3_scale: bool = False
     has_cross_lane_ops: bool = False
-    stream_prefix: str = ""
+    stream_path: str = ""
     is_pure_nvfp4: bool = False
     is_pure_bf16: bool = False
     is_pure_fp8: bool = False
     sparse_nvfp4: tuple[int, str] | None = None
     stage_idx: int = 0
-    gain_stream: str = ""
+    gain_path: str = ""
     ozaki_spec: OzakiCrtCode | None = None
     stratum_kind: StratumKind = StratumKind.PIPE_BF16
     scale_block_k: int = 0
     scale_fmt: ScaleFmt | None = None
     permutations: tuple[TransducerPermutation, ...] = ()
     residual_of: int | None = None
+
+    @property
+    def stream_prefix(self) -> str:
+        return f"w_{self.stream_path}"
+
+    @property
+    def gain_stream(self) -> str:
+        return f"w_{self.gain_path}" if self.gain_path else ""
 
     @property
     def activation_radix_spec(self) -> RadixSpec | None:
@@ -3826,7 +3834,7 @@ class CodecTransducerSpec:
     is_direct_f32: bool = False
     peak_live_vregs: int = 0
     num_input_streams: int = 1
-    final_gain_param: str = ""
+    final_gain_path: str = ""
     perm_indices: tuple[int, ...] = ()
     products: tuple[TransducerProduct, ...] = ()
 
@@ -4156,10 +4164,10 @@ def _transducer(fingerprint, codec, k_dim, skip_fwht, hw_i4_ok, supports_i8_micr
         )
 
     strata_list: list[TransducerStratum] = []
-    final_gain_param = ""
+    final_gain_path = ""
 
     def _flatten(k0: int, kl: int, ex: CodecExpr, s_nm: str, pfx: str, stage: int, gain_s: str, perms: tuple[TransducerPermutation, ...] = ()) -> None:
-        nonlocal is_had_top, final_gain_param
+        nonlocal is_had_top, final_gain_path
         unw_e = ex.unwrap_transforms()
         if any(b.is_hadamard for b in unw_e.ortho_bases):
             is_had_top = True
@@ -4168,7 +4176,7 @@ def _transducer(fingerprint, codec, k_dim, skip_fwht, hw_i4_ok, supports_i8_micr
             split_k = kl or ex_u.k_total or sum(s.width for s in ex_u.strata if s.width > 0)
             perm = ex_u.k_permutation(split_k)
             if perm and perm != tuple(range(split_k)):
-                perms = (*perms, TransducerPermutation(k0, perm, f"{pfx}perm_indices"))
+                perms = (*perms, TransducerPermutation(k0, perm, f"w_{pfx}perm_indices"))
             ks_res = resolve_k_axis_block_split_strata(ex_u if skip_fwht else ex, split_k)
             raw_st: list[tuple[int, int, CodecExpr]] = list(ks_res) if ks_res is not None else []
             active = tuple(s for s in ex_u.strata if s.width > 0)
@@ -4201,8 +4209,8 @@ def _transducer(fingerprint, codec, k_dim, skip_fwht, hw_i4_ok, supports_i8_micr
             _flatten(k0, kl, ex_u.residual, f"{s_nm}:res" if s_nm else "res", f"{pfx}res_", stage + 1, sub_gain, perms)
             added = strata_list[before_n:]
             if added and (all(st.radix_spec is not None for st in added) or all(st.is_pure_nvfp4 for st in added)):
-                if ex_u.mmse_gauge and not final_gain_param:
-                    final_gain_param = f"{pfx}mmse_gain"
+                if ex_u.mmse_gauge and not final_gain_path:
+                    final_gain_path = f"{pfx}mmse_gain"
                 return
             del strata_list[before_n:]
         if isinstance(ex_u, RecurrentCarryCodec) and int(kl) > 0 and (int(kl) % 64) == 0:
@@ -4217,7 +4225,7 @@ def _transducer(fingerprint, codec, k_dim, skip_fwht, hw_i4_ok, supports_i8_micr
         is_had_top = is_had_top or st_obj.is_hadamard
         strata_list.append(st_obj)
 
-    _flatten(0, max(0, int(k_dim)), codec, "", "w_", 0, "")
+    _flatten(0, max(0, int(k_dim)), codec, "", "", 0, "")
     sum_k_total = sum(int(st.k_len) for st in strata_list)
     if int(k_dim) > 0 and sum_k_total > int(k_dim):
         macs_op *= float(k_dim) / float(sum_k_total)
@@ -4310,7 +4318,7 @@ def _transducer(fingerprint, codec, k_dim, skip_fwht, hw_i4_ok, supports_i8_micr
         direct_hw_i4=dir_i4, direct_hw_i8=dir_i8, uses_e4m3_scale=uses_e4m3_any,
         is_direct_bf16=is_direct_bf16, is_direct_f32=is_direct_f32,
         peak_live_vregs=peak_vregs, num_input_streams=len(micro_top.inputs),
-        final_gain_param=final_gain_param,
+        final_gain_path=final_gain_path,
         perm_indices=split.perm_indices if split is not None else (),
         products=tuple(products),
     )

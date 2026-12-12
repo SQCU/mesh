@@ -11,6 +11,8 @@ Pure Python stdlib only.
 
 from __future__ import annotations
 
+from .node_annotations import NodeAnnotations
+
 from .operation_types import COLLECTIVE_ALIASES, CollectiveAlgebra
 
 from collections import deque
@@ -91,18 +93,18 @@ def _effective_collective_for_node(node: IRNode) -> CollectiveEffect | None:
         return node.effects.collective
     op = node.op
     if isinstance(op, TransferOp) or (isinstance(op, ContractOp) and op.collective_kind):
-        ranks = tuple(int(r) for r in node.attrs.get("group_ranks", ()))
-        if not ranks and node.attrs.get("explicit_tp2_p2p"):
+        ranks = tuple(int(r) for r in (node.attrs.group_ranks if node.attrs.group_ranks is not None else ()))
+        if not ranks and node.attrs.explicit_tp2_p2p:
             ranks = (0, 1)
-        gname = str(node.attrs.get("group_name", "tp" if node.attrs.get("explicit_tp2_p2p") else ""))
+        gname = str((node.attrs.group_name if node.attrs.group_name is not None else 'tp' if node.attrs.explicit_tp2_p2p else ''))
         return CollectiveEffect(
             kind=op.collective_kind.canonical,
             alg_class=ALG_C0_COMM,
-            red_op=int(node.attrs.get("red_op", 0)),
+            red_op=int((node.attrs.red_op if node.attrs.red_op is not None else 0)),
             group_ranks=ranks,
             group_name=gname,
-            payload_count=int(node.attrs.get("payload_count", 2 if isinstance(op, ContractOp) and op.is_dual else 1)),
-            sync_mode=str(node.attrs.get("sync_mode", "event")),
+            payload_count=int((node.attrs.payload_count if node.attrs.payload_count is not None else 2 if isinstance(op, ContractOp) and op.is_dual else 1)),
+            sync_mode=str((node.attrs.sync_mode if node.attrs.sync_mode is not None else 'event')),
         )
     return None
 
@@ -172,7 +174,7 @@ class IRNode:
     u: list[int] = field(default_factory=lambda: [0] * 8)
     f: list[float] = field(default_factory=lambda: [0.0] * 4)
     crossing_spec: tuple[int, int, int, int] | None = None
-    attrs: dict[str, Any] = field(default_factory=dict)
+    attrs: NodeAnnotations = field(default_factory=NodeAnnotations)
     region_id: int = 0
     branch_id: int = 0
     effects: EffectSpec = field(default_factory=EffectSpec)
@@ -181,20 +183,21 @@ class IRNode:
     op: TileOp | SourceCall = field(default=None)  # type: ignore[assignment]
 
     def __post_init__(self) -> None:
+        self.attrs = NodeAnnotations.ingest(self.attrs)
         if self.op is None:
-            tp = self.attrs.get("tile_program")
+            tp = self.attrs.tile_program
             if tp is not None and hasattr(tp, "op"):
                 self.op = tp.op
             else:
                 raise TypeError(
                     f"IRNode(kind={self.kind}) requires an explicit typed op: TileOp "
-                    f"(or attrs['tile_program']); unlifted IRNodes are forbidden"
+                    f"(or attrs.tile_program); unlifted IRNodes are forbidden"
                 )
 
-    def clone(self, extra_attrs: Mapping[str, Any] | None = None) -> IRNode:
-        ma = {**self.attrs, **(extra_attrs or {})}
-        tp = ma.get("tile_program")
-        eff_op = tp.op if (extra_attrs and "tile_program" in extra_attrs and tp is not None and hasattr(tp, "op")) else self.op
+    def clone(self, annotations: NodeAnnotations | None = None) -> IRNode:
+        ma = annotations if annotations is not None else self.attrs
+        tp = ma.tile_program
+        eff_op = tp.op if (tp is not None and tp is not self.attrs.tile_program) else self.op
         return IRNode(
             int(self.kind), int(self.mg_dtype), list(self.inputs), list(self.outputs),
             list(self.u), list(self.f), self.crossing_spec, ma,
@@ -411,7 +414,7 @@ class MeshIRGraph:
                 deaths.add(idx)
             if root_t in rr:
                 deaths.add(idx)
-                if nd.attrs.get("is_graph_output"):
+                if nd.attrs.is_graph_output:
                     never_dies = True
         if val_obj is not None and val_obj.mem_scope == MemScope.P2P_VISIBLE and not never_dies:
             if birth is not None and not deaths:
@@ -422,7 +425,7 @@ class MeshIRGraph:
             else:
                 retires = [
                     idx for idx, nd in enumerate(self.nodes)
-                    if (nd.kind == MG_OP_PARALLEL_JOIN or (nd.effects.fence_scope or "NONE").upper() != "NONE" or nd.attrs.get("p2p_retire") or nd.attrs.get("retire"))
+                    if (nd.kind == MG_OP_PARALLEL_JOIN or (nd.effects.fence_scope or "NONE").upper() != "NONE" or nd.attrs.p2p_retire or nd.attrs.retire)
                     and deaths and all(d == idx or d in closure.get(idx, frozenset()) for d in deaths)
                 ]
                 if not retires:
@@ -561,13 +564,13 @@ class PassVerifyTypedDomains:
     def run(self, graph: MeshIRGraph) -> int:
         checked = 0
         for idx, nd in enumerate(graph.nodes):
-            if nd.kind == MG_OP_AIR_KERNEL and "contract" in nd.attrs:
-                ec = nd.attrs["contract"]
+            if nd.kind == MG_OP_AIR_KERNEL and nd.attrs.contract is not None:
+                ec = nd.attrs.contract
                 if ec.a_domain is None or ec.b_domain is None:
                     raise TypeError(f"Node #{idx}: untyped TensorContract reached late lowering")
                 checked += 1
-            elif nd.kind == MG_OP_AIR_KERNEL and "streaming_softmax" in nd.attrs:
-                sc = nd.attrs["streaming_softmax"]
+            elif nd.kind == MG_OP_AIR_KERNEL and nd.attrs.streaming_softmax is not None:
+                sc = nd.attrs.streaming_softmax
                 if sc.index_gather is None and (sc.q_domain is None or sc.k_domain is None or sc.v_domain is None):
                     raise TypeError(f"Node #{idx}: untyped StreamingSoftmaxContract reached late lowering")
                 checked += 1

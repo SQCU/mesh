@@ -46,6 +46,7 @@ _BIN_DIR = Path(__file__).resolve().parent
 if str(_BIN_DIR) not in sys.path:
     sys.path.insert(0, str(_BIN_DIR))
 
+from mesh_pareto_dist import DistMode, PoolKind, ProgramPorts, TopologyKind
 from mesh_pareto_stats import (  # noqa: E402
     CERT_SCHEMA_VERSION,
     DEFAULT_AXES,
@@ -71,7 +72,7 @@ REMOTE_STAGE_REL = "mesh-pareto-stage"
 # Fleet pool specifications: full hardware inventory (never shrink available_cluster_ranks)
 @dataclass(frozen=True)
 class PoolTarget:
-    pool: str
+    pool: PoolKind
     host_id: str
     ssh_host: str  # "local" for controller-mbp
     python_bin: str
@@ -89,7 +90,7 @@ class PoolTarget:
 
 FLEET_TARGETS: tuple[PoolTarget, ...] = (
     PoolTarget(
-        pool="ctrl",
+        pool=PoolKind.CTRL,
         host_id="controller-mbp",
         ssh_host="local",
         python_bin="/Users/mdot/vllm/.venv/bin/python",
@@ -105,7 +106,7 @@ FLEET_TARGETS: tuple[PoolTarget, ...] = (
         gpus_per_host=1,
     ),
     PoolTarget(
-        pool="tb5",
+        pool=PoolKind.TB5,
         host_id="studio-1",
         ssh_host="mdots-Mac-Studio-ts",
         python_bin="~/.venv-mesh-uv/bin/python",
@@ -121,7 +122,7 @@ FLEET_TARGETS: tuple[PoolTarget, ...] = (
         gpus_per_host=1,
     ),
     PoolTarget(
-        pool="tb5",
+        pool=PoolKind.TB5,
         host_id="m4-mini",
         ssh_host="Ms-Mac-mini-ts",
         python_bin="~/.venv-mesh-uv/bin/python",
@@ -137,7 +138,7 @@ FLEET_TARGETS: tuple[PoolTarget, ...] = (
         gpus_per_host=1,
     ),
     PoolTarget(
-        pool="m6",
+        pool=PoolKind.M6,
         host_id="m6v1",
         ssh_host="m6v1",
         python_bin="~/.venv-mesh-uv/bin/python",
@@ -153,7 +154,7 @@ FLEET_TARGETS: tuple[PoolTarget, ...] = (
         gpus_per_host=1,
     ),
     PoolTarget(
-        pool="sm120",
+        pool=PoolKind.SM120,
         host_id="ws-1",
         ssh_host="ws-1",
         python_bin="/home/user/vllm/.venv/bin/python",
@@ -169,7 +170,7 @@ FLEET_TARGETS: tuple[PoolTarget, ...] = (
         gpus_per_host=2,
     ),
     PoolTarget(
-        pool="sm120",
+        pool=PoolKind.SM120,
         host_id="ws-2",
         ssh_host="ws-2",
         python_bin="/home/user/vllm/.venv/bin/python",
@@ -208,7 +209,7 @@ class ProgramSpec:
 
     program_id: str
     is_reference: bool
-    topology: str  # linear | chain | rms_linear | swiglu_mlp | res_diamond | gated_branch | norm_lin_chain | tp_linear
+    topology: TopologyKind  # linear | chain | rms_linear | swiglu_mlp | res_diamond | gated_branch | norm_lin_chain | tp_linear
     m: int
     d_in: int
     d_out: int
@@ -222,6 +223,9 @@ class ProgramSpec:
     outlier_channels: int = 0
     outlier_energy_fraction: float = 0.0
     max_rel_rmse: float | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "topology", TopologyKind(self.topology))
 
     def to_canonical_dict(self) -> dict[str, Any]:
         data = {
@@ -289,50 +293,50 @@ def generate_certified_domain(
     eff_ladder = tuple(int(w) for w in (tp_ladder if tp_ladder else default_tp_ladder_for_ranks(available_cluster_ranks)))
     ref_specs: list[ProgramSpec] = [
         # 1. Batch-size & codec roofline anchors
-        ProgramSpec("ref_lin_bf16_m16", True, "linear", 16, 2048, 2048, 2048, 1, ("bf16",)),
-        ProgramSpec("ref_lin_bf16_m64", True, "linear", 64, 2048, 2048, 2048, 1, ("bf16",)),
-        ProgramSpec("ref_lin_bf16_m512", True, "linear", 512, 2048, 2048, 2048, 1, ("bf16",)),
-        ProgramSpec("ref_lin_bf16_m2048", True, "linear", 2048, 2048, 2048, 2048, 1, ("bf16",)),
-        ProgramSpec("ref_lin_fp8_m64", True, "linear", 64, 2048, 2048, 2048, 1, ("fp8_e4m3",)),
-        ProgramSpec("ref_lin_fp8_m512", True, "linear", 512, 2048, 2048, 2048, 1, ("fp8_e4m3",)),
-        ProgramSpec("ref_lin_nvfp4_m64", True, "linear", 64, 2048, 2048, 2048, 1, ("nvfp4",)),
-        ProgramSpec("ref_lin_nvfp4_m512", True, "linear", 512, 2048, 2048, 2048, 1, ("nvfp4",)),
-        ProgramSpec("ref_lin_int4_m64", True, "linear", 64, 2048, 2048, 2048, 1, ("int4_asym",)),
-        ProgramSpec("ref_lin_lut4had_m64", True, "linear", 64, 2048, 2048, 2048, 1, ("lut4_16_had",)),
-        ProgramSpec("ref_lin_mr1x2_m64", True, "linear", 64, 2048, 2048, 2048, 1, ("mr1x2_i8",)),
-        ProgramSpec("ref_lin_umr1x2_m64", True, "linear", 64, 2048, 2048, 2048, 1, ("umr1x2_i8",)),
-        ProgramSpec("ref_lin_mr2x2_m64", True, "linear", 64, 2048, 2048, 2048, 1, ("mr2x2_i8",)),
-        ProgramSpec("ref_lin_ozaki3c_p2_m64", True, "linear", 64, 2048, 2048, 2048, 1, ("ozaki3c_p2_m4",)),
-        ProgramSpec("ref_decode_splitk_mr1x2_m16", True, "linear", 16, 4096, 4096, 4096, 1, ("mr1x2_i8",)),
-        ProgramSpec("ref_decode_splitk_mr2x2_m16", True, "linear", 16, 4096, 4096, 4096, 1, ("mr2x2_i8",)),
-        ProgramSpec("ref_decode_splitk_lut4had_m16", True, "linear", 16, 4096, 4096, 4096, 1, ("lut4_16_had",)),
+        ProgramSpec("ref_lin_bf16_m16", True, TopologyKind.LINEAR, 16, 2048, 2048, 2048, 1, ("bf16",)),
+        ProgramSpec("ref_lin_bf16_m64", True, TopologyKind.LINEAR, 64, 2048, 2048, 2048, 1, ("bf16",)),
+        ProgramSpec("ref_lin_bf16_m512", True, TopologyKind.LINEAR, 512, 2048, 2048, 2048, 1, ("bf16",)),
+        ProgramSpec("ref_lin_bf16_m2048", True, TopologyKind.LINEAR, 2048, 2048, 2048, 2048, 1, ("bf16",)),
+        ProgramSpec("ref_lin_fp8_m64", True, TopologyKind.LINEAR, 64, 2048, 2048, 2048, 1, ("fp8_e4m3",)),
+        ProgramSpec("ref_lin_fp8_m512", True, TopologyKind.LINEAR, 512, 2048, 2048, 2048, 1, ("fp8_e4m3",)),
+        ProgramSpec("ref_lin_nvfp4_m64", True, TopologyKind.LINEAR, 64, 2048, 2048, 2048, 1, ("nvfp4",)),
+        ProgramSpec("ref_lin_nvfp4_m512", True, TopologyKind.LINEAR, 512, 2048, 2048, 2048, 1, ("nvfp4",)),
+        ProgramSpec("ref_lin_int4_m64", True, TopologyKind.LINEAR, 64, 2048, 2048, 2048, 1, ("int4_asym",)),
+        ProgramSpec("ref_lin_lut4had_m64", True, TopologyKind.LINEAR, 64, 2048, 2048, 2048, 1, ("lut4_16_had",)),
+        ProgramSpec("ref_lin_mr1x2_m64", True, TopologyKind.LINEAR, 64, 2048, 2048, 2048, 1, ("mr1x2_i8",)),
+        ProgramSpec("ref_lin_umr1x2_m64", True, TopologyKind.LINEAR, 64, 2048, 2048, 2048, 1, ("umr1x2_i8",)),
+        ProgramSpec("ref_lin_mr2x2_m64", True, TopologyKind.LINEAR, 64, 2048, 2048, 2048, 1, ("mr2x2_i8",)),
+        ProgramSpec("ref_lin_ozaki3c_p2_m64", True, TopologyKind.LINEAR, 64, 2048, 2048, 2048, 1, ("ozaki3c_p2_m4",)),
+        ProgramSpec("ref_decode_splitk_mr1x2_m16", True, TopologyKind.LINEAR, 16, 4096, 4096, 4096, 1, ("mr1x2_i8",)),
+        ProgramSpec("ref_decode_splitk_mr2x2_m16", True, TopologyKind.LINEAR, 16, 4096, 4096, 4096, 1, ("mr2x2_i8",)),
+        ProgramSpec("ref_decode_splitk_lut4had_m16", True, TopologyKind.LINEAR, 16, 4096, 4096, 4096, 1, ("lut4_16_had",)),
         # 1b. High-compute 4096x4096 ridgeline anchors (saturate NAX / SM120 TC roof)
-        ProgramSpec("ref_ridge_bf16_4096", True, "linear", 2048, 4096, 4096, 4096, 1, ("bf16",)),
-        ProgramSpec("ref_ridge_fp8_4096", True, "linear", 2048, 4096, 4096, 4096, 1, ("fp8_e4m3",)),
-        ProgramSpec("ref_ridge_lut4had_4096", True, "linear", 2048, 4096, 4096, 4096, 1, ("lut4_16_had",)),
-        ProgramSpec("ref_ridge_mr1x2_4096", True, "linear", 2048, 4096, 4096, 4096, 1, ("mr1x2_i8",)),
-        ProgramSpec("ref_ridge_ozaki3_4096", True, "linear", 512, 4096, 4096, 4096, 1, ("ozaki3_p1_m4",)),
-        ProgramSpec("ref_ridge_bs64_res_mr1x2_4096", True, "linear", 2048, 4096, 4096, 4096, 1, ("bs64_bf16__res_mr1x2_i8__mr1x2_i8",)),
-        ProgramSpec("ref_ridge_carry_mr1x2_4096", True, "linear", 2048, 4096, 4096, 4096, 1, ("carry_mr1x2_i8__mr1x2_i8",)),
-        ProgramSpec("ref_ridge_autosynth_4096", True, "linear", 2048, 4096, 4096, 4096, 1, ("auto",)),
+        ProgramSpec("ref_ridge_bf16_4096", True, TopologyKind.LINEAR, 2048, 4096, 4096, 4096, 1, ("bf16",)),
+        ProgramSpec("ref_ridge_fp8_4096", True, TopologyKind.LINEAR, 2048, 4096, 4096, 4096, 1, ("fp8_e4m3",)),
+        ProgramSpec("ref_ridge_lut4had_4096", True, TopologyKind.LINEAR, 2048, 4096, 4096, 4096, 1, ("lut4_16_had",)),
+        ProgramSpec("ref_ridge_mr1x2_4096", True, TopologyKind.LINEAR, 2048, 4096, 4096, 4096, 1, ("mr1x2_i8",)),
+        ProgramSpec("ref_ridge_ozaki3_4096", True, TopologyKind.LINEAR, 512, 4096, 4096, 4096, 1, ("ozaki3_p1_m4",)),
+        ProgramSpec("ref_ridge_bs64_res_mr1x2_4096", True, TopologyKind.LINEAR, 2048, 4096, 4096, 4096, 1, ("bs64_bf16__res_mr1x2_i8__mr1x2_i8",)),
+        ProgramSpec("ref_ridge_carry_mr1x2_4096", True, TopologyKind.LINEAR, 2048, 4096, 4096, 4096, 1, ("carry_mr1x2_i8__mr1x2_i8",)),
+        ProgramSpec("ref_ridge_autosynth_4096", True, TopologyKind.LINEAR, 2048, 4096, 4096, 4096, 1, ("auto",)),
         # 2. Homomorphic chains (interior edges UNPINNED to catch disguised repr_convert seams)
-        ProgramSpec("ref_chain2_had", True, "chain", 64, 1024, 1024, 1024, 2, ("lut4_16_had", "lut4_16_had"), pin_interior_bf16=False),
-        ProgramSpec("ref_chain4_had", True, "chain", 64, 1024, 1024, 1024, 4, ("lut4_16_had", "lut4_16_had", "lut4_16_had", "lut4_16_had"), pin_interior_bf16=False),
-        ProgramSpec("ref_chain8_had", True, "chain", 64, 512, 512, 512, 8, ("lut4_16_had",) * 8, pin_interior_bf16=False),
-        ProgramSpec("ref_chain2_bf16", True, "chain", 64, 1024, 1024, 1024, 2, ("bf16", "bf16"), pin_interior_bf16=True),
+        ProgramSpec("ref_chain2_had", True, TopologyKind.CHAIN, 64, 1024, 1024, 1024, 2, ("lut4_16_had", "lut4_16_had"), pin_interior_bf16=False),
+        ProgramSpec("ref_chain4_had", True, TopologyKind.CHAIN, 64, 1024, 1024, 1024, 4, ("lut4_16_had", "lut4_16_had", "lut4_16_had", "lut4_16_had"), pin_interior_bf16=False),
+        ProgramSpec("ref_chain8_had", True, TopologyKind.CHAIN, 64, 512, 512, 512, 8, ("lut4_16_had",) * 8, pin_interior_bf16=False),
+        ProgramSpec("ref_chain2_bf16", True, TopologyKind.CHAIN, 64, 1024, 1024, 1024, 2, ("bf16", "bf16"), pin_interior_bf16=True),
         # 3. Multi-op linear-algebraic DAGs (including zero-copy LayoutMorphism pullbacks & shared-weight coherence)
-        ProgramSpec("ref_rms_linear", True, "rms_linear", 64, 1024, 1024, 1024, 2, ("fp8_e4m3",)),
-        ProgramSpec("ref_swiglu_mlp", True, "swiglu_mlp", 64, 1024, 1024, 2048, 3, ("fp8_e4m3", "fp8_e4m3", "bf16"), activation="silu"),
-        ProgramSpec("ref_res_diamond", True, "res_diamond", 64, 1024, 1024, 1024, 2, ("fp8_e4m3", "fp8_e4m3")),
-        ProgramSpec("ref_slice_linear", True, "slice_linear", 64, 2048, 1024, 1024, 2, ("bf16",), pin_interior_bf16=False),
-        ProgramSpec("ref_transpose_linear", True, "transpose_linear", 64, 1024, 1024, 1024, 2, ("bf16",), pin_interior_bf16=False),
-        ProgramSpec("ref_shared_w_dual", True, "shared_w_dual", 64, 1024, 1024, 1024, 2, ("bf16", "lut4_16_had"), pin_interior_bf16=False),
-        ProgramSpec("ref_egraph_ortho_bypass", True, "egraph_ortho_bypass", 64, 1024, 1024, 1024, 4, ("lut4_16_had", "lut4_16_had"), pin_interior_bf16=False),
+        ProgramSpec("ref_rms_linear", True, TopologyKind.RMS_LINEAR, 64, 1024, 1024, 1024, 2, ("fp8_e4m3",)),
+        ProgramSpec("ref_swiglu_mlp", True, TopologyKind.SWIGLU_MLP, 64, 1024, 1024, 2048, 3, ("fp8_e4m3", "fp8_e4m3", "bf16"), activation="silu"),
+        ProgramSpec("ref_res_diamond", True, TopologyKind.RES_DIAMOND, 64, 1024, 1024, 1024, 2, ("fp8_e4m3", "fp8_e4m3")),
+        ProgramSpec("ref_slice_linear", True, TopologyKind.SLICE_LINEAR, 64, 2048, 1024, 1024, 2, ("bf16",), pin_interior_bf16=False),
+        ProgramSpec("ref_transpose_linear", True, TopologyKind.TRANSPOSE_LINEAR, 64, 1024, 1024, 1024, 2, ("bf16",), pin_interior_bf16=False),
+        ProgramSpec("ref_shared_w_dual", True, TopologyKind.SHARED_W_DUAL, 64, 1024, 1024, 1024, 2, ("bf16", "lut4_16_had"), pin_interior_bf16=False),
+        ProgramSpec("ref_egraph_ortho_bypass", True, TopologyKind.EGRAPH_ORTHO_BYPASS, 64, 1024, 1024, 1024, 4, ("lut4_16_had", "lut4_16_had"), pin_interior_bf16=False),
         # 3b. Differentiated forward+backward AD DAGs (independent multi-output per-gradient verification, coded vs dense BF16)
-        ProgramSpec("ref_ad_bf16_linear_bwd", True, "ad_linear_bwd", 256, 256, 256, 256, 3, ("bf16",), pin_interior_bf16=False),
-        ProgramSpec("ref_ad_coded_fwht64_bwd", True, "ad_linear_bwd", 256, 256, 256, 256, 3, ("had_bf16",), pin_interior_bf16=False),
-        ProgramSpec("ref_ad_bf16_swiglu_bwd", True, "ad_gate_up_bwd", 256, 256, 256, 256, 6, ("bf16", "bf16"), activation="silu", pin_interior_bf16=False),
-        ProgramSpec("ref_ad_coded_swiglu_bwd", True, "ad_gate_up_bwd", 256, 256, 256, 256, 6, ("had_bf16", "had_bf16"), activation="silu", pin_interior_bf16=False),
+        ProgramSpec("ref_ad_bf16_linear_bwd", True, TopologyKind.AD_LINEAR_BWD, 256, 256, 256, 256, 3, ("bf16",), pin_interior_bf16=False),
+        ProgramSpec("ref_ad_coded_fwht64_bwd", True, TopologyKind.AD_LINEAR_BWD, 256, 256, 256, 256, 3, ("had_bf16",), pin_interior_bf16=False),
+        ProgramSpec("ref_ad_bf16_swiglu_bwd", True, TopologyKind.AD_GATE_UP_BWD, 256, 256, 256, 256, 6, ("bf16", "bf16"), activation="silu", pin_interior_bf16=False),
+        ProgramSpec("ref_ad_coded_swiglu_bwd", True, TopologyKind.AD_GATE_UP_BWD, 256, 256, 256, 256, 6, ("had_bf16", "had_bf16"), activation="silu", pin_interior_bf16=False),
     ]
 
     ridge_baselines = {"ref_ridge_ozaki3_4096", "ref_ridge_bf16_4096"}
@@ -349,7 +353,7 @@ def generate_certified_domain(
             ProgramSpec(
                 program_id=f"ref_tp_w{w}",
                 is_reference=True,
-                topology="tp_linear",
+                topology=TopologyKind.TP_LINEAR,
                 m=128,
                 d_in=3840,
                 d_out=2048,
@@ -382,7 +386,7 @@ def generate_certified_domain(
 
     cohorts = {}
     for index, spec in enumerate(ref_specs):
-        if spec.topology == "tp_linear":
+        if spec.topology == TopologyKind.TP_LINEAR:
             continue
         key = (spec.topology, spec.m, spec.d_in, spec.d_out, spec.d_hidden, spec.depth,
                spec.outlier_channels, spec.outlier_energy_fraction)
@@ -413,7 +417,7 @@ def sample_random_dag_specs(
     include_auto: bool = False,
 ) -> list[ProgramSpec]:
     codec_pool = ("bf16", "fp8_e4m3", "nvfp4", "int4_asym", "lut4_16_had", "mr1x2_i8") + (("auto",) if include_auto else ())
-    topo_pool = ("chain", "rms_linear", "res_diamond", "gated_branch", "norm_lin_chain")
+    topo_pool = (TopologyKind.CHAIN, TopologyKind.RMS_LINEAR, TopologyKind.RES_DIAMOND, TopologyKind.GATED_BRANCH, TopologyKind.NORM_LIN_CHAIN)
     m_pool = (1, 17, 32, 64, 65, 128, 256, 512)
     d_pool = (256, 512, 1024, 1536)
     h_pool = (512, 1024, 2048)
@@ -423,22 +427,22 @@ def sample_random_dag_specs(
     out: list[ProgramSpec] = []
     total = offset + count
     for idx in range(total):
-        topo = str(rng.choice(topo_pool))
+        topo = TopologyKind(rng.choice(topo_pool))
         m = int(rng.choice(m_pool))
         d_in = int(rng.choice(d_pool))
-        d_out = d_in if topo in ("res_diamond",) else int(rng.choice(d_pool))
+        d_out = d_in if topo in (TopologyKind.RES_DIAMOND,) else int(rng.choice(d_pool))
         d_hid = int(rng.choice(h_pool))
         act = str(rng.choice(act_pool))
-        if topo == "chain":
+        if topo == TopologyKind.CHAIN:
             depth = rng.randint(2, 3)
             codecs = tuple(str(rng.choice(codec_pool)) for _ in range(depth))
-        elif topo == "rms_linear":
+        elif topo == TopologyKind.RMS_LINEAR:
             depth = 1
             codecs = (str(rng.choice(codec_pool)),)
-        elif topo == "res_diamond":
+        elif topo == TopologyKind.RES_DIAMOND:
             depth = 2
             codecs = (str(rng.choice(codec_pool)), str(rng.choice(codec_pool)))
-        elif topo == "gated_branch":
+        elif topo == TopologyKind.GATED_BRANCH:
             depth = 3
             codecs = (str(rng.choice(codec_pool)), str(rng.choice(codec_pool)), str(rng.choice(codec_pool)))
         else:  # norm_lin_chain
@@ -467,7 +471,7 @@ def sample_random_dag_specs(
 
 def generate_ood_shard_domain(
     *,
-    pool: str,
+    pool: PoolKind,
     seed: int,
     total_count: int,
     offset: int,
@@ -567,7 +571,7 @@ def _build_ir(
                     inputs=[x_nm, w_nm],
                     outputs=[y_nm],
                     u=[m, n, k, 0, 0, 0, 0, 0],
-                    attrs={"node_id": nid},
+                    attrs=nir.NodeAnnotations(node_id=nid),
                     op=alg.ContractOp(),
                 )
             )
@@ -583,7 +587,7 @@ def _build_ir(
                 inputs=[x_nm, w_nm],
                 outputs=[y_nm],
                 u=[m, n, k, 0, 0, 0, 0, 0],
-                attrs={"node_id": nid, "weight_codec": cexpr},
+                attrs=nir.NodeAnnotations(node_id=nid, weight_codec=cexpr),
                 op=alg.ContractOp(),
             )
         )
@@ -603,7 +607,7 @@ def _build_ir(
                 outputs=[y_nm],
                 u=[m, k, 0, 0, 0, 0, 0, 0],
                 f=[1e-6, 0.0, 0.0, 0.0],
-                attrs={"node_id": nid},
+                attrs=nir.NodeAnnotations(node_id=nid),
                 op=alg.RowFoldOp(combine=alg.RMS_SQ_SUM_COMBINE_IR, has_affine_weight=True),
             )
         )
@@ -628,7 +632,7 @@ def _build_ir(
                 inputs=list(ins),
                 outputs=[out_nm],
                 u=[numel, sub_op, 0, 0, 0, 0, 0, 0],
-                attrs={"node_id": nid},
+                attrs=nir.NodeAnnotations(node_id=nid),
                 op=ew_op,
             )
         )
@@ -663,7 +667,7 @@ def _build_ir(
 
         M, D_in, D_out, D_hid = spec.m, spec.d_in, spec.d_out, spec.d_hidden
 
-        if spec.topology in ("linear", "tp_linear"):
+        if spec.topology in (TopologyKind.LINEAR, TopologyKind.TP_LINEAR):
             x = _mk_x(M, D_in)
             w0 = _mk_w(D_out, D_in)
             if channel_scale is not None:
@@ -679,7 +683,7 @@ def _build_ir(
             _add_val("x", (M, D_in))
             _add_lin("lin0", "x", "w0", "y", M, D_out, D_in, spec.codecs[0], w0)
 
-        elif spec.topology == "chain":
+        elif spec.topology == TopologyKind.CHAIN:
             x = _mk_x(M, D_in)
             _add_val("x", (M, D_in))
             cur_nm = "x"
@@ -695,7 +699,7 @@ def _build_ir(
                 cur_nm = out_nm
                 cur_k = n_i
 
-        elif spec.topology == "rms_linear":
+        elif spec.topology == TopologyKind.RMS_LINEAR:
             x = _mk_x(M, D_in)
             g0 = _mk_gamma(D_in)
             w0 = _mk_w(D_out, D_in)
@@ -705,7 +709,7 @@ def _build_ir(
                 pin_edges.append("xn")
             _add_lin("lin0", "xn", "w0", "y", M, D_out, D_in, spec.codecs[0], w0)
 
-        elif spec.topology in ("swiglu_mlp", "gated_branch"):
+        elif spec.topology in (TopologyKind.SWIGLU_MLP, TopologyKind.GATED_BRANCH):
             x = _mk_x(M, D_in)
             wg = _mk_w(D_hid, D_in)
             wu = _mk_w(D_hid, D_in)
@@ -719,7 +723,7 @@ def _build_ir(
             if spec.pin_interior_bf16:
                 pin_edges.extend(("hg", "hu", "ha", "hm"))
 
-        elif spec.topology == "res_diamond":
+        elif spec.topology == TopologyKind.RES_DIAMOND:
             x = _mk_x(M, D_in)
             w0 = _mk_w(D_hid, D_in)
             w1 = _mk_w(D_in, D_hid)
@@ -731,7 +735,7 @@ def _build_ir(
             if spec.pin_interior_bf16:
                 pin_edges.extend(("h0", "ha", "h1"))
 
-        elif spec.topology == "norm_lin_chain":
+        elif spec.topology == TopologyKind.NORM_LIN_CHAIN:
             x = _mk_x(M, D_in)
             g0 = _mk_gamma(D_in)
             w0 = _mk_w(D_hid, D_in)
@@ -744,7 +748,7 @@ def _build_ir(
             if spec.pin_interior_bf16:
                 pin_edges.extend(("xn", "h0", "ha"))
 
-        elif spec.topology == "slice_linear":
+        elif spec.topology == TopologyKind.SLICE_LINEAR:
             k_sub = D_hid
             x = _mk_x(M, D_in)
             w0 = _mk_w(D_out, k_sub)
@@ -757,13 +761,13 @@ def _build_ir(
                     inputs=["x"],
                     outputs=["xs"],
                     u=[M * k_sub, 0, 0, 0, 0, 0, 0, 0],
-                    attrs={"node_id": "slice0", "slice_dim": 1, "slice_offset": 64},
+                    attrs=nir.NodeAnnotations(node_id="slice0", slice_dim=1, slice_offset=64),
                     op=alg.IndexMapOp(kind="slice", concat_dim=1),
                 )
             )
             _add_lin("lin0", "xs", "w0", "y", M, D_out, k_sub, spec.codecs[0], w0)
 
-        elif spec.topology == "transpose_linear":
+        elif spec.topology == TopologyKind.TRANSPOSE_LINEAR:
             x = _mk_x(D_in, M)
             w0 = _mk_w(D_out, D_in)
             _add_val("x", (D_in, M))
@@ -775,13 +779,13 @@ def _build_ir(
                     inputs=["x"],
                     outputs=["xt"],
                     u=[M * D_in, 0, 0, 0, 0, 0, 0, 0],
-                    attrs={"node_id": "tr0", "perm": (1, 0)},
+                    attrs=nir.NodeAnnotations(node_id="tr0", perm=(1, 0)),
                     op=alg.IndexMapOp(kind="transpose", perm=(1, 0)),
                 )
             )
             _add_lin("lin0", "xt", "w0", "y", M, D_out, D_in, spec.codecs[0], w0)
 
-        elif spec.topology == "shared_w_dual":
+        elif spec.topology == TopologyKind.SHARED_W_DUAL:
             x = _mk_x(M, D_in)
             w0 = _mk_w(D_out, D_in)
             _add_val("x", (M, D_in))
@@ -798,7 +802,7 @@ def _build_ir(
                     inputs=["x", "w0"],
                     outputs=["y_id"],
                     u=[M, D_out, D_in, 0, 0, 0, 0, 0],
-                    attrs={"node_id": "lin_id", "weight_codec": c_id},
+                    attrs=nir.NodeAnnotations(node_id="lin_id", weight_codec=c_id),
                     op=alg.ContractOp(),
                 )
             )
@@ -809,7 +813,7 @@ def _build_ir(
                     inputs=["x", "w0"],
                     outputs=["y_had"],
                     u=[M, D_out, D_in, 0, 0, 0, 0, 0],
-                    attrs={"node_id": "lin_had", "weight_codec": c_had},
+                    attrs=nir.NodeAnnotations(node_id="lin_had", weight_codec=c_had),
                     op=alg.ContractOp(),
                 )
             )
@@ -817,7 +821,7 @@ def _build_ir(
             total_flops += 4.0 * float(M) * float(D_out) * float(D_in)
             weight_bytes += float(D_out) * float(D_in) * ((_codec_bpe(c_id) + _codec_bpe(c_had)) / 8.0)
 
-        elif spec.topology == "egraph_ortho_bypass":
+        elif spec.topology == TopologyKind.EGRAPH_ORTHO_BYPASS:
             x = _mk_x(M, D_in)
             w0 = _mk_w(D_hid, D_in)
             w1 = _mk_w(D_out, D_hid)
@@ -832,7 +836,7 @@ def _build_ir(
                     inputs=["h0"],
                     outputs=["h1"],
                     u=[M, D_hid, 0, 0, 0, 0, 0, 0],
-                    attrs={"node_id": "ortho_fwd"},
+                    attrs=nir.NodeAnnotations(node_id="ortho_fwd"),
                     op=alg.FrameCastOp(src_basis="id", dst_basis="fwht64", src_codomain="bf16", dst_codomain="bf16", src_gauge="unit", dst_gauge="unit"),
                 )
             )
@@ -843,24 +847,24 @@ def _build_ir(
                     inputs=["h1"],
                     outputs=["h2"],
                     u=[M, D_hid, 0, 0, 0, 0, 0, 0],
-                    attrs={"node_id": "ortho_inv"},
+                    attrs=nir.NodeAnnotations(node_id="ortho_inv"),
                     op=alg.FrameCastOp(src_basis="fwht64", dst_basis="id", src_codomain="bf16", dst_codomain="bf16", src_gauge="unit", dst_gauge="unit"),
                 )
             )
             _add_lin("lin1", "h2", "w1", "y", M, D_out, D_hid, spec.codecs[1 % len(spec.codecs)], w1)
 
-        elif spec.topology in ("ad_linear_bwd", "ad_gate_up_bwd"):
+        elif spec.topology in (TopologyKind.AD_LINEAR_BWD, TopologyKind.AD_GATE_UP_BWD):
             from mesh_compiler.tile_graph_ad import differentiate_mesh_ir_graph
 
             x = _mk_x(M, D_in)
-            if spec.topology == "ad_linear_bwd":
+            if spec.topology == TopologyKind.AD_LINEAR_BWD:
                 w0 = _mk_w(D_out, D_in)
                 c0 = _resolve_codec_expr(spec.codecs[0])
-                use_had = str(spec.codecs[0]).strip().lower() != "bf16"
+                use_had = c0.has_hadamard_basis
                 params["w0"] = w0
-                lin_attrs: dict[str, Any] = {"node_id": "ad_lin0", "weight_codec": c0}
+                lin_attrs = nir.NodeAnnotations(node_id="ad_lin0", weight_codec=c0)
                 if use_had:
-                    lin_attrs.update({"in_hadamard_basis": True, "walsh_row": 5})
+                    lin_attrs = lin_attrs.updated(in_hadamard_basis=True, walsh_row=5)
                 g_fwd = nir.MeshIRGraph(
                     values={
                         "x": nir.IRValue("x", (M, D_in), dt, M * D_in * 2, buf_kind=1),
@@ -896,15 +900,15 @@ def _build_ir(
                 wu = _mk_w(D_out, D_in)
                 cg = _resolve_codec_expr(spec.codecs[0])
                 cu = _resolve_codec_expr(spec.codecs[1 % len(spec.codecs)])
-                use_had = str(spec.codecs[0]).strip().lower() != "bf16"
+                use_had = cg.has_hadamard_basis
                 params["wg"] = wg
                 params["wu"] = wu
-                glu_attrs: dict[str, Any] = {
-                    "node_id": "ad_glu0", "dual_contract_act": True, "act_kind": spec.activation,
-                    "gate_weight_codec": cg, "up_weight_codec": cu,
-                }
+                glu_attrs = nir.NodeAnnotations(
+                    node_id="ad_glu0", dual_contract_act=True, act_kind=spec.activation,
+                    gate_weight_codec=cg, up_weight_codec=cu,
+                )
                 if use_had:
-                    glu_attrs.update({"in_hadamard_basis": True, "walsh_row": 7})
+                    glu_attrs = glu_attrs.updated(in_hadamard_basis=True, walsh_row=7)
                 g_fwd = nir.MeshIRGraph(
                     values={
                         "x": nir.IRValue("x", (M, D_in), dt, M * D_in * 2, buf_kind=1),
@@ -957,11 +961,12 @@ def _build_metal_tp_shard(
         spec, seed_offset=13, tp_shard=(start_k, local_k),
     )
     bf16 = PhysicalEdgeRepr(basis=IdentityBasis(), gauge=UnitGauge(), codec=ATOM_WIRE_BF16)
+    ports = ProgramPorts((ir.nodes[0].inputs[0],), tuple(params), tuple(outputs))
     solved = compile_to_solved_tile_graph(
-        ir, node, input_names=["x"], output_names=outputs,
+        ir, node, input_names=ports.input_ports, output_names=ports.output_ports,
         pinned_edge_states=dict.fromkeys(pins, bf16), weight_codecs=codecs,
     )
-    return solved, params, x, meta["global_operands"]
+    return solved, params, x, meta["global_operands"], ports
 
 
 def _unavailable_tp_entry(spec: ProgramSpec, available_ranks: int, reason: str) -> ProgramCertEntry:
@@ -1176,13 +1181,13 @@ def _probe_sm120_pool_live(targets: Sequence[PoolTarget]) -> dict[str, Any]:
     }
 
 
-def _probe_live_pool_fabric(pool: str, targets: Sequence[PoolTarget], repo_root: Path) -> dict[str, Any]:
+def _probe_live_pool_fabric(pool: PoolKind, targets: Sequence[PoolTarget], repo_root: Path) -> dict[str, Any]:
     """Query the literal live mesh topology for `pool` (zero static snapshots, zero synthetic rings)."""
-    if pool == "sm120":
+    if pool == PoolKind.SM120:
         return _probe_sm120_pool_live(targets)
 
     probe_hosts: list[tuple[str, str]] = []
-    if pool == "m6":
+    if pool == PoolKind.M6:
         roster_p = repo_root / "etc" / "fleet-ops-roster.json"
         if roster_p.exists():
             try:
@@ -1196,7 +1201,7 @@ def _probe_live_pool_fabric(pool: str, targets: Sequence[PoolTarget], repo_root:
                 pass
     if not probe_hosts:
         probe_hosts = [(t.host_id, t.ssh_host) for t in targets if t.ssh_host != "local"]
-        if pool == "tb5":
+        if pool == PoolKind.TB5:
             seen_h = {h for h, _ in probe_hosts}
             for ood_t in OOD_SHARD_POOLS.get("tb5_ood", ()):
                 if ood_t.host_id not in seen_h:
@@ -1206,7 +1211,7 @@ def _probe_live_pool_fabric(pool: str, targets: Sequence[PoolTarget], repo_root:
     if not probe_hosts:
         return {"source": "live_local_single", "pool": pool, "stats": [], "extra_links": [], "node_models": {}, "local_nodes_by_host": {}}
 
-    probe_tb_ip = (pool == "m6")
+    probe_tb_ip = (pool == PoolKind.M6)
     records: list[dict[str, Any]] = []
     with ThreadPoolExecutor(max_workers=min(12, max(1, len(probe_hosts)))) as ex:
         futs = [ex.submit(_probe_apple_node_live, sh, hid, probe_tb_ip=probe_tb_ip) for hid, sh in probe_hosts]
@@ -1479,7 +1484,7 @@ def _certify_single_program(
     solved_codec_labels: dict[str, str] = {}
     try:
         ir_graph, wcodecs, params_cpu, x_cpu, output_names, pin_edges, local_flops, local_wbytes, build_meta = _build_ir(
-            spec, seed_offset=13 if spec.topology == "tp_linear" else seed_offset
+            spec, seed_offset=13 if spec.topology == TopologyKind.TP_LINEAR else seed_offset
         )
         state_bf16 = EdgeStateCls(basis=IdentityBasis(), gauge=UnitGauge(), codec=ca.ATOM_WIRE_BF16)
         pinned = {nm: state_bf16 for nm in pin_edges if nm in ir_graph.values}
@@ -1518,7 +1523,7 @@ def _certify_single_program(
                         a = a.T.contiguous()
                     if not contraction.op.trans_b:
                         w = w.T.contiguous()
-                    moments_by_node[contraction.attrs["node_id"]] = measure_nax_contraction_moments(a, w, node, record_deferred_ms=deferred_ms.append)
+                    moments_by_node[contraction.attrs.node_id] = measure_nax_contraction_moments(a, w, node, record_deferred_ms=deferred_ms.append)
             ir_graph = ir_graph.derive(metadata={**ir_graph.metadata, "contraction_moments": moments_by_node})
 
             calibration_ms = (time.perf_counter() - t_compile_0) * 1e3
@@ -1547,7 +1552,7 @@ def _certify_single_program(
         if has_auto_codec:
             synth_wb = 0.0
             for sop in solved.ops:
-                s_wc = dict(sop.attrs).get("weight_codec")
+                s_wc = sop.attrs.weight_codec
                 if s_wc is not None and sop.tile_program is not None:
                     rows, width = sop.tile_program.n, sop.tile_program.k
                     synth_wb += rows * width * ca.effective_bpe(s_wc, k_dim=width, rows=rows) / 8.0
@@ -1751,9 +1756,9 @@ def _certify_single_program(
         solved_edge_elems = 0.0
         split_partial_edges: set[str] = set()
         for sop in (getattr(compute_solved, "ops", None) or ()):
-            sop_a = dict(getattr(sop, "attrs", ()) or ())
-            if int(sop_a.get("split_stage", 0) or 0) == 1:
-                for _pk, pname in (sop_a.get("split_partial_edge_map") or ()):
+            sop_a = sop.attrs
+            if int((sop_a.split_stage if sop_a.split_stage is not None else 0) or 0) == 1:
+                for _pk, pname in (sop_a.split_partial_edge_map or ()):
                     if isinstance(pname, str) and pname:
                         split_partial_edges.add(pname)
         for ename, edge in (getattr(compute_solved, "edges", None) or {}).items():
@@ -1811,8 +1816,8 @@ def _certify_single_program(
         split_k_max = 1
         for sop in (getattr(compute_solved, "ops", None) or ()):
             sk_v = int(getattr(getattr(sop, "plan", None), "split_factor", 1) or 1)
-            sop_a = dict(getattr(sop, "attrs", ()) or ())
-            sk_v = max(sk_v, int(sop_a.get("split_k", sop_a.get("splits", 1)) or 1))
+            sop_a = sop.attrs
+            sk_v = max(sk_v, int((sop_a.split_k if sop_a.split_k is not None else sop_a.splits if sop_a.splits is not None else 1) or 1))
             split_k_max = max(split_k_max, sk_v)
         eg_rep = getattr(compute_solved, "egraph_report", None)
         eg_sum = eg_rep.to_summary_dict() if (eg_rep is not None and hasattr(eg_rep, "to_summary_dict")) else {}
@@ -1873,7 +1878,7 @@ def _certify_single_program(
         if spec.outlier_channels:
             extra_payload["activation_outlier_energy_fraction"] = build_meta["activation_outlier_energy_fraction"]
             extra_payload["weight_outlier_energy_fraction"] = build_meta["weight_outlier_energy_fraction"]
-        if len(per_out_snr_db) > 1 or spec.topology in ("ad_linear_bwd", "ad_gate_up_bwd"):
+        if len(per_out_snr_db) > 1 or spec.topology in (TopologyKind.AD_LINEAR_BWD, TopologyKind.AD_GATE_UP_BWD):
             extra_payload["per_grad_snr_db"] = per_out_snr_db
             extra_payload["min_grad_snr_db"] = snr_db
             extra_payload["bwd_transient_bytes"] = int(transient_bytes)
@@ -1958,7 +1963,7 @@ def _summarize_certificate(
     ok = [e for e in entries if e.status == "OK"]
     ref_ok = [e for e in ok if e.is_reference]
     rand_ok = [e for e in ok if not e.is_reference]
-    tp_entries = [e for e in ok if e.topology == "tp_linear"]
+    tp_entries = [e for e in ok if e.topology == TopologyKind.TP_LINEAR]
     max_realized_w = max((e.realized_world_size for e in tp_entries), default=1)
     idx_host = DEFAULT_AXES.index("host_overhead_us")
     idx_tf = DEFAULT_AXES.index("neg_throughput_tf")
@@ -2371,7 +2376,7 @@ def cmd_dist_worker(args: argparse.Namespace) -> int:
 
     sh_rows = _parse_int_csv(args.shard_rows)
     relays = _parse_int_csv(args.relay_ranks)
-    if args.mode == "tp_linear":
+    if args.mode == DistMode.TP_LINEAR:
         from mesh_compiler.fabric_flow_ir import TpRankCandidate
 
         payload = json.loads(args.tp_plan)
@@ -2444,7 +2449,7 @@ def cmd_dist_worker(args: argparse.Namespace) -> int:
 def cmd_fleet(args: argparse.Namespace) -> int:
     repo_root = Path(args.repo).resolve()
     ledger_path = Path(args.ledger) if args.ledger else (repo_root / DEFAULT_LEDGER_REL)
-    want_pools = {p.strip().lower() for p in args.pools.split(",") if p.strip()}
+    want_pools = {PoolKind(p.strip().lower()) for p in args.pools.split(",") if p.strip()}
     want_hosts = {h.strip() for h in (args.hosts or "").split(",") if h.strip()}
     targets = [t for t in FLEET_TARGETS if t.pool in want_pools and (not want_hosts or t.host_id in want_hosts)]
     if not targets:
@@ -2455,7 +2460,7 @@ def cmd_fleet(args: argparse.Namespace) -> int:
     checkout_stage = ""
     checkout_hosts: set[str] = set()
     branch = ""
-    if want_pools == {"tb5"} and args.git_rev == "HEAD":
+    if want_pools == {PoolKind.TB5} and args.git_rev == "HEAD":
         branch = subprocess.check_output(
             ["git", "-C", str(repo_root), "symbolic-ref", "--short", "HEAD"], text=True,
         ).strip()
@@ -2570,11 +2575,11 @@ def cmd_fleet(args: argparse.Namespace) -> int:
             avail_r = pool_certs[0].available_cluster_ranks
             if avail_r < 2:
                 continue
-            sm_targets = sorted((t for t in pools_to_probe[p] if t.pool == "sm120"), key=lambda t: t.host_id)
+            sm_targets = sorted((t for t in pools_to_probe[p] if t.pool == PoolKind.SM120), key=lambda t: t.host_id)
             sm_t = sm_targets[0] if sm_targets else None
             anchor = min(pool_certs, key=lambda c: c.host_id)
             tp_entries = []
-            tp_widths = tuple(e.requested_world_size for e in anchor.entries if e.topology == "tp_linear")
+            tp_widths = tuple(e.requested_world_size for e in anchor.entries if e.topology == TopologyKind.TP_LINEAR)
             if sm_t is None and any(w > 1 for w in tp_widths):
                 tp_specs, _ = generate_certified_domain(
                     available_cluster_ranks=avail_r, tp_ladder=tp_widths, rolling_seed=args.rolling_seed,
@@ -2585,7 +2590,7 @@ def cmd_fleet(args: argparse.Namespace) -> int:
                     None,
                 )
                 tp_entries = run_live_metal_tp_suite(
-                    [s for s in tp_specs if s.topology == "tp_linear" and s.world_size > 1],
+                    [s for s in tp_specs if s.topology == TopologyKind.TP_LINEAR and s.world_size > 1],
                     fabric_data=live_fabric_by_pool.get(p, {}), local_stage=local_stage, trials=args.trials,
                     available_cluster_ranks=avail_r, peak_bf16=_peak_bf16_tflops, standalone_gpu_us=baseline_gpu_us,
                     remote_checkout=f"{checkout_stage}/repo" if checkout_stage else "",
@@ -2879,7 +2884,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="cmd", required=True)
 
     pc = sub.add_parser("certify", help="Certify one host and emit a ParetoCertificate JSON line")
-    pc.add_argument("--pool", required=True)
+    pc.add_argument("--pool", type=PoolKind, required=True)
     pc.add_argument("--sku", required=True)
     pc.add_argument("--host-id", required=True)
     pc.add_argument("--hw-model", default="")
@@ -2924,7 +2929,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     pdw = sub.add_parser("dist-worker", help="Run one live distributed collective worker rank (Metal /mesh0, Metal 12n TCP, or SM120 IPC/NIC)")
     pdw.add_argument("--backend", choices=("metal", "metal_tcp", "sm120", "sm120_4gpu"), required=True)
-    pdw.add_argument("--mode", choices=("packed_tree_relay", "vcoll_allgatherv", "vcoll_reducescatterv", "tp_linear"), required=True)
+    pdw.add_argument("--mode", type=DistMode, choices=tuple(DistMode), required=True)
     pdw.add_argument("--tp-plan", default="")
     pdw.add_argument("--rank", type=int, default=0)
     pdw.add_argument("--world-size", type=int, default=2)

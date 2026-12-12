@@ -12,6 +12,8 @@ Pure Python stdlib + local compiler algebra only (zero numpy).
 
 from __future__ import annotations
 
+from .physical_types import AxisKind
+
 from .operation_types import ScanDirection
 
 from .operation_types import CollectiveAlgebra
@@ -664,7 +666,7 @@ def solve_quotient_blocks_2d(
     n_tiles: int,
     *,
     target_groups: int,
-    prefer_axis: Literal["auto", "row", "col", "2d"] = "auto",
+    prefer_axis: AxisKind = AxisKind.AUTO,
 ) -> tuple[int, int, Callable[[int, int], int]]:
     """General 2D tile-block quotient q: [0, m_tiles) x [0, n_tiles) ->> [0, G).
 
@@ -675,9 +677,9 @@ def solve_quotient_blocks_2d(
     """
     mt, nt = max(1, int(m_tiles)), max(1, int(n_tiles))
     g_req = max(1, min(int(target_groups), mt * nt))
-    if prefer_axis == "row":
+    if prefer_axis == AxisKind.ROW:
         gm, gn = min(g_req, mt), 1
-    elif prefer_axis == "col":
+    elif prefer_axis == AxisKind.COL:
         gm, gn = 1, min(g_req, nt)
     else:
         best: tuple[float, int, int] | None = None
@@ -911,16 +913,16 @@ class QuotientBlockPlan:
     gm: int
     gn: int
     total_groups: int
-    axis_mode: Literal["row", "col", "2d", "ragged"]
+    axis_mode: AxisKind
     group_tile_counts: tuple[int, ...]
     ragged_group_extents: tuple[int, ...] = ()
 
     @property
-    def strip_axis(self) -> str:
-        return "col" if self.axis_mode == "col" else ("2d" if self.axis_mode == "2d" else "row")
+    def strip_axis(self) -> AxisKind:
+        return AxisKind.COL if self.axis_mode == AxisKind.COL else (AxisKind.TWO_D if self.axis_mode == AxisKind.TWO_D else AxisKind.ROW)
 
     @property
-    def axis(self) -> str:
+    def axis(self) -> AxisKind:
         return self.axis_mode
 
     @property
@@ -942,7 +944,7 @@ class QuotientBlockPlan:
     @property
     def blocks(self) -> tuple[tuple[int, int, int, int], ...]:
         """Exact nonempty 2D quotient block bounds ``(r0, r1, c0, c1)`` covering ``[0, m_tiles) x [0, n_tiles)``."""
-        if self.axis_mode == "ragged" and self.ragged_group_extents:
+        if self.axis_mode == AxisKind.RAGGED and self.ragged_group_extents:
             out_r: list[tuple[int, int, int, int]] = []
             cur = 0
             for ext in self.ragged_group_extents:
@@ -955,7 +957,7 @@ class QuotientBlockPlan:
         return tuple((r0, r1, c0, c1) for r0, r1 in r_bnds for c0, c1 in c_bnds)
 
     def group_of_tile(self, tm: int, tn: int) -> int:
-        if self.axis_mode == "ragged" and self.ragged_group_extents:
+        if self.axis_mode == AxisKind.RAGGED and self.ragged_group_extents:
             idx = max(0, int(tm))
             acc = 0
             for gi, ext in enumerate(self.ragged_group_extents):
@@ -977,7 +979,7 @@ def solve_sync_group_quotient(
     n_tiles: int,
     *,
     target_groups: int = 1,
-    prefer_axis: Literal["auto", "row", "col", "2d", "ragged"] = "auto",
+    prefer_axis: AxisKind = AxisKind.AUTO,
     ragged_group_extents: Sequence[int] | None = None,
 ) -> QuotientBlockPlan:
     """Solve general ``SyncGroup`` quotient ``q: Occ ->> G`` (2D blocks, col strips when m==1, ragged fibers)."""
@@ -991,18 +993,18 @@ def solve_sync_group_quotient(
             gm=len(non_empty),
             gn=1,
             total_groups=len(non_empty),
-            axis_mode="ragged",
+            axis_mode=AxisKind.RAGGED,
             group_tile_counts=tuple(e * max(1, int(n_tiles)) for e in non_empty),
             ragged_group_extents=non_empty,
         )
     mt, nt = max(1, int(m_tiles)), max(1, int(n_tiles))
     g_req = max(1, min(int(target_groups), mt * nt))
-    ax_mode: Literal["row", "col", "2d", "ragged"]
-    if prefer_axis == "col" or (prefer_axis == "auto" and mt == 1 and nt >= 2 and g_req >= 2):
-        gm, gn, ax_mode = 1, min(g_req, nt), "col"
-    elif prefer_axis == "row" or (prefer_axis == "auto" and nt == 1 and mt >= 2 and g_req >= 2):
-        gm, gn, ax_mode = min(g_req, mt), 1, "row"
-    elif prefer_axis == "2d" and mt >= 2 and nt >= 2 and g_req >= 4:
+    ax_mode: AxisKind
+    if prefer_axis == AxisKind.COL or (prefer_axis == AxisKind.AUTO and mt == 1 and nt >= 2 and g_req >= 2):
+        gm, gn, ax_mode = 1, min(g_req, nt), AxisKind.COL
+    elif prefer_axis == AxisKind.ROW or (prefer_axis == AxisKind.AUTO and nt == 1 and mt >= 2 and g_req >= 2):
+        gm, gn, ax_mode = min(g_req, mt), 1, AxisKind.ROW
+    elif prefer_axis == AxisKind.TWO_D and mt >= 2 and nt >= 2 and g_req >= 4:
         best_2d: tuple[int, int, int] | None = None
         for cand_gm in range(2, min(mt, g_req) + 1):
             cand_gn = min(nt, max(2, g_req // cand_gm))
@@ -1015,19 +1017,19 @@ def solve_sync_group_quotient(
         if best_2d is not None:
             gm = best_2d[2]
             gn = min(nt, max(2, g_req // gm))
-            ax_mode = "2d"
+            ax_mode = AxisKind.TWO_D
         else:
-            gm, gn, _ = solve_quotient_blocks_2d(mt, nt, target_groups=g_req, prefer_axis="2d")
-            ax_mode = "col" if (gm == 1 and gn > 1) else ("row" if (gn == 1) else "2d")
+            gm, gn, _ = solve_quotient_blocks_2d(mt, nt, target_groups=g_req, prefer_axis=AxisKind.TWO_D)
+            ax_mode = AxisKind.COL if (gm == 1 and gn > 1) else (AxisKind.ROW if (gn == 1) else AxisKind.TWO_D)
     else:
         gm, gn, _ = solve_quotient_blocks_2d(
-            mt, nt, target_groups=g_req, prefer_axis="2d" if prefer_axis == "ragged" else prefer_axis,
+            mt, nt, target_groups=g_req, prefer_axis=AxisKind.TWO_D if prefer_axis == AxisKind.RAGGED else prefer_axis,
         )
-        ax_mode = "col" if (gm == 1 and gn > 1) else ("row" if (gn == 1) else "2d")
+        ax_mode = AxisKind.COL if (gm == 1 and gn > 1) else (AxisKind.ROW if (gn == 1) else AxisKind.TWO_D)
     r_bnds = _balanced_bounds(mt, gm)
     c_bnds = _balanced_bounds(nt, gn)
     eff_gm, eff_gn = len(r_bnds), len(c_bnds)
-    ax_mode = "col" if (eff_gm == 1 and eff_gn > 1) else ("row" if (eff_gn == 1) else "2d")
+    ax_mode = AxisKind.COL if (eff_gm == 1 and eff_gn > 1) else (AxisKind.ROW if (eff_gn == 1) else AxisKind.TWO_D)
     counts = tuple((r1 - r0) * (c1 - c0) for r0, r1 in r_bnds for c0, c1 in c_bnds)
     return QuotientBlockPlan(
         m_tiles=mt, n_tiles=nt, gm=eff_gm, gn=eff_gn, total_groups=len(counts),

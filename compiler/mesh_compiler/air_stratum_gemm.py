@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from .physical_types import OperandSide, StreamBinding
+
 from .codec_types import ExecCodomain, StratumKind
 
 from functools import cache
@@ -47,6 +49,7 @@ def stratum_radix_window(rad: RadixSpec) -> int:
 
 class _Body:
     def __init__(self):
+        self.workgroup_barrier = False
         self.lines = []
         self.serial = 0
         self.block = "entry"
@@ -89,6 +92,7 @@ class _Body:
         return self.value(f"load {ty}, {ty} addrspace({space})* {ptr}")
 
     def barrier(self):
+        self.workgroup_barrier = True
         self.emit("  call void @air.wg.barrier(i32 2, i32 1) #15")
 
 
@@ -227,7 +231,10 @@ def emit_stratum_gemm(
     defs = []
     allocas = []
 
-    def stream(key, ty):
+    bindings = {}
+
+    def stream(key, ty, binding):
+        bindings[key] = binding
         if key in args and args[key] != ty:
             raise ValueError(f"Incompatible packed stream {key}")
         args[key] = ty
@@ -270,7 +277,8 @@ def emit_stratum_gemm(
     axes = {}
     gx, gy = (b.value(f"extractelement <2 x i32> %group, i32 {axis}") for axis in range(2))
     gm, gn = (m + bm - 1) // bm, (n + bn - 1) // bn
-    if cta_traversal is not None and (cta_traversal.m_tiles, cta_traversal.n_tiles) == (gm, gn):
+    embedded = cta_traversal is not None and (cta_traversal.m_tiles, cta_traversal.n_tiles) == (gm, gn)
+    if embedded:
         pos = b.value(f"mul nuw i32 {gy}, {gm}")
         pos = b.value(f"add nuw i32 {pos}, {gx}")
         b.emit(cta_traversal.emit_air_invert_sigma(pos, tm_out="%gx", tn_out="%gy", pfx="stratum_sw"))
@@ -368,7 +376,7 @@ def emit_stratum_gemm(
         cross = product.a_stratum != product.w_stratum
         block = ast.scale_block_k or wst.scale_block_k or k
         step = min(block, stratum_radix_window(rad)) if rad else block
-        gain = b.load("float", 1, stream(wst.gain_stream, "float")) if wst.gain_stream else None
+        gain = b.load("float", 1, stream(wst.gain_stream, "float", StreamBinding(OperandSide.W, wst.gain_path))) if wst.gain_stream else None
         blocks = (k + block - 1) // block
         planes = (
             3 if oz and oz.unsigned_intra_block else 2 if rad and rad.unsigned_intra_block and not cross else 1
@@ -380,31 +388,35 @@ def emit_stratum_gemm(
         scale_buffers = {}
         block_major = set()
         for term in group:
-            for side, si, pack, coarse in (("a", term.a_stratum, ra, term.a_coarse),
-                                           ("w", term.w_stratum, rw, term.w_coarse)):
+            for side, si, pack, coarse in ((OperandSide.A, term.a_stratum, ra, term.a_coarse),
+                                           (OperandSide.W, term.w_stratum, rw, term.w_coarse)):
                 key = (side, si, coarse)
                 if key in operands:
                     continue
                 st = ts.strata[si]
-                prefix = side + "_" + st.stream_prefix.removeprefix("w_")
+                path = st.stream_path
                 if coarse:
-                    prefix += "coarse_"
+                    path += "coarse_"
+                prefix = f"{side}_{path}"
                 data_name = prefix + "data"
+                shape = None
                 if not coarse and block_major_data(ts, st, axes[side][3], cacheline_bytes):
                     block_major.add(key)
-                    if side == "w":
-                        data_name = f"w_blockmajor_{block}_{k}_{n}_{data_name[2:]}"
-                data = stream(data_name, ty)
+                    if side == OperandSide.W:
+                        shape = block, k, n
+                        data_name = f"w_blockmajor_{block}_{k}_{n}_{path}data"
+                data = stream(data_name, ty, StreamBinding(side, path + "data", shape))
                 scale = scale_ty = None
                 if has_scales:
                     scale_ty = (
                         "half"
-                        if side == "w" and st.scale_fmt is not None and INT8_SCALE_LAYOUTS[st.scale_fmt][1] is ExecCodomain.F16 and not coarse
+                        if side == OperandSide.W and st.scale_fmt is not None and INT8_SCALE_LAYOUTS[st.scale_fmt][1] is ExecCodomain.F16 and not coarse
                         else "float"
                     )
-                    if side == "a":
+                    if side == OperandSide.A:
                         scale_ty = st.activation_scale_type(ts)
-                    scale = stream(prefix + ("scale" if st.scale_block_k and not oz else "rscale"), scale_ty)
+                    suffix = "scale" if st.scale_block_k and not oz else "rscale"
+                    scale = stream(prefix + suffix, scale_ty, StreamBinding(side, path + suffix))
                 origin, ext, _, _ = axes[side]
                 physical_origin = b.value(f"udiv i32 {origin}, {pack}")
                 rounded = b.value(f"add nuw i32 {ext}, {pack - 1}")
@@ -538,9 +550,9 @@ def emit_stratum_gemm(
                     data, _, _, row0, extent = operands[key]
                     if key in unpacked:
                         b.emit(_emit_tensor_init_2d(tag_ab, unpacked[key], width, extent, 1, width, tc[atom.value], space="local"))
-                        run = _NAX_TG_DV_RUN[(atom.value, atom.value)] if side == "a" else _NAX_TG_RUN_I8
+                        run = _NAX_TG_DV_RUN[(atom.value, atom.value)] if side == OperandSide.A else _NAX_TG_RUN_I8
                         continue
-                    pack = ra if side == "a" else rw
+                    pack = ra if side == OperandSide.A else rw
                     dim = axes[side][3]
                     row64 = b.value(f"zext i32 {row0} to i64")
                     offset64 = b.value(f"zext i32 {offset} to i64")
@@ -731,7 +743,7 @@ def emit_stratum_gemm(
     _, activation_views = activation_layout(ts, m)
     views = list(activation_views)
     if len(args) + 1 > 31:
-        packed = tuple(key for key in args if key.startswith("w_") and not key.startswith("w_blockmajor_"))
+        packed = tuple(key for key in args if bindings[key].side == OperandSide.W and bindings[key].block_shape is None)
         for i, key in enumerate(packed):
             ty = args.pop(key)
             views.extend((
@@ -742,7 +754,7 @@ def emit_stratum_gemm(
             ))
         args.update(packed_weight="i8", packed_offsets="i64")
     if activation_views:
-        args = {key: ty for key, ty in args.items() if not key.startswith("a_")}
+        args = {key: ty for key, ty in args.items() if key not in bindings or bindings[key].side != OperandSide.A}
         args["a_packed"] = "i8"
     args = tuple(("buf_r", ty, key) for key, ty in args.items()) + (
         ("buf_rw" if accum_out else "buf_w", out_ty, "Y"),
@@ -761,4 +773,4 @@ def emit_stratum_gemm(
             "",
         ]
     )
-    return builder._register(AirKernelSpec(name, "air_dyn", wg, dyn_args=args, packed_weight_streams=packed), ir)
+    return builder._register(AirKernelSpec(name, "air_dyn", wg, dyn_args=args, workgroup_barrier=b.workgroup_barrier, embedded_traversal=embedded, packed_weight_streams=tuple(bindings[key].stream for key in packed), stream_bindings=tuple(bindings.get(key) for _, _, key in args)), ir)

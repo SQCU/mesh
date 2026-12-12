@@ -83,7 +83,7 @@ def auto_pack_weights(solved: Any, param_tensors: Mapping[str, torch.Tensor] | N
     if (
         any(
             isinstance(getattr(op.tile_program, "weight_codec", None), CodecExpr)
-            or isinstance(dict(getattr(op, "attrs", ()) or ()).get("weight_codec"), CodecExpr)
+            or isinstance(op.attrs.weight_codec, CodecExpr)
             for op in getattr(solved, "ops", ())
         )
         or (getattr(solved, "solver_ledger", None) is not None and bool(solved.solver_ledger.get("shared_weight_frame_variants", "graph")))
@@ -561,11 +561,11 @@ def inject_outer_fission_metadata(solved: SolvedTileGraph) -> SolvedTileGraph:
 def resolve_op_prog(op: SolvedTileOp) -> TileMonoidProgram:
     if (prog := op.tile_program) is None: raise ValueError(f"SolvedTileOp {op.op_id!r} missing pre-lifted TileMonoidProgram")
     if not op.fused_epilogue_ops: return prog
-    raw = dict(prog.metadata).get("epilogue_op_kinds")
+    raw = prog.epilogue_op_kinds
     existing: Sequence[Any] = raw if isinstance(raw, (tuple, list)) else ((raw,) if raw else ())
     seen: set[str] = set()
     merged = [item for item in (*existing, *op.fused_epilogue_ops) if (norm := str(getattr(item, "expr_kind", item) or "").strip().lower()) and norm not in seen and not seen.add(norm)]  # type: ignore[func-returns-value]
-    return replace(prog, metadata=tuple((k, v) for k, v in prog.metadata if k != "epilogue_op_kinds") + (("epilogue_op_kinds", tuple(merged)),))
+    return replace(prog, epilogue_op_kinds=tuple(merged))
 
 def resolve_edge_bytes(name: str, edges: Mapping[str, Any], param_tensors: Mapping[str, torch.Tensor] | None = None, *, packed_weights: Any = None, min_bytes: int = 16, default_bytes: int = ARENA_ALIGN_BYTES, prefer_param_bytes: bool = False) -> int:
     t, e = (param_tensors.get(name) if param_tensors else None), edges.get(name)
@@ -581,22 +581,22 @@ def resolve_op_io_edges(op: Any) -> tuple[tuple[str, ...], tuple[str, ...]]:
 def resolve_weight_stream_map(op: Any, packed_weights: Any) -> tuple[str | None, dict[str, tuple[int, int]]]:
     in_e, _ = resolve_op_io_edges(op)
     if packed_weights is None or len(in_e) < 2: return None, {}
-    weight = dict(getattr(op, "attrs", ()) or ()).get("permutation_weight_edge", in_e[1])
+    weight = (op.attrs.permutation_weight_edge if op.attrs.permutation_weight_edge is not None else in_e[1])
     pw = getattr(packed_weights, "entries", {}).get(weight)
     return weight, {str(nm): (int(off), int(sz)) for nm, off, sz in (getattr(pw, "stream_offsets", ()) or ())}
 
 def resolve_indirect_grid_binding(op: Any, prog: Any = None) -> tuple[IndirectGridSpec | None, bool]:
     attrs, eff_prog = getattr(op, "attrs", None), (prog if prog is not None else getattr(op, "tile_program", None))
-    keys = {str(k) for k, _ in (attrs or ())} | ({str(k) for k, _ in (eff_prog.metadata or ())} if eff_prog is not None else set())
-    return extract_indirect_grid_spec(attrs, eff_prog), bool(keys & _EXPLICIT_INDIRECT_KEYS)
+    keys = {k for k, _ in eff_prog.metadata} if eff_prog is not None else set()
+    explicit = attrs is not None and any((attrs.indirect_grid_spec, attrs.indirect_grid_edge, attrs.indirect_edge))
+    return extract_indirect_grid_spec(attrs, eff_prog), explicit or bool(keys & _EXPLICIT_INDIRECT_KEYS)
 
 def extract_transfer_edge(op: Any) -> Any:
-    attrs, orig_attrs, tp = dict(getattr(op, "attrs", ()) or ()), getattr(getattr(op, "orig_ir_node", None), "attrs", None), getattr(op, "tile_program", None)
-    oa, tp_meta = (orig_attrs if isinstance(orig_attrs, Mapping) else {}), (dict(getattr(tp, "metadata", ()) or ()) if tp is not None else {})
-    if (te := attrs.get("transfer_edge") or oa.get("transfer_edge") or tp_meta.get("transfer_edge")) is not None: return te
+    attrs, tp = op.attrs, op.tile_program
+    if attrs.transfer_edge is not None: return attrs.transfer_edge
     if tp is None or not isinstance(tp.op, TransferOp): return None
     fs = getattr(tp, "fabric_schedule", None)
-    return (fs.edges[0] if (fs is not None and getattr(fs, "edges", None)) else None) or getattr(tp, "collective_spec", None) or attrs.get("collective_kind") or oa.get("collective_kind") or tp_meta.get("collective_kind")
+    return (fs.edges[0] if (fs is not None and getattr(fs, "edges", None)) else None) or getattr(tp, "collective_spec", None) or attrs.collective_kind or tp.op.collective_kind
 
 def resolve_transfer_rows_cols(op: Any, solved: Any, tx: Any = None) -> tuple[int, int]:
     rows, cols = (int(getattr(tx, "num_rows", getattr(tx, "rows", 0)) or 0), int(getattr(tx, "row_elems", getattr(tx, "cols", 0)) or 0)) if tx is not None else (0, 0)
@@ -611,19 +611,18 @@ def resolve_transfer_rows_cols(op: Any, solved: Any, tx: Any = None) -> tuple[in
     return rows or max(1, int(getattr(tp, "m", 1))), cols or max(1, int(getattr(tp, "n", 1)))
 
 def extract_transfer_spec(op: SolvedTileOp, solved: SolvedTileGraph, *, rank: int = 0, world_size: int = 1) -> tuple[CollectiveAlgebra, MonoidKind, CodecExpr, TileTransferEdge]:
-    orig = op.orig_ir_node
-    merged = {**(dict(op.tile_program.metadata) if op.tile_program else {}), **(dict(orig.attrs) if (orig is not None and isinstance(getattr(orig, "attrs", None), Mapping)) else {}), **dict(op.attrs)}
-    raw_te = merged.get("transfer_edge")
+    annotations = op.attrs
+    raw_te = extract_transfer_edge(op)
     from .algebra import builtin_combine_ir
     transfer = op.tile_program.op
     ckind = transfer.collective_kind.canonical
-    mkind = transfer.reduction(merged.get("monoid_kind", merged.get("monoid")))
+    mkind = transfer.reduction(annotations.monoid_kind or annotations.monoid)
     combine = transfer.combine or builtin_combine_ir(mkind)
     alg_cls = combine.alg_class
     solved_wc = solved.solver_ledger.get("wire_codec", op.op_id) if getattr(solved, "solver_ledger", None) is not None else None
-    wc_expr, raw_wc = merged.get("wire_codec_expr", merged.get("codec_expr")), (solved_wc if solved_wc is not None else merged.get("wire_codec"))
+    wc_expr, raw_wc = annotations.wire_codec_expr or annotations.codec_expr, (solved_wc if solved_wc is not None else annotations.wire_codec)
     cexpr = solved_wc or wc_expr or raw_wc or (raw_te.codec if isinstance(raw_te, TileTransferEdge) else DEFAULT_TRANSFER_CODEC)
-    src_fw, dst_fw = bool(op.in_state.is_fwht64 or merged.get("src_fwht64", False)), bool(op.out_state.is_fwht64 or merged.get("dst_fwht64", False))
+    src_fw, dst_fw = bool(op.in_state.is_fwht64 or annotations.src_fwht64), bool(op.out_state.is_fwht64 or annotations.dst_fwht64)
     is_ortho = any(b.is_hadamard for b in unwrap_codec_transforms(cexpr).ortho_bases)
     hom, (n_rows, row_e) = (is_ortho and mkind in (MonoidKind.OVERWRITE, MonoidKind.SUM, MonoidKind.ONLINE_SOFTMAX, MonoidKind.AFFINE_SCAN)), resolve_transfer_rows_cols(op, solved)
     edge = replace(raw_te, codec=cexpr, monoid_kind=mkind, alg_class=alg_cls) if isinstance(raw_te, TileTransferEdge) else TileTransferEdge(edge_id=f"{op.op_id}_{ckind}_r{rank}_w{world_size}", src=Placement(node_id=rank, device_id=0, space=MemorySpace.UNIFIED), dst=Placement(node_id=(rank + 1) % world_size if world_size > 1 else rank, device_id=0, space=MemorySpace.UNIFIED), num_rows=n_rows, row_elems=row_e, codec=cexpr, monoid_kind=mkind, alg_class=alg_cls, src_basis="had64" if src_fw else "identity", dst_basis="had64" if dst_fw else "identity", skip_encode_fwht=src_fw and hom, skip_decode_fwht=dst_fw and hom)

@@ -13,7 +13,8 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import ctypes
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
+from enum import StrEnum
 from hashlib import sha256
 import json
 import math
@@ -34,6 +35,46 @@ if str(_BIN_DIR) not in sys.path:
 
 from mesh_pareto_stats import DEFAULT_AXES, KVectorMoments, ProgramCertEntry  # noqa: E402
 
+
+
+class DistMode(StrEnum):
+    PACKED_TREE_RELAY = "packed_tree_relay"
+    VCOLL_ALLGATHERV = "vcoll_allgatherv"
+    VCOLL_REDUCESCATTERV = "vcoll_reducescatterv"
+    TP_LINEAR = "tp_linear"
+
+
+class PoolKind(StrEnum):
+    CTRL = "ctrl"
+    TB5 = "tb5"
+    M6 = "m6"
+    SM120 = "sm120"
+
+
+class TopologyKind(StrEnum):
+    LINEAR = "linear"
+    CHAIN = "chain"
+    RMS_LINEAR = "rms_linear"
+    SWIGLU_MLP = "swiglu_mlp"
+    RES_DIAMOND = "res_diamond"
+    GATED_BRANCH = "gated_branch"
+    NORM_LIN_CHAIN = "norm_lin_chain"
+    TP_LINEAR = "tp_linear"
+    SLICE_LINEAR = "slice_linear"
+    TRANSPOSE_LINEAR = "transpose_linear"
+    SHARED_W_DUAL = "shared_w_dual"
+    EGRAPH_ORTHO_BYPASS = "egraph_ortho_bypass"
+    AD_LINEAR_BWD = "ad_linear_bwd"
+    AD_GATE_UP_BWD = "ad_gate_up_bwd"
+
+
+@dataclass(frozen=True, slots=True)
+class ProgramPorts:
+    input_ports: tuple[str, ...]
+    weight_ports: tuple[str, ...]
+    output_ports: tuple[str, ...]
+
+
 _POISON_VAL = 9999.0
 # Metal owners close in __del__; keep them alive when a worker returns with GPU work outstanding.
 _undrained_metal_resources: list[tuple[Any, ...]] = []
@@ -43,7 +84,7 @@ def _collective_score(out, mode, rank, shards, relays, rows, cols, relay_seed):
     import torch
     from mesh_compiler.dyadic_refinement import digits, measure
 
-    if mode == "vcoll_allgatherv":
+    if mode == DistMode.VCOLL_ALLGATHERV:
         offset = 0
         for r, size in enumerate(shards):
             part = _det_bf16(2000 + r, size, cols)
@@ -55,7 +96,7 @@ def _collective_score(out, mode, rank, shards, relays, rows, cols, relay_seed):
         return dict(snr_db=None, distortion_mse=0.0, certified_rel_rmse_bound=0.0,
                     coordinates=out.numel(), exact_gather=True)
 
-    relay = mode == "packed_tree_relay"
+    relay = mode == DistMode.PACKED_TREE_RELAY
     start = 0 if relay else sum(shards[:rank])
     count = rows if relay else shards[rank]
     expected = torch.zeros((count, cols), dtype=torch.int64)
@@ -114,10 +155,10 @@ def _compile_metal_tp_shard(dev: Any, node: Any, gen_slots: int, shard: tuple[An
             # Its dispatches become the prefix of the collective's native graph.
             pass
 
-    solved, params, x, operands = shard
+    solved, params, x, operands, ports = shard
     bindings = MetalShardBindings(solved, node_arch=node, param_tensors=params, device=dev, gen_slots=gen_slots)
     try:
-        input_binding = bindings._edge_bindings["x"]
+        input_binding = bindings._edge_bindings[ports.input_ports[0]]
         input_binding.buf.copy_from_tensor(x, input_binding.offset)
         output = bindings._output_specs[0].binding
         stages = []
@@ -128,7 +169,7 @@ def _compile_metal_tp_shard(dev: Any, node: Any, gen_slots: int, shard: tuple[An
                 dispatch.pipeline, dispatch.grid, dispatch.threadgroup,
                 (dispatch.buffer_bindings,) * gen_slots, dispatch.needs_barrier_before,
             ))
-        return bindings, stages, output, (solved, *operands)
+        return bindings, stages, output, (solved, ports, *operands)
     except BaseException:
         bindings.close()
         raise
@@ -141,7 +182,7 @@ def run_metal_tp_worker(
 ) -> dict[str, Any]:
     """Replay one rank of an already solved heterogeneous TP assignment."""
     return run_metal_dist_worker(
-        mode="tp_linear", rank=rank, world_size=len(candidate.participants), comm_id=comm_id,
+        mode=DistMode.TP_LINEAR, rank=rank, world_size=len(candidate.participants), comm_id=comm_id,
         rows=rows, cols=cols, shard_rows=(),
         relay_ranks=tuple(candidate.participants.index(nid) for nid in candidate.relay_ranks),
         trials=trials, timeout_ms=timeout_ms, tp=(candidate, requested_world_size, candidates, build_shard),
@@ -150,7 +191,7 @@ def run_metal_tp_worker(
 
 def run_metal_dist_worker(
     *,
-    mode: str,
+    mode: DistMode,
     rank: int,
     world_size: int,
     comm_id: str,
@@ -185,17 +226,17 @@ def run_metal_dist_worker(
     relays = tuple(sorted({int(r) for r in relay_ranks if 0 <= int(r) < ws}))
     is_relay = my_r in relays
     sh_rows = tuple(int(x) for x in shard_rows) if shard_rows else ()
-    if mode in ("packed_tree_relay", "tp_linear"):
+    if mode in (DistMode.PACKED_TREE_RELAY, DistMode.TP_LINEAR):
         ck = CollectiveAlgebra.ALLREDUCE
         eff_rows = int(rows)
         plan_sh_rows = None
-    elif mode == "vcoll_allgatherv":
+    elif mode == DistMode.VCOLL_ALLGATHERV:
         ck = CollectiveAlgebra.ALLGATHER
         if len(sh_rows) != ws or sum(sh_rows) <= 0:
             raise ValueError(f"vcoll_allgatherv requires len(shard_rows)=={ws}, got {sh_rows}")
         eff_rows = sum(sh_rows)
         plan_sh_rows = sh_rows
-    elif mode == "vcoll_reducescatterv":
+    elif mode == DistMode.VCOLL_REDUCESCATTERV:
         ck = CollectiveAlgebra.REDUCESCATTER
         if len(sh_rows) != ws or sum(sh_rows) <= 0:
             raise ValueError(f"vcoll_reducescatterv requires len(shard_rows)=={ws}, got {sh_rows}")
@@ -230,10 +271,10 @@ def run_metal_dist_worker(
         parts = tuple(Placement(int(nid), 0) for nid in rank_nodes)
         elem_b = 2
         row_b = int(cols) * elem_b
-        if mode == "vcoll_allgatherv":
+        if mode == DistMode.VCOLL_ALLGATHERV:
             in_b_n = max(16, sh_rows[my_r] * row_b)
             out_b_n = max(16, eff_rows * row_b)
-        elif mode == "vcoll_reducescatterv":
+        elif mode == DistMode.VCOLL_REDUCESCATTERV:
             in_b_n = max(16, eff_rows * row_b)
             out_b_n = max(16, sh_rows[my_r] * row_b)
         else:
@@ -290,12 +331,12 @@ def run_metal_dist_worker(
             in_buf = dev.alloc_buffer(in_b_n)
 
             with allow_compiler_frontend():
-                if mode == "packed_tree_relay":
+                if mode == DistMode.PACKED_TREE_RELAY:
                     if is_relay:
                         x_local = torch.full((eff_rows, int(cols)), _POISON_VAL, dtype=torch.bfloat16).contiguous()
                     else:
                         x_local = _det_bf16(1000 + my_r, eff_rows, int(cols))
-                elif mode == "vcoll_allgatherv":
+                elif mode == DistMode.VCOLL_ALLGATHERV:
                     x_local = _det_bf16(2000 + my_r, sh_rows[my_r], int(cols)) if sh_rows[my_r] > 0 else torch.zeros((1, int(cols)), dtype=torch.bfloat16)
                 else:
                     x_local = _det_bf16(3000 + my_r, eff_rows, int(cols))
@@ -395,7 +436,7 @@ def run_metal_dist_worker(
         timings = executor.run_steps(2, max(1, int(trials)))
 
         with allow_compiler_frontend():
-            if mode == "vcoll_reducescatterv":
+            if mode == DistMode.VCOLL_REDUCESCATTERV:
                 out_t = out_buf.as_tensor((sh_rows[my_r], int(cols)), torch.bfloat16).clone()
             else:
                 out_t = out_buf.as_tensor((eff_rows, int(cols)), torch.bfloat16).clone()
@@ -403,9 +444,9 @@ def run_metal_dist_worker(
                 score = {}
             elif tp:
                 from mesh_compiler.dyadic_refinement import compare, refine
-                plan, global_x, global_w = global_operands
-                witness = refine(plan, global_x, {"w0": global_w}, ["y"])
-                score = compare(out_t, witness["y"])
+                plan, ports, global_x, global_w = global_operands
+                witness = refine(plan, global_x, {ports.weight_ports[0]: global_w}, ports.output_ports)
+                score = compare(out_t, witness[ports.output_ports[0]])
             else:
                 score = _collective_score(out_t, mode, my_r, sh_rows or (rows,)*ws, relays, eff_rows, cols, 1000)
 
@@ -476,7 +517,7 @@ def run_metal_dist_worker(
     return result
 
 
-def _sm120_ipc_rank_proc(rank: int, mode: str, rows: int, cols: int, shard_rows: tuple[int, int], trials: int, q_out: Any, q_in: Any, q_res: Any) -> None:
+def _sm120_ipc_rank_proc(rank: int, mode: DistMode, rows: int, cols: int, shard_rows: tuple[int, int], trials: int, q_out: Any, q_in: Any, q_res: Any) -> None:
     """Real 2-GPU RTX 5090 CUDA P2P IPC worker calling libsm120_ep_ipc.so directly."""
     try:
         import torch
@@ -517,7 +558,7 @@ def _sm120_ipc_rank_proc(rank: int, mode: str, rows: int, cols: int, shard_rows:
         close_h.restype = ctypes.c_int
 
         r0, r1 = int(shard_rows[0]), int(shard_rows[1])
-        tot_r = r0 + r1 if mode != "packed_tree_relay" else int(rows)
+        tot_r = r0 + r1 if mode != DistMode.PACKED_TREE_RELAY else int(rows)
         row_b = int(cols) * 2
         rx_bytes = ((tot_r * row_b + 4095) // 4096) * 4096
         slab_bytes = rx_bytes + 4096
@@ -563,14 +604,14 @@ def _sm120_ipc_rank_proc(rank: int, mode: str, rows: int, cols: int, shard_rows:
         fld_fn.restype = ctypes.c_int
 
         with allow_compiler_frontend():
-            if mode == "vcoll_allgatherv":
+            if mode == DistMode.VCOLL_ALLGATHERV:
                 my_r_cnt = r0 if rank == 0 else r1
                 peer_r_cnt = r1 if rank == 0 else r0
                 my_off_b = 0 if rank == 0 else r0 * row_b
                 peer_off_b = r0 * row_b if rank == 0 else 0
                 x_in = _det_bf16(2000 + rank, my_r_cnt, int(cols)).to(dev)
                 out_buf = torch.zeros((tot_r, int(cols)), dtype=torch.bfloat16, device=dev)
-            elif mode == "vcoll_reducescatterv":
+            elif mode == DistMode.VCOLL_REDUCESCATTERV:
                 my_r_cnt = r0 if rank == 0 else r1
                 peer_r_cnt = r1 if rank == 0 else r0
                 my_off_b = 0 if rank == 0 else r0 * row_b
@@ -590,7 +631,7 @@ def _sm120_ipc_rank_proc(rank: int, mode: str, rows: int, cols: int, shard_rows:
             q_in.get(timeout=15.0)
             tw0 = time.perf_counter()
             ev_s.record()
-            if mode == "vcoll_allgatherv":
+            if mode == DistMode.VCOLL_ALLGATHERV:
                 pub = Sm120TilePublishDesc(
                     src=int(x_in.data_ptr()),
                     local_dst=int(out_buf.data_ptr()) + my_off_b,
@@ -620,7 +661,7 @@ def _sm120_ipc_rank_proc(rank: int, mode: str, rows: int, cols: int, shard_rows:
                     dev_seq=int(seq_buf.data_ptr()),
                 )
                 assert int(fld_fn(ctypes.byref(fld), st_ptr)) == 0
-            elif mode == "vcoll_reducescatterv":
+            elif mode == DistMode.VCOLL_REDUCESCATTERV:
                 pub = Sm120TilePublishDesc(
                     src=int(x_in.data_ptr()) + peer_off_b,
                     local_dst=0,
@@ -732,10 +773,10 @@ def _sm120_ipc_rank_proc(rank: int, mode: str, rows: int, cols: int, shard_rows:
             "mode": mode,
             "rank": rank,
             "world_size": 2,
-            "is_relay": bool(mode == "packed_tree_relay" and rank == 1),
-            "relay_active": bool(mode == "packed_tree_relay" and rank == 1 and ok),
-            "relay_rx_bytes": int(tot_r * row_b) if (mode == "packed_tree_relay" and rank == 1) else 0,
-            "local_compute_rows": 0 if (mode == "packed_tree_relay" and rank == 1) else (r0 if rank == 0 else r1),
+            "is_relay": bool(mode == DistMode.PACKED_TREE_RELAY and rank == 1),
+            "relay_active": bool(mode == DistMode.PACKED_TREE_RELAY and rank == 1 and ok),
+            "relay_rx_bytes": int(tot_r * row_b) if (mode == DistMode.PACKED_TREE_RELAY and rank == 1) else 0,
+            "local_compute_rows": 0 if (mode == DistMode.PACKED_TREE_RELAY and rank == 1) else (r0 if rank == 0 else r1),
             **score,
             "gpu_us": [round(x, 3) for x in g_us],
             "wall_us": [round(x, 3) for x in w_us],
@@ -746,7 +787,7 @@ def _sm120_ipc_rank_proc(rank: int, mode: str, rows: int, cols: int, shard_rows:
         q_res.put({"ok": False, "mode": mode, "rank": rank, "world_size": 2, "error": f"{type(exc).__name__}: {exc}"})
 
 
-def run_sm120_dist_worker(*, mode: str, rows: int, cols: int, shard_rows: Sequence[int], trials: int = 8) -> dict[str, Any]:
+def run_sm120_dist_worker(*, mode: DistMode, rows: int, cols: int, shard_rows: Sequence[int], trials: int = 8) -> dict[str, Any]:
     """Run both RTX 5090 GPUs via real CUDA P2P IPC and return aggregated distributed result."""
     ctx = mp.get_context("spawn")
     q01, q10, qr = ctx.Queue(), ctx.Queue(), ctx.Queue()
@@ -793,7 +834,7 @@ class _Sm120NicRailGraphOpDesc(ctypes.Structure):
 def _sm120_4gpu_rank_proc(
     host_idx: int,
     local_gpu: int,
-    mode: str,
+    mode: DistMode,
     rows: int,
     cols: int,
     shard_rows: tuple[int, int, int, int],
@@ -855,7 +896,7 @@ def _sm120_4gpu_rank_proc(
 
         r0, r1, r2, r3 = shard_rows
         h0_rows, h1_rows = r0 + r1, r2 + r3
-        tot_r = (r0 + r1 + r2 + r3) if mode != "packed_tree_relay" else int(rows)
+        tot_r = (r0 + r1 + r2 + r3) if mode != DistMode.PACKED_TREE_RELAY else int(rows)
         row_b = int(cols) * 2
         rx_bytes = ((tot_r * row_b + 4095) // 4096) * 4096
         slab_bytes = rx_bytes * 2 + 4096
@@ -913,7 +954,7 @@ def _sm120_4gpu_rank_proc(
         # Establish real inter-host NIC rail context (rank 0 <-> rank 2, rank 1 <-> rank 3)
         n_rails = max(1, min(len(local_ips), len(peer_ips)))
         nic_h = ctypes.c_void_p(0)
-        need_nic = (mode != "packed_tree_relay") or (local_gpu == 1)
+        need_nic = (mode != DistMode.PACKED_TREE_RELAY) or (local_gpu == 1)
         if need_nic:
             l_arr = (ctypes.c_char_p * n_rails)(*(ip.encode("utf-8") for ip in local_ips[:n_rails]))
             p_arr = (ctypes.c_char_p * n_rails)(*(ip.encode("utf-8") for ip in peer_ips[:n_rails]))
@@ -932,11 +973,11 @@ def _sm120_4gpu_rank_proc(
         partner_rc = shard_rows[partner_rank]
 
         with allow_compiler_frontend():
-            if mode == "vcoll_allgatherv":
+            if mode == DistMode.VCOLL_ALLGATHERV:
                 x_in = _det_bf16(2000 + rank, my_rc, int(cols)).to(dev)
                 out_buf = torch.zeros((tot_r, int(cols)), dtype=torch.bfloat16, device=dev)
                 tmp_buf = torch.zeros((tot_r, int(cols)), dtype=torch.bfloat16, device=dev)
-            elif mode == "vcoll_reducescatterv":
+            elif mode == DistMode.VCOLL_REDUCESCATTERV:
                 x_in = _det_bf16(3000 + rank, tot_r, int(cols)).to(dev)
                 out_buf = torch.zeros((my_rc, int(cols)), dtype=torch.bfloat16, device=dev)
                 my_host_rows = h0_rows if host_idx == 0 else h1_rows
@@ -998,7 +1039,7 @@ def _sm120_4gpu_rank_proc(
             q_in.get(timeout=20.0)
             tw0 = time.perf_counter()
             ev_s.record()
-            if mode == "vcoll_allgatherv":
+            if mode == DistMode.VCOLL_ALLGATHERV:
                 # Stage 1: intra-host PCIe P2P gather into out_buf[host_block]
                 _ipc_pub(int(x_in.data_ptr()), int(out_buf.data_ptr()) + offs[rank] * row_b, peer_rx_ptr0, my_rc, 0)
                 _ipc_fld(int(out_buf.data_ptr()) + offs[partner_rank] * row_b, 0, rx_ptr0, partner_rc, SM120_TILE_MONOID_OVERWRITE, 0)
@@ -1009,7 +1050,7 @@ def _sm120_4gpu_rank_proc(
                 else:
                     _nic_pub(int(out_buf.data_ptr()) + h0_rows * row_b, h1_rows, 0, local_gpu)
                     _nic_fld(int(out_buf.data_ptr()), 0, h0_rows, SM120_TILE_MONOID_OVERWRITE, 0, local_gpu)
-            elif mode == "vcoll_reducescatterv":
+            elif mode == DistMode.VCOLL_REDUCESCATTERV:
                 # Stage 1: inter-host dual NIC rail exchange & fold of peer host's block into tmp_buf
                 if host_idx == 0:
                     _nic_pub(int(x_in.data_ptr()) + h0_rows * row_b, h1_rows, 0, local_gpu)
@@ -1070,10 +1111,10 @@ def _sm120_4gpu_rank_proc(
             "mode": mode,
             "rank": rank,
             "world_size": 4,
-            "is_relay": bool(mode == "packed_tree_relay" and is_relay),
-            "relay_active": bool(mode == "packed_tree_relay" and is_relay and ok),
-            "relay_rx_bytes": int(tot_r * row_b) if (mode == "packed_tree_relay" and is_relay) else 0,
-            "local_compute_rows": 0 if (mode == "packed_tree_relay" and is_relay) else int(my_rc if mode != "packed_tree_relay" else tot_r),
+            "is_relay": bool(mode == DistMode.PACKED_TREE_RELAY and is_relay),
+            "relay_active": bool(mode == DistMode.PACKED_TREE_RELAY and is_relay and ok),
+            "relay_rx_bytes": int(tot_r * row_b) if (mode == DistMode.PACKED_TREE_RELAY and is_relay) else 0,
+            "local_compute_rows": 0 if (mode == DistMode.PACKED_TREE_RELAY and is_relay) else int(my_rc if mode != DistMode.PACKED_TREE_RELAY else tot_r),
             **score,
             "gpu_us": [round(x, 3) for x in g_us],
             "wall_us": [round(x, 3) for x in w_us],
@@ -1086,7 +1127,7 @@ def _sm120_4gpu_rank_proc(
 
 def run_sm120_host_4gpu_worker(
     *,
-    mode: str,
+    mode: DistMode,
     host_idx: int,
     rows: int,
     cols: int,
@@ -1176,7 +1217,7 @@ def _tcp_connect_pair(my_rank: int, peer_rank: int, peer_ip: str, port: int, tim
 
 def run_metal_tcp_dist_worker(
     *,
-    mode: str,
+    mode: DistMode,
     rank: int,
     world_size: int,
     rows: int,
@@ -1207,9 +1248,9 @@ def run_metal_tcp_dist_worker(
     # Build real compiled Apple Silicon AIR BF16 add graph for GPU folding
     hw_model = subprocess.run(["sysctl", "-n", "hw.model"], capture_output=True, text=True, check=False).stdout.strip()
     node = resolve_node_arch_from_model(hw_model)
-    tot_r = sum(sh_rows) if mode != "packed_tree_relay" else int(rows)
+    tot_r = sum(sh_rows) if mode != DistMode.PACKED_TREE_RELAY else int(rows)
     row_b = int(cols) * 2
-    max_fold_rows = tot_r if mode == "packed_tree_relay" else max(sh_rows)
+    max_fold_rows = tot_r if mode == DistMode.PACKED_TREE_RELAY else max(sh_rows)
 
     def _compile_gpu_add(n_rows: int) -> CompiledMetalSolvedGraph:
         dt = abi.MG_DTYPE_BF16
@@ -1226,7 +1267,7 @@ def run_metal_tcp_dist_worker(
     socks: dict[int, socket.socket] = {}
     try:
         # Build edges for the selected collective topology
-        if mode == "packed_tree_relay":
+        if mode == DistMode.PACKED_TREE_RELAY:
             # Spanning tree rooted at relay rank (last rank by default) with fanout up to 4
             root_r = relays[0] if relays else (ws - 1)
             others = [r for r in range(ws) if r != root_r]
@@ -1249,7 +1290,7 @@ def run_metal_tcp_dist_worker(
             nxt_r = (my_r + 1) % ws
             prv_r = (my_r - 1) % ws
             need_peers = {nxt_r, prv_r}
-            if mode == "vcoll_reducescatterv":
+            if mode == DistMode.VCOLL_REDUCESCATTERV:
                 for sr in sorted(set(sh_rows)):
                     add_execs[sr] = _compile_gpu_add(sr)
 
@@ -1267,14 +1308,14 @@ def run_metal_tcp_dist_worker(
         for sr in sh_rows[:-1]:
             offs.append(offs[-1] + sr)
         with allow_compiler_frontend():
-            if mode == "packed_tree_relay":
+            if mode == DistMode.PACKED_TREE_RELAY:
                 x_local = (
                     torch.full((tot_r, int(cols)), _POISON_VAL, dtype=torch.bfloat16).contiguous()
                     if is_relay
                     else _det_bf16(1000 + my_r, tot_r, int(cols))
                 )
                 out_t = torch.zeros((tot_r, int(cols)), dtype=torch.bfloat16)
-            elif mode == "vcoll_allgatherv":
+            elif mode == DistMode.VCOLL_ALLGATHERV:
                 x_local = _det_bf16(2000 + my_r, sh_rows[my_r], int(cols))
                 out_t = torch.zeros((tot_r, int(cols)), dtype=torch.bfloat16)
             else:
@@ -1295,7 +1336,7 @@ def run_metal_tcp_dist_worker(
         def _run_step() -> tuple[float, float]:
             nonlocal out_t
             tw0 = time.perf_counter()
-            if mode == "packed_tree_relay":
+            if mode == DistMode.PACKED_TREE_RELAY:
                 tot_b = tot_r * row_b
                 if children_of[my_r]:
                     acc: Any = None if is_relay else x_local
@@ -1328,7 +1369,7 @@ def run_metal_tcp_dist_worker(
                     bcast_buf = bytearray(tot_b)
                     _tcp_recv_into(socks[parent_of[my_r]], bcast_buf)
                     out_t = _bytes_to_bf16(bcast_buf, tot_r)
-            elif mode == "vcoll_allgatherv":
+            elif mode == DistMode.VCOLL_ALLGATHERV:
                 # 12-node full-duplex ring allgatherv (concurrent send/recv threads)
                 nxt_r, prv_r = (my_r + 1) % ws, (my_r - 1) % ws
                 chunks: list[bytes | None] = [None] * ws
@@ -1385,10 +1426,10 @@ def run_metal_tcp_dist_worker(
             "mode": mode,
             "rank": my_r,
             "world_size": ws,
-            "is_relay": bool(mode == "packed_tree_relay" and is_relay),
-            "relay_active": bool(mode == "packed_tree_relay" and is_relay and ok),
-            "relay_rx_bytes": int(tot_r * row_b) if (mode == "packed_tree_relay" and is_relay) else 0,
-            "local_compute_rows": 0 if (mode == "packed_tree_relay" and is_relay) else int(sh_rows[my_r] if my_r < len(sh_rows) else tot_r),
+            "is_relay": bool(mode == DistMode.PACKED_TREE_RELAY and is_relay),
+            "relay_active": bool(mode == DistMode.PACKED_TREE_RELAY and is_relay and ok),
+            "relay_rx_bytes": int(tot_r * row_b) if (mode == DistMode.PACKED_TREE_RELAY and is_relay) else 0,
+            "local_compute_rows": 0 if (mode == DistMode.PACKED_TREE_RELAY and is_relay) else int(sh_rows[my_r] if my_r < len(sh_rows) else tot_r),
             **score,
             "gpu_us": [round(x, 3) for x in g_us],
             "wall_us": [round(x, 3) for x in w_us],
@@ -1410,7 +1451,7 @@ def run_metal_tcp_dist_worker(
                 pass
 
 
-def _discover_live_rdma_clique(pool: str, live_fabric_data: Mapping[str, Any]) -> list[tuple[int, str, str]]:
+def _discover_live_rdma_clique(pool: PoolKind, live_fabric_data: Mapping[str, Any]) -> list[tuple[int, str, str]]:
     """Return live PAIRED `/mesh0` RDMA clique as `[(node_id, host_id, ssh_host), ...]` from live mesh-stat."""
     stats = live_fabric_data.get("stats") or ()
     host_by_nid: dict[int, tuple[str, str]] = {}
@@ -1449,7 +1490,7 @@ def _discover_live_rdma_clique(pool: str, live_fabric_data: Mapping[str, Any]) -
                 adj.setdefault(b, set()).add(a)
 
     # Probe any TB5 nodes visible in map.nodes that weren't directly in fleet targets (e.g. studio-2, studio-3, m5ult2)
-    if pool == "tb5":
+    if pool == PoolKind.TB5:
         missing = [h for h in ("studio-2", "studio-3", "m5ult2") if h not in {v[0] for v in host_by_nid.values()}]
         for hid in missing:
             sh = tb5_ssh_fallback[hid]
@@ -1495,7 +1536,7 @@ def _sync_stage_to_host(local_stage: Path, ssh_host: str) -> None:
 
 def _entry_from_dist_results(
     program_id: str,
-    mode: str,
+    mode: DistMode,
     *,
     rows: int,
     cols: int,
@@ -1511,13 +1552,13 @@ def _entry_from_dist_results(
     ok = (not error_override) and len(ranks) == world_size and all(bool(r.get("ok")) for r in ranks)
     comp_ranks = [r for r in ranks if not r.get("is_relay")]
     relay_rs = [r for r in ranks if r.get("is_relay")]
-    accounting = _rank_accounting(ranks, 0.0 if mode == "vcoll_allgatherv" else None)
+    accounting = _rank_accounting(ranks, 0.0 if mode == DistMode.VCOLL_ALLGATHERV else None)
     dist_mse = accounting["distortion_mse"]
     if not comp_ranks or any(r.get("distortion_mse") is None for r in comp_ranks):
         ok = False
         error_override = error_override or next((r.get("error") for r in ranks if r.get("error")), "missing collective measurement")
     relay_verified = bool(relay_rs) and all(bool(r.get("relay_active")) and int(r.get("relay_rx_bytes", 0)) > 0 and int(r.get("local_compute_rows", -1)) == 0 for r in relay_rs)
-    if mode == "packed_tree_relay" and relay_ranks and not relay_verified:
+    if mode == DistMode.PACKED_TREE_RELAY and relay_ranks and not relay_verified:
         ok = False
         error_override = error_override or f"switch relay rank(s) {relay_ranks} failed relay_verified check"
     if ok and require_persistent_icb:
@@ -1593,7 +1634,7 @@ def _entry_from_dist_results(
             "shard_rows": list(shard_rows),
             "relay_ranks": list(relay_ranks),
             "relay_verified": bool(relay_verified and ok),
-            "vcoll_verified": ok and mode in ("vcoll_allgatherv", "vcoll_reducescatterv") and len(set(shard_rows)) > 1,
+            "vcoll_verified": ok and mode in (DistMode.VCOLL_ALLGATHERV, DistMode.VCOLL_REDUCESCATTERV) and len(set(shard_rows)) > 1,
             **accounting, "verification_mode": "exact_collective_algebra",
             "poison_pill_clean": bool(ok and all(r.get("poison_pill_clean") for r in comp_ranks)) if relay_ranks else None,
             "median_gpu_us": round(med_gpu_us, 3),
@@ -1790,7 +1831,7 @@ def run_live_metal_tp_suite(
 
 def _run_ssh_metal_collective(
     program_id: str,
-    mode: str,
+    mode: DistMode,
     *,
     clique: Sequence[tuple[int, str, str]],
     rows: int,
@@ -1856,7 +1897,7 @@ def _run_ssh_metal_collective(
 
 def _run_ssh_metal_tcp_collective(
     program_id: str,
-    mode: str,
+    mode: DistMode,
     *,
     nodes: Sequence[tuple[str, str, str]],  # (host_id, ssh_host, ipv4)
     rows: int,
@@ -1959,7 +2000,7 @@ def _discover_m6_cluster_tcp_nodes(repo_root: Path | None) -> list[tuple[str, st
 
 
 def run_live_distributed_suite(
-    pool: str,
+    pool: PoolKind,
     *,
     live_fabric_data: Mapping[str, Any],
     local_stage: Path,
@@ -1973,7 +2014,7 @@ def run_live_distributed_suite(
 ) -> list[ProgramCertEntry]:
     """Run mandatory live multi-node / multi-GPU Point-3 ridgeline anchors on real hardware."""
     entries: list[ProgramCertEntry] = []
-    if pool == "sm120":
+    if pool == PoolKind.SM120:
         hosts_sm = tuple(sorted(set(sm120_hosts))) if sm120_hosts else (sm120_ssh_host,)
         nic_rails = list(live_fabric_data.get("nic_rails") or ())
         if len(hosts_sm) >= 2 and nic_rails:
@@ -1998,9 +2039,9 @@ def run_live_distributed_suite(
             peer_ips_h0 = ",".join(str(r["peer_ip"]) for r in nic_rails)
             port_base0 = 29100 + (os.getpid() % 500) * 16
             for idx_m, (pid, mode, rows, cols, sh_rows, rels) in enumerate((
-                ("ref_dist_vcoll_allgatherv", "vcoll_allgatherv", 128, 2048, (23, 41, 19, 45), ()),
-                ("ref_dist_vcoll_reducescatterv", "vcoll_reducescatterv", 128, 2048, (23, 41, 19, 45), ()),
-                ("ref_dist_packed_tree_relay_4n", "packed_tree_relay", 128, 2048, (128, 0, 128, 128), (1,)),
+                ("ref_dist_vcoll_allgatherv", DistMode.VCOLL_ALLGATHERV, 128, 2048, (23, 41, 19, 45), ()),
+                ("ref_dist_vcoll_reducescatterv", DistMode.VCOLL_REDUCESCATTERV, 128, 2048, (23, 41, 19, 45), ()),
+                ("ref_dist_packed_tree_relay_4n", DistMode.PACKED_TREE_RELAY, 128, 2048, (128, 0, 128, 128), (1,)),
             )):
                 sh_csv = ",".join(str(x) for x in sh_rows)
                 rel_csv = ",".join(str(x) for x in rels)
@@ -2051,9 +2092,9 @@ def run_live_distributed_suite(
             capture_output=True, text=True, check=False, timeout=15,
         )
         for pid, mode, rows, cols, sh_rows, rels in (
-            ("ref_dist_vcoll_allgatherv", "vcoll_allgatherv", 128, 2048, (47, 81), ()),
-            ("ref_dist_vcoll_reducescatterv", "vcoll_reducescatterv", 128, 2048, (47, 81), ()),
-            ("ref_dist_packed_tree_relay", "packed_tree_relay", 128, 2048, (128, 0), (1,)),
+            ("ref_dist_vcoll_allgatherv", DistMode.VCOLL_ALLGATHERV, 128, 2048, (47, 81), ()),
+            ("ref_dist_vcoll_reducescatterv", DistMode.VCOLL_REDUCESCATTERV, 128, 2048, (47, 81), ()),
+            ("ref_dist_packed_tree_relay", DistMode.PACKED_TREE_RELAY, 128, 2048, (128, 0), (1,)),
         ):
             sh_csv = ",".join(str(x) for x in sh_rows)
             cmd = (
@@ -2097,7 +2138,7 @@ def run_live_distributed_suite(
                 )
         return entries
 
-    if pool == "m6":
+    if pool == PoolKind.M6:
         # Run live 12/12 M6 Metal GPU + TCP collectives across all 12 M6 Mac minis, PLUS /mesh0 RDMA clique if paired.
         m6_nodes = _discover_m6_cluster_tcp_nodes(repo_root)
         if len(m6_nodes) >= 4:
@@ -2108,7 +2149,7 @@ def run_live_distributed_suite(
             p_m6_base = 29400 + (os.getpid() % 100) * 180
             entries.append(
                 _run_ssh_metal_tcp_collective(
-                    f"ref_dist_packed_tree_relay_{w_m6}n", "packed_tree_relay",
+                    f"ref_dist_packed_tree_relay_{w_m6}n", DistMode.PACKED_TREE_RELAY,
                     nodes=m6_nodes, rows=128, cols=2048,
                     shard_rows=tuple(0 if i == w_m6 - 1 else 128 for i in range(w_m6)),
                     relay_ranks=(w_m6 - 1,), base_port=p_m6_base, trials=trials,
@@ -2117,7 +2158,7 @@ def run_live_distributed_suite(
             )
             entries.append(
                 _run_ssh_metal_tcp_collective(
-                    "ref_dist_vcoll_allgatherv", "vcoll_allgatherv",
+                    "ref_dist_vcoll_allgatherv", DistMode.VCOLL_ALLGATHERV,
                     nodes=m6_nodes, rows=sum(ragged_m6), cols=2048,
                     shard_rows=ragged_m6, relay_ranks=(), base_port=p_m6_base + 160, trials=trials,
                     available_cluster_ranks=available_cluster_ranks,
@@ -2125,7 +2166,7 @@ def run_live_distributed_suite(
             )
             entries.append(
                 _run_ssh_metal_tcp_collective(
-                    "ref_dist_vcoll_reducescatterv", "vcoll_reducescatterv",
+                    "ref_dist_vcoll_reducescatterv", DistMode.VCOLL_REDUCESCATTERV,
                     nodes=m6_nodes, rows=sum(ragged_m6), cols=2048,
                     shard_rows=ragged_m6, relay_ranks=(), base_port=p_m6_base + 320, trials=trials,
                     available_cluster_ranks=available_cluster_ranks,
@@ -2138,7 +2179,7 @@ def run_live_distributed_suite(
                 ragged_r = (47, 81) if w_r == 2 else tuple(37 + 6 * i for i in range(w_r))
                 entries.append(
                     _run_ssh_metal_collective(
-                        "ref_dist_rdma_vcoll_allgatherv", "vcoll_allgatherv",
+                        "ref_dist_rdma_vcoll_allgatherv", DistMode.VCOLL_ALLGATHERV,
                         clique=rdma_clique, rows=sum(ragged_r), cols=2048,
                         shard_rows=ragged_r, relay_ranks=(), trials=trials,
                         available_cluster_ranks=available_cluster_ranks,
@@ -2150,7 +2191,7 @@ def run_live_distributed_suite(
     if len(clique) < 2:
         entries.append(
             _entry_from_dist_results(
-                "ref_dist_vcoll_allgatherv", "vcoll_allgatherv", rows=128, cols=2048, world_size=2,
+                "ref_dist_vcoll_allgatherv", DistMode.VCOLL_ALLGATHERV, rows=128, cols=2048, world_size=2,
                 available_cluster_ranks=available_cluster_ranks, ranks=[], shard_rows=(47, 81), relay_ranks=(),
                 error_override=f"pool={pool} has <2 live PAIRED /mesh0 RDMA nodes (found {len(clique)})",
             )
@@ -2161,14 +2202,14 @@ def run_live_distributed_suite(
         with ThreadPoolExecutor(max_workers=len(clique)) as ex:
             list(ex.map(lambda item: _sync_stage_to_host(local_stage, item[2]), clique))
 
-    if pool == "tb5":
+    if pool == PoolKind.TB5:
         by_hid = {hid: item for item in clique for hid in (item[1],)}
         # 1) 3-node m5ult2 <-> m4-mini (s_r=0 switch relay!) <-> studio-2
         if all(h in by_hid for h in ("m5ult2", "m4-mini", "studio-2")):
             c3 = [by_hid["m5ult2"], by_hid["m4-mini"], by_hid["studio-2"]]
             entries.append(
                 _run_ssh_metal_collective(
-                    "ref_dist_packed_tree_relay_3n", "packed_tree_relay",
+                    "ref_dist_packed_tree_relay_3n", DistMode.PACKED_TREE_RELAY,
                     clique=c3, rows=128, cols=2048, shard_rows=(128, 0, 128), relay_ranks=(1,),
                     trials=trials, available_cluster_ranks=available_cluster_ranks, remote_checkout=remote_checkout,
                 )
@@ -2179,7 +2220,7 @@ def run_live_distributed_suite(
             sh_tree = tuple(0 if i in relay_idx else 128 for i in range(len(clique)))
             entries.append(
                 _run_ssh_metal_collective(
-                    f"ref_dist_packed_tree_relay_{len(clique)}n", "packed_tree_relay",
+                    f"ref_dist_packed_tree_relay_{len(clique)}n", DistMode.PACKED_TREE_RELAY,
                     clique=clique, rows=128, cols=2048, shard_rows=sh_tree, relay_ranks=tuple(relay_idx),
                     trials=trials, available_cluster_ranks=available_cluster_ranks, remote_checkout=remote_checkout,
                 )
@@ -2189,14 +2230,14 @@ def run_live_distributed_suite(
         ragged_tb5 = (59, 59, 59, 59, 20) if w_tb5 == 5 else tuple([59] * (w_tb5 - 1) + [20])
         entries.append(
             _run_ssh_metal_collective(
-                "ref_dist_vcoll_allgatherv", "vcoll_allgatherv",
+                "ref_dist_vcoll_allgatherv", DistMode.VCOLL_ALLGATHERV,
                 clique=clique, rows=sum(ragged_tb5), cols=2048, shard_rows=ragged_tb5, relay_ranks=(),
                 trials=trials, available_cluster_ranks=available_cluster_ranks, remote_checkout=remote_checkout,
             )
         )
         entries.append(
             _run_ssh_metal_collective(
-                "ref_dist_vcoll_reducescatterv", "vcoll_reducescatterv",
+                "ref_dist_vcoll_reducescatterv", DistMode.VCOLL_REDUCESCATTERV,
                 clique=clique, rows=sum(ragged_tb5), cols=2048, shard_rows=ragged_tb5, relay_ranks=(),
                 trials=trials, available_cluster_ranks=available_cluster_ranks, remote_checkout=remote_checkout,
             )
@@ -2206,14 +2247,14 @@ def run_live_distributed_suite(
         ragged_m = (47, 81) if w_m == 2 else tuple([37 + 6 * i for i in range(w_m)])
         entries.append(
             _run_ssh_metal_collective(
-                "ref_dist_vcoll_allgatherv", "vcoll_allgatherv",
+                "ref_dist_vcoll_allgatherv", DistMode.VCOLL_ALLGATHERV,
                 clique=clique, rows=sum(ragged_m), cols=2048, shard_rows=ragged_m, relay_ranks=(),
                 trials=trials, available_cluster_ranks=available_cluster_ranks,
             )
         )
         entries.append(
             _run_ssh_metal_collective(
-                "ref_dist_vcoll_reducescatterv", "vcoll_reducescatterv",
+                "ref_dist_vcoll_reducescatterv", DistMode.VCOLL_REDUCESCATTERV,
                 clique=clique, rows=sum(ragged_m), cols=2048, shard_rows=ragged_m, relay_ranks=(),
                 trials=trials, available_cluster_ranks=available_cluster_ranks,
             )
@@ -2221,7 +2262,7 @@ def run_live_distributed_suite(
         if w_m >= 3:
             entries.append(
                 _run_ssh_metal_collective(
-                    f"ref_dist_packed_tree_relay_{w_m}n", "packed_tree_relay",
+                    f"ref_dist_packed_tree_relay_{w_m}n", DistMode.PACKED_TREE_RELAY,
                     clique=clique, rows=128, cols=2048, shard_rows=tuple(0 if i == w_m - 1 else 128 for i in range(w_m)),
                     relay_ranks=(w_m - 1,), trials=trials, available_cluster_ranks=available_cluster_ranks,
                 )

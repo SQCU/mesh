@@ -9,6 +9,8 @@ cooperative persistent grid loop with grid barriers and SLC input/output rings.
 
 from __future__ import annotations
 
+from .physical_types import MegaBindingRole, MegaBinding, DispatchKind, DomainBindingRecipe, DomainSplitMode, MappingKind
+
 from .codec_types import KernelExecutionMode
 
 from collections.abc import Mapping, Sequence
@@ -204,7 +206,7 @@ class MegakernelArtifact:
     grid_tgs: int
     threads_per_tg: int
     num_ops: int
-    arg_kind_names: tuple[tuple[str, str], ...]
+    bindings: tuple[MegaBinding, ...]
     l2_mirror_edges: tuple[tuple[str, int], ...]
     in_slot_offsets: tuple[tuple[str, int, int], ...]
     in_slot_stride: int
@@ -216,7 +218,7 @@ class MegakernelArtifact:
     has_gen_slot_bufs: bool = False
     domain_replica_edges: tuple[tuple[str, int, int], ...] = ()
     domain_dispatches: tuple[tuple[str, int, int, bool], ...] = ()
-    domain_binding_recipe: str = "none"
+    domain_binding_recipe: DomainBindingRecipe = DomainBindingRecipe.NONE
 
 
 def _align16(n: int) -> int:
@@ -235,7 +237,7 @@ def _emit_domain_index_ir(
         act_pairs = [(d, int(dom_tgs)) for d in range(d_cnt)]
     total_doms = max(d_cnt, len(dom_counts))
     phys_to_dense = {d: idx for idx, (d, _) in enumerate(act_pairs)}
-    if d_cnt <= 1 or pl.mapping_kind == "uniform":
+    if d_cnt <= 1 or pl.mapping_kind == MappingKind.UNIFORM:
         return (
             "  %dom_id = add i32 0, 0\n"
             "  %dom_id64 = zext i32 %dom_id to i64\n"
@@ -244,7 +246,7 @@ def _emit_domain_index_ir(
             f"  %dom_threads = add i32 {int(dom_tgs) * int(wg_size)}, 0\n"
             "  %dom_tid = add i32 %gid, 0\n"
         )
-    if pl.mapping_kind == "hardware_probe" and d_cnt == 2 and (wg_size == 32 or dom_sm_sym):
+    if pl.mapping_kind == MappingKind.HARDWARE_PROBE and d_cnt == 2 and (wg_size == 32 or dom_sm_sym):
         use_shfl_bcast = (int(wg_size) == 32)
         dsm_geps = "" if use_shfl_bcast else (
             f"  %p_dsm0 = getelementptr inbounds [3 x i32], [3 x i32] addrspace(3)* {dom_sm_sym}, i64 0, i64 0\n"
@@ -362,11 +364,11 @@ def _emit_domain_index_ir(
             f"  %dom_tid = add nuw i32 %__dp_dg, %tid\n"
         )
     lines: list[str] = []
-    if pl.mapping_kind in ("block_cycle", "explicit_affinity"):
-        b = 1 if pl.mapping_kind == "explicit_affinity" else max(1, int(pl.block_tgs))
+    if pl.mapping_kind in (MappingKind.BLOCK_CYCLE, MappingKind.EXPLICIT_AFFINITY):
+        b = 1 if pl.mapping_kind == MappingKind.EXPLICIT_AFFINITY else max(1, int(pl.block_tgs))
         cyc = pl.cycle if pl.cycle else tuple(range(total_doms))
         clen = len(cyc)
-        ph = 0 if pl.mapping_kind == "explicit_affinity" else (int(pl.phase_blocks) % clen)
+        ph = 0 if pl.mapping_kind == MappingKind.EXPLICIT_AFFINITY else (int(pl.phase_blocks) % clen)
         rot_dense = [phys_to_dense.get(int(cyc[(idx_r + ph) % clen]) % total_doms, 0) for idx_r in range(clen)]
         lines.append(f"  %__dp_blk = udiv i32 %tg_id, {b}\n")
         lines.append(f"  %__dp_inb = urem i32 %tg_id, {b}\n")
@@ -401,7 +403,7 @@ def _emit_domain_index_ir(
             lines.append(f"  %__dp_bo = add nuw i32 %__dp_cb, {cur_p.split()[-1]}\n")
             lines.append(f"  %__dp_lt0 = mul nuw i32 %__dp_bo, {b}\n")
             lines.append("  %local_tg = add nuw i32 %__dp_lt0, %__dp_inb\n")
-    elif pl.mapping_kind == "contiguous":
+    elif pl.mapping_kind == MappingKind.CONTIGUOUS:
         if len({c for _, c in act_pairs}) == 1:
             lines.append(f"  %dom_id = udiv i32 %tg_id, {max(1, act_pairs[0][1])}\n")
             lines.append(f"  %local_tg = urem i32 %tg_id, {max(1, act_pairs[0][1])}\n")
@@ -731,8 +733,6 @@ class _LiftedKernel:
     tg_arrays: tuple[tuple[str, int, str, int], ...]
     tg_frame_bytes: int
     max_tg_align: int
-    has_barrier: bool
-    strict_ieee: bool = False
 
 
 _PRESERVE_PARAM_ATTR_RE = re.compile(
@@ -890,7 +890,6 @@ def _lift_kernel_ir(
     for av, _sfn, _al in hoisted_vars:
         clean_params.append(f"i8* {av}")
 
-    strict_ieee = ("fsub float " in body_clean) or ("air.compile.fast_math_disable" in air_ir)
     hdr = f"define internal void @{helper_name}({', '.join(clean_params)}) alwaysinline {{\n"
     return _LiftedKernel(
         helper_name=helper_name,
@@ -903,8 +902,6 @@ def _lift_kernel_ir(
         tg_arrays=tuple(tg_arrays),
         tg_frame_bytes=_align16(tg_off),
         max_tg_align=max_tg_align,
-        has_barrier=("@air.wg.barrier" in body_clean),
-        strict_ieee=strict_ieee,
     )
 
 
@@ -1064,7 +1061,7 @@ def compile_persistent_megakernel(
         is_gid_elem = any(sk in ("gid_u1", "gid_u2") for sk, _ in lk.sys_kinds)
         sub_wg = False
         if (not is_gid_elem) and op_wg != wg_size:
-            if op_wg < wg_size and not lk.has_barrier:
+            if op_wg < wg_size and not d.effects.workgroup_barrier:
                 sub_wg = True
             else:
                 return None
@@ -1167,9 +1164,7 @@ def compile_persistent_megakernel(
             merged.append((int(sl_c), "const", bytes(raw_c)))
         merged.sort(key=lambda item: item[0])
 
-        is_coll = has_gb or bool(getattr(d, "self_sync_prev", False)) or any(
-            tok in str(getattr(d, "kernel_name", "")).lower() for tok in ("mesh0", "direct_ring", "await", "publish", "trailer")
-        )
+        is_coll = d.dispatch_kind == DispatchKind.COLLECTIVE
         for bi, (sl, kind_m, payload) in enumerate(merged):
             ak_b = schema_bufs[bi] if bi < len(schema_bufs) else ("buf_w" if bi == len(merged) - 1 else "buf_r")
             if kind_m == "const":
@@ -1228,9 +1223,9 @@ def compile_persistent_megakernel(
 
     # Verify structural row_local alignment across all lowered dispatches; otherwise lower as tile_replicated.
     if not dom_part:
-        eff_split = "none"
+        eff_split = DomainSplitMode.NONE
     else:
-        can_rl = (kernel_plan.domain_split_mode == "row_local")
+        can_rl = (kernel_plan.domain_split_mode == DomainSplitMode.ROW_LOCAL)
         if can_rl:
             for d, lk, ind_k, need_sys in zip(dispatches, disp_lifted, disp_ind_keys, disp_needs_sys):
                 if ind_k is not None or need_sys:
@@ -1269,10 +1264,10 @@ def compile_persistent_megakernel(
                 if _intervals_overlap(((int(_sb.handle), _sa, _sa + int(sz)),), ((int(_db.handle), _da, _da + int(sz)),)):
                     can_rl = False
                     break
-        eff_split = "row_local" if can_rl else "tile_replicated"
+        eff_split = DomainSplitMode.ROW_LOCAL if can_rl else DomainSplitMode.TILE_REPLICATED
 
-    need_slc_stores = (eff_split == "tile_replicated") and (not intra_inv)
-    if need_slc_stores and any("cooperative_tensor_store_dv_" in lk.body_ir for lk in lifted_by_key.values()):
+    need_slc_stores = (eff_split == DomainSplitMode.TILE_REPLICATED) and (not intra_inv)
+    if need_slc_stores and any(d.effects.cooperative_store for d in dispatches):
         return None
 
     # Identify interior cross-domain keys (written by an earlier op and read by a later op) for per-domain L2 replicas
@@ -1312,17 +1307,17 @@ def compile_persistent_megakernel(
                             break
                     if not row_sliced_ok:
                         break
-            use_rep = dom_part and (not intra_inv) and (eff_split == "tile_replicated" or (not row_sliced_ok) or (nb % (n_doms * line_b)) != 0)
+            use_rep = dom_part and (not intra_inv) and (eff_split == DomainSplitMode.TILE_REPLICATED or (not row_sliced_ok) or (nb % (n_doms * line_b)) != 0)
             in_mirror_is_dom_rep[nm] = use_rep
 
     # Top-level Metal slots: ALWAYS <= 4 (0=CTRL, 1=PTR_TAB, 2=RING_IN?, 3=RING_OUT?)
-    arg_kind_names: list[tuple[str, str]] = [("ctrl", "CTRL"), ("ptr_tab", "PTR_TAB")]
+    bindings = [MegaBinding(MegaBindingRole.CONTROL, 0), MegaBinding(MegaBindingRole.POINTER_TABLE, 1)]
     dyn_args: list[tuple[str, str, str]] = [("buf_rw", "i32", "CTRL"), ("const_buf", "i64", "PTR_TAB")]
     if input_names:
-        arg_kind_names.append(("ring_in", "RING_IN"))
+        bindings.append(MegaBinding(MegaBindingRole.RING_IN, len(bindings)))
         dyn_args.append(("buf_r", "u8", "RING_IN"))
     if output_names:
-        arg_kind_names.append(("ring_out", "RING_OUT"))
+        bindings.append(MegaBinding(MegaBindingRole.RING_OUT, len(bindings)))
         dyn_args.append(("buf_rw", "u8", "RING_OUT"))
     dyn_args.extend([("tid", "", "tid"), ("group_u2", "", "group")])
 
@@ -1355,13 +1350,13 @@ def compile_persistent_megakernel(
             rep_id = f"__in_{nm}"
             domain_replica_edges.append((rep_id, max(16, nb_m), n_doms))
             for d_i in range(n_doms):
-                arg_kind_names.append((f"dom_rep:{PTR_TAB_SLOT_BASE + base_t + d_i}", f"{rep_id}@{d_i}"))
+                bindings.append(MegaBinding(MegaBindingRole.REPLICA, PTR_TAB_SLOT_BASE + base_t + d_i, f"{rep_id}@{d_i}"))
             pt_next += n_doms
             dom_pt_loads.append((msym_i, base_t, 256))
         else:
             tidx = pt_next
             pt_next += 1
-            arg_kind_names.append((f"l2_mirror:{PTR_TAB_SLOT_BASE + tidx}", nm))
+            bindings.append(MegaBinding(MegaBindingRole.MIRROR, PTR_TAB_SLOT_BASE + tidx, nm))
             l2_mirror_slots.append((PTR_TAB_SLOT_BASE + tidx, nm))
             pt_loads.append((msym_i, tidx, 256, False))
     key_to_dom_rep: dict[tuple[int, int], tuple[str, int]] = {}
@@ -1374,7 +1369,7 @@ def compile_persistent_megakernel(
         dom_rep_intervals[rsym] = ((-(2000 + ri), 0, nb_r),)
         domain_replica_edges.append((rep_id, nb_r, n_doms))
         for d_i in range(n_doms):
-            arg_kind_names.append((f"dom_rep:{PTR_TAB_SLOT_BASE + base_t + d_i}", f"{rep_id}@{d_i}"))
+            bindings.append(MegaBinding(MegaBindingRole.REPLICA, PTR_TAB_SLOT_BASE + base_t + d_i, f"{rep_id}@{d_i}"))
         pt_next += n_doms
         dom_pt_loads.append((rsym, base_t, 256))
         key_to_dom_rep[rk] = (rsym, nb_r)
@@ -1472,7 +1467,7 @@ def compile_persistent_megakernel(
 
     # 4. Module-level decls: aliased TG-SRAM (max alignment preserved) + alias-specialized lifted helpers
     max_tg_align = max([16] + [lk.max_tg_align for lk in lifted_by_key.values()])
-    any_strict_ieee = any(lk.strict_ieee for lk in lifted_by_key.values())
+    any_strict_ieee = any(d.effects.strict_ieee for d in dispatches)
     tg_sym = f"@{kernel_name}_tg"
     top_decls: list[str] = [
         f"@{kernel_name}_abort_sm = internal unnamed_addr addrspace(3) global [1 x i32] undef, align 4",
@@ -1750,7 +1745,7 @@ def compile_persistent_megakernel(
         dep_hit = _keys_overlap(written_since_bar, dr_keys | dw_keys) or _keys_overlap(read_since_bar, dw_keys)
         pull_needed = sorted(pending_dom_pulls & dr_keys) if need_slc_stores else []
         if dep_hit or (need_sys and (written_since_bar or read_since_bar or pending_wctrs or pending_dom_wctrs)):
-            if dom_part and eff_split == "row_local" and (not need_sys):
+            if dom_part and eff_split == DomainSplitMode.ROW_LOCAL and (not need_sys):
                 pre_ds = f"%dsense_pre_{di}"
                 pre_bar_ir = _emit_grid_barrier(
                     f"bar_pre_{di}", cur_dsense, pre_ds, dom_tgs_ref,
@@ -1855,7 +1850,7 @@ def compile_persistent_megakernel(
                 call_args.append(f"{lty} %d{di}_i" if sk == "gid_u1" else f"{lty} %{sk}")
             call_args.extend(ha_call_args)
             if dom_part:
-                if eff_split == "row_local":
+                if eff_split == DomainSplitMode.ROW_LOCAL:
                     dom_tot = tot_g // n_doms
                     cast_lines.append(
                         f"  %d{di}_db = mul nuw i32 %dom_id, {dom_tot}\n"
@@ -1942,7 +1937,7 @@ def compile_persistent_megakernel(
                 n_tiles = gx * gy * gz
                 n_tiles_val = str(n_tiles)
 
-            dom_row_mode = dom_part and (eff_split == "row_local") and (ind_k is None)
+            dom_row_mode = dom_part and (eff_split == DomainSplitMode.ROW_LOCAL) and (ind_k is None)
             dom_rep_mode = dom_part and (not dom_row_mode) and (ind_k is None)
             if dom_row_mode:
                 gx_d = gx // n_doms
@@ -2012,20 +2007,17 @@ def compile_persistent_megakernel(
                         )
                     else:
                         from .tile_morphism_ir import CtaTraversalSpec, solve_cta_swizzle_traversal
-                        d_oid = str(getattr(d, "op_id", "") or "")
-                        base_oid = d_oid.split("__", 1)[0]
-                        k_nm_l = str(getattr(d, "kernel_name", "") or "").lower()
-                        # Never double-swizzle kernels that already embed invert_sigma (oz3) or 1D streaming seams
-                        if "seam" in base_oid.lower() or "_oz3_" in k_nm_l or "_oz3" in k_nm_l:
+                        d_oid = d.parent_op_id or d.op_id
+                        if d.dispatch_kind in (DispatchKind.FRAME_CAST, DispatchKind.EMBEDDED_TRAVERSAL):
                             mk_trav = CtaTraversalSpec(m_tiles=gx, n_tiles=gy, quotient_gm=1, quotient_gn=1, swizzle_width=1)
                         else:
-                            pre_trav = (op_traversals.get(d_oid) or op_traversals.get(base_oid)) if op_traversals else None
+                            pre_trav = op_traversals.get(d_oid) if op_traversals else None
                             if isinstance(pre_trav, CtaTraversalSpec) and pre_trav.m_tiles == gx and pre_trav.n_tiles == gy:
                                 mk_trav = pre_trav
                             else:
                                 # Use real tile geometry (bm, bn, k) from kernel_plan.op_tile_shapes when available
                                 tile_sh = next(
-                                    ((int(bm_s), int(bn_s), int(k_s)) for oid_s, bm_s, bn_s, k_s in (kernel_plan.op_tile_shapes or ()) if oid_s in (d_oid, base_oid)),
+                                    ((int(bm_s), int(bn_s), int(k_s)) for oid_s, bm_s, bn_s, k_s in (kernel_plan.op_tile_shapes or ()) if oid_s == d_oid),
                                     (64, 64, 1024),
                                 )
                                 mk_slc_b = sum(max(int(die.slc_bytes), int(die.l2_bytes)) for die in node.dies) or (16 * 1024 * 1024)
@@ -2135,7 +2127,7 @@ def compile_persistent_megakernel(
             pending_dom_pulls.update(wk for wk in dw_keys if wk in key_to_dom_rep)
         post_bar_ir = ""
         if (di == len(dispatches) - 1 and (written_since_bar or pending_wctrs or pending_dom_wctrs)) or need_sys:
-            if dom_part and eff_split == "row_local" and (not need_sys):
+            if dom_part and eff_split == DomainSplitMode.ROW_LOCAL and (not need_sys):
                 nxt_ds = f"%dsense_op_{di}"
                 post_bar_ir = _emit_grid_barrier(
                     f"bar_op_{di}", cur_dsense, nxt_ds, dom_tgs_ref,
@@ -2191,7 +2183,7 @@ def compile_persistent_megakernel(
         wb_d_al = 256 if dk in key_to_mirror else buf_key_align.get(dk, 1)
         wb_disjoint = not _intervals_overlap(wb_s_ivs, wb_d_ivs)
         if sk in wb_written_keys and (wb_disjoint or not dom_part):
-            if dom_part and eff_split == "row_local" and (not any_wb_overlap):
+            if dom_part and eff_split == DomainSplitMode.ROW_LOCAL and (not any_wb_overlap):
                 nxt_ds = f"%dsense_wb_{wi}"
                 phase3_parts.append(_emit_grid_barrier(f"bar_wb_{wi}", cur_dsense, nxt_ds, dom_tgs_ref, cross_die=False, bcnt_ptr="%p_dbc", bsense_ptr="%p_dbs"))
                 cur_dsense = nxt_ds
@@ -2205,7 +2197,7 @@ def compile_persistent_megakernel(
             wb_s_md, wb_d_md, wb_decls = _alloc_pair_scopes(f"wb_{wi}")
         else:
             wb_s_md, wb_d_md, wb_decls = "", "", ()
-        if dom_part and eff_split == "row_local" and wb_disjoint:
+        if dom_part and eff_split == DomainSplitMode.ROW_LOCAL and wb_disjoint:
             wb_sl = sz // n_doms
             wbs_al = _proven_ptr_align(wb_sl)
             phase3_parts.append(f"  %wb_doff_{wi} = mul nuw i64 %dom_id64, {wb_sl}\n")
@@ -2238,7 +2230,7 @@ def compile_persistent_megakernel(
                 cur_sense = nxt_post
         wb_written_keys.add(dk)
     if wb_written_keys and any(out_keys[o_nm] in wb_written_keys for o_nm in output_names if out_off_map[o_nm][1] > 0):
-        if dom_part and eff_split == "row_local" and (not any_wb_overlap):
+        if dom_part and eff_split == DomainSplitMode.ROW_LOCAL and (not any_wb_overlap):
             phase3_parts.append(_emit_grid_barrier("bar_wb_pub", cur_dsense, "%dsense_wb_pub", dom_tgs_ref, cross_die=False, bcnt_ptr="%p_dbc", bsense_ptr="%p_dbs"))
             cur_dsense = "%dsense_wb_pub"
         else:
@@ -2265,7 +2257,7 @@ def compile_persistent_megakernel(
             pub_s_md, pub_d_md, pub_decls = _alloc_pair_scopes(f"pub_{oi}")
         else:
             pub_s_md, pub_d_md, pub_decls = "", "", ()
-        if dom_part and eff_split == "row_local":
+        if dom_part and eff_split == DomainSplitMode.ROW_LOCAL:
             pub_sl = nb // n_doms
             psl_al = _proven_ptr_align(pub_sl)
             phase3_parts.append(f"  %pub_doff_{oi} = mul nuw i64 %dom_id64, {pub_sl}\n")
@@ -2436,8 +2428,8 @@ def compile_persistent_megakernel(
     mb = AirModuleBuilder(cap, module_name=f"mesh_mega_{kernel_name}")
     mb.add_metadata_defs(extra_md_defs)
     bind_ids = tuple(int(x) for x in kernel_plan.domain_binding_ids)
-    bind_recipe = str(kernel_plan.domain_binding_recipe or "none")
-    use_bind = bind_recipe != "none" and bool(bind_ids)
+    bind_recipe = kernel_plan.domain_binding_recipe
+    use_bind = bind_recipe != DomainBindingRecipe.NONE and bool(bind_ids)
     domain_dispatches: list[tuple[str, int, int, bool]] = []
     if is_multi_disp:
         if (not use_bind) or len(bind_ids) < len(act_dom_pairs):
@@ -2451,18 +2443,19 @@ def compile_persistent_megakernel(
                 + f"  call void @__{kernel_name}_body({fwd_call}, i32 {d_idx}, i32 {c_d}, i32 {tg_off})\n"
                 + "  ret void\n}\n"
             )
-            mb._register(
+            entry = mb._register(
                 AirKernelSpec(dk_name, "air_dyn", wg_size, dyn_args=tuple(dyn_args), strict_ieee=any_strict_ieee, is_persistent=True, buf_contracts=tuple(mega_buf_contracts)),
                 wrap_ir,
             )
             cg_i = bind_ids[d_idx] if use_bind else 0
-            domain_dispatches.append((dk_name, int(c_d), int(cg_i), bool(use_bind)))
+            domain_dispatches.append((entry.name, int(c_d), int(cg_i), bool(use_bind)))
             tg_off += int(c_d)
     else:
-        mb._register(
+        entry = mb._register(
             AirKernelSpec(kernel_name, "air_dyn", wg_size, dyn_args=tuple(dyn_args), strict_ieee=any_strict_ieee, is_persistent=True, buf_contracts=tuple(mega_buf_contracts)),
             ir_body,
         )
+        kernel_name = entry.name
         domain_dispatches.append((kernel_name, int(n_tgs), int(bind_ids[0]) if use_bind else 0, bool(use_bind)))
     mlib = compile_air_metallib(mb.build_ir(), cap)
     return MegakernelArtifact(
@@ -2471,7 +2464,7 @@ def compile_persistent_megakernel(
         grid_tgs=n_tgs,
         threads_per_tg=wg_size,
         num_ops=len(dispatches),
-        arg_kind_names=tuple(arg_kind_names),
+        bindings=tuple(bindings),
         l2_mirror_edges=tuple(in_mirrors),
         in_slot_offsets=tuple(in_slot_offsets),
         in_slot_stride=in_slot_stride,

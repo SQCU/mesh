@@ -3,6 +3,11 @@
 
 from __future__ import annotations
 
+
+from .node_annotations import ADPhase, NodeAnnotations, SplitStage
+
+from .physical_types import DispatchKind
+
 from .codec_types import ExecCodomain, ExecutionMode
 
 from .codec_algebra import ATOM_WIRE_BF16
@@ -52,16 +57,16 @@ class IndirectGridSpec:
             raise ValueError("IndirectGridSpec.ragged_offsets_edge must be None or non-empty")
 
 
-def extract_indirect_grid_spec(op_attrs: Mapping[str, Any] | Sequence[tuple[str, Any]] | None, tile_program: TileMonoidProgram | None = None) -> IndirectGridSpec | None:
-    attrs = {} if op_attrs is None else ({str(k): v for k, v in op_attrs.items()} if isinstance(op_attrs, Mapping) else {str(k): v for k, v in op_attrs})
+def extract_indirect_grid_spec(op_attrs: NodeAnnotations | None, tile_program: TileMonoidProgram | None = None) -> IndirectGridSpec | None:
+    attrs = NodeAnnotations.ingest(op_attrs)
     meta = {str(k): v for k, v in tile_program.metadata} if (tile_program and tile_program.metadata) else {}
-    for src in (attrs, meta):
-        if isinstance(src.get("indirect_grid_spec"), IndirectGridSpec): return src["indirect_grid_spec"]
-    raw_ind = attrs.get("indirect_grid_edge") or attrs.get("indirect_edge") or meta.get("indirect_grid_edge") or meta.get("indirect_edge")
-    raw_rag = attrs.get("ragged_offsets_edge") or meta.get("ragged_offsets_edge")
-    raw_pred = attrs.get("predicate_edge") or meta.get("predicate_edge")
-    raw_off = attrs.get("indirect_offset_bytes", attrs.get("offset_bytes", meta.get("indirect_offset_bytes", 0)))
-    raw_max = attrs.get("indirect_max_grid") or attrs.get("max_grid") or meta.get("indirect_max_grid")
+    if attrs.indirect_grid_spec is not None: return attrs.indirect_grid_spec
+    if isinstance(indirect := meta.get("indirect_grid_spec"), IndirectGridSpec): return indirect
+    raw_ind = attrs.indirect_grid_edge or attrs.indirect_edge or meta.get("indirect_grid_edge") or meta.get("indirect_edge")
+    raw_rag = attrs.ragged_offsets_edge or meta.get("ragged_offsets_edge")
+    raw_pred = attrs.predicate_edge or meta.get("predicate_edge")
+    raw_off = (attrs.indirect_offset_bytes if attrs.indirect_offset_bytes is not None else attrs.offset_bytes if attrs.offset_bytes is not None else meta.get('indirect_offset_bytes', 0))
+    raw_max = attrs.indirect_max_grid or attrs.max_grid or meta.get("indirect_max_grid")
     default_max = (1, 1, 1)
     if (ind_dom := tile_program.indirect_domain if tile_program is not None else None) is not None:
         raw_rag, raw_ind = raw_rag or ind_dom.ragged_extent.offsets_buf, raw_ind or ind_dom.ragged_extent.counts_buf
@@ -126,6 +131,12 @@ def _air_artifact(
             if reports else tuple(KernelLaunchContract(sp.name, (sp.max_wg_size, 1, 1), sram_b, min_ptr_align_bytes=16, arg_schema=tuple(sp.dyn_args)) for sp in specs)
         )
     )
+    if specs:
+        eff_contracts = tuple(
+            replace(lc, effects=source.effects, stream_bindings=source.stream_bindings, high_stratum=source.high_stratum,
+                    dispatch_kind=DispatchKind.EMBEDDED_TRAVERSAL if source.embedded_traversal else lc.dispatch_kind)
+            for source, lc in zip(specs, eff_contracts, strict=True)
+        )
     ir_bodies = (
         tuple(str(getattr(r, "air_ir", "")) for r in reports) if reports
         else tuple(str(getattr(sp, "air_ir", "")) for sp in specs)
@@ -199,8 +210,8 @@ def _emit_apple_nax_contract(prog: TileMonoidProgram, plan: ParetoTilePlan, node
     tspec = lower_codec_to_transducer(eff_wc, int(prog.k), node, skip_fwht=skip_fwht)
     meta_d = dict(prog.metadata)
     trav_kw: dict[str, Any] = {}
-    if meta_d.get("cta_traversal") is not None:
-        trav_kw["cta_traversal"] = meta_d["cta_traversal"]
+    if prog.cta_traversal is not None:
+        trav_kw["cta_traversal"] = prog.cta_traversal
     if int(meta_d.get("fission_epochs", 1) or 1) > 1:
         trav_kw["fission_epochs"] = int(meta_d["fission_epochs"])
     if meta_d.get("fission_m_bounds"):
@@ -507,7 +518,7 @@ def _emit_sm120_tc(prog: TileMonoidProgram, plan: ParetoTilePlan, node: NodeArch
     if prog.is_two_contract_stream:
         from .sm120_tc_jit import lower_tc_streaming_softmax_to_sm120_cuda
         bq, bkv, save_lse = int(plan.bm), int(plan.bk), bool(meta.get("save_lse", False))
-        is_bwd = str(meta.get("ad_phase", "")).strip().lower() == "bwd"
+        is_bwd = (prog is not None and prog.ad_phase == ADPhase.BACKWARD)
         use_skv = splits > 1 and prog.indirect_domain is None and prog.dual_view_kv is None and not is_bwd
         fa_srcs = lower_tc_streaming_softmax_to_sm120_cuda(
             prog, is_bwd=is_bwd, paged=(prog.indirect_domain is not None and prog.dual_view_kv is None and not is_bwd),
@@ -680,15 +691,15 @@ def _replace_plan_in_frontier(frontier: tuple[ParetoTilePlan, ...], old_plan: Pa
 
 def _merge_epilogue_op_kinds(prog: TileMonoidProgram, extra_ops: Sequence[Any]) -> TileMonoidProgram:
     if not extra_ops: return prog
-    raw_ex = dict(prog.metadata).get("epilogue_op_kinds")
+    raw_ex = prog.epilogue_op_kinds
     ex_seq: Sequence[Any] = raw_ex if isinstance(raw_ex, (tuple, list)) else ((raw_ex,) if raw_ex else ())
     merged, seen = [], set()
     for item in (*ex_seq, *extra_ops):
         if (norm := str(getattr(item, "expr_kind", item) or "").strip().lower()) and norm not in seen:
             seen.add(norm); merged.append(item)
-    return replace(prog, metadata=tuple((k, v) for k, v in prog.metadata if k != "epilogue_op_kinds") + (("epilogue_op_kinds", tuple(merged)),))
+    return replace(prog, epilogue_op_kinds=tuple(merged))
 
-def _slice_split_stage_artifact(art: LoweredDispatchArtifact, split_stage: int) -> LoweredDispatchArtifact:
+def _slice_split_stage_artifact(art: LoweredDispatchArtifact, split_stage: SplitStage) -> LoweredDispatchArtifact:
     idx = split_stage - 1
     if idx < 0 or idx >= len(art.kernel_names):
         return art
@@ -708,18 +719,17 @@ def _emit_with_split_stage(
     plan: ParetoTilePlan,
     node: NodeArch,
 ) -> LoweredDispatchArtifact:
-    prog_meta = dict(prog.metadata)
-    split_stage = int(prog_meta.get("split_stage", 0) or 0)
-    orig_prog = prog_meta.get("split_original_prog")
-    if split_stage in (1, 2) and isinstance(orig_prog, TileMonoidProgram):
+    split_stage = prog.split_stage
+    orig_prog = prog.split_original_prog
+    if split_stage is not None and isinstance(orig_prog, TileMonoidProgram):
         eff_orig = orig_prog
-        if split_stage == 2 and (ep_k := prog_meta.get("epilogue_op_kinds")):
+        if split_stage == SplitStage.FINAL and (ep_k := prog.epilogue_op_kinds):
             eff_orig = _merge_epilogue_op_kinds(eff_orig, ep_k if isinstance(ep_k, (tuple, list)) else (ep_k,))
         eff_orig = replace(eff_orig, selected_plan=plan)
         full_art = EMITTERS[plan.lowering_isa](eff_orig, plan, node)
         if len(full_art.kernel_names) >= 2:
             return _slice_split_stage_artifact(full_art, split_stage)
-        if plan.lowering_isa is LoweringISA.SM120_SIMT and split_stage == 2:
+        if plan.lowering_isa is LoweringISA.SM120_SIMT and split_stage == SplitStage.FINAL:
             from .sm120_jit_codegen import emit_sm120_monoid_fold_cuda
             fold_src = emit_sm120_monoid_fold_cuda(prog.monoid.resolved_combine_ir, carrier_vec_len=int(prog.n))
             return _cuda_artifact(LoweringISA.SM120_SIMT, prog, plan, node, (fold_src,))
@@ -728,8 +738,7 @@ def _emit_with_split_stage(
 
 
 def solve_and_lower(prog: TileMonoidProgram, node: NodeArch, *, measure_fn: Callable[[ParetoTilePlan], float] | None = None, force_resolve: bool = False) -> LoweredDispatchArtifact:
-    prog_meta = dict(prog.metadata)
-    if int(prog_meta.get("split_stage", 0) or 0) in (1, 2) and isinstance(orig_prog := prog_meta.get("split_original_prog"), TileMonoidProgram):
+    if prog.split_stage is not None and isinstance(orig_prog := prog.split_original_prog, TileMonoidProgram):
         eff_plan = prog.selected_plan or orig_prog.selected_plan
         if force_resolve or eff_plan is None or not _plan_compatible_with_node(orig_prog, eff_plan, node):
             solved_orig = pass_select_pareto_tile_plans(pass_elaborate_multi_stratum_domains(orig_prog, node), node, measure_fn=measure_fn)
@@ -781,7 +790,7 @@ def lower_solved_tile_graph(solved: SolvedTileGraph, node: NodeArch, *, measure_
         orig_plan = op.plan
         if orig_plan is None or orig_plan.lowering_isa is not op.lowering_isa:
             raise ValueError(f"SolvedTileOp {op.op_id!r} missing or mismatched ParetoTilePlan")
-        if int(dict(prog.metadata).get("split_stage", 0) or 0) not in (1, 2):
+        if prog.split_stage is None:
             type_check_program(prog, weight_codec=prog.weight_codec, kv_codec=prog.kv_codec)
         plan = orig_plan
         if measure_fn is not None:

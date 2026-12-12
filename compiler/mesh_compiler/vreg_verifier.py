@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from .physical_types import DispatchKind, StreamBinding, KernelEffects
+
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
@@ -26,6 +28,10 @@ class KernelLaunchContract:
     scratch_overrides: tuple[tuple[str, str, int], ...] = ()
     indirect_args_purpose: str = ""
     flat_io_all_outputs: bool = False
+    stream_bindings: tuple[StreamBinding | None, ...] = ()
+    high_stratum: bool = False
+    effects: KernelEffects = KernelEffects()
+    dispatch_kind: DispatchKind = DispatchKind.COMPUTE
 
     def __post_init__(self) -> None:
         if not self.kernel_name:
