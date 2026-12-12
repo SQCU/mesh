@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from math import lcm
 
 from .abi_schema import ATOM_SPECS, AtomId
 from .air_emitter import AirKernelSpec
@@ -45,7 +46,8 @@ def _streams(st: TransducerStratum, rows: int) -> StreamLayouts:
             (prefix + "data", "i8", (len(oz.moduli) * channels, rows, width)),
             (prefix + "rscale", "float", (planes, blocks, rows)),
         )
-    pack = st.radix_spec.row_pack if st.radix_spec else 1
+    radix = st.activation_radix_spec
+    pack = radix.row_pack if radix else 1
     block = st.scale_block_k
     dtype = (
         "half"
@@ -69,13 +71,15 @@ def _streams(st: TransducerStratum, rows: int) -> StreamLayouts:
 def _coarse_streams(
     spec: CodecTransducerSpec, st: TransducerStratum, rows: int
 ) -> StreamLayouts:
-    if st.residual_of is None:
+    rad = st.radix_spec
+    if st.residual_of is None or rad is None:
         return ()
     base = spec.strata[st.residual_of]
     prefix = "a_" + base.stream_prefix.removeprefix("w_") + "coarse_"
-    data, scale = _streams(st, rows)
+    _, scale = _streams(st, rows)
+    shape = ((rows + rad.row_pack - 1) // rad.row_pack, st.k_len)
     return (
-        (prefix + "data", "i8", data[2]),
+        (prefix + "data", "i8", shape),
         (prefix + ("scale" if st.scale_block_k else "rscale"), "float", scale[2]),
     )
 
@@ -106,7 +110,10 @@ def activation_encode_work(
     reads = perm_reads = ops = 0
     for st in _encoding_stages(spec):
         k = st.k_len
-        pack = st.radix_spec.row_pack if st.radix_spec else 1
+        rs = st.activation_radix_spec
+        pack = rs.row_pack if rs else 1
+        if rs and st.residual_of is not None:
+            pack = lcm(pack, st.radix_spec.row_pack)
         physical_rows = (rows + pack - 1) // pack * pack
         elements = physical_rows * k
         bk = st.scale_block_k or k
@@ -144,7 +151,9 @@ def activation_encode_work(
                 work += elements * (quant + 1)
             else:
                 # Quantize/reconstruct base once, subtract it, then quantize both cross-term operands.
-                work += blocks * 3 + elements * (quant + 3 + 2 * (quant + digit_pack))
+                work += blocks + elements * (2 * quant + 4)
+                if rs:
+                    work += blocks * 2 + elements * (quant + 2 * digit_pack)
         else:
             rs = st.radix_spec
             ternary = rs.q_a_max == 1
@@ -306,17 +315,21 @@ def emit_activation_seam(
             em.label(done)
             return
 
-        rs = st.radix_spec
+        rs = st.activation_radix_spec
         pack, base, limit = (
             (rs.row_pack, rs.base_a, rs.q_a_max) if rs else (1, 1, _INT8_QMAX)
         )
+        is_residual = st.residual_of is not None
+        coarse_rs = st.radix_spec if is_residual else None
+        group_pack = lcm(pack, coarse_rs.row_pack) if coarse_rs else pack
         block = st.scale_block_k or k
         blocks = (k + block - 1) // block
-        packed_rows = (rows + pack - 1) // pack
+        packed_rows = (rows + group_pack - 1) // group_pack
 
-        base_st = spec.strata[st.residual_of] if st.residual_of is not None else st
-        if st.residual_of is not None:
+        base_st = spec.strata[st.residual_of] if is_residual else st
+        if is_residual:
             base_data, base_scale_stream = _streams(base_st, rows)
+        if coarse_rs:
             coarse_data, coarse_scale_stream = _coarse_streams(spec, st, rows)
 
         def write_group():
@@ -331,12 +344,12 @@ def emit_activation_seam(
                 base_fields = []
 
                 def prepare_digit(digit):
-                    row = em.i32_add(em.i32_mul("%row_idx", pack), digit)
+                    row = em.i32_add(em.i32_mul("%row_idx", group_pack), digit)
                     valid = em.i32_cmp("ult", row, rows)
                     safe_row = em.i32_sel(valid, row, 0)
                     x = lambda i, r=safe_row: read(r, em.i32_add(start, i))
                     row_sum = zero
-                    if st.residual_of is not None or rs is None:
+                    if is_residual or rs is None:
                         (maximum,) = reduce(
                             length,
                             (("max", zero, lambda i: em.air_f32("fast_fabs", x(i))),),
@@ -348,11 +361,15 @@ def emit_activation_seam(
                         ):
                             half = em.op("halfscale", f"fptrunc float {scale} to half")
                             scale = em.op("scale", f"fpext half {half} to float")
-                        if st.residual_of is not None:
+                        if is_residual:
                             base_scale = scale
-                            coarse_scale = em.f32_div(
-                                em.f32_mul(scale, _f32_llvm_hex(_INT8_QMAX)),
-                                _f32_llvm_hex(limit),
+                            coarse_scale = (
+                                em.f32_div(
+                                    em.f32_mul(scale, _f32_llvm_hex(_INT8_QMAX)),
+                                    _f32_llvm_hex(coarse_rs.q_a_max),
+                                )
+                                if coarse_rs
+                                else None
                             )
                             base_fields.append((base_scale, coarse_scale, row))
                             scale = em.f32_div(scale, _f32_llvm_hex(2 * limit + 1))
@@ -417,7 +434,7 @@ def emit_activation_seam(
                                 em.i64_add_const(scale_idx, rows),
                                 row_sum,
                             )
-                        if st.residual_of is not None:
+                        if is_residual:
                             stored_base = (
                                 half if base_scale_stream[1] == "half" else base_scale
                             )
@@ -427,17 +444,16 @@ def emit_activation_seam(
                                 scale_idx,
                                 stored_base,
                             )
-                            store(
-                                coarse_scale_stream[0], "float", scale_idx, coarse_scale
-                            )
+                            if coarse_rs:
+                                store(coarse_scale_stream[0], "float", scale_idx, coarse_scale)
 
                     em.emit_if(em.i1_and(valid, lane0), write_scale)
-                    digits.append((x, threshold, valid, base**digit))
+                    digits.append((x, threshold, valid))
 
-                for digit in range(pack):
+                for digit in range(group_pack):
                     prepare_digit(digit)
 
-                def fold_digit(acc, value, threshold, valid, multiplier):
+                def fold_digit(acc, value, threshold, valid, limit, multiplier):
                     q = em.op(
                         "q", f"fptosi float {quant(value, threshold, limit)} to i32"
                     )
@@ -445,10 +461,10 @@ def emit_activation_seam(
                     return em.i32_add(acc, term, flags="")
 
                 def write(i, _):
-                    packed, coarse_packed = "0", "0"
-                    for digit, (load_x, threshold, valid, multiplier) in enumerate(
-                        digits
-                    ):
+                    packed = ["0"] * (group_pack // pack)
+                    coarse_pack = coarse_rs.row_pack if coarse_rs else group_pack
+                    coarse_packed = ["0"] * (group_pack // coarse_pack)
+                    for digit, (load_x, threshold, valid) in enumerate(digits):
                         value = load_x(i)
                         if base_fields:
                             base_scale, coarse_scale, row = base_fields[digit]
@@ -467,23 +483,32 @@ def emit_activation_seam(
                                 ),
                             )
                             value = em.f32_sub(value, base_value)
-                            coarse_packed = fold_digit(
-                                coarse_packed,
-                                base_value,
-                                coarse_scale,
-                                valid,
-                                multiplier,
-                            )
-                        packed = fold_digit(packed, value, threshold, valid, multiplier)
-                    idx = em.linear_offset_i64([("%row_idx", k), (start, 1), (i, 1)])
-                    store(data, "i8", idx, em.op("packed", f"trunc i32 {packed} to i8"))
-                    if base_fields:
-                        store(
-                            coarse_data[0],
-                            "i8",
-                            idx,
-                            em.op("coarse", f"trunc i32 {coarse_packed} to i8"),
-                        )
+                            if coarse_rs:
+                                group, lane = divmod(digit, coarse_pack)
+                                coarse_packed[group] = fold_digit(
+                                    coarse_packed[group], base_value, coarse_scale, valid,
+                                    coarse_rs.q_a_max, coarse_rs.base_a**lane,
+                                )
+                        group, lane = divmod(digit, pack)
+                        packed[group] = fold_digit(packed[group], value, threshold, valid, limit, base**lane)
+
+                    def store_groups(name, groups, lane_pack):
+                        first = em.i32_mul("%row_idx", len(groups))
+                        for group, value in enumerate(groups):
+                            row = em.i32_add(first, group)
+                            idx = em.linear_offset_i64([(row, k), (start, 1), (i, 1)])
+                            byte = em.op("packed", f"trunc i32 {value} to i8")
+                            if len(groups) > 1 and rows % group_pack:
+                                em.emit_if(
+                                    em.i32_cmp("ult", row, (rows + lane_pack - 1) // lane_pack),
+                                    lambda: store(name, "i8", idx, byte),
+                                )
+                            else:
+                                store(name, "i8", idx, byte)
+
+                    store_groups(data, packed, pack)
+                    if coarse_rs:
+                        store_groups(coarse_data[0], coarse_packed, coarse_pack)
 
                 em.emit_for_loop("%lane", length, simd_width, write)
 

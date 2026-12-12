@@ -847,6 +847,17 @@ def _quantize_carry_free_mr_2d(w_mr: torch.Tensor, qmax: int, *, unsigned_intra_
     return q, sc, bias
 
 
+def _quantize_block_mr(
+    values: torch.Tensor, limit: int, block: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    rows, k = values.shape
+    padded = torch.nn.functional.pad(values, (0, (-k) % block)).reshape(-1, block)
+    digits, scale, _ = _quantize_carry_free_mr_2d(padded, limit)
+    reconstructed = digits.float() * scale.unsqueeze(-1)
+    return (digits.reshape(rows, -1)[:, :k], scale.reshape(rows, -1),
+            reconstructed.reshape(rows, -1)[:, :k])
+
+
 def _pack_mr_digits(q: torch.Tensor, col_pack: int, base_w: int) -> torch.Tensor:
     n, k = q.shape
     n_pad = (-n) % col_pack
@@ -855,6 +866,43 @@ def _pack_mr_digits(q: torch.Tensor, col_pack: int, base_w: int) -> torch.Tensor
     for lane in range(col_pack):
         packed += digits[lane::col_pack] * (base_w ** lane)
     return packed.clamp(-128, 127).to(torch.int8).contiguous()
+
+
+def bilinear_i8_operand_components(
+    values: torch.Tensor, expr: ca.ResidualCode, *, streams: dict[str, torch.Tensor] | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Reconstruct the base, coarse base, and residual used in the three bilinear products."""
+    values = values.float()
+    k = values.shape[-1]
+    block, _, _ = ca.INT8_SCALE_LAYOUTS[expr.base.scale_fmt]
+    scale_key = "scale" if block else "rscale"
+    qmax = ca.ATOM_SPECS[AtomId.INT8_SYM].quant_max_level
+    base, packed = _quantize_atom_2d(values, AtomId.INT8_SYM, scale_fmt=expr.base.scale_fmt)
+    base_scale = packed[scale_key].float()
+
+    def quantize(x, scale, limit):
+        step = scale.reshape(values.shape[0], -1).repeat_interleave(block or k, dim=-1)[:, :k]
+        digits = (x / torch.where(step == 0, 1, step)).round().clamp(-limit, limit).to(torch.int32)
+        return digits, digits.float() * step
+
+    radix = expr.residual.radix_spec if expr.is_bilinear_i8_mr else None
+    res_limit = radix.q_w_max if radix else qmax
+    res_scale = base_scale / (2 * res_limit + 1)
+    res_digits, residual = quantize(values - base, res_scale, res_limit)
+    coarse = base
+    if streams is not None:
+        streams.update({f"base_{key}": value for key, value in packed.items()})
+        streams[f"res_{scale_key}"] = res_scale
+        streams["res_data"] = (
+            _pack_mr_digits(res_digits, radix.col_pack, radix.base_w) if radix else res_digits.to(torch.int8)
+        )
+    if radix is not None:
+        coarse_scale = base_scale * qmax / radix.q_a_max
+        coarse_digits, coarse = quantize(base, coarse_scale, radix.q_a_max)
+        if streams is not None:
+            streams[f"base_coarse_{scale_key}"] = coarse_scale
+            streams["base_coarse_data"] = _pack_mr_digits(coarse_digits, radix.row_pack, radix.base_a)
+    return base, coarse, residual
 
 
 def pack_ozaki_iii_2d(wf: torch.Tensor, expr: ca.OzakiCrtCode) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -1138,31 +1186,18 @@ def _pack_streams_recursive(wf: torch.Tensor, expr: CodecExpr, pfx: str, out: di
         b_hat = _pack_streams_recursive(wf, expr.bulk, f"{pfx}bulk_", out, absorb_fwht64=absorb_fwht64)
         return b_hat + _pack_streams_recursive(wf - b_hat, expr.outlier, f"{pfx}out_", out, absorb_fwht64=absorb_fwht64)
     if isinstance(expr, ca.ResidualCode):
-        inner_per_row = per_row_i8 and (expr.rank_r > 0)
-        b_hat = _pack_streams_recursive(wf, expr.base, f"{pfx}base_", out, absorb_fwht64=absorb_fwht64, per_row_i8=inner_per_row)
-        if expr.is_bilinear_i8_mr:
-            block_k, _, _ = ca.INT8_SCALE_LAYOUTS[expr.base.scale_fmt]
-            base_scale = out[f"{pfx}base_{'scale' if block_k else 'rscale'}"].float().reshape(n, -1)
-            mr = expr.residual
-            qmax = ca.ATOM_SPECS[AtomId.INT8_SYM].quant_max_level
-            coarse_scale = base_scale * qmax / mr.q_w_max
-            coarse_step = coarse_scale.repeat_interleave(block_k or k, dim=-1)[:, :k]
-            coarse = (b_hat / torch.where(coarse_step == 0, 1.0, coarse_step)).round().to(torch.int32)
-            out[f"{pfx}base_coarse_data"] = _pack_mr_digits(coarse, mr.col_pack, mr.base_w)
-            out[f"{pfx}base_coarse_{'scale' if block_k else 'rscale'}"] = coarse_scale if block_k else coarse_scale[:, 0]
-            radix = 2 * mr.q_w_max + 1
-            # s_res = s_base / (2q_max + 1).
-            res_scale = base_scale / radix
-            step = res_scale.repeat_interleave(block_k or k, dim=-1)[:, :k]
-            digits = ((wf - b_hat) / torch.where(step == 0, 1.0, step)).round().clamp(-mr.q_w_max, mr.q_w_max).to(torch.int32)
-            out[f"{pfx}res_data"] = _pack_mr_digits(digits, mr.col_pack, mr.base_w)
-            out[f"{pfx}res_{'scale' if block_k else 'rscale'}"] = res_scale if block_k else res_scale[:, 0].contiguous()
-            total = b_hat + digits.float() * step
+        if expr.is_bilinear_i8:
+            streams = {}
+            base, _, residual = bilinear_i8_operand_components(wf, expr, streams=streams)
+            out.update({f"{pfx}{name}": tensor.contiguous() for name, tensor in streams.items()})
+            total = base + residual
             if expr.mmse_gauge:
                 gain = ((wf * total).sum() / total.square().sum().clamp_min(torch.finfo(total.dtype).tiny)).reshape(1)
                 out[f"{pfx}mmse_gain"] = gain
                 total = gain * total
             return total
+        inner_per_row = per_row_i8 and (expr.rank_r > 0)
+        b_hat = _pack_streams_recursive(wf, expr.base, f"{pfx}base_", out, absorb_fwht64=absorb_fwht64, per_row_i8=inner_per_row)
         if expr.rank_r > 0 and min(n, k) > 1:
             res_bits = 16 if (isinstance(expr.residual, ca.CodecAtom) and expr.residual.kind in (AtomKind.BF16, AtomKind.FP32)) else (4 if ca.effective_bpe(expr.residual) <= 4.75 else 8)
             svd_pk = pack_residual_svd_mmse(wf, b_hat, int(expr.rank_r), residual_bits=res_bits, mmse_gauge=bool(expr.mmse_gauge))
@@ -1358,6 +1393,12 @@ def _pack_streams_recursive(wf: torch.Tensor, expr: CodecExpr, pfx: str, out: di
                 dv = cur % int(bv); cur = torch.div(cur, int(bv), rounding_mode="floor")
                 rec[v::cp] = (dv.float() - hv) * sc.to(torch.float32)
             return rec[:n].reshape(n, k)
+        if expr.scale_fmt == ScaleFmt.BLK64_FP32:
+            block = ca.INT8_SCALE_LAYOUTS[expr.scale_fmt][0]
+            digits, scales, reconstructed = _quantize_block_mr(wf, expr.q_w_max, block)
+            out[f"{pfx}data"] = _pack_mr_digits(digits, cp, expr.base_w)
+            out[f"{pfx}scale"] = scales.contiguous()
+            return reconstructed
         bw = int(expr.base_w)
         q, sc, bias = _quantize_carry_free_mr_2d(w_mr, int(expr.q_w_max), unsigned_intra_block=bool(expr.unsigned_intra_block))
         out[f"{pfx}data"] = _pack_mr_digits(q, cp, bw)
@@ -1829,6 +1870,88 @@ def measure_2d_operand_moments(
     return tm, ch_norms
 
 
+def measure_nax_contraction_moments(
+    activation: torch.Tensor, weight: torch.Tensor, node: Any, *, reference: torch.Tensor | None = None,
+) -> TensorMoments:
+    """Calibrate contraction error from measured channel second moments of the emitted products.
+
+    The K-axis reduction treats distinct channels as uncorrelated. Within a
+    channel the product error includes all covariances, including the omitted
+    residual-residual term and changes from requantizing the base operands.
+    """
+    a, w = activation.detach().float(), weight.detach().float()
+    k = w.shape[-1]
+    a = a.reshape(-1, k)
+    if reference is None:
+        from .eager_guard import allow_compiler_frontend
+
+        with allow_compiler_frontend("codec_optimizer.measure_nax_contraction_moments"):
+            reference = a @ w.T
+    y = reference.detach().float()
+    y_energy = y.double().square().sum()
+    rounding = (y - y.bfloat16().float()).double().square().sum()
+    output_mse = float(rounding / y_energy) if float(y_energy) else 0.0
+
+    pool = ca.native_nax_codec_pool(node, k)
+    i8 = node.primary_cu.mma_for(ca.HwOperand.I8)
+    blocks = [layout[0] for layout in ca.INT8_SCALE_LAYOUTS.values() if layout[0]]
+    block = math.lcm(i8.tile_k, math.gcd(*blocks)) if i8 else node.primary_cu.mma_for(ca.HwOperand.BF16).tile_k
+    energy = a.square().mean(dim=0).double() * w.square().mean(dim=0).double()
+    perm = energy.argsort(descending=True, stable=True)
+    a_perm, w_perm = a.index_select(-1, perm), w.index_select(-1, perm)
+
+    def error_channels(a_in, w_in, codec):
+        if isinstance(codec, ca.ResidualCode):
+            a0, ac, ra = bilinear_i8_operand_components(a_in, codec)
+            w0, wc, rw = bilinear_i8_operand_components(w_in, codec)
+            da, dw = a_in - a0, w_in - w0
+            terms = ((a0, dw - rw), (da - ra, w0), (da, dw), (a0 - ac, rw), (ra, w0 - wc))
+        else:
+            if isinstance(codec, ca.OzakiCrtCode):
+                aq, wq = (pack_ozaki_iii_2d(x, codec)[0] for x in (a_in, w_in))
+            elif isinstance(codec, ca.MixedRadixPack) and codec.scale_fmt == ScaleFmt.BLK64_FP32:
+                block_k = ca.INT8_SCALE_LAYOUTS[codec.scale_fmt][0]
+                aq, wq = (_quantize_block_mr(x, q, block_k)[2] for x, q in (
+                    (a_in, codec.q_a_max), (w_in, codec.q_w_max),
+                ))
+            elif isinstance(codec, ca.MixedRadixPack):
+                aq, wq = (_quant_sim_2d(x, f"mr_q{q}") for x, q in (
+                    (a_in, codec.q_a_max), (w_in, codec.q_w_max),
+                ))
+            elif isinstance(codec, ca.OrthoWrap):
+                a_in, w_in = (fwht64_antithetic_torch(x, depth_idx=0, inverse=False) for x in (a_in, w_in))
+                aq = a_in.bfloat16().float()
+                wq = _quantize_atom_2d(w_in, ca._ATOM_KIND_TO_ID[codec.inner.kind], emit_streams=False)[0]
+            else:
+                aq, wq = (_quantize_atom_2d(x, ca._ATOM_KIND_TO_ID[codec.kind], scale_fmt=codec.scale_fmt,
+                                            emit_streams=False)[0] for x in (a_in, w_in))
+            terms = ((a_in - aq, w_in), (aq, w_in - wq))
+        mse = sum(
+            (l_a * r_a).mean(dim=0).double() * (l_w * r_w).mean(dim=0).double() * (1 if i == j else 2)
+            for i, (l_a, l_w) in enumerate(terms) for j, (r_a, r_w) in enumerate(terms[:i + 1])
+        )
+        return mse.clamp_min(0)
+
+    # Normalize by the observed contraction energy, preserving the units of
+    # each block's contribution when waterfilling reassigns that block.
+    normalization = float(y_energy) / (a.shape[0] * w.shape[0])
+    normalization = normalization or 1.0
+    measured, measured_blocks = [], []
+    for codec in pool:
+        mse = error_channels(a, w, codec)
+        measured.append((codec.label(), float(mse.sum()) / normalization))
+        if not isinstance(codec, ca.OrthoWrap) and (
+            not isinstance(codec, ca.MixedRadixPack) or codec.scale_fmt == ScaleFmt.BLK64_FP32
+        ):
+            ordered = error_channels(a_perm, w_perm, codec)
+            measured_blocks.append((codec.label(), tuple(float(chunk.sum()) / normalization for chunk in ordered.split(block))))
+    return TensorMoments(
+        is_measured=True, block_size=block, channel_product_energy=tuple(energy.tolist()),
+        contraction_permutation=tuple(perm.tolist()), measured_contraction_mse=tuple(measured),
+        measured_contraction_block_mse=tuple(measured_blocks), bf16_output_mse=output_mse,
+    )
+
+
 def measure_operand_moments(
     tensor: torch.Tensor, *, norm_weight: torch.Tensor | None = None,
     act_rms: torch.Tensor | OnlineActivationStats | None = None, sample_rows: int = 512,
@@ -1998,6 +2121,7 @@ def pack_weights_for_solved_graph(
             s_offsets: tuple[tuple[str, int, int], ...] = ()
             uses_explicit_k_layout = cexpr is not None and any(
                 (isinstance(part, ca.CodecAtom) and part.scale_fmt is not None)
+                or (isinstance(part, ca.MixedRadixPack) and part.carry_free_mma and part.scale_fmt == ScaleFmt.BLK64_FP32)
                 or (isinstance(part, ca.BlockSplitSum) and (bool(part.perm_indices) or part.tail_to_k))
                 for part in cexpr.walk()
             )
@@ -2086,7 +2210,7 @@ __all__ = [
     "NetworkCodecPlan", "NoFeasiblePlanError", "OnlineActivationStats", "PackedWeightBundle", "PackedWeightEntry",
     "absorb_fwht64_into_linear_weight", "compute_depthwise_sensitivity",
     "dequant_packed_codec_expr", "fwht64_antithetic_torch", "fwht64_blocks",
-    "measure_1d_norm_moments", "measure_2d_operand_moments", "measure_operand_moments",
+    "measure_1d_norm_moments", "measure_2d_operand_moments", "measure_nax_contraction_moments", "measure_operand_moments",
     "optimize_network_codecs", "pack_codec_streams_for_micro_ir",
     "pack_log_range_1d", "pack_residual_svd_mmse", "pack_weights_for_solved_graph",
     "quantize_block64_ldlq", "quantize_nvfp4_2d", "quantize_nvfp4_ldlq_2d",

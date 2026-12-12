@@ -173,6 +173,7 @@ def emit_stratum_gemm(
     coherent_out: bool = False,
     coherent_out_volatile: bool = True,
     cta_traversal: CtaTraversalSpec | None = None,
+    output_float: bool = False,
 ) -> AirKernelSpec:
     if m is None or not ts.products:
         raise ValueError("Per-stratum contraction requires solved extents and bilinear products")
@@ -291,7 +292,7 @@ def emit_stratum_gemm(
 
     def emit_product(pi, product):
         ast, wst = ts.strata[product.a_stratum], ts.strata[product.w_stratum]
-        rad = ast.radix_spec or wst.radix_spec
+        rad = product.radix_spec
         oz = ast.ozaki_spec
         if oz and oz.active_phase_channels != 1:
             raise ValueError("Scalar-output stratum requires real Ozaki channels")
@@ -325,16 +326,16 @@ def emit_stratum_gemm(
         planes = (
             3 if oz and oz.unsigned_intra_block else 2 if rad and rad.unsigned_intra_block and not cross else 1
         )
-        for side, st, pack in (("a", ast, ra), ("w", wst, rw)):
+        for side, st, pack, coarse in (("a", ast, ra, product.a_coarse), ("w", wst, rw, product.w_coarse)):
             prefix = side + "_" + st.stream_prefix.removeprefix("w_")
-            if cross and st.residual_of is None:
+            if coarse:
                 prefix += "coarse_"
             data = stream(prefix + "data", ty)
             scale = scale_ty = None
             if atom != "bf16":
                 scale_ty = (
                     "half"
-                    if st.scale_fmt is not None and INT8_SCALE_LAYOUTS[st.scale_fmt][1] == "f16" and not cross
+                    if st.scale_fmt is not None and INT8_SCALE_LAYOUTS[st.scale_fmt][1] == "f16" and not coarse
                     else "float"
                 )
                 scale = stream(prefix + ("scale" if st.scale_block_k and not oz else "rscale"), scale_ty)
@@ -519,6 +520,8 @@ def emit_stratum_gemm(
     for pi, product in enumerate(ts.products):
         emit_product(pi, product)
 
+    out_ty, out_bits = ("float", "i32") if output_float else ("bfloat", "i16")
+
     def publish(lr, lc, acc_el):
         r = b.value(f"add nuw i32 {lr}, {axes['a'][0]}")
         c = b.value(f"add nuw i32 {lc}, {axes['w'][0]}")
@@ -530,28 +533,29 @@ def emit_stratum_gemm(
         col_off = b.value(f"mul i64 {c64}, {sc}")
         idx = b.value(f"add i64 {row_off}, {col_off}")
         idx = b.value(f"add i64 {idx}, {offset}")
-        ptr = b.value(f"getelementptr inbounds bfloat, bfloat addrspace(1)* %Y, i64 {idx}")
+        ptr = b.value(f"getelementptr inbounds {out_ty}, {out_ty} addrspace(1)* %Y, i64 {idx}")
         if accum_out:
-            old = b.load("bfloat", 1, ptr)
-            old = b.value(f"fpext bfloat {old} to float")
+            old = b.load(out_ty, 1, ptr)
+            if not output_float:
+                old = b.value(f"fpext bfloat {old} to float")
             val = b.value(f"fadd float {val}, {old}")
         if scale_const is not None:
             val = b.value(f"fmul float {val}, {_f32_llvm_hex(scale_const)}")
         b.emit(_emit_nax_epilogue_f32(val, False, epilogue, "final", "%final_value"))
-        y = b.value("fptrunc float %final_value to bfloat")
+        y = "%final_value" if output_float else b.value("fptrunc float %final_value to bfloat")
         if coherent_out:
-            bits = b.value(f"bitcast bfloat {y} to i16")
-            dest = b.value(f"bitcast bfloat addrspace(1)* {ptr} to i16 addrspace(1)*")
+            bits = b.value(f"bitcast {out_ty} {y} to {out_bits}")
+            dest = b.value(f"bitcast {out_ty} addrspace(1)* {ptr} to {out_bits} addrspace(1)*")
             op = "system_coherent.volatile" if coherent_out_volatile else "system_coherent"
             attr = 9 if coherent_out_volatile else 14
-            b.emit(f"  call void @air.store.{op}.i16.p1i16(i16 {bits}, i16 addrspace(1)* {dest}) #{attr}")
+            b.emit(f"  call void @air.store.{op}.{out_bits}.p1{out_bits}({out_bits} {bits}, {out_bits} addrspace(1)* {dest}) #{attr}")
         else:
-            b.emit(f"  store bfloat {y}, bfloat addrspace(1)* {ptr}")
+            b.emit(f"  store {out_ty} {y}, {out_ty} addrspace(1)* {ptr}")
 
     visit_acc("publish", publish)
     b.emit("  ret void")
     args = tuple(("buf_r", ty, key) for key, ty in args.items()) + (
-        ("buf_rw" if accum_out else "buf_w", "bfloat", "Y"),
+        ("buf_rw" if accum_out else "buf_w", out_ty, "Y"),
         ("tid", "", "tid"),
         ("group_u2", "", "group"),
     )

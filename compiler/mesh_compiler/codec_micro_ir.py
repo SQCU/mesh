@@ -457,11 +457,12 @@ class _LowerBuilder:
                 ])
                 return sv
             dn = f"{pfx}data"
-            rb = f"{pfx}{'scale' if residual_block_k else 'rscale'}"
+            scale_k = residual_block_k or (INT8_SCALE_LAYOUTS[expr.scale_fmt][0] if expr.scale_fmt == ScaleFmt.BLK64_FP32 else 0)
+            rb = f"{pfx}{'scale' if scale_k else 'rscale'}"
             rv, dv, sv = self.next_ssa("mr_bits"), self.next_ssa("mr_deq"), self.next_ssa("mr_sc")
             self.add_input(BufferSpec(dn, "i8", "payload", 64, row_pack_stride=cp))
-            self.add_input(BufferSpec(rb, "f32", "scale" if residual_block_k else "row_scale", 4))
-            scale = ScaleApplyOp(sv, dv, rb, "f32", residual_block_k) if residual_block_k else ScaleApplyOp(sv, dv, None, "none", 64, rb, "row_f32")
+            self.add_input(BufferSpec(rb, "f32", "scale" if scale_k else "row_scale", 4))
+            scale = ScaleApplyOp(sv, dv, rb, "f32", scale_k) if scale_k else ScaleApplyOp(sv, dv, None, "none", 64, rb, "row_f32")
             self.ops.extend([
                 LoadBitsOp(rv, dn, 8, "byte", 64, signed=True, stratum=pfx.rstrip("_")),
                 DequantAtomOp(dv, rv, "MIXED_RADIX_I8", None, 0, 0, "i8", mr_col_pack=cp, mr_base_w=bw),
@@ -529,7 +530,7 @@ class _LowerBuilder:
         if isinstance(expr, ResidualCode):
             block = INT8_SCALE_LAYOUTS[expr.base.scale_fmt][0] if expr.is_bilinear_i8_mr else 0
             vb = self.lower_decode(expr.base, f"{pfx}base_")
-            vr = self.lower_decode(expr.residual, f"{pfx}res_", residual_block_k=block)
+            vr = self.lower_decode(expr.bilinear_residual_codec, f"{pfx}res_", residual_block_k=block)
             sv = self.next_ssa("resadd")
             rsb = f"{pfx}res_scale" if expr.rank_r > 0 else None
             if rsb: self.add_input(BufferSpec(rsb, "f32", "global_scale", 4))
@@ -615,10 +616,11 @@ class _LowerBuilder:
                 self.add_output(BufferSpec(mr_sb, "f16", "scale", 2, read_only=False))
                 self.ops.append(RadixPackOp(ro, src, ob, mr_sb, int(expr.row_pack), int(expr.col_pack), int(expr.base_a), int(expr.base_w), int(expr.q_a_max), int(expr.q_w_max), int(expr.k_window), scale_fmt="fp16", hw_w_bits=cb, mr_unsigned_dense=True, mr_radices=rads))
                 return ro
-            rsb = f"{pfx}{'scale' if residual_block_k else 'rscale'}"
+            scale_k = residual_block_k or (INT8_SCALE_LAYOUTS[expr.scale_fmt][0] if expr.scale_fmt == ScaleFmt.BLK64_FP32 else 0)
+            rsb = f"{pfx}{'scale' if scale_k else 'rscale'}"
             self.add_output(BufferSpec(ob, "i8", "output", 64, read_only=False))
-            self.add_output(BufferSpec(rsb, "f32", "scale" if residual_block_k else "row_scale", 4, read_only=False))
-            self.ops.append(RadixPackOp(ro, src, ob, rsb, int(expr.row_pack), int(expr.col_pack), int(expr.base_a), int(expr.base_w), int(expr.q_a_max), int(expr.q_w_max), int(expr.k_window), scale_fmt="f32", hw_w_bits=8, base_scale_buf=base_scale_buf, scale_block_k=residual_block_k))
+            self.add_output(BufferSpec(rsb, "f32", "scale" if scale_k else "row_scale", 4, read_only=False))
+            self.ops.append(RadixPackOp(ro, src, ob, rsb, int(expr.row_pack), int(expr.col_pack), int(expr.base_a), int(expr.base_w), int(expr.q_a_max), int(expr.q_w_max), int(expr.k_window), scale_fmt="f32", hw_w_bits=8, base_scale_buf=base_scale_buf, scale_block_k=scale_k))
             return ro
         if isinstance(expr, OrthoWrap):
             rec = self.lower_encode(expr.inner, self._emit_ortho(expr, src, is_encode=True), pfx, need_recon=need_recon)
@@ -769,9 +771,9 @@ class _LowerBuilder:
             rem = self.next_ssa("rem")
             self.ops.append(ResidualSubOp(rem, src, b_rec))
             need_sum = bool(need_recon or expr.mmse_gauge)
-            block = INT8_SCALE_LAYOUTS[expr.base.scale_fmt][0] if expr.is_bilinear_i8_mr else 0
-            base_scale = f"{pfx}base_{'scale' if block else 'rscale'}" if expr.is_bilinear_i8_mr else None
-            r_rec = self.lower_encode(expr.residual, rem, f"{pfx}res_", need_recon=need_sum, base_scale_buf=base_scale, residual_block_k=block)
+            block = INT8_SCALE_LAYOUTS[expr.base.scale_fmt][0] if expr.is_bilinear_i8 else 0
+            base_scale = f"{pfx}base_{'scale' if block else 'rscale'}" if expr.is_bilinear_i8 else None
+            r_rec = self.lower_encode(expr.bilinear_residual_codec, rem, f"{pfx}res_", need_recon=need_sum, base_scale_buf=base_scale, residual_block_k=block)
             if expr.rank_r > 0:
                 rsb = f"{pfx}res_scale"
                 self.add_output(BufferSpec(rsb, "f32", "global_scale", 4, read_only=False))
@@ -3734,6 +3736,9 @@ class TransducerPermutation:
 class TransducerProduct:
     a_stratum: int
     w_stratum: int
+    radix_spec: RadixSpec | None = None
+    a_coarse: bool = False
+    w_coarse: bool = False
 
 
 StratumKind = Literal["bf16", "direct_i8", "mr", "ozaki", "pipe_i8", "pipe_bf16", "fp8", "fp4"]
@@ -3765,6 +3770,11 @@ class TransducerStratum:
     scale_fmt: ScaleFmt | None = None
     permutations: tuple[TransducerPermutation, ...] = ()
     residual_of: int | None = None
+
+    @property
+    def activation_radix_spec(self) -> RadixSpec | None:
+        radix = self.radix_spec
+        return radix.transpose() if radix is not None and self.residual_of is not None else radix
 
 
 @dataclass(frozen=True)
@@ -4079,7 +4089,9 @@ def lower_codec_to_transducer(
         uses_e4m3 = _micro_needs_i8_blk_scale(sm)
         cds, direct_atoms = _micro_structural_codomains(sm, hw_i4_ok=hw_i4_ok, mr_spec=mr_s, ozaki_spec=oz_s, supports_i8_micro=supports_i8_micro, supports_fp8_micro=supports_fp8_micro)
         pure_bf16, pure_fp8, pure_fp4 = _micro_is_pure_bf16(sm), _micro_is_pure_fp8(sm), _micro_is_pure_nvfp4(sm)
-        scale_fmt = sc_u.scale_fmt if isinstance(sc_u, CodecAtom) else None
+        scale_fmt = sc_u.scale_fmt if isinstance(sc_u, CodecAtom) or (
+            mr_s is not None and sc_u.scale_fmt == ScaleFmt.BLK64_FP32
+        ) else None
         scale_block_k = INT8_SCALE_LAYOUTS[scale_fmt][0] if scale_fmt is not None else residual_block_k
         kind: StratumKind
         if mr_s is not None:
@@ -4139,12 +4151,12 @@ def lower_codec_to_transducer(
                 spfx = f"{pfx}s{si}_" if len(active) > 1 or ks_res is not None else pfx
                 _flatten(k0 + sk0, skl, sc, f"{s_nm}:{sn}" if s_nm else sn, spfx, stage, gain_s, perms)
             return
-        if isinstance(ex_u, ResidualCode) and ex_u.is_bilinear_i8_mr:
+        if isinstance(ex_u, ResidualCode) and ex_u.is_bilinear_i8:
             sub_gain = f"{pfx}mmse_gain" if ex_u.mmse_gauge else gain_s
             base_idx = len(strata_list)
             base = _build_stratum(k0, kl, ex_u.base, f"{s_nm}:base" if s_nm else "base", f"{pfx}base_", stage, sub_gain, perms)
             residual = _build_stratum(
-                k0, kl, ex_u.residual, f"{s_nm}:res" if s_nm else "res", f"{pfx}res_", stage + 1,
+                k0, kl, ex_u.bilinear_residual_codec, f"{s_nm}:res" if s_nm else "res", f"{pfx}res_", stage + 1,
                 sub_gain, perms, residual_of=base_idx, residual_block_k=base.scale_block_k,
             )
             strata_list.extend((base, residual))
@@ -4225,9 +4237,13 @@ def lower_codec_to_transducer(
     for i, stratum in enumerate(strata_list):
         base = stratum.residual_of
         if base is None:
-            products.append(TransducerProduct(i, i))
+            products.append(TransducerProduct(i, i, stratum.radix_spec))
         else:
-            products.extend((TransducerProduct(base, i), TransducerProduct(i, base)))
+            rad = stratum.radix_spec
+            products.extend((
+                TransducerProduct(base, i, rad, a_coarse=rad is not None),
+                TransducerProduct(i, base, stratum.activation_radix_spec, w_coarse=rad is not None),
+            ))
     split = unw_top.core if isinstance(unw_top.core, BlockSplitSum) else None
     return CodecTransducerSpec(
         codec=codec, k_dim=int(k_dim), strata=tuple(strata_list),

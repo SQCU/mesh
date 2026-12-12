@@ -217,9 +217,13 @@ class ProgramSpec:
     activation: str = "silu"
     world_size: int = 1
     pin_interior_bf16: bool = True
+    input_seed_offset: int | None = None
+    outlier_channels: int = 0
+    outlier_energy_fraction: float = 0.0
+    max_rel_rmse: float | None = None
 
     def to_canonical_dict(self) -> dict[str, Any]:
-        return {
+        data = {
             "program_id": self.program_id,
             "is_reference": self.is_reference,
             "topology": self.topology,
@@ -233,6 +237,18 @@ class ProgramSpec:
             "world_size": self.world_size,
             "pin_interior_bf16": self.pin_interior_bf16,
         }
+        if self.input_seed_offset is not None:
+            data["input_seed_offset"] = self.input_seed_offset
+        if self.outlier_channels:
+            data["outlier_channels"] = self.outlier_channels
+            data["outlier_energy_fraction"] = self.outlier_energy_fraction
+        if self.max_rel_rmse is not None:
+            data["max_rel_rmse"] = self.max_rel_rmse
+        return data
+
+
+def _program_seed_offset(index: int) -> int:
+    return index * 97 + 13
 
 
 def default_tp_ladder_for_ranks(available_ranks: int) -> tuple[int, ...]:
@@ -318,6 +334,14 @@ def generate_certified_domain(
         ProgramSpec("ref_ad_coded_swiglu_bwd", True, "ad_gate_up_bwd", 256, 256, 256, 256, 6, ("had_bf16", "had_bf16"), activation="silu", pin_interior_bf16=False),
     ]
 
+    ridge_baselines = {"ref_ridge_ozaki3_4096", "ref_ridge_bf16_4096"}
+    ridge_seed_offsets: dict[int, int] = {}
+    for index, spec in enumerate(ref_specs):
+        if spec.program_id in ridge_baselines:
+            offset = _program_seed_offset(index)
+            ridge_seed_offsets[spec.m] = offset
+            ref_specs[index] = replace(spec, input_seed_offset=offset)
+
     # 4. Full-cluster TP scaling ladder (K=3840 is divisible by 1,2,3,4,5,6,8,10,12,64!)
     for w in eff_ladder:
         ref_specs.append(
@@ -334,6 +358,26 @@ def generate_certified_domain(
                 world_size=w,
             )
         )
+
+    for m, seed_offset in sorted(ridge_seed_offsets.items()):
+        flat = (
+            (("bf16_m512", "bf16"), ("res_i8_m512", "res_i8_bk64__i8_bk64"))
+            if m == 512 else (("ozaki3_m2048", "ozaki3_p1_m4"), ("res_i8", "res_i8_bk64__i8_bk64"))
+        )
+        for label, codec in (*flat, (f"auto54_flat_m{m}", "auto")):
+            ref_specs.append(ProgramSpec(
+                f"ref_ridge_{label}_4096", True, "linear", m, 4096, 4096, 4096, 1, (codec,),
+                input_seed_offset=seed_offset, max_rel_rmse=0.001995 if codec == "auto" else None,
+            ))
+        for label, codec in (
+            ("bf16", "bf16"), ("ozaki3", "ozaki3_p1_m4"),
+            ("res_i8", "res_i8_bk64__i8_bk64"), ("auto54", "auto"),
+        ):
+            ref_specs.append(ProgramSpec(
+                f"ref_ridge_{label}_ht_m{m}_4096", True, "linear", m, 4096, 4096, 4096, 1, (codec,),
+                input_seed_offset=seed_offset, outlier_channels=256, outlier_energy_fraction=0.95,
+                max_rel_rmse=0.001995 if codec == "auto" else None,
+            ))
 
     rolling_specs = sample_random_dag_specs("rand", rolling_seed, n_rolling)
     fresh_specs = sample_random_dag_specs("fresh", fresh_seed, n_fresh) if (fresh_seed and n_fresh > 0) else []
@@ -508,13 +552,14 @@ def _build_ir_and_reference(
     total_flops = 0.0
     weight_bytes = 0.0
 
-    def _add_val(nm: str, sh: tuple[int, ...]) -> None:
+    def _add_val(nm: str, sh: tuple[int, ...], *, is_weight: bool = False) -> None:
         nb = math.prod(sh) * 2
-        values[nm] = nir.IRValue(nm, sh, dt, nb)
+        domain = nir.DataDomain.WEIGHT if is_weight else nir.DataDomain.RESIDUAL_ACT
+        values[nm] = nir.IRValue(nm, sh, dt, nb, domain=domain)
 
     def _add_lin(nid: str, x_nm: str, w_nm: str, y_nm: str, m: int, n: int, k: int, cname: str, w_t: Any) -> None:
         nonlocal total_flops, weight_bytes
-        _add_val(w_nm, (n, k))
+        _add_val(w_nm, (n, k), is_weight=True)
         _add_val(y_nm, (m, n))
         params[w_nm] = w_t
         if cname.strip().lower() == "auto":
@@ -594,15 +639,28 @@ def _build_ir_and_reference(
         total_flops += float(numel)
 
     with allow_compiler_frontend("mesh_pareto_build_program"):
+        if spec.input_seed_offset is not None:
+            seed_offset = spec.input_seed_offset
         gen = torch.Generator(device="cpu")
         gen.manual_seed(0xC0FFEE + seed_offset)
+        channel_scale = None
+        if spec.outlier_channels:
+            high = spec.outlier_channels
+            low = spec.d_in - high
+            fraction = spec.outlier_energy_fraction
+            channel_scale = torch.ones(spec.d_in, dtype=torch.float32)
+            order = torch.randperm(spec.d_in, generator=gen)
+            channel_scale[order[:high]] = math.sqrt(fraction * low / ((1.0 - fraction) * high))
+
+        def _scaled_bf16(t: Any) -> Any:
+            return (t if channel_scale is None else t * channel_scale).to(torch.bfloat16)
 
         def _mk_x(m: int, k: int) -> Any:
-            return ((torch.rand((m, k), generator=gen, dtype=torch.float32) * 2.0 - 1.0) * 0.8660254).to(torch.bfloat16)
+            return _scaled_bf16((torch.rand((m, k), generator=gen, dtype=torch.float32) * 2.0 - 1.0) * 0.8660254)
 
         def _mk_w(n: int, k: int) -> Any:
             scale = math.sqrt(3.0 / float(max(1, k)))
-            return ((torch.rand((n, k), generator=gen, dtype=torch.float32) * 2.0 - 1.0) * scale).to(torch.bfloat16)
+            return _scaled_bf16((torch.rand((n, k), generator=gen, dtype=torch.float32) * 2.0 - 1.0) * scale)
 
         def _mk_gamma(k: int) -> Any:
             return (torch.ones((k,), dtype=torch.float32) + 0.08660254 * (torch.rand((k,), generator=gen, dtype=torch.float32) * 2.0 - 1.0)).to(torch.bfloat16)
@@ -613,6 +671,10 @@ def _build_ir_and_reference(
             x = _mk_x(M, D_in)
             w0 = _mk_w(D_out, D_in)
             ref = x.float() @ w0.float().T
+            if channel_scale is not None:
+                mask = order[:spec.outlier_channels]
+                build_meta["activation_outlier_energy_fraction"] = float(x[:, mask].float().square().sum() / x.float().square().sum())
+                build_meta["weight_outlier_energy_fraction"] = float(w0[:, mask].float().square().sum() / w0.float().square().sum())
             if tp_shard is not None:
                 start_k, local_k = tp_shard
                 x = x[:, start_k : start_k + local_k].contiguous()
@@ -1482,6 +1544,7 @@ def _certify_single_program(
     import mesh_compiler.graph_lowering_dp as _dp
     from mesh_compiler.basis_gauge_types import IdentityBasis, UnitGauge
     from mesh_compiler.eager_guard import allow_compiler_frontend
+    from mesh_compiler.tile_monoid_ir import LoweringISA
 
     EdgeStateCls = getattr(_dp, "PhysicalEdgeRepr", None) or getattr(_dp, "EdgeReprState")
     compile_to_solved_tile_graph = _dp.compile_to_solved_tile_graph
@@ -1494,6 +1557,7 @@ def _certify_single_program(
     if req_w > 1:
         return _unavailable_tp_entry(spec, available_cluster_ranks, "Multi-rank TP measurements require the live fleet launcher")
 
+    solved_codec_labels: dict[str, str] = {}
     try:
         ir_graph, wcodecs, params_cpu, x_cpu, ref_outputs, output_names, pin_edges, local_flops, local_wbytes, build_meta = _build_ir_and_reference(
             spec, seed_offset=13 if spec.topology == "tp_linear" else seed_offset
@@ -1504,8 +1568,17 @@ def _certify_single_program(
         from mesh_compiler.basis_gauge_types import ErrorBudget
 
         has_auto_codec = any(str(c).strip().lower() == "auto" for c in spec.codecs)
-
+        error_budget = ErrorBudget(max_rel_rmse=spec.max_rel_rmse) if spec.max_rel_rmse is not None else (
+            ErrorBudget(max_total_kl=0.05, max_rel_rmse=0.05) if has_auto_codec else None
+        )
         t_compile_0 = time.perf_counter()
+        if spec.max_rel_rmse is not None and node.supports_isa(LoweringISA.APPLE_NAX):
+            from mesh_compiler.codec_optimizer import measure_nax_contraction_moments
+
+            with allow_compiler_frontend("mesh_pareto_measure_contraction"):
+                moments = measure_nax_contraction_moments(x_cpu, params_cpu["w0"], node, reference=ref_outputs["y"])
+            ir_graph = ir_graph.derive(metadata={**ir_graph.metadata, "contraction_moments": {"lin0": moments}})
+
         solved = compile_to_solved_tile_graph(
             ir_graph,
             node,
@@ -1513,14 +1586,19 @@ def _certify_single_program(
             output_names=output_names,
             pinned_edge_states=pinned,
             weight_codecs=wcodecs or None,
-            error_budget=(ErrorBudget(max_total_kl=0.05, max_rel_rmse=0.05) if has_auto_codec else None),
+            error_budget=error_budget,
         )
+        solved_codec_labels = {
+            choice.node_id: choice.weight_codec.label()
+            for choice in solved.dp_plan.choices.values() if choice.weight_codec is not None
+        }
         if has_auto_codec:
             synth_wb = 0.0
             for sop in solved.ops:
                 s_wc = dict(sop.attrs).get("weight_codec")
                 if s_wc is not None and sop.tile_program is not None:
-                    synth_wb += float(sop.tile_program.n) * float(sop.tile_program.k) * (_codec_bpe(s_wc) / 8.0)
+                    rows, width = sop.tile_program.n, sop.tile_program.k
+                    synth_wb += rows * width * ca.effective_bpe(s_wc, k_dim=width, rows=rows) / 8.0
             if synth_wb > 0.0:
                 local_wbytes = synth_wb
 
@@ -1555,6 +1633,10 @@ def _certify_single_program(
             )
             compile_ms = (time.perf_counter() - t_compile_0) * 1e3
             try:
+                if exe.packed_weights is not None:
+                    unpacked_bytes = sum(t.numel() * t.element_size() for name, t in compute_params.items()
+                                         if name not in exe.packed_weights.entries)
+                    local_wbytes = float(exe.packed_weights.packed_bytes + unpacked_bytes)
                 dispatch_count = int(exe.dispatch_count)
                 transient_bytes = int(getattr(exe, "arena_bytes", getattr(exe, "_arena_bytes", 0)) or 0)
                 kernel_names = [str(k) for k in getattr(exe, "kernel_names", ())]
@@ -1691,6 +1773,8 @@ def _certify_single_program(
         extra_payload: dict[str, Any] = {
             "median_gpu_us": round(med_gpu_us, 3),
             "median_wall_us": round(med_wall_us, 3),
+            "median_gpu_tflops": round(eff_flops / (med_gpu_us * 1e6), 3),
+            "median_wall_tflops": round(eff_flops / (med_wall_us * 1e6), 3),
             "median_us": round(med_gpu_us, 3),
             "compile_ms": round(compile_ms, 2),
             "effective_bpe": round(effective_bpe, 3),
@@ -1702,7 +1786,14 @@ def _certify_single_program(
             "split_k_factor": split_k_max,
             "live_multi_gpu_ranks": 1,
             "kernel_names": kernel_names[:8],
+            "solved_codec_label": ", ".join(solved_codec_labels.values()),
+            "solved_codec_labels": solved_codec_labels,
         }
+        if spec.max_rel_rmse is not None:
+            extra_payload["max_rel_rmse"] = spec.max_rel_rmse
+        if spec.outlier_channels:
+            extra_payload["activation_outlier_energy_fraction"] = build_meta["activation_outlier_energy_fraction"]
+            extra_payload["weight_outlier_energy_fraction"] = build_meta["weight_outlier_energy_fraction"]
         if len(per_out_snr_db) > 1 or spec.topology in ("ad_linear_bwd", "ad_gate_up_bwd"):
             extra_payload["per_grad_snr_db"] = per_out_snr_db
             extra_payload["min_grad_snr_db"] = round(snr_db, 3)
@@ -1753,7 +1844,7 @@ def _certify_single_program(
             moments=zero_m,
             status="ERROR",
             error=f"{type(exc).__name__}: {exc}",
-            extra={},
+            extra={"solved_codec_label": ", ".join(solved_codec_labels.values()), "solved_codec_labels": solved_codec_labels},
         )
 
 
@@ -1945,7 +2036,7 @@ def cmd_certify(args: argparse.Namespace) -> int:
             if is_cuda:
                 _ensure_cuda_worker()
                 try:
-                    w_conn.send((spec, idx * 97 + 13))
+                    w_conn.send((spec, _program_seed_offset(idx)))
                     entry, poisoned = w_conn.recv()
                 except EOFError:
                     zero_m = KVectorMoments(
@@ -1966,7 +2057,7 @@ def cmd_certify(args: argparse.Namespace) -> int:
             else:
                 entry = _certify_single_program(
                     spec, node=node, available_cluster_ranks=args.cluster_ranks,
-                    n_trials=args.trials, seed_offset=idx * 97 + 13,
+                    n_trials=args.trials, seed_offset=_program_seed_offset(idx),
                 )
             entries.append(entry)
             if args.verbose:

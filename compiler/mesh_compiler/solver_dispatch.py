@@ -214,6 +214,7 @@ def _emit_apple_nax_contract(prog: TileMonoidProgram, plan: ParetoTilePlan, node
             f"air_nax_strata_{prog.name}_{bm}x{bn}_sg{nsg}{sk_sfx}{sfx}",
             K=int(prog.k), N=int(prog.n), BM=bm, BN=bn, M_exact=int(prog.m),
             nsg=nsg, simd_width=node.primary_cu.warp_size, transducer_spec=tspec, plan=plan, epilogue_spec=ep_spec,
+            output_float=prog.epilogue.out_type.domain.strata[0].atom is TensorAtom.FP32,
             sram_budget_bytes=sram_b, coherent_out=coh_out, coherent_out_volatile=coh_out_vol,
             split_k=splits, **lay_kw, **trav_kw,
         )

@@ -1478,7 +1478,7 @@ class AirModuleBuilder:
         mr_strata: Optional[Sequence[Tuple[int, int, str, str, int, int, Optional[int], str]]] = None,
         codebook_cfg: Optional[Tuple[int, int]] = None,
         ozaki_cfg: Optional[Tuple[Any, ...]] = None,
-        transducer_spec: Any = None, simd_width: Optional[int] = None,
+        transducer_spec: Any = None, simd_width: Optional[int] = None, output_float: bool = False,
         mr_unsigned: bool = False,
         out_radix_pack: Tuple[int, int] = (1, 1),
         coherent_out: bool = False,
@@ -1503,7 +1503,7 @@ class AirModuleBuilder:
             _check_plan_tile("emit_stratum_gemm", plan, BM, BN, nsg, split=1)
             return emit_stratum_gemm(self, name, transducer_spec, M_exact, N, BM, BN, nsg,
                                      epilogue_spec, sram_budget_bytes, simd_width, accum_out, scale_const,
-                                     layout_o, coherent_out, coherent_out_volatile, cta_traversal)
+                                     layout_o, coherent_out, coherent_out_volatile, cta_traversal, output_float)
 
         sk = max(1, int(split_k))
         is_sk = sk > 1
