@@ -913,7 +913,6 @@ class TensorMoments:
     coprocessor_mse: Callable | None = field(default=None, repr=False, compare=False)
     contraction_uniform_interval: Callable | None = field(default=None, repr=False, compare=False)
     contraction_norm_interval: Callable | None = field(default=None, repr=False, compare=False)
-    contraction_diagonal: Callable[[CodecExpr], tuple[float, ...]] | None = field(default=None, repr=False, compare=False)
     contraction_blocks: Callable[[CodecExpr], tuple[float, ...]] | None = field(default=None, repr=False, compare=False)
 
     @staticmethod
@@ -3083,6 +3082,7 @@ def native_nax_codec_pool(node: NodeArch, k: int) -> tuple[CodecExpr, ...]:
     if node.supports_mma(HwOperand.F16):
         pool.append(replace(ATOM_FP16, scale_fmt=ScaleFmt.PER_ROW_FP32))
         pool.extend(replace(ATOM_FP16, scale_fmt=c.scale_fmt) for c in (base, wide, base_f32, wide_f32))
+        pool.extend(replace(ATOM_FP16, scale_fmt=fmt) for fmt in (ScaleFmt.BLK512_FP16, ScaleFmt.BLK512_FP32))
     pool.extend(ResidualCode(base, replace(c, scale_fmt=base.scale_fmt), mmse_gauge=False)
                 for c in (ATOM_INT4, ATOM_INT2))
     pool.extend(ResidualCode(base, mr, mmse_gauge=False) for mr in mrs)
@@ -3184,11 +3184,8 @@ def _solve_nax_contraction_frontier(
 
     available = {c for c, _ in tm.measured_contraction_mse} | {c for c, _ in tm.deferred_contraction_mse}
     prices = [item for item in _nax_prices(node, m, n, k, output_bytes, tm.contraction_source_bytes) if item[2] in available]
-    deferred_strata = set()
     for t, b, c in prices:
         if dominated(t, b, floor_kl):
-            if constrained:
-                deferred_strata.add(c)
             continue
         try:
             if score(c, time_us=t) and cost_fn is None:
@@ -3216,10 +3213,7 @@ def _solve_nax_contraction_frontier(
     active = []
     for i, c in enumerate(strata):
         try:
-            if tm.contraction_diagonal and (c in deferred_strata or
-                    (isinstance(c, CodecAtom) and c.scale_fmt == ScaleFmt.PER_ROW_FP32)):
-                blk_mse[c] = tm.contraction_diagonal(c)
-            elif tm.contraction_blocks:
+            if tm.contraction_blocks:
                 blk_mse[c] = tm.contraction_blocks(c)
             active.append(i)
         except ScaleRepresentabilityError:

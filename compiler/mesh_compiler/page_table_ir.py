@@ -215,7 +215,7 @@ class CooperativePageTablePlan:
     persistent_offsets: dict[str, int]
     program_buffer_offsets: dict[str, dict[str, int]]
     slab_offsets: dict[BufferRef, int]
-    remat_checkpoints: tuple[str, ...]
+    remat_checkpoints: tuple[BufferRef, ...]
     num_physical_slabs: int = 0
     slab_horizon_waves: int = 0
 
@@ -228,7 +228,7 @@ class CooperativePageTablePlan:
         return int(self.unaliased_transient_bytes)
 
     @property
-    def checkpoint_ids(self) -> tuple[str, ...]:
+    def checkpoint_ids(self) -> tuple[BufferRef, ...]:
         return self.remat_checkpoints
 
     def offset_for(self, program_id: str, buf_id: str) -> int | None:
@@ -243,7 +243,7 @@ class CooperativePageTablePlan:
             "persistent_offsets": dict(self.persistent_offsets),
             "program_buffer_counts": {k: len(v) for k, v in self.program_buffer_offsets.items()},
             "slab_count": len(self.slab_offsets),
-            "remat_checkpoints": list(self.remat_checkpoints),
+            "remat_checkpoints": [(ref.program, ref.symbol) for ref in self.remat_checkpoints],
         }
 
 
@@ -512,8 +512,7 @@ def pack_cooperative_page_table(
         raise ValueError(f"CooperativePageTablePlan exceeded max_total_bytes ({total_pt} > {int(max_total_bytes)})")
     s_offs = {sid: p_bytes + int(off) for sid, (_pidx, off, _hor) in slab_assigns.items()}
     ratio = 1.0 if (unaliased == 0 and t_peak == 0) else float(unaliased) / float(max(1, t_peak))
-    remat_out = tuple(b_orig[gid][1] for gid in remat) if len(programs) == 1 else tuple(f"{gid.program}::{gid.symbol}" for gid in remat)
-    return CooperativePageTablePlan(tuple(p.program_id for p in programs), page_sz, p_bytes, t_peak, total_pt, unaliased, ratio, p_offs, pb_offs, s_offs, remat_out, n_phys, hor)
+    return CooperativePageTablePlan(tuple(p.program_id for p in programs), page_sz, p_bytes, t_peak, total_pt, unaliased, ratio, p_offs, pb_offs, s_offs, tuple(remat), n_phys, hor)
 
 
 def pack_node_page_table(

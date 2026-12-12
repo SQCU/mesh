@@ -1119,7 +1119,7 @@ def _apply_remat(g: MeshIRGraph, arch: NodeArch, fwd_prod: Mapping[str, IRNode],
     for _round in range(max(1, 2 * len(fwd_order) + 2)):
         probe_g = cur_g.derive(metadata={**cur_g.metadata, "ad_remat_pinned": tuple(sorted(pinned_unhelpful))}, pass_name="tile_graph_ad.remat_probe") if pinned_unhelpful else cur_g
         pt_chk = compile_to_solved_tile_graph(probe_g, arch, input_names=list(ext_in), output_names=list(out_nms), memory_budget_bytes=int(budget)).page_table_plan
-        evicted = list(pt_chk.remat_checkpoints)
+        evicted = [ref.symbol for ref in pt_chk.remat_checkpoints if ref.program == "main"]
         if not evicted:
             break
         # Try evicting one candidate at a time (longest-lived / earliest-defined first) and accept ONLY rewrites that strictly reduce actual compiled peak!

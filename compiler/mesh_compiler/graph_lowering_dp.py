@@ -6093,7 +6093,7 @@ def _compile_physical_graph(
                     hb_exp.append((p_step, si))
         dag_hb = build_happens_before_closure(len(final_ops), hb_exp) if len(lbs_exp) > 1 else None
         all_sc, all_lt, all_slabs, pt_plan = _pack_page_table_with_workspaces(strict_budget=False)
-    main_offs, ckpt_set, final_edges = pt_plan.program_buffer_offsets.get("main", {}), set(pt_plan.remat_checkpoints), {}
+    main_offs, ckpt_set, final_edges = pt_plan.program_buffer_offsets.get("main", {}), {ref.symbol for ref in pt_plan.remat_checkpoints if ref.program == "main"}, {}
     sc_off = {sp.scratch_id: int(main_offs[sp.scratch_id]) for sp in all_sc if sp.scratch_id in main_offs}
     for nm in ref_order:
         ii, io, iw = nm in in_set, nm in out_set, nm in w_set

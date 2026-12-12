@@ -57,6 +57,8 @@ class BufferOwnership(StrEnum):
 
 
 class BufferRole(StrEnum):
+    STAGING = "staging"
+    INTERNAL = "internal"
     TEMPORARY = "temporary"
     SLAB = "slab"
 
