@@ -13,7 +13,7 @@ from functools import cache, cached_property, lru_cache
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum
-from itertools import groupby
+from itertools import chain, groupby
 from typing import Any, TypeVar
 
 _T = TypeVar("_T")
@@ -2050,37 +2050,80 @@ def evaluate_bilinear_pair(
     tensor_moments_w: TensorMoments | None = None, depth_L: int = 3, temperature: float = 0.7,
 ) -> BilinearPairSpec:
     node = resolve_target_node(node_arch)
-    ta, tw = to_bilinear_terms(a_expr, total_width=k, channel_energies=channel_energies), to_bilinear_terms(w_expr, total_width=k, channel_energies=channel_energies)
-    products = enumerate_bilinear_products(ta.terms, tw.terms, a_residuals=ta.first_order_residuals,
-                                           w_residuals=tw.first_order_residuals, matched_stages=a_expr == w_expr)
+    score = _bilinear_scorer(node, m, n, k, trunc_stage, channel_energies, tensor_moments_a, tensor_moments_w)
+    return score(a_expr, w_expr)
+
+
+def _bilinear_scorer(node, m, n, k, trunc_stage, channel_energies, tensor_moments_a, tensor_moments_w):
     energies = tuple(channel_energies) if channel_energies is not None else ()
     total_energy = math.fsum(energies)
-    active_pairs, error_norms, tot_us, basis_all_cancel, best_op = [], [], 0.0, True, HwOperand.BF16
-    for product in products:
-        i, j = product.a_idx, product.w_idx
-        at, wt = ta.terms[i], tw.terms[j]
-        overlap = product.k_support
-        if total_energy:
-            support_norm = math.fsum(math.sqrt(energies[c] / total_energy) for c in overlap)
-        else:
-            support_norm = math.sqrt(len(overlap) / k) if not energies else 0.0
-        if trunc_stage is not None and at.stage_idx + wt.stage_idx > int(trunc_stage):
-            error_norms.append(support_norm)
-            continue
-        active_pairs.append((i, j))
-        a_ex = OrthoWrap(at.ortho_bases[0], at.codec) if at.is_hadamard else at.codec
-        w_ex = OrthoWrap(wt.ortho_bases[0], wt.codec) if wt.is_hadamard else wt.codec
-        am = evaluate_operator_moments(a_ex, tensor_moments=tensor_moments_a, k_dim=at.width)
-        wm = evaluate_operator_moments(w_ex, tensor_moments=tensor_moments_w, partner_bases=at.ortho_bases or None, k_dim=wt.width)
-        eps_a, eps_w = math.sqrt(am.rel_mse()), math.sqrt(wm.rel_mse())
-        error_norms.append(support_norm * (eps_a + eps_w + eps_a * eps_w))
-        b_cancel = (at.ortho_bases == wt.ortho_bases) or (not at.is_hadamard and not wt.is_hadamard)
-        basis_all_cancel = basis_all_cancel and b_cancel
-        if (c_op := best_hw_operand_for_codec(w_ex, node)) in (HwOperand.FP4, HwOperand.I8, HwOperand.FP8):
-            best_op = c_op
-        tot_us += derive_local_linear_cost(node, codec_expr_structure(w_ex), m, n, len(overlap), basis_hoisted=b_cancel).time_us
-    coupled_mse = math.fsum(error_norms) ** 2
-    return BilinearPairSpec(a_expr, w_expr, tuple(active_pairs), coupled_mse, round(10.0 * math.log10(1.0 / max(coupled_mse, 1e-30)), 2), coupled_mse, round(tot_us, 3), round(effective_bpe(a_expr) + effective_bpe(w_expr), 3), best_op, basis_all_cancel)
+    prepared = {}
+    geometries = {}
+    layouts = []
+
+    def prepare(expr):
+        key = id(expr)
+        if key not in prepared:
+            terms = to_bilinear_terms(expr, total_width=k, channel_energies=channel_energies)
+            geometry = (tuple((t.source_indices, t.k_start, t.width, t.stage_idx) for t in terms.terms),
+                        terms.first_order_residuals)
+            index = geometries.setdefault(geometry, len(layouts))
+            if index == len(layouts):
+                layouts.append(terms)
+            prepared[key] = terms, index, effective_bpe(expr)
+        return prepared[key]
+
+    @cache
+    def intersections(a, w, matched):
+        ta, tw = layouts[a], layouts[w]
+        products = enumerate_bilinear_products(ta.terms, tw.terms, a_residuals=ta.first_order_residuals,
+                                               w_residuals=tw.first_order_residuals, matched_stages=matched)
+        rows = []
+        for product in products:
+            overlap = product.k_support
+            if total_energy:
+                norm = math.fsum(math.sqrt(energies[c] / total_energy) for c in overlap)
+            else:
+                norm = math.sqrt(len(overlap) / k) if not energies else 0.0
+            rows.append((product.a_idx, product.w_idx, len(overlap), norm))
+        return tuple(rows)
+
+    @cache
+    def epsilon(expr, width, weight, bases=None):
+        moments = tensor_moments_w if weight else tensor_moments_a
+        return math.sqrt(evaluate_operator_moments(expr, tensor_moments=moments, partner_bases=bases, k_dim=width).rel_mse())
+
+    @cache
+    def price(expr, width, cancel):
+        cost = derive_local_linear_cost(node, codec_expr_structure(expr), m, n, width, basis_hoisted=cancel)
+        return best_hw_operand_for_codec(expr, node), cost.time_us
+
+    def score(a_expr, w_expr):
+        ta, ia, ba = prepare(a_expr)
+        tw, iw, bw = prepare(w_expr)
+        products = intersections(ia, iw, a_expr == w_expr)
+        active_pairs, error_norms, tot_us, basis_all_cancel, best_op = [], [], 0.0, True, HwOperand.BF16
+        for i, j, width, support_norm in products:
+            at, wt = ta.terms[i], tw.terms[j]
+            if trunc_stage is not None and at.stage_idx + wt.stage_idx > int(trunc_stage):
+                error_norms.append(support_norm)
+                continue
+            active_pairs.append((i, j))
+            a_ex = OrthoWrap(at.ortho_bases[0], at.codec) if at.is_hadamard else at.codec
+            w_ex = OrthoWrap(wt.ortho_bases[0], wt.codec) if wt.is_hadamard else wt.codec
+            eps_a = epsilon(a_ex, at.width, False)
+            eps_w = epsilon(w_ex, wt.width, True, at.ortho_bases or None)
+            error_norms.append(support_norm * (eps_a + eps_w + eps_a * eps_w))
+            b_cancel = (at.ortho_bases == wt.ortho_bases) or (not at.is_hadamard and not wt.is_hadamard)
+            basis_all_cancel = basis_all_cancel and b_cancel
+            c_op, time_us = price(w_ex, width, b_cancel)
+            if c_op in (HwOperand.FP4, HwOperand.I8, HwOperand.FP8):
+                best_op = c_op
+            tot_us += time_us
+        coupled_mse = math.fsum(error_norms) ** 2
+        return BilinearPairSpec(a_expr, w_expr, tuple(active_pairs), coupled_mse, round(10.0 * math.log10(1.0 / max(coupled_mse, 1e-30)), 2), coupled_mse, round(tot_us, 3), round(ba + bw, 3), best_op, basis_all_cancel)
+
+    return score
 
 
 @dataclass(frozen=True)
@@ -2096,36 +2139,10 @@ def pareto_nondominated(
     items: Sequence[_T], cost_fn: Callable[[_T], Sequence[float]], *, eps: float = 1e-12,
 ) -> list[_T]:
     """Return the exact N-dimensional Pareto-nondominated subset under an arbitrary cost-vector functor."""
-    vecs = [tuple(float(v) for v in cost_fn(it)) for it in items]
-    # Each bit identifies one possible dominator. Intersect weak inequalities
-    # across axes and union strict ones. Chunk only the bitsets to bound space.
-    axes = [(v, sorted((x, i) for i, x in enumerate(v) if not math.isnan(x)))
-            for v in zip(*vecs, strict=True)]
-    n = len(vecs)
-    survivors = list(range(n))
-    chunk = 4096
-    for base in range(0, n, chunk):
-        end = min(base + chunk, n)
-        weak = [(1 << (end - base)) - 1] * n
-        strict = [0] * n
-        for values, order in axes:
-            sources = [(x, 1 << (j - base)) for x, j in order if base <= j < end]
-            le = lt = le_mask = lt_mask = 0
-            for x, i in order:
-                while le < len(sources) and sources[le][0] <= x + eps:
-                    le_mask |= sources[le][1]
-                    le += 1
-                while lt < len(sources) and sources[lt][0] < x - eps:
-                    lt_mask |= sources[lt][1]
-                    lt += 1
-                weak[i] &= le_mask
-                strict[i] |= lt_mask
-            if len(order) != n:
-                for i, x in enumerate(values):
-                    if math.isnan(x):
-                        weak[i] = 0
-        survivors = [i for i in survivors if not (weak[i] & strict[i])]
-    return [items[i] for i in survivors]
+    if not len(items):
+        return []
+    from .native_frontier import survivor_indices
+    return [items[i] for i in survivor_indices((cost_fn(it) for it in items), eps)]
 
 
 def select_by_cost_vector(
@@ -2802,13 +2819,10 @@ def _solve_joint_bilinear_blocksplit(
     if not a_single or not w_single:
         return []
     pair_specs: list[tuple[CodecExpr, CodecExpr, float, float]] = []
+    score = _bilinear_scorer(node, m, n, ak, None, None, tensor_moments_a, tensor_moments_w)
     for pa in a_single:
         for pw in w_single:
-            bp = evaluate_bilinear_pair(
-                pa.expr, pw.expr, node_arch=node, m=m, n=n, k=ak,
-                tensor_moments_a=tensor_moments_a, tensor_moments_w=tensor_moments_w,
-                depth_L=depth_L, temperature=temperature,
-            )
+            bp = score(pa.expr, pw.expr)
             pair_specs.append((pa.expr, pw.expr, max(1e-6, bp.total_us - node.launch_alpha_us), bp.total_bpe))
     # Nondominated filter on (marginal_time_us, total_bpe, coupled_kl)
     use_blk_w = bool(tensor_moments_w is not None and tensor_moments_w.has_block_mse and len(tensor_moments_w.block_energy_fracs) == nb)
@@ -2862,32 +2876,36 @@ def solve_operand_tuple_dp(
 ) -> tuple[OperandTupleChoice, ...]:
     node = resolve_target_node(node_arch)
     fa = solve_compositional_codec_dp(node, channel_energies=channel_energies, tensor_moments=tensor_moments_a, m=m, n=k, k=k, depth_L=depth_L, temperature=temperature, require_measured=require_measured)
-    fw = solve_compositional_codec_dp(node, channel_energies=channel_energies, tensor_moments=tensor_moments_w, m=m, n=n, k=k, depth_L=depth_L, temperature=temperature, require_measured=require_measured)
-    pairs: list[tuple[CodecExpr, CodecExpr]] = [
-        (pa.expr, pw.expr) for pa in fa for pw in fw
-        if not (
-            isinstance(pa.expr, BlockSplitSum)
-            and isinstance(pw.expr, BlockSplitSum)
-            and (
-                pa.expr.perm_indices != pw.expr.perm_indices
-                or tuple(s.width for s in pa.expr.strata) != tuple(s.width for s in pw.expr.strata)
-            )
-        )
-    ]
+    fw = fa if n == k and tensor_moments_a is tensor_moments_w else solve_compositional_codec_dp(node, channel_energies=channel_energies, tensor_moments=tensor_moments_w, m=m, n=n, k=k, depth_L=depth_L, temperature=temperature, require_measured=require_measured)
+    def layout(expr):
+        if isinstance(expr, BlockSplitSum):
+            return expr.perm_indices, tuple(s.width for s in expr.strata)
+        return None
+
+    weights = [(pw.expr, layout(pw.expr)) for pw in fw]
+
+    @cache
+    def compatible(key):
+        return tuple(w for w, wk in weights if key is None or wk is None or key == wk)
+
+    pairs = ((pa.expr, w) for pa in fa for w in compatible(layout(pa.expr)))
+    extra: list[tuple[BlockSplitSum, BlockSplitSum]] = []
     if channel_energies is not None and len(channel_energies) == k and k >= 128 and (k % 64) == 0:
-        pairs.extend(_solve_joint_bilinear_blocksplit(
+        extra = _solve_joint_bilinear_blocksplit(
             fa, fw, node=node, channel_energies=channel_energies,
             tensor_moments_a=tensor_moments_a, tensor_moments_w=tensor_moments_w,
             m=m, n=n, k=k, align_k=64, depth_L=depth_L, temperature=temperature,
-        ))
+        )
+    score = _bilinear_scorer(node, m, n, k, trunc_stage, channel_energies, tensor_moments_a, tensor_moments_w)
+    labels = {id(e): e.label() for e in chain((p.expr for p in fa), (p.expr for p in fw), *extra)}
     raw: list[OperandTupleChoice] = []
     seen_p: set[tuple[str, str]] = set()
-    for ae, we in pairs:
-        pk = (ae.label(), we.label())
+    for ae, we in chain(pairs, extra):
+        pk = (labels[id(ae)], labels[id(we)])
         if pk in seen_p:
             continue
         seen_p.add(pk)
-        bp = evaluate_bilinear_pair(ae, we, node_arch=node, m=m, n=n, k=k, trunc_stage=trunc_stage, channel_energies=channel_energies, tensor_moments_a=tensor_moments_a, tensor_moments_w=tensor_moments_w, depth_L=depth_L, temperature=temperature)
+        bp = score(ae, we)
         if bp.coupled_kl <= max_kl + 1e-12:
             raw.append(OperandTupleChoice(ae, we, bp.total_bpe, bp.coupled_snr_db, bp.coupled_kl, bp.total_us, bp.mma_operand, bp.basis_cancelled))
     eff_cost_fn = cost_fn or _default_operand_tuple_cost_vector

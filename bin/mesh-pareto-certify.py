@@ -1532,7 +1532,9 @@ def _certify_single_program(
                 error_budget=error_budget,
             )
 
+        solve_start = time.perf_counter()
         solved = solve(ir_graph)
+        solve_ms = (time.perf_counter() - solve_start) * 1e3
         solved_codec_labels = {
             choice.node_id: choice.weight_codec.label()
             for choice in solved.dp_plan.choices.values() if choice.weight_codec is not None
@@ -1576,10 +1578,6 @@ def _certify_single_program(
         dispatch_count = 0
         transient_bytes = 0
         kernel_names: list[str] = []
-        compile_trials_ms = []
-        packed_reuse_trials = []
-        compile_ms = 0.0
-
         if not is_sm120:
             from mesh_compiler.fabric_flow_ir import ExecutionTransport
             from mesh_compiler.metal_solved_exec import CompiledMetalSolvedGraph
@@ -1621,25 +1619,8 @@ def _certify_single_program(
                 return worst_snr(evaluate(output))
 
             exe = build_metal_graph(sample_icb_counters=True)
-            cold_compile_ms = (time.perf_counter() - t_compile_0) * 1e3
-            for _ in range(n_trials):
-                exe.close()
-                start = time.perf_counter()
-                previous = compute_solved
-                compute_solved = solve(ir_graph)
-                reuse = (
-                    exe.packed_weights is not None
-                    and previous.scalar_specialization is compute_solved.scalar_specialization is None
-                    and previous.weight_edges == compute_solved.weight_edges
-                    and previous.edges == compute_solved.edges and previous.ops == compute_solved.ops
-                    and all(previous.solver_ledger.get(key, "graph") == compute_solved.solver_ledger.get(key, "graph")
-                            for key in ("factored_low_rank_weights", "shared_weight_frame_variants"))
-                )
-                exe = build_metal_graph(sample_icb_counters=True, packed_weights=exe.packed_weights if reuse else None)
-                packed_reuse_trials.append(reuse)
-                compile_trials_ms.append((time.perf_counter() - start) * 1e3)
+            compile_ms = (time.perf_counter() - t_compile_0) * 1e3
             active_transport = exe.active_transport.value
-            compile_ms = sorted(compile_trials_ms)[len(compile_trials_ms) // 2]
             try:
                 local_wbytes = exe.resident_weight_bytes
                 dispatch_count = int(exe.dispatch_count)
@@ -1702,14 +1683,8 @@ def _certify_single_program(
                     exe_sm.close()
                     raise
 
-            cold, _cold_run = build_cuda(compute_solved)
-            cold_compile_ms = (time.perf_counter() - t_compile_0) * 1e3
-            cold.close()
-            del cold, _cold_run
-            start = time.perf_counter()
-            compute_solved = solve(ir_graph)
             exe_sm, run = build_cuda(compute_solved)
-            compile_ms = (time.perf_counter() - start) * 1e3
+            compile_ms = (time.perf_counter() - t_compile_0) * 1e3
             try:
                 dispatch_count = len(getattr(exe_sm, "_cu_func_entries", ()) or getattr(exe_sm, "op_descs", ()))
                 transient_bytes = max(0, sum(getattr(exe_sm, "slot_bytes", ())) - sum(t.numel() * t.element_size() for t in compute_params.values()))
@@ -1801,7 +1776,7 @@ def _certify_single_program(
                 0.0,
                 effective_bpe,
                 float(dispatch_count),
-                compile_trials_ms[len(samples)] if compile_trials_ms else compile_ms,
+                compile_ms,
                 distortion_mse,
             ])
 
@@ -1846,11 +1821,10 @@ def _certify_single_program(
             "active_transport": active_transport,
             "compile_ms": compile_ms,
             "calibration_ms": calibration_ms,
-            "cold_synthesis_ms": cold_compile_ms,
-            "warm_compile_ms": compile_ms,
-            "warm_compile_trials_ms": compile_trials_ms,
-            "warm_reused_packed_weights": packed_reuse_trials,
-            "first_compile_ms": cold_compile_ms,
+            "cold_synthesis_ms": compile_ms,
+            "first_compile_ms": compile_ms,
+            "solve_ms": solve_ms,
+            "compile_samples": 1,
             "effective_bpe": round(effective_bpe, 3),
             "total_flops": eff_flops,
             "total_bytes": round(eff_bytes, 1),

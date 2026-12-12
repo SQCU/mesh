@@ -1802,7 +1802,7 @@ def _evaluate_node_choices(
     return out
 
 
-def _node_legal_input_states(spec: _NodeSpec, cand_tuple: tuple[PhysicalEdgeRepr, ...], node: NodeArch, *, pinned_in: PhysicalEdgeRepr | None = None) -> list[PhysicalEdgeRepr]:
+def _op_input_pool(spec: _NodeSpec, cand_tuple: tuple[PhysicalEdgeRepr, ...], pinned_in: PhysicalEdgeRepr | None) -> list[PhysicalEdgeRepr]:
     pool = list(cand_tuple)
     if pinned_in is not None and pinned_in != STD_ZERO_STATE and pinned_in not in pool: pool.append(pinned_in)
     if (spec.in_is_f32 or spec.w_is_f32) and STD_F32_STATE not in pool: pool.append(STD_F32_STATE)
@@ -1813,6 +1813,10 @@ def _node_legal_input_states(spec: _NodeSpec, cand_tuple: tuple[PhysicalEdgeRepr
             legal.append(st)
         except BasisGaugeTypeError as exc: last_err = exc
     if not legal: raise last_err if last_err is not None else BasisGaugeTypeError(f"No legal PhysicalEdgeRepr for {spec.node_id!r} ({spec.op_kind})", op=spec.op_kind)
+    return legal
+
+
+def _node_legal_input_states(spec: _NodeSpec, legal: list[PhysicalEdgeRepr], node: NodeArch, *, pinned_in: PhysicalEdgeRepr | None = None) -> list[PhysicalEdgeRepr]:
     if spec.w_is_zero: return [pinned_in] if (pinned_in is not None and pinned_in in legal) else legal
     op, kind = spec.op, spec.op_kind
     if isinstance(op, IndexMapOp):
@@ -2406,6 +2410,7 @@ def solve_graph_lowering_plan(
         max_rmse_u = float(rmse_caps.get(u, float(error_budget.max_rel_rmse))) if (budget_active_u and error_budget is not None) else float("inf")
         _we_u, tm_a_u, tm_w_u, ch_e_u = _extract_contract_telemetry(sp, ir_graph) if budget_active_u else (None, None, None, None)
         joint_moments = _nax_contraction_moments(sp, ir_graph, node) if budget_active_u else None
+        input_pools: dict[bool, list[PhysicalEdgeRepr]] = {}
         for wc_cand in w_cands_by_node[u]:
             if joint_moments and wc_cand is not None and wc_cand.label() in joint_moments.unrepresentable_scale_codecs:
                 if len(w_cands_by_node[u]) == 1:
@@ -2413,7 +2418,10 @@ def solve_graph_lowering_plan(
                 continue
             sp_w = _spec_with_weight_codec(sp, wc_cand, node)
             try:
-                in_sts = _node_legal_input_states(sp_w, cand_tuple, node, pinned_in=p_in)
+                needs_f32 = sp_w.in_is_f32 or sp_w.w_is_f32
+                if needs_f32 not in input_pools:
+                    input_pools[needs_f32] = _op_input_pool(sp_w, cand_tuple, p_in)
+                in_sts = _node_legal_input_states(sp_w, input_pools[needs_f32], node, pinned_in=p_in)
             except BasisGaugeTypeError:
                 if len(w_cands_by_node[u]) > 1:
                     continue

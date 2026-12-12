@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import math
 import struct
+from functools import lru_cache
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from typing import Any, Literal
@@ -4037,19 +4038,6 @@ def lower_codec_to_transducer(
     skip_fwht: bool = False,
 ) -> CodecTransducerSpec:
     """Single canonical structural lowering of ``CodecExpr`` -> ``CodecTransducerSpec`` (sole AST consumer)."""
-    from .codec_algebra import (
-        IDENTITY_BASIS, BlockSplitSum, BlockStratum, DiagonalGauge,
-        MixedRadixPack, OrthoKind, OrthoWrap, RecurrentCarryCodec, ResidualCode, SparseOutlierSplit,
-        StreamLutCode, SubspaceSplitSum, codec_roofline_factors, effective_bpe,
-        BilinearTerm, enumerate_bilinear_products, resolve_k_axis_block_split_strata, to_bilinear_terms,
-    )
-
-    def _unwrap(ex: CodecExpr) -> CodecExpr:
-        cur = ex
-        while (isinstance(cur, DiagonalGauge) and cur.folded_into_norm) or (isinstance(cur, OrthoWrap) and (skip_fwht or cur.basis == IDENTITY_BASIS or cur.basis.kind == OrthoKind.NONE)):
-            cur = cur.inner
-        return cur
-
     def _has_hw_i4(nd: Any) -> bool:
         if nd is None or "metal" not in str(getattr(nd, "backend", "")).lower():
             return False
@@ -4064,6 +4052,24 @@ def lower_codec_to_transducer(
     hw_i4_ok = _has_hw_i4(node)
     supports_i8_micro = True if node is None else (hasattr(node, "supports_isa") and bool(node.supports_isa("apple_nax")))
     supports_fp8_micro = bool(node is not None and not supports_i8_micro and hasattr(node, "supports_mma") and node.supports_mma(_HwOp.FP8))
+    return _transducer(codec, k_dim, skip_fwht, hw_i4_ok, supports_i8_micro, supports_fp8_micro)
+
+
+@lru_cache(maxsize=2048)
+def _transducer(codec, k_dim, skip_fwht, hw_i4_ok, supports_i8_micro, supports_fp8_micro):
+    from .codec_algebra import (
+        IDENTITY_BASIS, BlockSplitSum, BlockStratum, DiagonalGauge,
+        MixedRadixPack, OrthoKind, OrthoWrap, RecurrentCarryCodec, ResidualCode, SparseOutlierSplit,
+        StreamLutCode, SubspaceSplitSum, codec_roofline_factors, effective_bpe,
+        BilinearTerm, enumerate_bilinear_products, resolve_k_axis_block_split_strata, to_bilinear_terms,
+    )
+
+    def _unwrap(ex: CodecExpr) -> CodecExpr:
+        cur = ex
+        while (isinstance(cur, DiagonalGauge) and cur.folded_into_norm) or (isinstance(cur, OrthoWrap) and (skip_fwht or cur.basis == IDENTITY_BASIS or cur.basis.kind == OrthoKind.NONE)):
+            cur = cur.inner
+        return cur
+
     unw_top = codec.unwrap_transforms()
     is_had_top = any(b.is_hadamard for b in unw_top.ortho_bases)
     unfolded_diag = any(not g.folded_into_norm for g in unw_top.gauges)

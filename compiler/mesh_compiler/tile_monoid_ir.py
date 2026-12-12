@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from enum import Enum
+from functools import lru_cache
 import math
 from typing import Any, Callable, Mapping, Protocol, Sequence
 
@@ -994,6 +995,7 @@ def pass_split_affine_domains(prog: TileMonoidProgram, node: NodeArch) -> TileMo
         else: runs.append(DomainPartition(reg, t, t + 1, msk, hw_oob and (reg == TileRegion.BOUNDARY)))
     return replace(prog, fold=replace(prog.fold, domain_partitions=tuple(runs)))
 
+@lru_cache(maxsize=512)
 def solve_zero_conflict_swizzle(row_bytes: int, sram_banks: int, bank_width_bytes: int, access_bytes: int = 16) -> tuple[int, int, int, int]:
     base = max(2, int(round(math.log2(max(4, access_bytes)))))
     shift = max(base + 1, int(round(math.log2(max(access_bytes * 2, row_bytes)))))
