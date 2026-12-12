@@ -1577,6 +1577,7 @@ def _certify_single_program(
         transient_bytes = 0
         kernel_names: list[str] = []
         compile_trials_ms = []
+        packed_reuse_trials = []
         compile_ms = 0.0
 
         if not is_sm120:
@@ -1624,8 +1625,17 @@ def _certify_single_program(
             for _ in range(n_trials):
                 exe.close()
                 start = time.perf_counter()
+                previous = compute_solved
                 compute_solved = solve(ir_graph)
-                exe = build_metal_graph(sample_icb_counters=True)
+                reuse = (
+                    exe.packed_weights is not None
+                    and previous.scalar_specialization is compute_solved.scalar_specialization is None
+                    and previous.weight_edges == compute_solved.weight_edges
+                    and previous.edges == compute_solved.edges and previous.ops == compute_solved.ops
+                    and previous.solver_ledger == compute_solved.solver_ledger
+                )
+                exe = build_metal_graph(sample_icb_counters=True, packed_weights=exe.packed_weights if reuse else None)
+                packed_reuse_trials.append(reuse)
                 compile_trials_ms.append((time.perf_counter() - start) * 1e3)
             active_transport = exe.active_transport.value
             compile_ms = sorted(compile_trials_ms)[len(compile_trials_ms) // 2]
@@ -1838,6 +1848,7 @@ def _certify_single_program(
             "cold_synthesis_ms": cold_compile_ms,
             "warm_compile_ms": compile_ms,
             "warm_compile_trials_ms": compile_trials_ms,
+            "warm_reused_packed_weights": packed_reuse_trials,
             "first_compile_ms": cold_compile_ms,
             "effective_bpe": round(effective_bpe, 3),
             "total_flops": eff_flops,
