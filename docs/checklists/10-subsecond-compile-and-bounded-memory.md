@@ -106,3 +106,33 @@ The two exhaustive 4096-wide solves each opened one temporary file for cross-tab
 With both INT8 scales explicitly set to FP16 inline, the correlated pair repeated 32 times measured 9.476608377580582e−9 against scalar rational 9.476607666510943e−9. The norm interval [9.734668923675469e−5, 9.734905676816023e−5] contained the rational norm. For BF16 on pairs of 1 and 2⁻¹⁴⁰ the interval was [0, 2.45950347634948e−17]. Uniform 2⁻¹⁴⁰ and 2⁻⁴⁰ returned [0, ∞]. This evidence does not establish a universal device arithmetic proof.
 
 Used the existing external drivers with the same Python invocation as above, `/tmp/s1ref.py` for 58/58 FP32 reference builds, `/tmp/s3proof.py` with F H C D E A separately and `/tmp/s3dx.py L` for 7/7 adversarial renamings including output bytes. Ran `/tmp/s3auditdone.py`, `ruff check --no-cache --select F821,F811` on both edited modules, source scans for forbidden precision, Gaussian inputs, attribute lookups and input casts, and `git diff --cached --check`. No interior codec parser calls were added. No fleet run or ledger changes.
+
+## MEGA-CLOSE · 2026-12-12
+
+- [\] F1 at `e8c43b69ae470fc18a5ee4bc911640e9ae4aa6ea` awaits independent review. The finite RMSE query explicitly requests time and bpe. Upper-feasible witnesses can prune a strictly dominated point before its uniform measurement or split cross Grams. Equal price pairs retain the error tie-break from the original frontier. Only three-axis caches can answer tighter budgets.
+- [ ] Calibration latency remains above target. A uniform codec losing on price can still contribute a useful interval. The ordered waterfilling calculation still needs block diagonals, and split norms can require further ordered Grams. Each row-scale interval must use its own scale. A separate flat profile observed 567 row-scale cross calls and 447 row-scale self calls, plus 127 other cross calls. The smaller two-axis result does not eliminate those costs.
+
+Local M5 Max with FP32 inputs, BF16 output, seed offset 0 and RMSE cap 0.001995. Heavy uses 256 randomly placed channels carrying 95% of each operand's energy. Total calibration is setup plus deferred covariance callbacks. Wall includes the frontier solve. Live MPS was sampled every millisecond above baseline and excludes host and mapped storage. Other measurements overlapped these runs. The large cases use the same seed as the small inputs, which differs from the previous large reference anchor.
+
+| M × N × K | Setup ms | Total calibration ms | Wall ms | Sampled MPS MiB | Deferred calls | Points |
+|---|---:|---:|---:|---:|---:|---:|
+| 64 × 128 × 4096 flat | 20.399 | 12919.758 | 26977.854 | 21.280 | 1242 | 24 |
+| 64 × 128 × 4096 heavy | 7.747 | 7128.505 | 13725.248 | 19.166 | 821 | 1 |
+| 256³ flat | 146.895 | 537.685 | 986.659 | 6.503 | 149 | 5 |
+| 512³ flat | 5.403 | 1337.564 | 1771.629 | 15.626 | 227 | 13 |
+| 2048 × 4096 × 4096 flat | 343.986 | 304327.416 | 320039.620 | 17.532 | 1765 | 75 |
+| 2048 × 4096 × 4096 heavy | 162.926 | 258921.081 | 262940.022 | 12.728 | 790 | 2 |
+
+The fastest predicted large heavy point combined a 256-coordinate FP16 row with a 3840-coordinate INT8 row at 8.5234375 bpe and 55.487757 dB. The fastest predicted large flat point combined 3968 FP16 row coordinates with 128 INT8 block-128 coordinates at 15.76953125 bpe and 54.266615 dB. These two runs stopped at the frontier.
+
+The external exhaustive control set all stratum norm bounds to [0, ∞] and supplied the three-axis objective as a callback to disable witness pruning. It then projected feasible three-axis survivors onto time and bpe. Comparison used the full structural point sets. A second comparison enabled the diagonal-only waterfilling callback and matched the original constrained calculation on all four small inputs.
+
+| Input | Three-axis pruned / exhaustive | Two-axis lazy / projected |
+|---|---:|---:|
+| 64 × 128 × 4096 flat | 324 / 324 | 24 / 24 |
+| 64 × 128 × 4096 heavy | 322 / 322 | 1 / 1 |
+| 256³ flat | 36 / 36 | 5 / 5 |
+
+The original pool with the original pricing reproduced the saved exhaustive results exactly for flat 285/285, heavy 324/324 and cube 34/34. With the original pool and new single-scale pricing the counts were 284, 324 and 35. The expanded pool changes the frontier again. The historical counts apply to the original domain. The correlated INT8 input with both scales forced to FP16 returned relative MSE 9.476608377580582e−9.
+
+External drivers used `PYTHONPATH=compiler:bin:/tmp ~/vllm/.venv/bin/python -Bu` with `/tmp/mega_cal.py CFH exact`, `/tmp/mega_cal.py BL`, `/tmp/mega_repeat.py CSFH`, `/tmp/mega_stats.py CSFH`, `/tmp/mega_prior.py`, `/tmp/mega_legacy.py` and `/tmp/mega_checks.py`. No fleet certification or ledger write.

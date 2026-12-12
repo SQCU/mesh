@@ -107,3 +107,39 @@ The roofline now prices repeated tile reads, scale batching, unpack address arit
 The external `/tmp/s3eng.py` modeled M4 Pro at 64 × 128 × 256. NAX, ANE and SME2 yielded 51.071106, 51.047139 and 51.071106 dB for BF16 and 44.941691, 44.921542 and 44.941691 dB for row INT8. The coprocessor path measures operand error with separate Grams. ANE uses the native scale normalization and FP16 conversions. Accumulation and output rounding use an analytic model. `clang++ -std=c++17 -fobjc-arc -fsyntax-only rdma/mesh-as4-ane.mm` passed. No physical ANE or SME2 execution was measured.
 
 - [ ] Reach less than 16 effective bpe on flat and cube, and verify throughput and latency on the large shape. See Checklist 10 for calibration and memory results.
+
+## MEGA-CLOSE · 2026-12-12
+
+- [\] B2 implementation `e8c43b69ae470fc18a5ee4bc911640e9ae4aa6ea` awaits independent review. FP16 rows use the interval maximum as an FP32 scale. The normalized magnitudes are at most one. Arbitrarily small nonzero ratios can still underflow in half precision. INT8 block-512 has FP32 activation scales and FP16 weight scales.
+- [ ] Throughput dominance and universal mixed-split accuracy remain open. Uniform FP16 row weights require 16 + 32/K bpe. The 16 bpe target is only attainable with a lower-rate component. The energy-ordered heavy splits met both requested SNR thresholds. The flat splits missed the FP32 threshold.
+
+The M5 Max 32 × 32 tile model gives one K window, zero scale barriers and zero scale scratch for both row codecs at K=512 and 4096. At K=4096, FP16 block-64 has 64 windows and INT8 block-512 has eight. The existing batched preload model charged one barrier for each of those two kernels at this geometry. Window counts alone do not establish 128 barriers or a throughput ratio.
+
+Local Metal medians in microseconds, seed offset 0, FP32 inputs and weights. Each paired column gives BF16 output then FP32 output. Fixed codecs use 15 trials after the calibration jobs finished. Auto54 uses nine trials with concurrent calibration activity. A dash indicates incomplete GPU timestamps. Wall includes host overhead. Split widths give FP16 coordinates first after sorting by descending activation times weight channel energy. Rates include permutation storage. Auto54 uses a relative RMSE limit of 0.001995 for both output widths.
+
+| Input | Codec | Weight bpe | SNR dB | GPU µs | Wall µs |
+|---|---|---:|---:|---:|---:|
+| 64 × 128 × 4096 flat | bf16 | 16.0 | 51.0406 / 52.9692 | — / 49.417 | 49.833 / 81.916 |
+| 64 × 128 × 4096 flat | fp16_bk64 | 16.25 | 55.4460 / 71.6353 | 85.208 / 87.125 | 117.917 / 119.792 |
+| 64 × 128 × 4096 flat | fp16_row | 16.0078125 | 55.4415 / 71.6626 | 84.417 / 86.292 | 116.667 / 118.042 |
+| 64 × 128 × 4096 flat | int8_bk512 | 8.03125 | 44.7054 / 45.0805 | 41.292 / 43.375 | 73.459 / 76.333 |
+| 64 × 128 × 4096 flat | int8_row | 8.0078125 | 44.6853 / 45.0947 | 77.708 / 79.75 | 109.5 / 112.0 |
+| 64 × 128 × 4096 flat | split 4032 | 16.140625 | 54.9083 / 63.5464 | 85.25 / 86.667 | 117.5 / 118.792 |
+| 64 × 128 × 4096 flat | auto54 | 14.3671875 / 14.359375 | 54.6182 / 54.1450 | 188.5 / 165.708 | 231.792 / 198.208 |
+| 64 × 128 × 4096 heavy | bf16 | 16.0 | 51.2678 / 53.0973 | — / 49.042 | 48.083 / 82.041 |
+| 64 × 128 × 4096 heavy | fp16_bk64 | 16.25 | 55.5611 / 71.8109 | 85.333 / 86.792 | 117.708 / 119.5 |
+| 64 × 128 × 4096 heavy | fp16_row | 16.0078125 | 55.5731 / 71.7638 | 84.667 / 86.167 | 116.917 / 118.75 |
+| 64 × 128 × 4096 heavy | int8_bk512 | 8.03125 | 44.9801 / 45.3676 | 41.375 / 43.25 | 72.708 / 75.375 |
+| 64 × 128 × 4096 heavy | int8_row | 8.0078125 | 44.6114 / 44.9940 | 77.875 / 79.667 | 109.125 / 112.708 |
+| 64 × 128 × 4096 heavy | split 256 | 8.765625 | 55.5549 / 71.4031 | 86.458 / 87.875 | 118.083 / 120.417 |
+| 64 × 128 × 4096 heavy | auto54 | 8.5390625 / 8.4140625 | 55.4505 / 57.2116 | 108.667 / 119.5 | 144.417 / 165.125 |
+| 512³ flat | bf16 | 16.0 | 50.7080 / 52.4646 | — / 25.292 | 51.75 / 59.0 |
+| 512³ flat | fp16_bk64 | 16.25 | 55.3868 / 71.8124 | 38.25 / 33.125 | 71.125 / 66.625 |
+| 512³ flat | fp16_row | 16.0625 | 55.3857 / 71.7820 | 27.625 / 28.292 | 61.125 / 62.042 |
+| 512³ flat | int8_bk512 | 8.03125 | 44.8142 / 45.2142 | 23.75 / 26.875 | 56.209 / 59.625 |
+| 512³ flat | int8_row | 8.0625 | 44.8414 / 45.1909 | 23.5 / 27.0 | 55.375 / 61.208 |
+| 512³ flat | split 448 | 15.1875 | 51.9072 / 54.4619 | 33.708 / 31.875 | 65.625 / 64.792 |
+| 512³ flat | auto54 | 16.0625 / 15.15625 | 55.3857 / 54.4867 | 27.625 / 55.667 | 60.542 / 375.583 |
+| 512³ heavy | split 256 | 12.1875 | 55.4263 / 68.1205 | 31.667 / 29.625 | 63.625 / 62.333 |
+
+External commands used `PYTHONPATH=compiler:bin:/tmp ~/vllm/.venv/bin/python -Bu` with `/tmp/mega_serial.py TSFH`, the auto rows of `/tmp/mega_finalmetal.py TSFH`, `/tmp/s1g.py` and `/tmp/s1gb.py`. Garner m = 5, 6 and 9 gave FP32 relative errors 8.282309e−8, 6.537882e−8 and 7.405669e−8. BF16 matched 4093/4096 rounded values in each case. No M5 Ultra run or fleet certification.
