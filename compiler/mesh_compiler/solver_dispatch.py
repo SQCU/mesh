@@ -433,23 +433,27 @@ def _emit_apple_simt(prog: TileMonoidProgram, plan: ParetoTilePlan, node: NodeAr
         builder = AirModuleBuilder(cap)
         name = f"air_tm_seam_strata_{prog.name}"
         source_dtype = metadata["nax_activation_source_dtype"]
+        cu = node.primary_cu
+        columns = activation_grid_columns(transducer, cu.warp_size)
+        subgroups = min(columns, cu.max_threads_per_tg // cu.warp_size,
+                        (cu.max_warps_per_cu + cu.max_resident_tgs_per_cu - 1) // cu.max_resident_tgs_per_cu)
         if (producer := metadata.get("nax_activation_producer")) is not None:
             from .tile_air_lowering import emit_pointwise_nax_activation
             seam, ir = emit_pointwise_nax_activation(
                 name, transducer, prog.m, producer, source_dtype, metadata["nax_activation_input_dtypes"],
-                simd_width=node.primary_cu.warp_size, source_layout=metadata.get("nax_activation_source_layout"),
+                simd_width=cu.warp_size, subgroups=subgroups, source_layout=metadata.get("nax_activation_source_layout"),
             )
         else:
             coherent_in_va = source_dtype == "bfloat" and bool(metadata.get("coherent_in_va"))
             seam, ir = emit_activation_seam(
-                name + ("_cohva" if coherent_in_va else ""), transducer, prog.m, simd_width=node.primary_cu.warp_size,
+                name + ("_cohva" if coherent_in_va else ""), transducer, prog.m, simd_width=cu.warp_size, subgroups=subgroups,
                 source_args=(("buf_r", source_dtype, "X"),), coherent_in_va=coherent_in_va,
                 source_layout=metadata.get("nax_activation_source_layout"),
             )
         seam = builder._register(seam, ir)
         launch = KernelLaunchContract(
             seam.name, (seam.max_wg_size, 1, 1), 0,
-            launch_grid=(activation_grid_columns(transducer, node.primary_cu.warp_size), prog.m, 1), arg_schema=seam.dyn_args,
+            launch_grid=((columns + subgroups - 1) // subgroups, prog.m, 1), arg_schema=seam.dyn_args,
         )
         return _air_artifact(LoweringISA.APPLE_SIMT, prog, plan, node,
                              compile_air_metallib(builder.build_ir(), cap), specs=(seam,), contracts=(launch,))

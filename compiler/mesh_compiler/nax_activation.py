@@ -205,11 +205,15 @@ def emit_activation_seam(
     eval_col: Expression | None = None,
     source_args: SourceArgs = (("buf_r", "bfloat", "X"),),
     coherent_in_va: bool = False,
+    subgroups: int = 1,
     source_layout: tuple[int, int, int] | None = None,
 ) -> tuple[AirKernelSpec, str]:
     """Map independent scale reductions and copy spans to SIMD groups."""
     em = _AirFuncEmitter(name, strict_ieee=True)
-    ret = em.extract_group_and_guard(2, (("group_col", None), ("row_idx", rows)))
+    ret = em.extract_group_and_guard(2, (("block_group", None), ("row_idx", rows)))
+    em.emit(f"  %lane = urem i32 %tid, {simd_width}")
+    subgroup = em.op("subgroup", f"udiv i32 %tid, {simd_width}")
+    group_col = em.i32_add(em.i32_mul("%block_group", subgroups), subgroup)
     zero, one = _f32_llvm_hex(0), _f32_llvm_hex(1)
     lane0 = em.i32_cmp("eq", "%lane", 0)
     if eval_col is None:
@@ -563,7 +567,7 @@ def emit_activation_seam(
     first = 0
     for st in _encoding_stages(spec):
         count = _stage_groups(st, simd_width)
-        group = em.i32_sub("%group_col", first, flags="") if first else "%group_col"
+        group = em.i32_sub(group_col, first, flags="") if first else group_col
         em.emit_if(em.i32_cmp("ult", group, count), lambda: encode_stratum(st, group))
         first += count
     em.br(ret)
@@ -571,7 +575,7 @@ def emit_activation_seam(
         *source_args,
         *(("buf_r", ty, n) for n, ty, _ in permutation_streams(spec)),
         *(("buf_w", ty, n) for n, ty, _ in activation_streams(spec, rows)),
-        ("lane", "", "lane"),
+        ("tid", "", "tid"),
         ("group_u2", "", "group"),
     )
-    return em.finish_kernel(args, ret, max_wg=simd_width)
+    return em.finish_kernel(args, ret, max_wg=simd_width * subgroups)
