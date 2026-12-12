@@ -19,7 +19,7 @@ from . import codec_algebra as ca
 from .scaled_tiles import ScaledTiles
 from .abi_schema import (
     EDGE_BUFFER_ALIGN_BYTES, FP4_E2M1_LUT as _FP4_LUT, SYM_UNIFORM_16, SYM_UNIFORM_4,
-    STREAM_LUT2_I8_DEFAULT, align_up_bytes,
+    STREAM_LUT2_I8_DEFAULT, align_up_bytes, ane_convolution_layout,
 )
 from .codec_algebra import (
     RAD_FWHT64_BASIS, AtomId, AtomKind, BasisKind, CodecDescriptor, CodecExpr, DataDomain,
@@ -1899,10 +1899,10 @@ def measure_nax_contraction_moments(
     backing = tempfile.TemporaryFile(buffering=0)
     offsets = {}
     cursor = 0
-    window = 4 * workspace * 4
+    window = workspace * 4
     capacity = 0
 
-    @lru_cache(maxsize=32)
+    @lru_cache(maxsize=4)
     def pages(base, length):
         return mmap.mmap(backing.fileno(), length, access=mmap.ACCESS_WRITE, offset=base)
 
@@ -1921,19 +1921,15 @@ def measure_nax_contraction_moments(
         cursor = pos + size
         return pos
 
-    def save(key, tensor):
-        host = tensor.contiguous().cpu()
-        data = memoryview(host.numpy()).cast("B")
-        pos = reserve(len(data))
+    def write(pos, data):
         region(pos, len(data))[:] = data
-        offsets[key] = pos
 
     def fetch(key, shape, offset=0):
         # All consumers treat the panel as immutable. Tensor storage owns
         # the view through eviction, including asynchronous device copies.
         pos = offsets[key] + offset*4
         panel = region(pos, math.prod(shape)*4)
-        return torch.frombuffer(panel, dtype=torch.float32).view(shape).to(a.device)
+        return torch.frombuffer(panel, dtype=torch.float32).view(shape)
 
     def channel_energy(x):
         cols = max(1, workspace // (4*len(x)))
@@ -1954,7 +1950,40 @@ def measure_nax_contraction_moments(
         error_energy = max(0.0, error_energy)
         return error_energy / signal_energy if signal_energy else (math.inf if error_energy else 0.0)
 
+    from .tile_monoid_ir import LoweringISA
+
+    @dataclass(frozen=True)
+    class Offload:
+        isa: LoweringISA
+        codomain: ExecCodomain
+
+    @cache
+    def ane_scale_norm():
+        # rdma/mesh-as4-ane.mm#emit_quant_proj_mil
+        rows = max(1, workspace // (4*k))
+        _, floor, target = ane_convolution_layout()
+        peak = max(source(1, r, rows, False).abs().amax() for r in range(0, sizes[1], rows))
+        return (peak / ca.ATOM_SPECS[AtomId.INT8_SYM].quant_max_level).clamp_min(floor) / target
+
     def operand_factors(x, codec, activation):
+        if isinstance(codec, Offload):
+            ane = codec.isa is LoweringISA.APPLE_ANE
+            if codec.codomain is ExecCodomain.I8:
+                qmax = ca.ATOM_SPECS[AtomId.INT8_SYM].quant_max_level
+                digits, scale = _quantize_symmetric_digits(x, qmax)
+                if ane and not activation:
+                    norm = ane_scale_norm()
+                    scale = (scale * norm.reciprocal()).half().float()
+                    reconstructed = (digits * scale[:, None]).half().float() * norm
+                else:
+                    reconstructed = digits * scale[:, None]
+            else:
+                reconstructed = _quantize_atom_2d(x, AtomId.BF16, emit_streams=False)[0]
+                if ane:
+                    reconstructed = reconstructed.half().float()
+            delta = x - reconstructed
+            return (delta, reconstructed) if activation else (x, delta)
+
         if isinstance(codec, ca.ResidualCode):
             fmt = _activation_scale_format(codec.base.scale_fmt) if activation and codec.packed_residual_bits == 8 else codec.base.scale_fmt
             base, packed = _quantize_atom_2d(x, AtomId.INT8_SYM, scale_fmt=fmt)
@@ -1969,7 +1998,6 @@ def measure_nax_contraction_moments(
             return remainder, base, residual, base - coarse
         centered = x
         if isinstance(codec, ca.OzakiCrtCode):
-            device = "mps" if x.device.type == "cpu" and torch.backends.mps.is_available() else x.device
             reconstructed = pack_ozaki_iii_2d(x.to(device), codec, emit_streams=False)[0].to(x.device)
         elif isinstance(codec, ca.MixedRadixPack):
             width = ca.INT8_SCALE_LAYOUTS[codec.scale_fmt][0] or k
@@ -1988,8 +2016,8 @@ def measure_nax_contraction_moments(
         delta = x - reconstructed
         return (delta, reconstructed) if activation else (centered, delta)
 
-    inputs = a, w
-    for side, x in enumerate(inputs):
+    sizes = len(a), len(w)
+    for side, x in enumerate((a, w)):
         rows = max(1, workspace // (4*k))
         for layout in (PanelLayout.SOURCE,) if identity else (PanelLayout.SOURCE, PanelLayout.ORDERED):
             base = reserve(len(x)*k*4)
@@ -2001,12 +2029,13 @@ def measure_nax_contraction_moments(
                 del raw, host
 
     def source(side, row, rows, sorted_k):
-        end = min(len(inputs[side]), row+rows)
+        end = min(sizes[side], row+rows)
         key = PanelLayout.ORDERED if sorted_k and not identity else PanelLayout.SOURCE
         return fetch((key, side, 0), (end-row, k), row*k)
 
-    # For each K block concatenate the bilinear error factors along K.
-    # C_ij = <L_i.T L_j, R_i.T R_j>. Only two host Gram rectangles are live.
+    # C_ij = <L_i.T L_j, R_i.T R_j>, 4 * edge² <= 4/5 * workspace.
+    edge = math.isqrt(workspace // 5)
+    device = "mps" if torch.backends.mps.is_available() else "cpu"
     def covariance(left, right, sorted_k, region=None):
         start = time.perf_counter()
         try:
@@ -2018,8 +2047,8 @@ def measure_nax_contraction_moments(
     def gram_table(left, right, sorted_k, region):
         bounds = region or ((0, k), (0, k))
         same = left == right and bounds[0] == bounds[1]
-        table = torch.zeros((nb, nb), device="cpu")
-        def factors(x, activation, codec, span, row, rows):
+        table = torch.zeros((nb, nb), device=device)
+        def factors(activation, codec, span, row, rows):
             start, end = span
             count = math.ceil((end - start) / block)
             raw = source(int(not activation), row, rows, sorted_k)[:, start:end].contiguous()
@@ -2036,178 +2065,173 @@ def measure_nax_contraction_moments(
 
         widths = tuple(math.ceil((end-start)/block) for start, end in bounds)
         di, dj = block * terms(left), block * terms(right)
-        m, n = map(len, inputs)
         ni, nj = widths
-        pairs = ni * (ni + 1) // 2 if same else ni * nj
-        dual_work = m*n * (ni*di + (0 if same else nj*dj) + ni*nj)
-        primal_work = pairs * di*dj * (m+n+1)
-        masses = []
-        need_norms = same and bounds[0] == (0, k) and (left is None or sorted_k or identity)
-        if dual_work <= primal_work and m*n <= workspace//4:
-            # Reserve space for both block-product stacks and stream K in
-            # complete quantization groups. No reference output is formed.
-            rows = max(1, math.isqrt(workspace // (4*nb)))
+        si, sj = max(1, edge // di), max(1, edge // dj)
+        rows = edge
+        full = same and bounds[0] == (0, k)
 
-            def products(codec, span, r, c):
-                lo, hi = span[0]//block, math.ceil(span[1]/block)
-                key = codec, sorted_k, r, c
-                nr, nc = min(rows, m-r), min(rows, n-c)
-                if key in offsets:
-                    return fetch(key, (hi-lo, nr*nc), lo*nr*nc)
-                out = torch.empty((hi-lo, nr, nc), device=a.device)
-                group = ca._contraction_block_alignment(codec, k, block) if codec else block
-                if isinstance(codec, ca.CodecAtom) and codec.scale_fmt == ScaleFmt.PER_ROW_FP32:
-                    group = k
-                chunk = max(group, workspace // (4*(nr+nc)*terms(codec)*group)*group)
-                norms = []
-                for start in range(span[0], span[1], chunk):
-                    stop = min(start+chunk, span[1])
-                    u = factors(a, True, codec, (start, stop), r, nr).transpose(0, 1)
-                    v = factors(w, False, codec, (start, stop), c, nc).transpose(0, 1)
-                    idx = (start-span[0])//block
-                    torch.bmm(u, v.transpose(1, 2), out=out[idx:idx+len(u)])
-                    if need_norms:
-                        norms.append((u.square().sum(1).sqrt()*v.square().sum(1).sqrt()).sum(1))
-                    del u, v
-                if need_norms:
-                    masses.append(torch.cat(norms))
-                if span == (0, k) and codec is not None and sorted_k == (not identity):
-                    save(key, out)
-                elif span == (0, k) and same:
-                    save(("sum", key), out.flatten(1).sum(0))
-                return out.flatten(1)
-
-            i, j = bounds[0][0]//block, bounds[1][0]//block
-            dest = table[i:i+ni, j:j+nj]
-            for r in range(0, m, rows):
-                for c in range(0, n, rows):
-                    u = products(left, bounds[0], r, c)
-                    v = u if same else products(right, bounds[1], r, c)
-                    host = u.cpu()
-                    dest.addmm_(host, host.T if same else v.cpu().T)
-                    del host, u, v
-            if masses:
-                depth = max(m+n+di+dj+3, 2*di + min(m,rows)*min(n,rows) + len(masses))
-                gamma = depth / (2**24-depth) if depth < 2**24 else math.inf
-                if gamma < 1 and bounds[0] == (0,k):
-                    mass = torch.stack(masses).sum(0).tolist()
-                    masses_hi = tuple(v/(1-gamma)**2 for v in mass)
-                    envelopes[left, sorted_k] = gamma, masses_hi
-                    # Split the same Cauchy enclosure at the rounded block
-                    # product. Its norm is bounded by the computed diagonal.
-                    norms = tuple(math.sqrt(max(0, x)/(1-gamma)) for x in table.diagonal().tolist())
-                    dual_envelopes[left, sorted_k] = di/(2**24-di), norms
-            return table
-
-        rows = max(1, workspace // (16*k*max(terms(left), terms(right))))
-        step = max(1, math.isqrt(workspace//8) // max(di, dj))
-        def panel(side, codec, span, row, rows, col, width):
-            key = side, codec, span, row, rows, sorted_k, step, col
-            count = math.ceil((span[1]-span[0])/block)
+        def panels(side, codec, span, count, width, step):
+            size = sizes[side]
+            key = side, codec, span, sorted_k
+            full_key = side, codec, (0, k), sorted_k
+            if full_key in offsets and span != (0, k):
+                first = span[0] // block
+                last = first + count
+                return tuple(fetch(full_key, (size, min(step, nb-col)*width), size*col*width)
+                             [:, max(0, first-col)*width:(last-col)*width]
+                             for col in range(first//step*step, last, step))
             if key not in offsets:
-                slab = factors(inputs[side], side == 0, codec, span, row, rows)
-                for start in range(0, count, step):
-                    save((*key[:-1], start), slab[:, start:start+step])
-            return fetch(key, (min(rows,len(inputs[side])-row), min(step,count-col), width))
+                base = reserve(size * count * width * 4)
+                batch = max(1, workspace // (16 * count * width))
+                for row in range(0, size, batch):
+                    slab = factors(side == 0, codec, span, row, batch)
+                    for col in range(0, count, step):
+                        tile = slab[:, col:col+step].contiguous()
+                        pos = base + (size * col + row * tile.shape[1]) * width * 4
+                        data = memoryview(tile.numpy()).cast("B")
+                        write(pos, data)
+                    del tile, data, slab
+                offsets[key] = base
+            return tuple(fetch(key, (size, min(step, count-col)*width), size*col*width)
+                         for col in range(0, count, step))
 
+        lhs = [panels(s, left, bounds[0], ni, di, si) for s in range(2)]
+        rhs = lhs if same else [panels(s, right, bounds[1], nj, dj, sj) for s in range(2)]
         masses = []
-        for i in range(0, widths[0], step):
-            for j in range(i if same else 0, widths[1], step):
+        mi, mj = min(ni, si)*di, min(nj, sj)*dj
+        buffers = torch.empty((2, mi*mj), device=device)
+        height = min(rows, max(sizes))
+        stage = torch.empty((height*(mi+mj),), device=device)
+        i = 0
+        for ii, panel_i in enumerate(lhs[0]):
+            j = i if same else 0
+            for jj in range(ii if same else 0, len(rhs[0])):
                 def gram(side):
-                    x = inputs[side]
-                    acc = None
-                    for row in range(0, len(x), rows):
-                        u = panel(side, left, bounds[0], row, rows, i, di).flatten(1)
-                        v = u if same and i == j else panel(side, right, bounds[1], row, rows, j, dj).flatten(1)
-                        if acc is None:
-                            acc = u.T @ v
-                        else:
-                            acc.addmm_(u.T, v)
+                    u, v = lhs[side][ii], rhs[side][jj]
+                    p, q = u.size(1), v.size(1)
+                    acc = buffers[side, :p*q].view(p, q)
+                    for row in range(0, len(u), rows):
+                        nr = min(rows, len(u)-row)
+                        x = stage[:nr*p].view(nr, p)
+                        x.copy_(u[row:row+nr], non_blocking=True)
+                        y = x
+                        if u is not v:
+                            y = stage[nr*p:nr*(p+q)].view(nr, q)
+                            y.copy_(v[row:row+nr], non_blocking=True)
+                        acc.addmm_(x.T, y, beta=int(row != 0))
                     return acc
 
                 g, h = gram(0), gram(1)
-                if same and i == j:
-                    norms = g.diagonal().sqrt() * h.diagonal().sqrt()
-                    masses.extend(norms.view(-1, di).sum(1).tolist())
+                if full and i == j:
+                    ga, gw = g.diagonal().view(-1, di), h.diagonal().view(-1, di)
+                    masses.append(torch.stack(((ga.sqrt()*gw.sqrt()).sum(1), ga.amax(1), gw.amax(1)), 1))
                 g.mul_(h)
                 cell = g.view(g.shape[0]//di, di, g.shape[1]//dj, dj).sum(3).sum(1)
                 u, v = bounds[0][0]//block+i, bounds[1][0]//block+j
                 height, width = cell.shape
-                cell = cell.cpu()
                 table[u:u+height, v:v+width] = cell
                 if same and i != j:
                     table[v:v+width, u:u+height] = cell.T
-        if same and bounds[0] == (0, k):
-            # Cauchy bounds the absolute expansion by the square of the sum
-            # of paired column norms. Include slab additions and both reductions.
-            depth = sum(len(x) + math.ceil(len(x)/rows) for x in inputs) + di + dj + 1
-            gamma = depth / (2**24 - depth) if depth < 2**24 else math.inf
-            if gamma < 1:
-                envelopes[left, sorted_k] = gamma, tuple(v / (1 - gamma)**2 for v in masses)
-        return table
+                j += width
+            i += panel_i.size(1)//di
+        if full:
+            envelopes[left, sorted_k] = di, torch.cat(masses).tolist()
+        host = table.cpu()
+        if not bool(host.isfinite().all()):
+            raise ScaleRepresentabilityError("Nonfinite contraction Gram on calibration operands")
+        return host
 
-    # Every finite binary32 entry is an integer multiple of 2^-149, with
-    # magnitude below 2^277 units. Store exact prefixes a row at a time.
-    cell_bytes = (277 + (nb*nb).bit_length() + 1 + 7) // 8
+    def store_table(table, spans=None):
+        (a0, a1), (w0, w1) = spans or ((0, k), (0, k))
+        i, r = a0//block, w0//block
+        cells = table[i:math.ceil(a1/block), r:math.ceil(w1/block)].contiguous()
+        data = memoryview(cells.numpy()).cast("B")
+        pos = reserve(len(data))
+        write(pos, data)
+        return pos, i, r, cells.shape
 
-    def prefix(table):
-        from itertools import accumulate
-        prev = [0] * nb
-        pos = reserve(nb*nb*cell_bytes)
-        page = region(pos, nb*nb*cell_bytes)
-        for row_idx, row in enumerate(table.numpy()):
-            row = row.tolist()
-            if not all(map(math.isfinite, row)):
-                raise ScaleRepresentabilityError("Nonfinite contraction Gram on calibration operands")
-            sums = accumulate(int(math.ldexp(v, 149)) for v in row)
-            prev = [x + y for x, y in zip(prev, sums)]
-            start = row_idx*nb*cell_bytes
-            page[start:start+nb*cell_bytes] = b"".join(x.to_bytes(cell_bytes, "little", signed=True) for x in prev)
-        return pos
+    @lru_cache(maxsize=nb*len(pool))
+    def rectangle(entry, i, j, r, s):
+        pos, row, col, (h, w) = entry
+        page = region(pos, h*w*4).cast("f")
+        return math.fsum(val for index in range(i-row, j-row)
+                         for val in page[index*w+r-col:index*w+s-col])
 
-    def rectangle(pos, i, j, r, s):
-        page = region(pos, nb*nb*cell_bytes)
-        def corner(row, col):
-            if row == 0 or col == 0:
-                return 0
-            offset = ((row-1)*nb + col-1)*cell_bytes
-            cell = page[offset:offset+cell_bytes]
-            return int.from_bytes(cell, "little", signed=True)
-        return math.ldexp(corner(j,s) - corner(j,r) - corner(i,s) + corner(i,r), -149)
-
-    dual_envelopes = {}
     envelopes = {}
     signal_energy = max(0.0, math.fsum(covariance(None, None, False).flatten().tolist()))
     tables = {}
 
+    def up(x):
+        return math.nextafter(x, math.inf)
+
+    def down(x):
+        return math.nextafter(x, -math.inf)
+
+    @cache
+    def radius(key, lo, hi):
+        if key not in envelopes:
+            return math.inf
+        width, stats = envelopes[key]
+        depth = sum(n + math.ceil(n/edge) for n in sizes) + 2*width + 8
+        if depth >= 2**23:
+            return math.inf
+        gamma = up(depth / (2**24 - depth))
+        keep = down(1 - gamma)
+        eta = math.ldexp(1.0, -126)
+        count = width * (hi-lo)
+        part = stats[lo:hi]
+        # A flushed input costs at most eta times the other operand.
+        # 2|x| <= 1+x² absorbs this loss into the relative term and
+        # one absolute eta. Charge both inputs, product and addition.
+        slack = up((4*depth*eta) / keep)
+        a2 = up(up(max(v[1] for v in part) + slack) / keep)
+        w2 = up(up(max(v[2] for v in part) + slack) / keep)
+        # sqrt(x+s) <= sqrt(x)+sqrt(s), including zero diagonals.
+        extra = up(up(math.sqrt(slack)) * up(up(math.sqrt(a2)) + up(math.sqrt(w2))))
+        mass = up(up(math.fsum(v[0] for v in part)) + up(count * up(extra + slack)))
+        mass = up(mass / down(keep * keep))
+        relative = up(gamma * up(mass * mass))
+        absolute = up(slack * up(1 + up(a2 + w2)))
+        return up(relative + up(count*count * up(absolute / down(keep * keep))))
+
     def norm_interval(codec, start, length, mse):
-        def radius(key, lo, hi):
-            if key not in envelopes:
-                return math.inf
-            gamma, mass = envelopes[key]
-            total = math.fsum(mass[lo:hi])
-            coarse = gamma * total**2
-            if key not in dual_envelopes:
-                return coarse
-            dot_gamma, norms = dual_envelopes[key]
-            size = math.fsum(norms[lo:hi])
-            error = dot_gamma * total
-            return min(coarse, gamma * size**2 + error*(2*size+error))
         ds = radius((None, False), 0, nb)
         de = radius((codec, not identity), start//block, math.ceil((start+length)/block))
-        if not math.isfinite(ds + de) or signal_energy <= ds:
+        low_signal = down(signal_energy - ds)
+        if not math.isfinite(de) or low_signal <= 0 or not math.isfinite(mse):
             return 0.0, math.inf
-        e = mse * signal_energy
-        return (math.sqrt(max(0.0, e-de)/(signal_energy+ds)),
-                math.sqrt((e+de)/(signal_energy-ds)))
+        low_energy = down(down(mse) * signal_energy)
+        high_energy = up(up(mse) * signal_energy)
+        lo = down(down(low_energy - de) / up(signal_energy + ds))
+        hi = up(up(high_energy + de) / low_signal)
+        return max(0.0, down(math.sqrt(max(0.0, lo)))), up(math.sqrt(hi))
 
     @cache
     @allow_compiler_frontend("codec_optimizer.measure_nax_contraction_moments")
     def self_gram(codec, sorted_k):
         table = covariance(codec, codec, sorted_k)
         if sorted_k or identity:
-            tables[codec, codec] = prefix(table)
+            tables[codec, codec] = store_table(table)
         return rel_mse(math.fsum(table.flatten().tolist())), tuple(map(rel_mse, table.diag().tolist()))
+
+    @cache
+    @allow_compiler_frontend("codec_optimizer.measure_nax_contraction_moments")
+    def coprocessor_mse(isa, codomain, output):
+        mode = Offload(isa, codomain)
+        mse = self_gram(mode, False)[0]
+        if not signal_energy:
+            return mse
+        # rdma/mesh-as4-ane.mm#emit_quant_proj_mil, rdma/mesh-sme2.c#mesh_sme2_gemm_bf16
+        if isa is LoweringISA.APPLE_ANE:
+            tile_k, _, _ = ane_convolution_layout()
+            partials = math.ceil(k / tile_k)
+            rounding = (2*partials - 1) * TensorMoments.output_codec_mse(ca.ATOM_FP16)
+        elif codomain is ExecCodomain.I8:
+            rounding = 2 * TensorMoments.output_codec_mse(ca.ATOM_FP32)
+        else:
+            rounding = k * TensorMoments.output_codec_mse(ca.ATOM_FP32)
+        mse += rounding * (1 + math.sqrt(mse))**2
+        return mse + TensorMoments.output_codec_mse(output) * (1 + math.sqrt(mse))**2
 
     def block_mse(codec):
         return self_gram(codec, not identity)[1]
@@ -2250,7 +2274,7 @@ def measure_nax_contraction_moments(
             entry = partial.get(side)
             if entry is None or entry[0] > lo or entry[1] < hi:
                 span = lo*block, min(k, hi*block)
-                p = prefix(covariance(left, right, not identity, (span, span)))
+                p = store_table(covariance(left, right, not identity, (span, span)), (span, span))
                 partial[side] = lo, hi, p
             else:
                 p = entry[2]
@@ -2271,52 +2295,12 @@ def measure_nax_contraction_moments(
                     raise
                 region = requested
                 table = covariance(left, right, not identity, region)
-            tables[key] = prefix(table)
+            tables[key] = store_table(table, region)
             regions[key] = region
         p = tables[left, right]
         return rectangle(p, i, j, r, s)
 
-    @cache
-    @allow_compiler_frontend("codec_optimizer.measure_nax_contraction_moments")
-    def rounded_mse(codec, output):
-        # Only the dual path retains block products. Recheck the output
-        # rounding law on bounded tiles of the surviving graph choices.
-        dtype = {ca.ATOM_WIRE_BF16: torch.bfloat16, ca.ATOM_FP16: torch.float16}.get(output)
-        if dtype is None or ("sum", (None, False, 0, 0)) not in offsets:
-            return None
-        start_time = time.perf_counter()
-        split = isinstance(codec, ca.BlockSplitSum)
-        if not split:
-            self_gram(codec, False)
-        intervals = ca.resolve_k_axis_block_split_strata(codec, k) if split else [(0, k, codec)]
-        ordered = split and not identity
-        if split:
-            for _, _, part in intervals:
-                self_gram(part, ordered)
-        rows = max(1, math.isqrt(workspace // (4*nb)))
-        error = []
-        for r in range(0, len(a), rows):
-            for c in range(0, len(w), rows):
-                size = min(rows, len(a)-r) * min(rows, len(w)-c)
-                def load_sum(key, lo, hi):
-                    return fetch(key, (hi-lo, size), lo*size).sum(0)
-                signal = fetch(("sum", (None, False, r, c)), (size,))
-                delta = torch.zeros_like(signal)
-                for start, length, part in intervals:
-                    key = part, ordered, r, c
-                    if not (split or identity):
-                        key = "sum", key
-                    if key not in offsets:
-                        return None
-                    lo, hi = start//block, math.ceil((start+length)/block)
-                    delta.add_(load_sum(key, lo, hi) if split or identity else fetch(key, (size,)))
-                rounded = (signal-delta).to(dtype).float()
-                error.append((signal-rounded).square().sum().item())
-        if record_deferred_ms is not None:
-            record_deferred_ms((time.perf_counter()-start_time)*1e3)
-        return rel_mse(math.fsum(error))
-
-    @cache
+    @lru_cache(maxsize=nb*len(pool))
     def measure_split(intervals):
         with allow_compiler_frontend("codec_optimizer.measure_nax_contraction_split"):
             blocks = tuple((codec, start // block, math.ceil((start + length) / block))
@@ -2331,8 +2315,7 @@ def measure_nax_contraction_moments(
         is_measured=True, block_size=block, channel_product_energy=tuple(energy.tolist()),
         contraction_permutation=tuple(perm.tolist()), signal_energy=signal_energy,
         contraction_source_bytes=activation.element_size(),
-        rounded_contraction_mse=(measurement_snapshot(rounded_mse)
-                                 if ("sum", (None, False, 0, 0)) in offsets else None),
+        coprocessor_mse=measurement_snapshot(coprocessor_mse),
         contraction_norm_interval=measurement_snapshot(norm_interval),
         contraction_strata=strata, contraction_blocks=measurement_snapshot(block_mse),
         measure_contraction_split=measurement_snapshot(measure_split),

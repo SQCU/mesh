@@ -1,6 +1,6 @@
 """Closed domains shared by physical representations, micro-IR and target lowerings."""
 
-from enum import Enum
+from enum import Enum, StrEnum
 
 
 class _Token(Enum):
@@ -140,3 +140,41 @@ class ScaleGranularity(_Token):
     PER_ROW = "per_row"
     BLOCK64 = "block64"
     PER_TENSOR = "per_tensor"
+
+
+class BufferDtype(StrEnum):
+    U8 = "u8"
+    I8 = "i8"
+    U16 = "u16"
+    U32 = "u32"
+    I32 = "i32"
+    F16 = "f16"
+    BF16 = "bf16"
+    F32 = "f32"
+    FP8 = "fp8"
+    U32_SCALAR = "u32_scalar"
+
+
+class SparseValDtype(StrEnum):
+    BF16 = "bf16"
+    FP8 = "fp8"
+    F32 = "f32"
+    I8 = "i8"
+
+
+class MicroOpKind(StrEnum):
+    ADD = "add"
+    SELECT = "select"
+    FMA = "fma"
+
+
+class CombineKind(StrEnum):
+    GENERIC = "generic"
+    RVQ = "rvq"
+    DUAL_RVQ = "dual_rvq"
+    BLOCK_SPLIT = "block_split"
+    SPARSE_OUTLIER = "sparse_outlier"
+    RESIDUAL = "residual"
+    KV_CACHE = "kv_cache"
+    RECURRENT_CARRY = "recurrent_carry"
+    SUBSPACE_SPLIT = "subspace_split"

@@ -419,6 +419,7 @@ class ParetoTilePlan:
     ) -> tuple[Any, ...]:
         """Declare exact symbolic page-table workspace demands from structural fold/carrier algebra."""
         from .page_table_ir import OpScratchSpec
+        from .physical_types import BufferPurpose
         isa, b, sf = self.lowering_isa, max(1, int(batch)), max(1, int(self.split_factor))
         eff_q, eff_hd = (q_len if q_len > 0 else m), (head_dim if head_dim > 0 else n)
         has_two_c = prog.is_two_contract_stream if prog is not None else is_attention
@@ -426,17 +427,17 @@ class ParetoTilePlan:
         is_single_c = (prog.has_contraction and not has_two_c) if prog is not None else (not is_attention and not is_c2 and isa in (LoweringISA.APPLE_NAX, LoweringISA.SM120_TC))
         is_c1_row = (prog is not None and not prog.has_contraction and prog.monoid.alg_class == ALG_C1_LIFTED)
         rules = (
-            (is_single_c and sf > 1 and m > 0 and n > 0, "splitk_partial", b * sf * m * n * 4),
-            (is_c2 and sf > 1 and d_state > 0, "c2_chunk_a", b * sf * d_state * 4),
-            (is_c2 and sf > 1 and d_state > 0, "c2_chunk_b", b * sf * d_state * 4),
-            (has_two_c and sf > 1 and eff_q > 0 and eff_hd > 0, "splitkv_partial", b * sf * eff_q * eff_hd * 4),
-            ((has_two_c or is_c1_row) and sf > 1 and eff_q > 0, "splitkv_lse", b * sf * eff_q * max(4, prog.monoid.resolved_combine_ir.scalar_carrier_bytes if prog is not None else 4)),
-            (needs_gate_up_scratch and m > 0 and n > 0, "gate_up_scratch", b * m * n * 2),
-            (needs_fa4_lse_scratch and eff_q > 0, "fa4_lse", b * eff_q * 4),
-            (sparse_max_tasks > 0, "sparse_tile_tasks", max(1, int(sparse_max_tasks)) * 16),
-            (sparse_max_tasks > 0, "sparse_indirect_args", 16),
-            (sparse_x_perm_bytes > 0, "sparse_x_perm", max(16, int(sparse_x_perm_bytes))),
-            (sparse_sa_perm_bytes > 0, "sparse_sa_perm", max(16, int(sparse_sa_perm_bytes))),
+            (is_single_c and sf > 1 and m > 0 and n > 0, BufferPurpose.SPLITK_PARTIAL, b * sf * m * n * 4),
+            (is_c2 and sf > 1 and d_state > 0, BufferPurpose.C2_CHUNK_A, b * sf * d_state * 4),
+            (is_c2 and sf > 1 and d_state > 0, BufferPurpose.C2_CHUNK_B, b * sf * d_state * 4),
+            (has_two_c and sf > 1 and eff_q > 0 and eff_hd > 0, BufferPurpose.SPLITKV_PARTIAL, b * sf * eff_q * eff_hd * 4),
+            ((has_two_c or is_c1_row) and sf > 1 and eff_q > 0, BufferPurpose.SPLITKV_LSE, b * sf * eff_q * max(4, prog.monoid.resolved_combine_ir.scalar_carrier_bytes if prog is not None else 4)),
+            (needs_gate_up_scratch and m > 0 and n > 0, BufferPurpose.GATE_UP_SCRATCH, b * m * n * 2),
+            (needs_fa4_lse_scratch and eff_q > 0, BufferPurpose.FA4_LSE, b * eff_q * 4),
+            (sparse_max_tasks > 0, BufferPurpose.SPARSE_TILE_TASKS, max(1, int(sparse_max_tasks)) * 16),
+            (sparse_max_tasks > 0, BufferPurpose.SPARSE_INDIRECT_ARGS, 16),
+            (sparse_x_perm_bytes > 0, BufferPurpose.SPARSE_X_PERM, max(16, int(sparse_x_perm_bytes))),
+            (sparse_sa_perm_bytes > 0, BufferPurpose.SPARSE_SA_PERM, max(16, int(sparse_sa_perm_bytes))),
         )
         return tuple(OpScratchSpec(f"__scratch_{op_id}_{p}", int(op_step), int(sz), p, int(align_bytes)) for ok, p, sz in rules if ok)
 
@@ -598,7 +599,7 @@ def lift_streaming_softmax_to_tile_ir(sc: StreamingSoftmaxContract, *, fp_contra
 
 def lift_contract_to_tile_ir(
     ec: TensorContract, *, fp_contract: FpContract = FpContract.FMA_FUSED, out_domain: MixedTensorDomain | None = None,
-    epilogue_ops: Sequence[str] = (), act: str = "", attrs: NodeAnnotations | None = None,
+    epilogue_ops: Sequence[PointwiseKind] = (), act: ActivationKind = ActivationKind.NONE, attrs: NodeAnnotations | None = None,
 ) -> TileMonoidProgram:
     B, M, N, K = max(1, int(ec.total_batch)), int(ec.M), int(ec.N), int(ec.K)
     da = validate_library_compute_atom(ec.compute_atom)
@@ -617,7 +618,8 @@ def lift_contract_to_tile_ir(
     ad_m = NodeAnnotations.ingest(attrs)
     raw_eps = (*epilogue_ops, *(ad_m.epilogue_ops or ()), *(ad_m.epilogue_op_kinds or ()), *(ad_m.ops or ()))
     ep_names = tuple(dict.fromkeys(PointwiseKind(getattr(e, "expr_kind", e)) for e in raw_eps))
-    eff_act = str(act or ad_m.act or ad_m.act_kind or ec.epilogue.act or "").strip().lower() or next((e for e in ep_names if e in ("silu", "gelu", "relu", "tanh")), "")
+    eff_act = ActivationKind(act or ad_m.act or ad_m.act_kind or ec.epilogue.act or
+                             next((e for e in ep_names if _is_hw_unary_act(e)), ActivationKind.NONE))
     eff_softcap = float(ec.epilogue.softcap) if float(ec.epilogue.softcap) != 0.0 else float(ad_m.softcap or 0.0)
     base_alpha = float(ec.scale_a) * float(ec.epilogue.scale)
     eff_alpha = base_alpha if base_alpha != 1.0 else float(ad_m.alpha if ad_m.alpha is not None else ad_m.scale if ad_m.scale is not None else 1.0)
@@ -1104,9 +1106,9 @@ def _is_hw_unary_act(name: str) -> bool:
 
 def resolve_canonical_epilogue(prog: TileMonoidProgram, epilogue_expr: Any = None) -> CanonicalEpiloguePlan:
     """Resolve all epilogue parameters, activations, FWHT64 flags, and eligibility predicates once."""
-    ep, meta, expr_k = dict(prog.epilogue.params), dict(prog.metadata), str(getattr(prog.epilogue, "expr_kind", "") or "").strip().lower()
+    ep, meta, expr_k = dict(prog.epilogue.params), dict(prog.metadata), prog.epilogue.expr_kind
     raw_ops = [x for src in (ep.get("ops"), ep.get("epilogue_ops"), ep.get("epilogue_op_kinds"), meta.get("epilogue_ops"), prog.epilogue_op_kinds) if src for x in (src if isinstance(src, (tuple, list)) else (src,))]
-    op_kinds = tuple(dict.fromkeys(k for item in raw_ops if (k := str(getattr(item, "expr_kind", item) or "").strip().lower())))
+    op_kinds = tuple(dict.fromkeys(PointwiseKind(k) for item in raw_ops if (k := getattr(item, "expr_kind", item))))
     _al = lambda d: float(d["alpha"]) if d.get("alpha") is not None else (float(d["scale"]) if d.get("scale") is not None else 1.0)
     if prog.is_two_contract_stream or prog.is_c1_row_fold or (not prog.has_contraction and not prog.is_elementwise_map and not prog.is_interval_scan):
         alpha, softcap = _al(ep), float(ep.get("softcap", 0.0) or 0.0)
@@ -1119,12 +1121,13 @@ def resolve_canonical_epilogue(prog: TileMonoidProgram, epilogue_expr: Any = Non
     has_bias = bool(ep.get("has_bias", False)) or bool(meta.get("has_bias", False))
     has_residual = bool(ep.get("has_residual", False)) or bool(meta.get("has_residual", False)) or bool(ep.get("has_accum", False)) or bool(meta.get("has_accum", False)) or (beta != 0.0)
     ortho_transform = ep.get("ortho_transform", meta.get("ortho_transform", None))
-    eff_act = str(ep.get("act", ep.get("activation", ep.get("act_kind", meta.get("act", meta.get("activation", meta.get("act_kind", "")))))) or "").strip().lower()
+    eff_act = next((ActivationKind(src[key] or ActivationKind.NONE) for src in (ep, meta)
+                    for key in ("act", "activation", "act_kind") if key in src), ActivationKind.NONE)
     act_conflict = False
     if _is_hw_unary_act(expr_k):
-        if not eff_act: eff_act = expr_k
+        if not eff_act: eff_act = ActivationKind(expr_k)
         elif eff_act != expr_k: act_conflict = True
-    if not eff_act and len(op_kinds) == 1 and _is_hw_unary_act(op_kinds[0]): eff_act = op_kinds[0]
+    if not eff_act and len(op_kinds) == 1 and _is_hw_unary_act(op_kinds[0]): eff_act = ActivationKind(op_kinds[0])
     walsh_row = int(ep.get("walsh_row", meta.get("walsh_row", 0)) or 0) & 63
     raw_rm = ep.get("rad_sign_mask", meta.get("rad_sign_mask", None))
     has_fwht64 = (
@@ -1161,8 +1164,8 @@ def resolve_canonical_epilogue(prog: TileMonoidProgram, epilogue_expr: Any = Non
             elif op == PointwiseKind.SKIP_FWHT: has_fwht64, skip_fwht = True, bool(pd.get("skip_fwht", True))
             elif op == PointwiseKind.SCALE: alpha *= float(pd.get("scale", pd.get("alpha", pd.get("value", 1.0))))
             elif op == PointwiseKind.SOFTCAP: softcap = float(pd.get("softcap", pd.get("cap", pd.get("value", softcap))))
-            elif op in (PointwiseKind.ACT, PointwiseKind.ACTIVATION): eff_act = str(pd.get("act", pd.get("kind", eff_act)) or "").strip().lower()
-            elif _is_hw_unary_act(op): eff_act = op
+            elif op in (PointwiseKind.ACT, PointwiseKind.ACTIVATION): eff_act = ActivationKind(pd.get("act", pd.get("kind", eff_act)) or ActivationKind.NONE)
+            elif _is_hw_unary_act(op): eff_act = ActivationKind(op)
             elif op in (PointwiseKind.BIAS, PointwiseKind.ADD_BIAS): has_bias = True
             elif op in (PointwiseKind.RESIDUAL, PointwiseKind.ADD_RESIDUAL, PointwiseKind.RESIDUAL_ADD):
                 has_residual = True
@@ -1170,16 +1173,16 @@ def resolve_canonical_epilogue(prog: TileMonoidProgram, epilogue_expr: Any = Non
             elif op == PointwiseKind.ROW_OP and bool(pd.get("has_residual", False)): has_residual = True
             elif op == PointwiseKind.MONOID_FOLD and str(pd.get("basis", "")).lower() == "had64": has_fwht64 = skip_fwht = True
             if "softcap" in pd and op != PointwiseKind.SOFTCAP: softcap = float(pd["softcap"])
-            if "act" in pd and op not in (PointwiseKind.ACT, PointwiseKind.ACTIVATION): eff_act = str(pd["act"] or "").strip().lower()
+            if "act" in pd and op not in (PointwiseKind.ACT, PointwiseKind.ACTIVATION): eff_act = ActivationKind(pd["act"] or ActivationKind.NONE)
             if bool(pd.get("skip_fwht", False)): has_fwht64 = skip_fwht = True
     act = ActivationKind(eff_act) if eff_act else None
     if has_residual and beta == 0.0: beta = 1.0
     if skip_fwht and not _monoid_is_had64_homomorphic(prog.monoid): skip_fwht = False
     direct_ring_publish = bool(ep.get("direct_ring_publish", meta.get("direct_ring_publish", False))) or (str(ep.get("publish_mode", meta.get("publish_mode", ""))).strip().upper() == "DIRECT_RING")
     scalar_expr = ep.get("epilogue_expr", meta.get("epilogue_expr", None))
-    quantizes_i8 = "quant_i8" in op_kinds
-    quantizes_fp8 = "quant_fp8" in op_kinds
-    explicit_ifwht = "ifwht64" in op_kinds
+    quantizes_i8 = PointwiseKind.QUANT_I8 in op_kinds
+    quantizes_fp8 = PointwiseKind.QUANT_FP8 in op_kinds
+    explicit_ifwht = PointwiseKind.IFWHT64 in op_kinds
     emit_fwht64 = bool(has_fwht64 and (explicit_ifwht or not skip_fwht))
     has_non_scalar_stage = has_bias or has_residual or (ortho_transform is not None) or emit_fwht64 or quantizes_i8 or quantizes_fp8
     if scalar_expr is not None:
@@ -1543,7 +1546,8 @@ def _evaluate_candidate_plan(
             t_sync_us = cu_waves * barriers * cu.barrier_latency_cycles / (cu.clock_ghz * 1e3)
             scratch_bytes = sum(w.scratch_bytes for w in products)
             t_smem_us = prog.batch * scratch_bytes / (_nax_sram_bytes_per_us(node) * chip_bw_frac * occ_eff)
-            can_overlap = all(cu.mma_for(w.operand).concurrent_with_alu for w in products)
+            can_overlap = all(cu.mma_for(w.operand).concurrent_with_alu for w in products) and not any(
+                st.residual_bits < 8 for st in transducer.strata)
             t_comp = (max(t_mma, t_alu) if can_overlap else t_mma + t_alu) + t_sync_us
         elif is_offload:
             if transducer is None:
@@ -1798,9 +1802,16 @@ def _nax_products_work(ts: CodecTransducerSpec, node: NodeArch, m: int, n: int,
         st = ts.strata[ts.products[0].a_stratum]
         blocks = math.ceil(st.k_len / (st.scale_block_k or st.k_len))
         cells = base.windows * m * n
-        results = (base,
-                   replace(right, barriers=right.windows if ts.strata[ts.products[1].w_stratum].residual_bits < 8 else 0, scratch_bytes=right.scratch_bytes - 4 * (blocks * m * n_tiles + cells)),
+        unpack = ts.strata[ts.products[1].w_stratum].residual_bits < 8
+        groups = math.ceil(blocks / (batches[0] if batches else 1))
+        results = (replace(base, barriers=groups + (base.windows if unpack else groups - 1)),
+                   replace(right, barriers=right.windows if unpack else 0, scratch_bytes=right.scratch_bytes - 4 * (blocks * m * n_tiles + cells)),
                    replace(left, barriers=0, scratch_bytes=left.scratch_bytes - 4 * (blocks * n * m_tiles + cells)))
+    elif results and not results[-1].exchange:
+        last = ts.products[-1]
+        a, w = ts.strata[last.a_stratum], ts.strata[last.w_stratum]
+        if _nax_scale_planes(a) and min(a.residual_bits, w.residual_bits) >= 8:
+            results = (*results[:-1], replace(results[-1], barriers=results[-1].barriers - 1))
     return results
 
 
@@ -1860,7 +1871,10 @@ def _product_cost(operand, tile_k, k, block_k, radix, moduli, ozaki, gain, plane
     unpack_ops = 0
     for bits, rows in ((a_bits, m*n_tiles), (w_bits, n*m_tiles)):
         if bits < 8:
-            unpack_ops += rows*k*(2 + 2*(bits == 2))
+            # compiler/mesh_compiler/air_stratum_gemm.py#expand
+            address_ops = 2 + 2 + 3
+            shift_ops = 3 + 2 + 2*(bits == 2)
+            unpack_ops += rows*k*(address_ops + shift_ops)
             scratch_bytes += rows*k*2
             barriers += windows
     return _NaxProductWork(operand, exchange, rp, cp, physical_k, passes, windows, barriers,
@@ -1935,14 +1949,27 @@ def nax_codec_roofline_us(
         encoded_bytes = m * k * source_bytes_per_elem + n * k * ts.bpe_bytes + out_bytes
         return launch + max(min(map(mma_decode_us, modes)), encoded_bytes / dram_bytes_per_us)
 
-    products = _nax_products_work(ts, node, m, n)
+    from .air_stratum_gemm import stratum_accumulator_layout, stratum_scale_workspace
+
+    bms, bns, _ = _nax_matrix_geometry(ts, node)
+    _, exchanges = stratum_accumulator_layout(ts)
+    mt, nt = math.ceil(m/max(bms)), math.ceil(n/max(bns))
+    parallel = min(node.total_cus, math.ceil(m/min(bms))*math.ceil(n/min(bns)))
+    batches, _ = stratum_scale_workspace(ts, exchanges, min(bms), min(bns), cu.usable_sram_bytes)
+    products = _nax_products_work(ts, node, m, n, mt, nt, batches)
     aw, ww = _nax_storage(ts, products)
     mma_us = sum(2 * macs / (node.mma_tflops(operand) * 1e6)
                  for operand, macs in _nax_mac_counts(ts, node, m, n, products))
     alu_us = sum(w.int_ops for w in products) / (node.alu_int_tops * 1e6)
     alu_us += sum(w.float_ops for w in products) / (node.alu_f32_tflops * 1e6)
-    compute = max(mma_us, alu_us) if all(cu.mma_for(w.operand).concurrent_with_alu for w in products) else mma_us + alu_us
-    contraction_us = max(compute, (aw + ww + out_bytes) / dram_bytes_per_us,
+    overlap = all(cu.mma_for(w.operand).concurrent_with_alu for w in products) and not any(
+        st.residual_bits < 8 for st in ts.strata)
+    compute = max(mma_us, alu_us) if overlap else mma_us + alu_us
+    sync_us = sum(w.barriers for w in products) * cu.barrier_latency_cycles / (cu.clock_ghz * 1e3)
+    l2_bytes = sum(w.activation_bytes*nt + w.weight_bytes*mt for w in products)
+    contraction_us = max(compute * node.total_cus / parallel + sync_us,
+                         (aw + ww + out_bytes) / dram_bytes_per_us,
+                         l2_bytes / (sum(d.l2_bw_gbs for d in node.dies)*1e3),
                          sum(w.scratch_bytes for w in products) / _nax_sram_bytes_per_us(node))
     needs_seam = ts.needs_stratum_encoder(output_bytes_per_elem == 4) or ts.ozaki_spec is not None or ts.radix_spec is not None
     if not needs_seam or not include_activation_encoding:

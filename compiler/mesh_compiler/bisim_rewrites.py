@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from .node_annotations import NodeAnnotations
 
-from .operation_types import PointwiseKind, CollectiveAlgebra, MonoidKind, RewriteOp, ScalarBinaryOp, ScalarUnaryOp, ScanDirection
+from .operation_types import ActivationKind, PointwiseKind, CollectiveAlgebra, MonoidKind, RewriteOp, ScalarBinaryOp, ScalarUnaryOp, ScanDirection
 
 from .codec_types import ExecCodomain
 
@@ -1994,9 +1994,9 @@ def _contract_base_epilogue_expr(attrs: NodeAnnotations) -> ScalarExpr:
     cap = float((attrs.softcap if attrs.softcap is not None else 0.0) or 0.0)
     if cap != 0.0:
         cur = ScalarBinary(ScalarBinaryOp.MUL, ScalarConst(cap), ScalarUnary(ScalarUnaryOp.TANH, ScalarBinary(ScalarBinaryOp.DIV, cur, ScalarConst(cap))))
-    act = str((attrs.act if attrs.act is not None else attrs.act_kind if attrs.act_kind is not None else '') or "").strip().lower()
-    if act and scalar_expr_unary_activation(scalar_expr_from_op(act)) is not None:
-        cur = ScalarUnary(act, cur)  # type: ignore[arg-type]
+    act = attrs.act if attrs.act is not None else attrs.act_kind
+    if act in (ActivationKind.SILU, ActivationKind.GELU, ActivationKind.RELU, ActivationKind.TANH):
+        cur = ScalarUnary(ScalarUnaryOp(act), cur)
     return cur
 
 
@@ -2072,11 +2072,11 @@ def fuse_epilogue_and_transfer_ops(ir_graph: Any, *, node: NodeArch | None = Non
                 p_nd.cert = c_nd.cert if p_nd.cert is None else replace(p_nd.cert, witnesses=tuple(dict.fromkeys((*p_nd.cert.witnesses, *c_nd.cert.witnesses))), uniform_barrier_ok=bool(p_nd.cert.uniform_barrier_ok and c_nd.cert.uniform_barrier_ok), p2p_sync_cert=p_nd.cert.p2p_sync_cert or c_nd.cert.p2p_sync_cert, alignment_ok=bool(p_nd.cert.alignment_ok and c_nd.cert.alignment_ok), workspace_scope_id=p_nd.cert.workspace_scope_id or c_nd.cert.workspace_scope_id)
             eff_ep_expr = p_nd.attrs.epilogue_expr
             if isinstance(ec := p_nd.attrs.contract, TensorContract):
-                p_nd.attrs = p_nd.attrs.updated(contract=replace(ec, epilogue=replace(ec.epilogue, act=str((p_nd.attrs.act if p_nd.attrs.act is not None else ec.epilogue.act)), softcap=float((p_nd.attrs.softcap if p_nd.attrs.softcap is not None else ec.epilogue.softcap)), scale=float((p_nd.attrs.scale if p_nd.attrs.scale is not None else ec.epilogue.scale)), expr=eff_ep_expr)))
+                p_nd.attrs = p_nd.attrs.updated(contract=replace(ec, epilogue=replace(ec.epilogue, act=p_nd.attrs.act if p_nd.attrs.act is not None else ec.epilogue.act, softcap=float((p_nd.attrs.softcap if p_nd.attrs.softcap is not None else ec.epilogue.softcap)), scale=float((p_nd.attrs.scale if p_nd.attrs.scale is not None else ec.epilogue.scale)), expr=eff_ep_expr)))
             p_nd.attrs = p_nd.attrs.updated(tile_plan=None)
             if isinstance(tp := p_nd.attrs.tile_program, TileMonoidProgram):
                 prev_ep = dict(tp.epilogue.params)
-                ep_d = {**prev_ep, "act": str((p_nd.attrs.act if p_nd.attrs.act is not None else '')), "softcap": float((p_nd.attrs.softcap if p_nd.attrs.softcap is not None else 0.0)), "alpha": float((p_nd.attrs.alpha if p_nd.attrs.alpha is not None else 1.0)), "epilogue_ops": tuple(ep_list)}
+                ep_d = {**prev_ep, "act": p_nd.attrs.act or ActivationKind.NONE, "softcap": float((p_nd.attrs.softcap if p_nd.attrs.softcap is not None else 0.0)), "alpha": float((p_nd.attrs.alpha if p_nd.attrs.alpha is not None else 1.0)), "epilogue_ops": tuple(ep_list)}
                 if eff_ep_expr is not None: ep_d["epilogue_expr"] = eff_ep_expr
                 else: ep_d.pop("epilogue_expr", None)
                 md_d = {**{k: v for k, v in tp.metadata if k not in ("tile_plan", "epilogue_expr")}, "epilogue_op_kinds": tuple(ep_list)}

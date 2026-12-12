@@ -13,6 +13,7 @@ from __future__ import annotations
 from .node_annotations import SplitStage
 from .codec_types import StreamRole
 
+from .physical_types import BufferPurpose
 from .operation_types import BindingRole, CollectiveAlgebra, TransportKind
 
 from .operation_types import MonoidKind, StageRole, ScanDirection
@@ -523,7 +524,7 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                     if key in partial_edge_map:
                         sc_slot = ensure_slot(str(partial_edge_map[key]))
                     elif resolve_scratch is not None:
-                        sc_slot = resolve_scratch(sop, op_idx, key)
+                        sc_slot = resolve_scratch(sop, op_idx, BufferPurpose(key))
                     else:
                         raise UnsupportedMeshIROpError(f"Op {sop.op_id!r} ptr_binding {pnm!r} needs scratch {key!r} but no resolve_scratch provided")
                     (in_sp_b if role == BindingRole.SCRATCH_IN else out_sp_b).append((sc_slot, pi))
@@ -1452,7 +1453,7 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                 raise KeyError(f"Workspace demand {sc_id!r} missing from global page table")
             sc_slots[sc_id] = _ensure_slot(sc_id, alias_base=ab, alias_off=ao, nbytes=max(16, int(getattr(sp, "aligned_size_bytes", getattr(sp, "size_bytes", 16)))))
 
-        def _resolve_scratch(sop_obj: Any, step_idx: int, purpose: str) -> int:
+        def _resolve_scratch(sop_obj: Any, step_idx: int, purpose: BufferPurpose) -> int:
             if (sid := layout.resolve_scratch_id(sop_obj, purpose, step_idx=step_idx)) is not None and sid in sc_slots:
                 return sc_slots[sid]
             raise KeyError(f"Op {getattr(sop_obj, 'op_id', '?')!r} workspace demand {purpose!r} missing from global page table (private bump-allocated scratch forbidden)")

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from .physical_types import BufferPurpose
 from .operation_types import COLLECTIVE_SHORTHANDS, CollectiveAlgebra, MonoidKind, StageRole
 
 from .codec_types import ExecCodomain
@@ -703,13 +704,17 @@ class GraphMemoryLayout:
     user_input_names: tuple[str, ...]
     output_layouts: tuple[OutputEdgeLayout, ...]
     scratch_spec_by_id: dict[str, Any]
-    scratch_by_step: dict[int, dict[str, str]]
+    scratch_by_step: dict[int, dict[BufferPurpose, str]]
 
-    def resolve_scratch_id(self, op: Any, purpose: str, *, step_idx: int | None = None) -> str | None:
-        for sid in getattr(op, "scratch_ids", ()) or ():
-            if ((sp := self.scratch_spec_by_id.get(str(sid))) is not None and str(sp.purpose) == purpose) or str(sid).endswith(f"_{purpose}"): return str(sid)
-        if step_idx is not None and purpose in self.scratch_by_step.get(step_idx, {}): return self.scratch_by_step[step_idx][purpose]
-        return can if (can := f"__scratch_{getattr(op, 'op_id', '')}_{purpose}") in self.scratch_spec_by_id else None
+    def resolve_scratch_id(self, op: Any, purpose: BufferPurpose, *, step_idx: int | None = None) -> str | None:
+        purpose = BufferPurpose(purpose)
+        for sid in op.scratch_ids:
+            spec = self.scratch_spec_by_id.get(sid)
+            if spec is not None and spec.purpose is purpose:
+                return sid
+        if step_idx is not None:
+            return self.scratch_by_step.get(step_idx, {}).get(purpose)
+        return None
 
     def resolve_persistent_port_offset(self, port: Any) -> int:
         pid = str(port.port_id)
@@ -768,10 +773,10 @@ def prepare_graph_memory_layout(solved: Any, *, param_tensors: Mapping[str, torc
                     f"but solved edge nbytes={e_nb} (codomain={cod_l!r})"
                 )
         out_layouts.append(OutputEdgeLayout(str(nm), out_sh, dt, e_nb))
-    sc_by_id, sc_by_step = dict[str, Any](), dict[int, dict[str, str]]()
+    sc_by_id, sc_by_step = dict[str, Any](), dict[int, dict[BufferPurpose, str]]()
     for sp in getattr(solved, "scratch_specs", ()) or ():
         sc_by_id[str(sp.scratch_id)] = sp
-        sc_by_step.setdefault(int(sp.op_step), {})[str(sp.purpose)] = str(sp.scratch_id)
+        sc_by_step.setdefault(int(sp.op_step), {})[sp.purpose] = str(sp.scratch_id)
     return GraphMemoryLayout(eff_pid, prog_off, pers_off, slab_off, total_bytes, ports, port_sizes, tuple(wb_pairs), user_inputs, tuple(out_layouts), sc_by_id, sc_by_step)
 
 class BaseSolvedGraphExecutor:

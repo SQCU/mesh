@@ -31,6 +31,15 @@ def _parse_c_uint_defines(path: Path) -> dict[str, int]:
 
 
 _MESH_CODEC_H_PATH = Path(__file__).resolve().parents[2] / "rdma" / "mesh-codec.h"
+
+
+@lru_cache(maxsize=1)
+def ane_convolution_layout() -> tuple[int, float, float]:
+    defs = _parse_c_uint_defines(_MESH_CODEC_H_PATH.with_name("mesh-as4-ane.h"))
+    return (defs["MESH_ANE_CONV_TILE_K"], 1 / defs["MESH_ANE_SCALE_FLOOR_DENOM"],
+            1 / defs["MESH_ANE_SCALE_TARGET_DENOM"])
+
+
 _MESH_CODEC_DEFS = _parse_c_uint_defines(_MESH_CODEC_H_PATH) if _MESH_CODEC_H_PATH.is_file() else {}
 MESH_PAGE_BYTES: int = 4096
 MESH_HAD_I8_BLK_ELEMS: int = _MESH_CODEC_DEFS.get("MESH_HAD_I8_BLK_ELEMS", 64)

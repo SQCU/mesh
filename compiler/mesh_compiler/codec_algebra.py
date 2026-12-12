@@ -908,11 +908,12 @@ class TensorMoments:
 
     contraction_source_bytes: int = 2
     contraction_strata: tuple[CodecExpr, ...] = ()
-    rounded_contraction_mse: Callable | None = field(default=None, repr=False, compare=False)
+    coprocessor_mse: Callable | None = field(default=None, repr=False, compare=False)
     contraction_norm_interval: Callable | None = field(default=None, repr=False, compare=False)
     contraction_blocks: Callable[[CodecExpr], tuple[float, ...]] | None = field(default=None, repr=False, compare=False)
 
-    def output_codec_mse(self, codec: CodecExpr) -> float:
+    @staticmethod
+    def output_codec_mse(codec: CodecExpr) -> float:
         atom = unwrap_codec_transforms(codec).core
         if not isinstance(atom, CodecAtom) or not (bits := ATOM_SPEC_BY_NAME[atom.kind.value].mantissa_bits):
             raise ValueError(f"No floating-point rounding law for {codec.label()}")
@@ -1353,12 +1354,7 @@ def evaluate_operator_moments(expr: CodecExpr, *, channel_energies: Sequence[flo
     if tm is not None and (tm.measured_contraction_mse or tm.deferred_contraction_mse):
         if not tm.covers_contraction(expr):
             raise ValueError(f"Missing compatible contraction calibration for {expr.label()}")
-        rounded = None
-        if output_codec is not None and tm.signal_energy > 0 and tm.rounded_contraction_mse:
-            rounded = tm.rounded_contraction_mse(expr, output_codec)
-        if rounded is not None:
-            mse = rounded
-        elif isinstance(core, BlockSplitSum):
+        if isinstance(core, BlockSplitSum):
             width = len(tm.channel_product_energy)
             intervals = resolve_k_axis_block_split_strata(expr, width)
             if tm.measure_contraction_split is not None:
@@ -1373,7 +1369,7 @@ def evaluate_operator_moments(expr: CodecExpr, *, channel_energies: Sequence[flo
         else:
             measured = dict(tm.measured_contraction_mse)
             mse = measured[expr] if expr in measured else dict(tm.deferred_contraction_mse)[expr]()
-        if rounded is None and output_codec is not None and tm.signal_energy > 0:
+        if output_codec is not None and tm.signal_energy > 0:
             mse += tm.output_codec_mse(output_codec) * (1 + math.sqrt(mse)) ** 2
         return OperatorMoments(effective_bpe(expr, k_dim=k_dim), 0.0, mse, 0.0, 0.0,
                                -10.0 * math.log10(max(mse, 1e-30)))
@@ -3145,11 +3141,6 @@ def _solve_nax_contraction_frontier(
     from .codec_optimizer import ScaleRepresentabilityError
 
     rounding_mse = tm.output_codec_mse(output_codec) if output_codec is not None and tm.signal_energy > 0 else 0.0
-    # Rounding can cancel part of a contraction error. The additive model
-    # is not a lower bound when the actual rounded sum is available.
-    replay_rounding = tm.rounded_contraction_mse is not None and output_codec in (ATOM_WIRE_BF16, ATOM_FP16)
-    if replay_rounding:
-        rounding_mse = 0.0
     floor_kl = calibrate_kl_from_mse(rounding_mse, temperature=temperature)
     if rounding_mse > max_rel_rmse**2 or floor_kl > max_kl:
         return ()
@@ -3284,7 +3275,7 @@ def _solve_nax_contraction_frontier(
             continue
         lower_norm = max(0.0, max(lo - math.fsum(hi for j, (_, hi) in enumerate(bounds) if j != i)
                                   for i, (lo, _) in enumerate(bounds)))
-        lower_mse = 0.0 if replay_rounding else lower_norm**2 + rounding_mse * (1 + lower_norm)**2
+        lower_mse = lower_norm**2 + rounding_mse * (1 + lower_norm)**2
         lower_kl = calibrate_kl_from_mse(lower_mse, temperature=temperature)
         if lower_mse > max_rel_rmse**2 or lower_kl > max_kl:
             continue

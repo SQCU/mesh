@@ -644,7 +644,7 @@ class MetalDevice:
         self._extra_queues: dict[int, int] = {}
         self._pipeline_lock = threading.RLock()
         self._pipeline_sets: OrderedDict[tuple, tuple[_MetalHandle, dict[str, MetalPipeline]]] = OrderedDict()
-        self._icb_ctrl_pipes: dict[str, dict[str, MetalPipeline]] = {}
+        self._icb_ctrl_pipes: dict[tuple[str, bytes], dict[str, MetalPipeline]] = {}
 
     @property
     def is_mesh0_backed(self) -> bool: return self._mesh0 is not None
@@ -797,22 +797,26 @@ class MetalDevice:
             return pipes
 
     def icb_control_pipelines(self, cap: Any = None) -> dict[str, MetalPipeline]:
-        key = cap.key if cap is not None else "metal4_icb_control"
+        from dataclasses import asdict
+        import hashlib
+        import json
+
+        if cap is None:
+            from .hardware_model import _build_air_capability, load_capabilities_db
+            baseline = next(
+                rec for rec in load_capabilities_db()["capabilities"].values()
+                if rec["target_triple"] == "air64_v28-apple-macosx26.0.0"
+                and rec["tensorops_abi"]["version"] == 1
+            )
+            cap = _build_air_capability("metal4_icb_control", baseline)
+        fingerprint = hashlib.sha256(json.dumps(asdict(cap), sort_keys=True).encode()).digest()
+        key = cap.key, fingerprint
         if key not in self._icb_ctrl_pipes:
             from .air_emitter import compile_air_icb_control_metallib
-            if cap is None:
-                from .hardware_model import _build_air_capability, load_capabilities_db
-                # Control kernels use the portable Metal 4 AIR target, without a tensor-op dependency.
-                baseline = next(
-                    rec for rec in load_capabilities_db()["capabilities"].values()
-                    if rec["target_triple"] == "air64_v28-apple-macosx26.0.0"
-                    and rec["tensorops_abi"]["version"] == 1
-                )
-                cap = _build_air_capability(key, baseline)
             blob = compile_air_icb_control_metallib(cap)
             self._icb_ctrl_pipes[key] = self.compile_metallib_pipelines(
                 blob, ("air_icb_wait_step", "air_icb_sig_step", "air_icb_cb_finished", "air_icb_copy_u32", "air_icb_ingest_u32", "air_icb_publish_u32"),
-                target_arch=key, toolchain_hash="air_icb_ctrl_v6",
+                target_arch=cap.key, toolchain_hash="air_icb_ctrl_v6_" + fingerprint.hex(),
             )
         return self._icb_ctrl_pipes[key]
 

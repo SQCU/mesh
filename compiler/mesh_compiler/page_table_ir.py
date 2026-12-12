@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from .physical_types import BufferOwnership, BufferRef, BufferRole
+from .physical_types import BufferPurpose, BufferOwnership, BufferRef, BufferRole
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -105,10 +105,11 @@ class OpScratchSpec:
     scratch_id: str
     op_step: int
     size_bytes: int
-    purpose: str
+    purpose: BufferPurpose
     align_bytes: int = 256
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, "purpose", BufferPurpose(self.purpose))
         if not self.scratch_id or int(self.align_bytes) < 1:
             raise ValueError(f"Invalid OpScratchSpec {self.scratch_id!r}")
         _nonneg("OpScratchSpec.op_step", self.op_step)

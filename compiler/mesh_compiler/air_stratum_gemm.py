@@ -678,16 +678,23 @@ def emit_stratum_gemm(
             elif unpacked:
                 b.barrier()
             elif has_scales:
-                if grouped:
+                final_product = pi + len(group) == len(ts.products)
+                if final_product and group_span >= k:
+                    return width
+                if grouped or final_product:
                     end = b.value(f"add nuw i32 {offset}, {width}")
                     within = b.value(f"urem i32 {end}, {group_span}")
                     boundary = b.value(f"icmp eq i32 {within}, 0")
-                    last = b.value(f"icmp eq i32 {end}, {k}")
-                    sync = b.value(f"or i1 {boundary}, {last}")
+                    if final_product:
+                        more = b.value(f"icmp ult i32 {end}, {k}")
+                        sync = b.value(f"and i1 {boundary}, {more}")
+                    else:
+                        last = b.value(f"icmp eq i32 {end}, {k}")
+                        sync = b.value(f"or i1 {boundary}, {last}")
                     b.emit(f"  br i1 {sync}, label %{tag}_sc_release, label %{tag}_sc_done")
                     b.label(tag + "_sc_release")
                 b.barrier()
-                if grouped:
+                if grouped or final_product:
                     b.jump(tag + "_sc_done")
                     b.label(tag + "_sc_done")
             return width

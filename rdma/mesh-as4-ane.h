@@ -4,6 +4,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#define MESH_ANE_CONV_TILE_K 2048
+#define MESH_ANE_SCALE_FLOOR_DENOM 1000000
+#define MESH_ANE_SCALE_TARGET_DENOM 250
+
 #ifdef __cplusplus
 extern "C" {
 #endif

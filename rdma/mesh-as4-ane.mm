@@ -363,12 +363,12 @@ static NSString *emit_quant_proj_mil(
     const char *tag, const void *W_raw, const float *SW, int is_i4,
     int M, int K, int n_start, int n_cols, int kt, int tile_k, float *out_scale_norm)
 {
-  float max_sw = 1e-6f;
+  float max_sw = 1.0f / MESH_ANE_SCALE_FLOOR_DENOM;
   for (int c = 0; c < n_cols; c++) {
     float a = fabsf(SW[n_start + c]);
     if (a > max_sw) max_sw = a;
   }
-  const float scale_norm = max_sw / 0.004f;
+  const float scale_norm = max_sw / (1.0f / MESH_ANE_SCALE_TARGET_DENOM);
   const float inv_norm = 1.0f / scale_norm;
   if (out_scale_norm) *out_scale_norm = scale_norm;
 
@@ -523,7 +523,7 @@ static mesh_as4_ane_plan_t *create_quant_single(
 {
   if (!W_raw || !SW || M <= 0 || K <= 0 || n_cols <= 0 || !ensure_ane_loaded()) return NULL;
   @autoreleasepool {
-    const int tile_k = 2048;
+    const int tile_k = MESH_ANE_CONV_TILE_K;
     const int kt = (K + tile_k - 1) / tile_k;
     NSMutableDictionary *weights = [NSMutableDictionary new];
     NSMutableString *s = [NSMutableString stringWithFormat:
@@ -558,7 +558,7 @@ mesh_as4_ane_plan_t *mesh_as4_ane_create_w4a8(const uint8_t *W_u4, const float *
 mesh_as4_ane_plan_t *mesh_as4_ane_create_fp16(const uint16_t *W_bf16, int M, int K, int n_start, int n_cols) {
   if (!W_bf16 || M <= 0 || K <= 0 || n_cols <= 0 || !ensure_ane_loaded()) return NULL;
   @autoreleasepool {
-    const int tile_k = 2048;
+    const int tile_k = MESH_ANE_CONV_TILE_K;
     const int kt = (K + tile_k - 1) / tile_k;
     NSMutableDictionary *weights = [NSMutableDictionary new];
     NSMutableString *s = [NSMutableString stringWithFormat:

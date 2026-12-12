@@ -9,7 +9,7 @@ from .node_annotations import ADPhase
 from .physical_types import KernelKind, RopeLayout
 
 from .operation_types import MonoidKind, StageRole
-from .codec_types import ScaleGranularity, Direction, ExecCodomain, StreamRole
+from .codec_types import BufferDtype, MicroAtom, ScaleGranularity, Direction, ExecCodomain, StreamRole
 
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -25,6 +25,7 @@ from .codec_algebra import (
     crt_garner_constants,
 )
 from .codec_micro_ir import (
+    DequantAtomOp, LoadBitsOp, ScaleApplyOp,
     CodecMicroProgram,
     CodecTransducerSpec,
     TransducerStratum,
@@ -1334,17 +1335,20 @@ def _emit_unified_tc_gemm(
         bk_sub = eff_bk // 64
         lut_lines, ptr_ov, lut_smem, lut_feats = plan_sm120_cta_lut_preload(weight_micro, "w_", smem_base_expr="s_lut_base", threads=threads, lut_budget_bytes=int(eff_plan.lut_sram_bytes))
         if use_codec_mxfp8_tc:
-            lut_sp_l = [sp for sp in weight_micro.inputs if not sp.is_scalar and sp.role == StreamRole.LUT and sp.dtype == "f32" and sp.name in ptr_ov and sp.block_bytes > 0]
-            sc_sp_l = [sp for sp in weight_micro.inputs if not sp.is_scalar and sp.role == StreamRole.SCALE and sp.dtype in ("f16", "f32") and sp.block_bytes in (2, 4)]
+            lut_sp_l = [sp for sp in weight_micro.inputs if not sp.is_scalar and sp.role == StreamRole.LUT and sp.dtype == BufferDtype.F32 and sp.name in ptr_ov and sp.block_bytes > 0]
+            sc_sp_l = [sp for sp in weight_micro.inputs if not sp.is_scalar and sp.role == StreamRole.SCALE and sp.dtype in (BufferDtype.F16, BufferDtype.F32) and sp.block_bytes in (2, 4)]
             other_sp_l = [sp for sp in weight_micro.inputs if not sp.is_scalar and sp.role not in (StreamRole.PAYLOAD, StreamRole.LUT, StreamRole.SCALE)]
-            if len(lut_sp_l) == 1 and len(sc_sp_l) == 1 and not other_sp_l and all(type(op).__name__ in ("BitExtractOp", "LutLookupOp", "ScaleOp", "BitExtract", "LutLookup", "AffineScale", "ElemScale", "BroadcastScale") for op in weight_micro.ops):
+            if len(lut_sp_l) == 1 and len(sc_sp_l) == 1 and not other_sp_l and all(
+                isinstance(op, (LoadBitsOp, ScaleApplyOp)) or
+                (isinstance(op, DequantAtomOp) and op.atom_kind is MicroAtom.LUT16
+                 and op.lut_buf == lut_sp_l[0].name) for op in weight_micro.ops):
                 n_lut_el = max(1, int(lut_sp_l[0].block_bytes) // 4)
                 s_lut_sym = ptr_ov[lut_sp_l[0].name]
                 lut_lines.append(f"    float _lut_amax = 0.0f; for (int _li = 0; _li < {n_lut_el}; ++_li) _lut_amax = fmaxf(_lut_amax, fabsf({s_lut_sym}[_li])); const float _lut_amax_inv448 = _lut_amax * (1.0f / 448.0f);")
                 kb_e = "k_blk" if bk_sub > 1 else "k_tile"
                 kg_e = " && k_blk < num_k_blks" if bk_sub > 1 else ""
                 sc_p = f"w_{sc_sp_l[0].name}[(int64_t)n_row * num_k_blks + {kb_e}]"
-                sc_ld = f"__half2float(*reinterpret_cast<const __half*>(&{sc_p}))" if sc_sp_l[0].dtype == "f16" else f"__ldg(&{sc_p})"
+                sc_ld = f"__half2float(*reinterpret_cast<const __half*>(&{sc_p}))" if sc_sp_l[0].dtype == BufferDtype.F16 else f"__ldg(&{sc_p})"
                 uniform_sc_expr = f"((n_row < N{kg_e}) ? {sc_ld} : 0.0f)"
         if stage_raw_b and raw_b_spec is not None:
             raw_off = f"(r * {bk_sub} + kb_s) * {raw_b_v4}" if bk_sub > 1 else f"r * {raw_b_v4}"

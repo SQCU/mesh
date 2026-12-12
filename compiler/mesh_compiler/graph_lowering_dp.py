@@ -13,7 +13,7 @@ from .node_annotations import ADPhase, NodeAnnotations, SplitStage
 
 from .physical_types import DomainSplitMode, MappingKind, MemoryModel
 
-from .operation_types import IndexMapKind, PointwiseKind, ScalarBinaryOp
+from .operation_types import ActivationKind, IndexMapKind, PointwiseKind, ScalarBinaryOp
 
 from .operation_types import CollectiveAlgebra
 
@@ -1389,7 +1389,8 @@ def _can_reuse_attached_program(spec: _NodeSpec, in_state: PhysicalEdgeRepr, out
     if isinstance(op, ContractOp) and isinstance(tp_op, ContractOp):
         if not op.trans_b and (tp_op.trans_a != op.trans_a or tp_op.trans_b): return False
         exp_wr = (int(in_state.basis.walsh_row) & 63) if isinstance(in_state.basis, Fwht64Basis) else (int(spec.layer_idx) & 63)
-        if str((ad.act if ad.act is not None else ad.act_kind if ad.act_kind is not None else '')).strip().lower() != str(dict(tp.epilogue.params).get("act", "")).strip().lower() or exp_wr != int(tm.get("walsh_row", 0)): return False
+        expected_act = ad.act if ad.act is not None else ad.act_kind or ActivationKind.NONE
+        if expected_act != ActivationKind(dict(tp.epilogue.params).get("act") or ActivationKind.NONE) or exp_wr != int(tm.get("walsh_row", 0)): return False
         if spec.weight_b_domain is not None and len(tp.inputs) >= 2 and tp.inputs[1].domain != spec.weight_b_domain: return False
         if int(tm.get("skip_mask_block", 0) or 0) != in_state.skip_mask_block: return False
     elif isinstance(op, ScanOp) and isinstance(tp_op, ScanOp):
@@ -1492,7 +1493,7 @@ def _build_tile_program_for_node(spec: _NodeSpec, in_state: PhysicalEdgeRepr, ou
         eff_wc = _propagate_antithetic_walsh_row(spec.weight_codec, w_row) if isinstance(spec.weight_codec, CodecExpr) else spec.weight_codec
         b_dom = _resolve_b_domain_for_linear(spec, a_dom, eff_wc)
         ec_ep = spec.attached_contract.epilogue if spec.attached_contract is not None else EpilogueSpec()
-        merged_ep = dc_replace(ec_ep, act=str((ad.act if ad.act is not None else ad.act_kind if ad.act_kind is not None else ec_ep.act)).strip().lower(), softcap=float((ad.softcap if ad.softcap is not None else ec_ep.softcap)), scale=float((ad.scale if ad.scale is not None else ad.alpha if ad.alpha is not None else ec_ep.scale)))
+        merged_ep = dc_replace(ec_ep, act=ad.act if ad.act is not None else ad.act_kind if ad.act_kind is not None else ec_ep.act, softcap=float((ad.softcap if ad.softcap is not None else ec_ep.softcap)), scale=float((ad.scale if ad.scale is not None else ad.alpha if ad.alpha is not None else ec_ep.scale)))
         ec_built = dc_replace(spec.attached_contract, a_domain=a_dom, b_domain=b_dom, trans_a=ta, trans_b=tb, epilogue=merged_ep) if spec.attached_contract is not None else dc_replace(TensorContract.from_matmul(a_sh, b_sh, trans_a=ta, trans_b=tb, a_domain=a_dom, b_domain=b_dom), trans_a=ta, trans_b=tb, epilogue=merged_ep)
         c_attrs = ad.updated(
             walsh_row=w_row, weight_codec=eff_wc if eff_wc is not None else ad.weight_codec,
@@ -2597,18 +2598,22 @@ def solve_graph_lowering_plan(
                     for s_out in _feasible_output_states(sp_w, s_in, cand_tuple, pinned_out=p_out):
                         if not s_out.is_identity_basis or not (s_out.is_bf16 or s_out.is_f32):
                             continue
-                        mm = evaluate_operator_moments(wc_cand, tensor_moments=joint_moments,
-                                                       k_dim=sp.k, output_codec=s_out.codec)
-                        mse = mm.rel_mse()
-                        kl = calibrate_kl_from_mse(mse, temperature=error_budget.temperature,
-                                                   hessian_trace=curvature[sp.idx])
-                        if mse > max_rmse_u ** 2 or kl > error_budget.max_total_kl:
-                            continue
                         choices = _evaluate_node_choices(
                             sp_w, s_in, s_out, node, pcache, cluster=ec_g, fabric=ef_g, dma_caps=edma,
                             transport_profile=etp_g, link_bw_hint_gbs=elink, op_chain=u_chain,
                         )
                         for choice, ep in choices:
+                            if choice.isa in (LoweringISA.APPLE_ANE, LoweringISA.APPLE_SME2):
+                                if joint_moments.coprocessor_mse is None:
+                                    raise ValueError(f"Missing {choice.isa} calibration for {sp.node_id}")
+                                mse = joint_moments.coprocessor_mse(choice.isa, choice.plan.exec_codomain, s_out.codec)
+                            else:
+                                mse = evaluate_operator_moments(wc_cand, tensor_moments=joint_moments,
+                                                                k_dim=sp.k, output_codec=s_out.codec).rel_mse()
+                            kl = calibrate_kl_from_mse(mse, temperature=error_budget.temperature,
+                                                       hessian_trace=curvature[sp.idx])
+                            if mse > max_rmse_u ** 2 or kl > error_budget.max_total_kl:
+                                continue
                             pair = choice.bilinear_pair or evaluate_bilinear_pair(
                                 s_in.codec, wc_cand, node_arch=node, m=sp.m, n=sp.n, k=sp.k)
                             bpair = dc_replace(pair, coupled_mse=mse, coupled_snr_db=-10*math.log10(max(mse, 1e-30)),

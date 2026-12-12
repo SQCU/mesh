@@ -6,7 +6,7 @@ from dataclasses import dataclass, replace
 from enum import IntEnum, StrEnum
 from typing import TYPE_CHECKING
 
-from .operation_types import CollectiveAlgebra, GainMode, MonoidKind, PointwiseKind, RewriteOp, ScanDirection, TransportKind
+from .operation_types import ActivationKind, CollectiveAlgebra, GainMode, MonoidKind, PointwiseKind, RewriteOp, ScanDirection, TransportKind
 
 if TYPE_CHECKING:
     import torch
@@ -328,9 +328,9 @@ class NodeAnnotations:
     vc_id: int | None = None
     weight_dtype: torch.dtype | None = None
     wire_mode: CodecExpr | None = None
-    act: str | None = None
+    act: ActivationKind | None = None
     act_hi_edge: str | None = None
-    act_kind: str | None = None
+    act_kind: ActivationKind | None = None
     act_scale_edge: str | None = None
     activation: str | None = None
     attention_kind: str | None = None
@@ -380,6 +380,10 @@ class NodeAnnotations:
     split_partial_edge_map: tuple[tuple[str, str], ...] | None = None
 
     def __post_init__(self) -> None:
+        if self.act is not None:
+            object.__setattr__(self, "act", ActivationKind(self.act))
+        if self.act_kind is not None:
+            object.__setattr__(self, "act_kind", ActivationKind(self.act_kind))
         if self.epilogue_ops:
             object.__setattr__(self, "epilogue_ops", tuple(PointwiseKind(e) if isinstance(e, str) else e for e in self.epilogue_ops))
         if self.epilogue_op_kinds:

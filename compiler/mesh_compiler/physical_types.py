@@ -136,3 +136,17 @@ class MegaBinding:
     role: MegaBindingRole
     slot: int
     symbol: str = ""
+
+
+class BufferPurpose(StrEnum):
+    SPLITK_PARTIAL = "splitk_partial"
+    C2_CHUNK_A = "c2_chunk_a"
+    C2_CHUNK_B = "c2_chunk_b"
+    SPLITKV_PARTIAL = "splitkv_partial"
+    SPLITKV_LSE = "splitkv_lse"
+    GATE_UP_SCRATCH = "gate_up_scratch"
+    FA4_LSE = "fa4_lse"
+    SPARSE_TILE_TASKS = "sparse_tile_tasks"
+    SPARSE_INDIRECT_ARGS = "sparse_indirect_args"
+    SPARSE_X_PERM = "sparse_x_perm"
+    SPARSE_SA_PERM = "sparse_sa_perm"

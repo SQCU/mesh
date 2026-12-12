@@ -403,8 +403,11 @@ def emit_activation_seam(
                         return em.i64_add(em.i64_add(off, within), em.zext32(i))
                     return em.linear_offset_i64([(row, k), (start, 1), (i, 1)])
 
+                per_lane = _lane_block_values(st, simd_width)
+                pairs = st.stratum_kind == StratumKind.FP16 and per_lane and per_lane % 2 == 0
                 lane_columns = tuple(
-                    em.i32_add("%lane", i * simd_width) for i in range(_lane_block_values(st, simd_width))
+                    em.i32_add(em.i32_mul("%lane", 2), (i//2)*2*simd_width + i%2)
+                    if pairs else em.i32_add("%lane", i*simd_width) for i in range(per_lane)
                 )
                 digits = []
                 base_fields = []
@@ -426,9 +429,8 @@ def emit_activation_seam(
                         (maximum,) = reduce(
                             length, (("max", zero, lambda i: em.air_f32("fast_fabs", x(i))),),
                         )
-                    scale = em.f32_div(maximum, _f32_llvm_hex(_INT8_QMAX if is_residual else limit))
-                    if st.stratum_kind == StratumKind.FP16:
-                        scale = maximum
+                    scale = maximum if st.stratum_kind == StratumKind.FP16 else em.f32_div(
+                        maximum, _f32_llvm_hex(_INT8_QMAX if is_residual else limit))
                     if is_residual:
                         if base_scale_stream[1] == "half":
                             stored = em.op("base_half", f"fptrunc float {scale} to half")
@@ -568,6 +570,21 @@ def emit_activation_seam(
                         store(data, "i8", idx, em.op("packed", f"trunc i32 {byte} to i8"))
                     count = em.op("bytes", f"udiv i32 {em.i32_add(length, lanes-1)}, {lanes}")
                     em.emit_for_loop("%lane", count, simd_width, pack_byte)
+                elif pairs:
+                    load_x, scale, _ = digits[0]
+                    divisor = em.f32_sel(em.f32_cmp("oeq", scale, zero), one, scale)
+                    def pair(x, y):
+                        first = em.op("pair", f"insertelement <2 x float> undef, float {x}, i32 0")
+                        return em.op("pair", f"insertelement <2 x float> {first}, float {y}, i32 1")
+                    scales = pair(divisor, divisor)
+                    for i, j in zip(lane_columns[::2], lane_columns[1::2]):
+                        values = pair(load_x(i), load_x(j))
+                        unit = em.op("unit", f"fdiv <2 x float> {values}, {scales}")
+                        packed = em.op("packed", f"fptrunc <2 x float> {unit} to <2 x half>")
+                        idx = data_index(st, "%row_idx", i)
+                        dst = em.op("dst", f"getelementptr half, half addrspace(1)* %{data}, i64 {idx}")
+                        ptr = em.op("pair_dst", f"bitcast half addrspace(1)* {dst} to <2 x half> addrspace(1)*")
+                        em.emit(f"  store <2 x half> {packed}, <2 x half> addrspace(1)* {ptr}, align 2")
                 elif lane_columns:
                     for i in lane_columns:
                         write(i, ())

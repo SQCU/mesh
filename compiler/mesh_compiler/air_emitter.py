@@ -7,7 +7,7 @@ from .physical_types import StreamBinding, KernelEffects
 
 from .operation_types import ActivationKind, ScalarBinaryOp, ScalarCmpOp, ScalarUnaryOp
 
-from .codec_types import ExecCodomain, ScaleEncoding, StreamRole
+from .codec_types import BufferDtype, ExecCodomain, ScaleEncoding, StreamRole
 
 from .codec_algebra import CodecExpr, ATOM_WIRE_BF16
 
@@ -1169,11 +1169,11 @@ def _emit_nax_pipelined_tg_strata(
         tg_lut_map: Dict[str, str] = {}
         stream_specs: List[Tuple[Any, str, str, int]] = []
         for sp in micro.inputs:
-            if sp.is_scalar or (is_i8 and (sp.role == StreamRole.ROW_SCALE or (sp.role == StreamRole.SCALE and sp.dtype != "u8" and not uses_blk_sc))):
+            if sp.is_scalar or (is_i8 and (sp.role == StreamRole.ROW_SCALE or (sp.role == StreamRole.SCALE and sp.dtype != BufferDtype.U8 and not uses_blk_sc))):
                 continue
             if is_i8 and sp.role == StreamRole.LUT:
                 ir_ty, eb = "i8", 1
-                n_el = 16 if (sp.dtype == "f32" and int(sp.block_bytes) == 64) else max(1, int(sp.block_bytes))
+                n_el = 16 if (sp.dtype == BufferDtype.F32 and int(sp.block_bytes) == 64) else max(1, int(sp.block_bytes))
                 bb_eff = n_el
             else:
                 _mty, ir_ty, eb = _AIR_DT_MAP.get(sp.dtype, ("u8", "i8", 1))
@@ -2110,7 +2110,7 @@ class AirModuleBuilder:
             for _ks, _kl, micro, wpfx in eff_strata:
                 st_blk_sc = is_i8 and _micro_needs_i8_blk_scale(micro)
                 for sp in micro.inputs:
-                    if sp.is_scalar or (is_i8 and (sp.role == StreamRole.ROW_SCALE or (sp.role == StreamRole.SCALE and sp.dtype != "u8" and not st_blk_sc))):
+                    if sp.is_scalar or (is_i8 and (sp.role == StreamRole.ROW_SCALE or (sp.role == StreamRole.SCALE and sp.dtype != BufferDtype.U8 and not st_blk_sc))):
                         continue
                     mty = "i8" if (is_i8 and sp.role == StreamRole.LUT) else _AIR_DT_MAP.get(sp.dtype, ("u8", "i8", 1))[0]
                     dyn_args_list.append(("buf_r", mty, f"{wpfx}{sp.name}"))
