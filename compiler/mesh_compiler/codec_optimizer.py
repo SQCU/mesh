@@ -21,6 +21,7 @@ from .codec_algebra import (
     KVCacheCodec, LogRangeCode, NoFeasiblePlanError, OrthoBasis, OrthoKind, RecurrentCarryCodec,
     ScaleFmt, TensorMoments,
 )
+from .eager_guard import allow_compiler_frontend
 from .codec_micro_ir import lower_codec_expr
 from .hardware_model import ClusterGraph, HwOperand, M5_ULTRA_NODE, NodeArch, derive_cut_comm_cost
 
@@ -1888,18 +1889,23 @@ def measure_2d_operand_moments(
     return tm, ch_norms
 
 
+@allow_compiler_frontend("codec_optimizer.measure_nax_contraction_moments")
 def measure_nax_contraction_moments(
     activation: torch.Tensor, weight: torch.Tensor, node: Any, *, reference: torch.Tensor | None = None,
 ) -> TensorMoments:
     """Measure reconstructed products, retaining norms for arbitrary K-block assignments."""
-    from .eager_guard import allow_compiler_frontend
 
     a, w = activation.detach().float(), weight.detach().float()
     k = w.shape[-1]
     a = a.reshape(-1, k)
-    with allow_compiler_frontend("codec_optimizer.measure_nax_contraction_moments"):
-        baseline = a.double() @ w.double().T
-    y = baseline if reference is None else reference.detach().double().reshape(a.shape[0], w.shape[0])
+    large = a.numel() * w.shape[0] >= 1_000_000
+    device = torch.device("mps" if large and torch.backends.mps.is_available() else "cpu")
+    dtype = torch.float32 if large else torch.float64
+    # Preserve the channel ordering even when close energies tie in FP32.
+    energy = a.cpu().double().square().mean(dim=0) * w.cpu().double().square().mean(dim=0)
+    baseline = a.cpu().double() @ w.cpu().double().T
+    a, w = a.to(device), w.to(device)
+    y = baseline if reference is None else reference.detach().cpu().double().reshape(a.shape[0], w.shape[0])
     y_energy = float(y.square().sum())
 
     def rel_mse(error):
@@ -1911,20 +1917,24 @@ def measure_nax_contraction_moments(
     i8 = node.primary_cu.mma_for(ca.HwOperand.I8)
     blocks = [layout[0] for layout in ca.INT8_SCALE_LAYOUTS.values() if layout[0]]
     block = math.lcm(i8.tile_k, math.gcd(*blocks)) if i8 else node.primary_cu.mma_for(ca.HwOperand.BF16).tile_k
-    energy = a.double().square().mean(dim=0) * w.double().square().mean(dim=0)
     perm = energy.argsort(descending=True, stable=True)
-    a_perm, w_perm = a.index_select(-1, perm), w.index_select(-1, perm)
+    identity = torch.equal(perm, torch.arange(k))
+    if identity:
+        a_perm, w_perm = a, w
+    else:
+        indices = perm.to(device)
+        a_perm, w_perm = a.index_select(-1, indices), w.index_select(-1, indices)
 
     def error_factors(a_in, w_in, codec):
         if isinstance(codec, ca.ResidualCode):
             a0, ac, ra = bilinear_i8_operand_components(a_in, codec, activation=True)
             w0, wc, rw = bilinear_i8_operand_components(w_in, codec)
-            a0, ac, ra, w0, wc, rw = (x.double() for x in (a0, ac, ra, w0, wc, rw))
-            da, dw = a_in.double() - a0, w_in.double() - w0
+            a0, ac, ra, w0, wc, rw = (x.to(dtype) for x in (a0, ac, ra, w0, wc, rw))
+            da, dw = a_in.to(dtype) - a0, w_in.to(dtype) - w0
             terms = ((a0, dw - rw), (da - ra, w0), (da, dw), (a0 - ac, rw), (ra, w0 - wc))
         else:
             if isinstance(codec, ca.OzakiCrtCode):
-                aq, wq = (pack_ozaki_iii_2d(x, codec)[0] for x in (a_in, w_in))
+                aq, wq = (pack_ozaki_iii_2d(x.cpu(), codec)[0].to(device) for x in (a_in, w_in))
             elif isinstance(codec, ca.MixedRadixPack):
                 block_k = ca.INT8_SCALE_LAYOUTS[codec.scale_fmt][0] or a_in.shape[-1]
                 _, _, aq = _quantize_block_mr(a_in, codec.q_a_max, block_k)
@@ -1932,8 +1942,8 @@ def measure_nax_contraction_moments(
                 if codec.unsigned_intra_block:
                     # The affine contribution uses the original activation block sum.
                     bias = scales[1].repeat_interleave(block_k, dim=-1)[:, :wq.shape[-1]]
-                    return ((a_in.double() - aq.double(), w_in.double() - bias.double()),
-                            (aq.double(), w_in.double() - wq.double()))
+                    return ((a_in.to(dtype) - aq.to(dtype), w_in.to(dtype) - bias.to(dtype)),
+                            (aq.to(dtype), w_in.to(dtype) - wq.to(dtype)))
             elif isinstance(codec, ca.OrthoWrap):
                 a_in, w_in = (fwht64_antithetic_torch(x, depth_idx=0, inverse=False) for x in (a_in, w_in))
                 aq = a_in.bfloat16().float()
@@ -1941,35 +1951,64 @@ def measure_nax_contraction_moments(
             else:
                 aq, wq = (_quantize_atom_2d(x, ca._ATOM_KIND_TO_ID[codec.kind], scale_fmt=fmt, emit_streams=False)[0]
                           for x, fmt in ((a_in, _activation_scale_format(codec.scale_fmt)), (w_in, codec.scale_fmt)))
-            a_in, w_in, aq, wq = (x.double() for x in (a_in, w_in, aq, wq))
+            a_in, w_in, aq, wq = (x.to(dtype) for x in (a_in, w_in, aq, wq))
             terms = ((a_in - aq, w_in), (aq, w_in - wq))
         return terms
 
     def contract_error(terms, start=0, end=k):
         return sum(left[:, start:end] @ right[:, start:end].T for left, right in terms)
 
+    def rounded_product(error, intervals):
+        reconstruction = (baseline - error.cpu()).float()
+        if large and intervals:
+            # Re-evaluate dots adjacent to a BF16 rounding midpoint before the
+            # FP32 -> BF16 cast. One flipped output can dominate a small MSE.
+            bits = reconstruction.view(torch.int32)
+            distance = ((bits & 0xffff) - 0x8000).abs()
+            rows, cols = torch.where(distance <= 64)
+            for rr, cc in zip(rows.split(256), cols.split(256)):
+                if rr.numel():
+                    r, c = rr.to(device), cc.to(device)
+                    exact = torch.zeros_like(baseline[rr, cc])
+                    for start, end, terms in intervals:
+                        for left, right in terms:
+                            l = left[:, start:end].index_select(0, r).cpu().double()
+                            v = right[:, start:end].index_select(0, c).cpu().double()
+                            exact += (l * v).sum(-1)
+                    reconstruction[rr, cc] = (baseline[rr, cc] - exact).float()
+        return reconstruction
+
+    def block_mse(terms):
+        def gram(factors):
+            rows = factors[0].shape[0]
+            columns = [torch.nn.functional.pad(x, (0, -k % block)).reshape(rows, -1, block)
+                       for x in factors]
+            matrix = torch.cat(columns, dim=-1).transpose(0, 1).contiguous()
+            return matrix.transpose(1, 2).bmm(matrix)
+
+        left, right = zip(*terms)
+        energies = (gram(left) * gram(right)).sum(dim=(1, 2)).clamp_min(0).tolist()
+        return tuple(e / y_energy if y_energy else (math.inf if e else 0.0) for e in energies)
+
     measured, measured_bf16, measured_blocks, unrepresentable = [], [], [], []
-    with allow_compiler_frontend("codec_optimizer.measure_nax_contraction_moments"):
-        for codec in pool:
-            try:
-                terms = error_factors(a, w, codec)
-            except ScaleRepresentabilityError:
-                unrepresentable.append(codec.label())
-                continue
-            reconstruction = (baseline - contract_error(terms)).float()
-            measured.append((codec.label(), rel_mse(y - reconstruction.double())))
-            measured_bf16.append((codec.label(), rel_mse(y - reconstruction.bfloat16().double())))
-            if isinstance(codec, ca.OrthoWrap) or (
-                isinstance(codec, ca.MixedRadixPack) and codec.scale_fmt != ScaleFmt.BLK64_FP32
-            ):
-                continue
-            try:
-                ordered = error_factors(a_perm, w_perm, codec)
-            except ScaleRepresentabilityError:
-                continue
-            measured_blocks.append((codec.label(), tuple(
-                rel_mse(contract_error(ordered, start, start + block)) for start in range(0, k, block)
-            )))
+    for codec in pool:
+        try:
+            terms = error_factors(a, w, codec)
+        except ScaleRepresentabilityError:
+            unrepresentable.append(codec.label())
+            continue
+        reconstruction = rounded_product(contract_error(terms), ((0, k, terms),))
+        measured.append((codec.label(), rel_mse(y - reconstruction.double())))
+        measured_bf16.append((codec.label(), rel_mse(y - reconstruction.bfloat16().double())))
+        if isinstance(codec, ca.OrthoWrap) or (
+            isinstance(codec, ca.MixedRadixPack) and codec.scale_fmt != ScaleFmt.BLK64_FP32
+        ):
+            continue
+        try:
+            ordered = terms if identity else error_factors(a_perm, w_perm, codec)
+        except ScaleRepresentabilityError:
+            continue
+        measured_blocks.append((codec.label(), block_mse(ordered)))
     block_errors = dict(measured_blocks)
 
     @lru_cache(maxsize=2)
@@ -1979,14 +2018,17 @@ def measure_nax_contraction_moments(
     @cache
     def measure_split(intervals, bf16_output):
         with allow_compiler_frontend("codec_optimizer.measure_nax_contraction_split"):
-            error = torch.zeros_like(y)
+            error = torch.zeros_like(y, device=device, dtype=dtype)
+            factors = []
             for start, length, codec in intervals:
                 label = codec.label()
                 blocks = block_errors[label][start // block:(start + length + block - 1) // block]
                 if not any(blocks):
                     continue
-                error += contract_error(split_factors(codec), start, start + length)
-            reconstruction = (baseline - error).float()
+                terms = split_factors(codec)
+                factors.append((start, start + length, terms))
+                error += contract_error(terms, start, start + length)
+            reconstruction = rounded_product(error, factors) if bf16_output else (baseline - error.cpu()).float()
             if bf16_output:
                 reconstruction = reconstruction.bfloat16()
             return rel_mse(y - reconstruction.double())
