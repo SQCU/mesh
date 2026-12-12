@@ -84,3 +84,26 @@
   - [ ] Verify compute-bound performance. At M=64, fixed unsorted FP16 block-64 + INT8 block-64 splits of 3584/512 Flat and 1024/3072 Heavy yielded 15.25 and 10.25 weight bpe. FP32 outputs scored 54.21307576282791 and 48.545826293698376 dB at 88.333 and 165.75 GPU µs. BF16 outputs scored 51.843966193374946 and 47.851069387159384 dB at 87.167 and 85.667 GPU µs. M5 Ultra harmonic compute ceilings of 111.8481 and 167.77216 TF/s exclude packing and scale work. No M=2048 run or fleet certification.
 - [ ] **B3 (Live 5-Node TB5 Certification & Independent `gpt-6.3-astra` Sign-Off — closes Checklists 09, 10, 11):**
   Push `B1+B2`, fast-forward all 5 TB5 hosts cleanly via git, mint clean `74/74 OK` (`git_dirty=False`) TB5 certificates on `studio-1` + `m4-mini` confirming BF16 honestly scores `~51 dB` on true uncorrupted signals while `auto54` beats BF16 on rate, distortion (`>= 54 dB`), AND throughput (with zero `.double(`, zero `torch.randn`, zero watchdog panics, single-digit `PERSISTENT_ICB` collective overhead), and complete independent `gpt-6.3-astra` review signing `[X]` across Checklists 09 (`R1`–`R5`), 10 (`F1`–`F3`), and 11 (`B1`–`B3`).
+
+## P-CLOSE · 2026-12-12
+
+Implementation `f6998d31655a1971e5ee8841f0fdcf69adfeda9a` on `main`. B1 and B2 await independent review. The live performance and rate goals remain open.
+
+Ran inline `PYTHONPATH=compiler:bin:/tmp ~/vllm/.venv/bin/python -Bu -` calling `_certify_single_program` on M5 Max with seed offset 0 and five trials. The linear program used FP32 sources, BF16 output and a 0.001995 relative RMSE budget. Heavy inputs put 95% of operand energy in 256 channels. Wall times are ordinary medians. Default BF16 transport exposed no GPU counters.
+
+| Shape and input | Codec | dB | Budget | Weight bpe | Effective bpe | GPU µs | Wall µs |
+|---|---|---:|---|---:|---:|---:|---:|
+| 64 × 128 × 4096 flat | bf16 | 51.04065 | false | 16 | 19.969 | — | 48.375 |
+| 64 × 128 × 4096 flat | auto54 | 54.90450 | true | 15.145 | 18.952 | 158.667 | 148.125 |
+| 64 × 128 × 4096 heavy | bf16 | 51.26780 | false | 16 | 19.969 | — | 48.583 |
+| 64 × 128 × 4096 heavy | auto54 | 55.43576 | true | 8.648 | 14.321 | 74.333 | 79.875 |
+| 512³ flat | bf16 | 50.70805 | false | 16 | 20.000 | — | 52.458 |
+| 512³ flat | auto54 | 55.38636 | true | 16.125 | 20.023 | 31.333 | 36.875 |
+
+The flat split used 3,200 FP16 block-128 and 896 I2 residual channels. Heavy used 256 I4 residual and 3,840 INT8 block-128 channels. The cube used FP16 block-128. A separate 11-trial BF16 run forced direct command buffers in memory to obtain GPU timestamps. GPU/wall medians in the same shape order were 67.750/249.459, 67.542/272.416 and 76.000/280.875 µs. Different transports prevent a direct comparison of those GPU times with the default auto54 runs.
+
+The roofline now prices repeated tile reads, scale batching, unpack address arithmetic, synchronization, product dependencies and activation encoding. The modeled I4 residual was 13.2054 µs versus 10.9641 µs for a permuted 3584/512 FP16/INT8 block-64 split. Those estimates remain optimistic. After pairwise half packing and removal of the final redundant scale barrier, fixed unsorted splits measured 87.875 GPU µs and 51.8440 dB on flat 3584/512 and 78.667 GPU µs and 47.8511 dB on heavy 1024/3072. Neither met 54 dB.
+
+The external `/tmp/s3eng.py` modeled M4 Pro at 64 × 128 × 256. NAX, ANE and SME2 yielded 51.071106, 51.047139 and 51.071106 dB for BF16 and 44.941691, 44.921542 and 44.941691 dB for row INT8. The coprocessor path measures operand error with separate Grams. ANE uses the native scale normalization and FP16 conversions. Accumulation and output rounding use an analytic model. `clang++ -std=c++17 -fobjc-arc -fsyntax-only rdma/mesh-as4-ane.mm` passed. No physical ANE or SME2 execution was measured.
+
+- [ ] Reach less than 16 effective bpe on flat and cube, and verify throughput and latency on the large shape. See Checklist 10 for calibration and memory results.

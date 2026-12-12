@@ -47,3 +47,24 @@
   - The warm run reused the same source graph, measurement snapshot, solved plan, packed weights, Metal library and pipeline states. It allocated a new executable after closing the first. Warm solve took 1.812167 ms and construction took 7.313375 ms. Clearing only the graph plan retained the measured frontier and yielded 2.612959 ms DP and 6.087500 ms solve. The cached 42-codec price lookup took 0.010500 ms. Local M5 Max M=64, N=128, K=4096 and the live ridge each reproduced identical outputs and native pipeline handles after closing the first graph.
   - [ ] **F2 remaining work.** A fresh measured graph still exceeds the 150 ms DP and cold synthesis targets. Verify first-use hardware pricing and independent review before closure.
 - [ ] **F3 (Live 5-Node TB5 Re-Certification & Independent `gpt-6.3-astra` Sign-Off — closes Checklist 09 R4/R5 & Checklist 10):** Push `F1+F2`, fast-forward all 5 TB5 hosts (`studio-1..3`, `m5ult2`, freshly rebooted `m4-mini`), verify `cold_synthesis_ms` / `calibration_ms` / `warm_compile_ms` collapse on live M5 Ultra with bounded wired memory (zero watchdog panics!), mint BOTH clean `74/74 OK` (`git_dirty=False`, zero-FP64, zero-reference-dtype) TB5 certificates (`studio-1` + `m4-mini`) verifying `> 104.86 TF/s` `~55.6 dB` BlockSplit and single-digit `PERSISTENT_ICB` collective overhead, and complete independent `gpt-6.3-astra` sign-off review (`author ≠ reviewer`) marking Checklist 09 (`R1`–`R5`) and Checklist 10 (`F1`–`F3`) `[X]`.
+
+## P-CLOSE · 2026-12-12
+
+Implementation `f6998d31655a1971e5ee8841f0fdcf69adfeda9a` on `main`. F1 and F2 await independent review. F1 performance remains open.
+
+For each operand, quantization now runs in row order. File-backed panels feed two FP32 Grams and reusable staging storage. A complete ordered panel can supply an aligned subinterval. Only block sums and diagonal statistics return from the Gram computation. The host stores the requested FP32 covariance rectangle and sums requested cells with `math.fsum`. The interval calculation includes absolute slack based on 2⁻¹²⁶, paired norms and diagonal maxima. It rounds endpoints outward with `math.nextafter`.
+
+Inline rational checks on CPU and MPS enclosed the sorted INT8 errors at K = 64, 128 and 1024. With pairs of 1 and 2⁻¹⁴⁰, the BF16 relative error 5.14756e-85 fell inside [0, 2.45951e-17]. Uniform 2⁻¹⁴⁰ and 2⁻⁴⁰ inputs returned [0, ∞] when the signal lower bound vanished. These checks cover examples and do not establish a general proof for the device reduction implementation.
+
+Used inline `_certify_single_program` as in Checklist 11. The total includes deferred covariance calls. A background sampler read MPS memory every 2 ms and `vm_stat` every tenth sample from calibration entry through the first solve. The wired measurement includes other system activity. All memory columns give sampled peak deltas in MiB.
+
+| M × N × K | Input | Setup ms | Total calibration ms | MPS live | MPS driver | System wired |
+|---|---|---:|---:|---:|---:|---:|
+| 64 × 128 × 4096 | Flat | 132.802500 | 35437.656446119945 | 7.042 | 58.750 | 517.734 |
+| 64 × 128 × 4096 | Heavy | 45.136916 | 28609.022802127583 | 7.042 | 18.594 | 1696.297 |
+| 512 × 512 × 512 | Flat | 49.163750 | 3909.458002934116 | 9.629 | 34.406 | 42.297 |
+
+- [ ] Reduce the remaining K-space work and verify the wired cap. At K = 4096 the local pool has 47 split strata. With 64-wide blocks and a 915-element panel edge, the sorted self-Grams alone require 10,408 matrix updates at 64 × 128. At 2048 × 4096 the same loop bounds imply 41,632 updates and 38.284 TFLOP before cross-codec terms. These are arithmetic counts. The large case was not run because the controller limits of less than 20 MiB and 2 seconds could not be guaranteed.
+- F2 used an external temporary capability DB and a real `MetalDevice` with disk caching disabled. Repeated calls returned the same control pipeline set. Changing an ABI feature under the same key produced a second set. Mutating the resolved feature dictionary in place also invalidated the cache.
+
+Inline seed-9 CPU and MPS comparisons on 19 × 21 × 2048 for FP16/INT8 block-64 cuts at 64, 512, 960 and 1984 gave a maximum relative difference of 8.683e-8 in the split MSE. These exercised cropped panels across multiple tile boundaries.
