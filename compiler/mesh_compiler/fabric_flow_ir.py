@@ -673,6 +673,19 @@ class StratumPlacementPlan:
     assignments: tuple[StratumRankAssignment, ...]
     merge_comm_us: float; partitioned_est_us: float; uniform_est_us: float
     use_partitioned: bool; speedup: float; total_ranks: int
+    partitioned_candidate: tuple[StratumRankAssignment, ...] = ()
+    bound_collective: CollectiveExecutionPlan | None = None
+    rank_intervals: tuple[tuple[int, int, int], ...] = ()
+
+    def rank_columns(self, participant: int):
+        """Intersect the selected contiguous K shards with each codec permutation."""
+        for nid, lo, hi in self.rank_intervals:
+            if nid == participant:
+                for a in self.assignments:
+                    start = max(lo - a.k_start, 0)
+                    end = min(hi - a.k_start, a.k_width)
+                    if start < end:
+                        yield a, a.source_columns[start:end]
 def _round_robin_partner(group_size: int, round_idx: int, pos: int) -> Optional[int]:
     g, t, p = int(group_size), int(round_idx), int(pos)
     if g <= 1: return None
@@ -2030,6 +2043,7 @@ def solve_mixed_stratum_tp_plan(
     op_chain: Sequence[tuple[Any, str]] = (),
     max_wire_kl: float = 0.01,
     elem_bytes: int = 2,
+    bound_collective: CollectiveExecutionPlan | None = None,
     wire_expr: CodecExpr | None = None,
 ) -> StratumPlacementPlan:
     """Compare uniform TP to contiguous rank groups over disjoint K intervals.
@@ -2101,13 +2115,31 @@ def solve_mixed_stratum_tp_plan(
         node_arches=arches, dma_caps=dma_caps, collective_kind="allreduce", wire_codec=uni_wc, wire_codec_expr=wire_expr,
     ) if ws >= 2 else None
     uni_us = float(uni_cplan.est_us) if uni_cplan is not None else uni_comp
+    # Shard counts are indexed by original participant, including zeros.
+    # A global K plan can address this codec only in the same coordinate space.
+    counts = tuple(c for c in getattr(bound_collective, "rank_shard_counts", ()) if c)
+    spans = ()
+    if len(counts) == ws and sum(counts) == k:
+        from itertools import accumulate
+        spans = tuple((nid, end-count, end)
+                      for nid, count, end in zip(pn, counts, accumulate(counts), strict=True))
+    if spans:
+        def costs_for_span(nid, lo, hi):
+            for (start, width, _), (_, _, codec, _, structure) in zip(intervals, stratum_meta, strict=True):
+                extent = min(start+width, hi) - max(start, lo)
+                yield derive_local_linear_cost(arches.get(nid, ref_arch), structure, m, n, extent,
+                    basis_hoisted=bool(codec.unwrap_transforms().ortho_bases)).time_us if extent > 0 else 0.0
+        costs = max((tuple(costs_for_span(*span)) for span in spans), key=sum)
+    else:
+        divisor = ws if bound_collective is None else 1
+        costs = max((tuple(local_cost(i, nid, divisor) for i in range(S)) for nid in pn), key=sum)
+    reduction = bound_collective if bound_collective is not None else uni_cplan
+    comm = max(0.0, reduction.est_us - sum(costs)) if reduction is not None else 0.0
+    uniform = tuple(assignment(i, pn, uni_wc, costs[i], comm if i == S-1 else 0.0,
+                               reduction if i == S-1 else None) for i in range(S))
     if S <= 1 or ws < S:
-        # All ranks evaluate all strata, then share a single reduction.
-        slowest = max(pn, key=lambda nid: sum(local_cost(i, nid, ws) for i in range(S)))
-        uniform = tuple(assignment(i, pn, uni_wc, local_cost(i, slowest, ws),
-                                   max(0.0, uni_us - uni_comp) if i == S-1 else 0.0,
-                                   uni_cplan if i == S-1 else None) for i in range(S))
-        return StratumPlacementPlan(uniform, 0.0, round(uni_us, 4), round(uni_us, 4), False, 1.0, ws)
+        return StratumPlacementPlan(uniform, 0.0, round(uni_us, 4), round(uni_us, 4), False, 1.0, ws,
+                                    bound_collective=bound_collective, rank_intervals=spans)
 
     # Order participants along fabric ring so contiguous slices minimize cut hops
     perm_nids, _ = solve_fabric_rank_permutation(fabric, participants)
@@ -2150,9 +2182,11 @@ def solve_mixed_stratum_tp_plan(
     merge_bytes = float(out_elems) * uni_wr
     merge_us = (link_lat + (merge_bytes / (link_bw * 1e3))) * float(max(0, S - 1))
     part_us = best_ms + merge_us
-    use_part = part_us < uni_us - 1e-6
+    use_part = bound_collective is None and part_us < uni_us - 1e-6
     speedup = round(uni_us / max(part_us, 1e-6), 4)
-    return StratumPlacementPlan(best_asgn, round(merge_us, 4), round(part_us, 4), round(uni_us, 4), use_part, speedup, ws)
+    return StratumPlacementPlan(best_asgn if use_part else uniform, round(merge_us, 4),
+                                round(part_us, 4), round(uni_us, 4), use_part, speedup, ws,
+                                best_asgn, bound_collective, spans)
 
 
 def solve_stage_participant_subset(

@@ -3762,6 +3762,7 @@ def _solve_collective_plans_into_ledger(
                 pwc_ex, m=rows, n=cols, k=int(prod_op.tile_program.k), fabric=eff_fab,
                 participants=active_parts, node_arches=peer_arches, dma_caps=eff_caps,
                 max_wire_kl=max_wire_kl, elem_bytes=elem_b, wire_expr=best_expr,
+                bound_collective=cexec,
             )
             ledger = ledger.with_property("mixed_stratum_tp_plan", op.op_id, sp_plan, producer="fabric_flow_ir.solve_mixed_stratum_tp_plan", consumer_scope=SCOPE_EXECUTION_BACKEND, derived_from=(("collective_execution", op.op_id),), allow_refine=True)
         if best_fused and prod_op is not None and cexec.stages and (len(cexec.stages) == 1 or (int(cexec.stages[0].tx_row_offset) == 0 and int(cexec.stages[0].shard_bytes) == in_b)):
