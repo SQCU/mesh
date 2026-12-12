@@ -45,7 +45,37 @@
   - Ran `s2ops.py`, `s2part.py`, `s2extract.py` and `s2code.py` with the same interpreter. Checked FWHT and RoPE cancellation, relative RoPE dots, gather commutation with quantization and softcap, and gather/reduce-scatter fusion. All 55 collective forms lifted and extracted. All 18 partition checks passed under neutral and misleading names. AD generated both contraction gradients, SiLU and sum gradients, and the three collective pullbacks.
   - Simulated two- and four-rank TB5 plans covered allreduce, reducescatter, allgather and ordered scan cut exchange. Compiled five multi-peer Metal await modes and verified the cross-language ABI. Generated AIR and SM120 sources for pointwise, scan, normalization and representation conversion, plus CUDA sources for seven monoid folds and BF16, FP8 and NVFP4 tensor-core GEMMs. No live multi-node, CUDA, ANE or SME2 execution or fleet ledger update was performed.
 
-- [ ] **S3 (Typed IR Annotation Records, Name-Independent Scheduling & Alpha-Renaming Invariance — `gpt-6.3-astra`):**
+- [\] **S3 (Typed IR Annotation Records, Name-Independent Scheduling & Alpha-Renaming Invariance — `gpt-6.3-astra`):**
   1. Replace semantic `IRNode.attrs` / `dict(op.attrs)` string-keyed bags (`split_stage`, `epilogue_op_kinds`, `ad_phase`, `wire_codec`, `monoid_kind`, `weight_codec`, `gain_mode`, `indirect_grid_edge`, `cta_traversal`, etc.) with typed annotation records and `tuple[EpilogueOp, ...]` / `SplitReduction` / `ADPhase` / `RematerializationPlan`.
   2. Delete `air_megakernel.py:2013–2020` kernel-name `"seam"`/`"_oz3"` substring swizzle dispatch (replace with typed `TraversalSpec`), delete `page_table_ir.py:466` buffer-ID prefix slab ownership (replace with typed `BufferRef`), replace `hardware_model.py`/`tile_morphism_ir.py` string mapping/memory-model/engine dispatches with enums, and replace `bin/mesh_pareto_dist.py:403–404` hardcoded `"w0"`/`"y"` witness lookups with typed graph port handles (`ProgramExpr` + opaque `NodeId`/`EdgeId`).
   3. Verify the **Alpha-Renaming Invariance Criterion** programmatically (arbitrarily renaming nodes, edges, buffers, codec labels, and kernel symbols yields identical feasible sets, Pareto frontiers, error certificates, adjoints, collective schedules, and lowered math!) and obtain independent `gpt-6.3-astra` `[X]` sign-off.
+
+  Implementation `b09065a6d9b8a933b73126617f1264c9eaf8877c` on `main`, checked December 12, 2026. Independent review pending.
+
+  | Python AST measure | S2 compiler | S3 compiler | S2 bin | S3 bin |
+  |---|---:|---:|---:|---:|
+  | Named annotation receiver calling `.get` | 308 | 0 | 0 | 0 |
+  | Receiver spelled exactly `attrs` or ending in `.attrs` | 288 | 0 | 0 | 0 |
+  | Comparisons containing a string literal | 1,160 | 940 | 247 | 165 |
+
+  The baseline was `5728dd736`. Each count covers top-level Python files in `compiler/mesh_compiler` or `bin`. The first row counts calls on a variable whose name contains `attrs` or a field named `attrs`. The last row counts each `ast.Compare` containing a string constant once. The S2 audit found zero string switches in the tracked operation, collective, monoid, role and await comparisons and zero operation substring exclusions. The codec audit found no interior parser calls or direct label comparisons in the mathematical passes. Source scans found zero `dict(op.attrs)`, kernel seam/Ozaki swizzle tests, slab-prefix ownership tests, literal distributed witness bindings, double or float64 use, Gaussian inputs or explicit BF16 input casts.
+
+  **Local Metal alpha-renaming.** The driver renamed input graph nodes, edges and parameter bindings before solving. It assigned misleading display labels per codec value and rewrote AIR entry points and every device and constant pointer formal in their signatures and bodies before compilation. Names alternated between `seam__oz3_bf16_rope_mamba_w0_y_` and `scatter_flash_lin0_` with distinct suffixes. It compared feasible output states, allocation options and costs, codec and tile frontiers, e-class partitions and payloads, rewrite rules, connectivity, AD phases, chosen plans, edge ownership and offsets, emitted traversal specs, dispatch geometry, error certificates and raw output bytes. Certificate source IDs were inverse-renamed before restoring canonical order.
+
+  | Graph | Codec candidates → frontier | Kernels | Pointer formals | SHA-256 shared by both outputs |
+  |---|---:|---:|---:|---|
+  | Auto54 flat 64×128×4096 | 4526 → 95 | 3 | 44 | `4833ee74b9b6a8e44ee3abcc9c936a745f1c90cc6b6119a112a52e416873100c` |
+  | Auto54 heavy tail 64×128×4096 | 5465 → 39 | 3 | 34 | `bb7be37776d8125d8b2080d44599b8467dc97956e5d034267ef2d343b1a6a63b` |
+  | Auto54 256³ | 101 → 14 | 3 | 34 | `101a4dfb39bf5b810ef993fd464d94bf2b244f2bc945f15678f19315d0731123` |
+  | RMSNorm, SiLU and two contractions | — | 6 | 19 | `c9e0799caee92b192d68f8b9abffb8b08b94f47620f1f3b21969a8acd4e054c5` |
+  | Orthogonal wrap and inverse RoPE pair | — | 9 | 24 | `051c8da101972c83a0fd7e1f3a54233b264c00e4a4c52adbe7d20c918364f64e` |
+  | SiLU adjoint | — | 5 | 13 | `f2e40c481dfac2a66fddc16088fd5470ac5b7243ac7f16a2ba4fe73cfcaeab10` |
+  | Linear input adjoint | — | 4 | 10 | `2fa355d04da2fe1820aaa5159fa596eaa2cd283f354b43e32abe0dc9ce9aedd5` |
+
+  All six collective execution records matched under renaming for all-reduce, reduce-scatter and all-gather at two and four modeled TB5 ranks. A page-table collision case using `__wave_slab__` as a program ID preserved all four offsets, one physical slab and 24,576 total bytes.
+
+  The 27 Metal matrix observations plus six I2 observations matched the saved S2 reports exactly. All 58 reference graphs built with FP32 inputs and parameters. Integer Garner checks at m = 5, 6, 9 gave FP32 relative errors of 8.282309e−8, 6.537882e−8 and 7.405669e−8. The modeled M4 Pro retained BF16 and INT8-row candidates for ANE and SME2. Other checks covered 18 partition cases, 55 collective extractions, five multi-peer Metal kernels, SM120 ABI and CUDA generation including dense, FP8 and NVFP4 tensor cores.
+
+  Temporary drivers ran outside the repository with `PYTHONPATH=compiler:bin:/tmp ~/vllm/.venv/bin/python -Bu /tmp/s3proof.py F` and arguments `H C D E A` separately, plus `s3dx.py L`, `s3dist.py`, `s3page.py`, `s1matrix.py`, `s3i2.py`, `s1g.py`, `s1gb.py`, `s3eng.py`, `s1ref.py`, `s2ops.py`, `s2part.py`, `s2extract.py`, `s2code.py`, `s3before.py`, `s3auditdone.py` and `s2audit.py`. Also ran `ruff check --no-cache --select F821,F811 compiler/mesh_compiler bin/mesh_pareto_dist.py bin/mesh-pareto-certify.py` and `git diff --cached --check`.
+
+  **Scope and open issues.** These are finite checks. The driver kept logical ABI keys fixed and compared compiler-generated intermediate identifiers by structure. Some tile metadata and target ABI lookups remain string-keyed. The distributed checks exercised plans locally. SM120 execution and fleet certification were outside this run. A separate linear backward experiment requesting both input and weight gradients hit the same unsupported FP32 NAX operand on the starting branch and the edited tree (`s3adcompare.py main` and `s3adcompare.py tree` before the implementation commit). Its weight-gradient output remains unverified.
