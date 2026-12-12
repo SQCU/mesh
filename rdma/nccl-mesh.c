@@ -83,40 +83,39 @@ static uint16_t bf16_from(float f) {
 static float f8_to(uint8_t v, int e5m2) {
   const int mbits = e5m2 ? 2 : 3, bias = e5m2 ? 15 : 7;
   const int expf = (v >> mbits) & (e5m2 ? 31 : 15), mant = v & ((1 << mbits) - 1);
-  double r;
+  float r;
   if (e5m2 && expf == 31) r = mant ? NAN : INFINITY;
   else if (!e5m2 && expf == 15 && mant == 7) r = NAN;
-  else if (!expf) r = ldexp((double)mant, 1 - bias - mbits);
-  else r = ldexp(1.0 + (double)mant / (1 << mbits), expf - bias);
-  return (float)((v & 0x80) ? -r : r);
+  else if (!expf) r = ldexpf((float)mant, 1 - bias - mbits);
+  else r = ldexpf(1.0f + (float)mant / (1 << mbits), expf - bias);
+  return (v & 0x80) ? -r : r;
 }
 static uint8_t f8_from(float x, int e5m2) {
   const int mbits = e5m2 ? 2 : 3, bias = e5m2 ? 15 : 7;
   const uint8_t s = signbit(x) ? 0x80 : 0;
   if (isnan(x)) return s | 0x7f;
   if (isinf(x)) return e5m2 ? (s | 0x7c) : (s | 0x7f);
-  const double a = fabs((double)x);
+  const float a = fabsf(x);
   if (a == 0) return s;
   int binade;
-  frexp(a, &binade);
+  frexpf(a, &binade);
   int e = binade - 1;
   if (e < 1 - bias) e = 1 - bias;
-  double n = rint(a / ldexp(1.0, e - mbits));
-  if (n >= ldexp(1.0, mbits + 1)) { n /= 2; e += 1; }
+  int n = (int)rintf(ldexpf(a, mbits - e));
+  if (n >= (2 << mbits)) { n /= 2; e += 1; }
   int expf, mant;
-  if (n < ldexp(1.0, mbits)) { expf = 0; mant = (int)n; }
-  else { expf = e + bias; mant = (int)n - (1 << mbits); }
+  if (n < (1 << mbits)) { expf = 0; mant = n; }
+  else { expf = e + bias; mant = n - (1 << mbits); }
   if (e5m2 ? expf >= 31 : (expf > 15 || (expf == 15 && mant == 7))) return e5m2 ? (s | 0x7c) : (s | 0x7f);
   return s | (uint8_t)(expf << mbits) | (uint8_t)mant;
 }
 
 static int floating(ncclDataType_t t) { return t >= ncclFloat16; }
 
-static double load(ncclDataType_t t, const unsigned char *p) {
+static float load_narrow(ncclDataType_t t, const unsigned char *p) {
   switch (t) {
-  case ncclFloat16: { _Float16 h; memcpy(&h, p, 2); return (double)(float)h; }
+  case ncclFloat16: { _Float16 h; memcpy(&h, p, 2); return (float)h; }
   case ncclFloat32: { float f; memcpy(&f, p, 4); return f; }
-  case ncclFloat64: { double d; memcpy(&d, p, 8); return d; }
   case ncclBfloat16: { uint16_t h; memcpy(&h, p, 2); return bf16_to(h); }
   case ncclFloat8e4m3: return f8_to(*p, 0);
   case ncclFloat8e5m2: return f8_to(*p, 1);
@@ -125,21 +124,15 @@ static double load(ncclDataType_t t, const unsigned char *p) {
 }
 
 /* x is a float32 result for the 16- and 8-bit types (computed in float32, as numpy and ml_dtypes do) */
-static void store(ncclDataType_t t, unsigned char *p, double x) {
+static void store_narrow(ncclDataType_t t, unsigned char *p, float x) {
   switch (t) {
-  case ncclFloat16: { _Float16 h = (_Float16)(float)x; memcpy(p, &h, 2); break; }
-  case ncclFloat32: { float f = (float)x; memcpy(p, &f, 4); break; }
-  case ncclFloat64: memcpy(p, &x, 8); break;
-  case ncclBfloat16: { uint16_t h = bf16_from((float)x); memcpy(p, &h, 2); break; }
-  case ncclFloat8e4m3: *p = f8_from((float)x, 0); break;
-  case ncclFloat8e5m2: *p = f8_from((float)x, 1); break;
+  case ncclFloat16: { _Float16 h = (_Float16)x; memcpy(p, &h, 2); break; }
+  case ncclFloat32: { memcpy(p, &x, 4); break; }
+  case ncclBfloat16: { uint16_t h = bf16_from(x); memcpy(p, &h, 2); break; }
+  case ncclFloat8e4m3: *p = f8_from(x, 0); break;
+  case ncclFloat8e5m2: *p = f8_from(x, 1); break;
   default: break;
   }
-}
-
-static double arithmetic(ncclDataType_t t, double a, double b, int combine) {
-  if (t == ncclFloat64) return combine == COMBINE_PROD ? a * b : a + b;
-  return combine == COMBINE_PROD ? (double)((float)a * (float)b) : (double)((float)a + (float)b);
 }
 
 #define INTEGER_LOOP(S, U) do { \
@@ -150,13 +143,13 @@ static double arithmetic(ncclDataType_t t, double a, double b, int combine) {
       case COMBINE_MAX: if (x[i] > d[i]) d[i] = x[i]; break; \
       default: if (x[i] < d[i]) d[i] = x[i]; break; } } while (0)
 
-#define FLOAT_LOOP(S) do { \
+#define FLOAT_LOOP(S, A) do { \
     S *d = (S *)dst; const S *x = (const S *)src; \
     switch (combine) { \
-      case COMBINE_SUM: for (size_t i = 0; i < n; i++) d[i] = (S)((float)d[i] + (float)x[i]); break; \
-      case COMBINE_PROD: for (size_t i = 0; i < n; i++) d[i] = (S)((float)d[i] * (float)x[i]); break; \
-      case COMBINE_MAX: for (size_t i = 0; i < n; i++) if ((float)x[i] > (float)d[i]) d[i] = x[i]; break; \
-      default: for (size_t i = 0; i < n; i++) if ((float)x[i] < (float)d[i]) d[i] = x[i]; break; } } while (0)
+      case COMBINE_SUM: for (size_t i = 0; i < n; i++) d[i] = (S)((A)d[i] + (A)x[i]); break; \
+      case COMBINE_PROD: for (size_t i = 0; i < n; i++) d[i] = (S)((A)d[i] * (A)x[i]); break; \
+      case COMBINE_MAX: for (size_t i = 0; i < n; i++) if ((A)x[i] > (A)d[i]) d[i] = x[i]; break; \
+      default: for (size_t i = 0; i < n; i++) if ((A)x[i] < (A)d[i]) d[i] = x[i]; break; } } while (0)
 
 /* dst[i] = dst[i] combine src[i], n elements */
 static void combine_into(ncclDataType_t t, int combine, void *dst, const void *src, size_t n) {
@@ -167,20 +160,19 @@ static void combine_into(ncclDataType_t t, int combine, void *dst, const void *s
   case ncclUint32: INTEGER_LOOP(uint32_t, uint32_t); return;
   case ncclInt64: INTEGER_LOOP(int64_t, uint64_t); return;
   case ncclUint64: INTEGER_LOOP(uint64_t, uint64_t); return;
-  /* float32 and float16: the arithmetic below ((float)a op (float)b, the load into double exact) as typed loops, which
-     vectorize, in place of one load, combine and store through double per element */
-  case ncclFloat32: FLOAT_LOOP(float); return;
-  case ncclFloat16: FLOAT_LOOP(_Float16); return;
+  case ncclFloat64: FLOAT_LOOP(double, double); return;
+  case ncclFloat32: FLOAT_LOOP(float, float); return;
+  case ncclFloat16: FLOAT_LOOP(_Float16, float); return;
   default: break;
   }
   const size_t z = SIZE[t];
   unsigned char *d = dst;
   const unsigned char *x = src;
   for (size_t i = 0; i < n; i++, d += z, x += z) {
-    const double a = load(t, d), b = load(t, x);
+    const float a = load_narrow(t, d), b = load_narrow(t, x);
     if (combine == COMBINE_MAX) { if (b > a) memcpy(d, x, z); }
     else if (combine == COMBINE_MIN) { if (b < a) memcpy(d, x, z); }
-    else store(t, d, arithmetic(t, a, b, combine));
+    else store_narrow(t, d, combine == COMBINE_PROD ? a * b : a + b);
   }
 }
 
@@ -201,7 +193,7 @@ static void premultiply(ncclDataType_t t, void *dst, const void *src, const unsi
   if (t == ncclFloat16) {
     __fp16 *d = (__fp16 *)dst;
     const __fp16 *s = (const __fp16 *)src;
-    const float sc = (float)load(t, scalar);
+    const float sc = load_narrow(t, scalar);
     const float32x4_t vsc = vdupq_n_f32(sc);
     size_t i = 0;
     for (; i + 8 <= n; i += 8) {
@@ -216,7 +208,7 @@ static void premultiply(ncclDataType_t t, void *dst, const void *src, const unsi
   if (t == ncclBfloat16) {
     uint16_t *d = (uint16_t *)dst;
     const uint16_t *s = (const uint16_t *)src;
-    const float sc = (float)load(t, scalar);
+    const float sc = load_narrow(t, scalar);
     const float32x4_t vsc = vdupq_n_f32(sc);
     const uint32x4_t rbias = vdupq_n_u32(0x7fffu), one = vdupq_n_u32(1u);
     size_t i = 0;
@@ -231,10 +223,22 @@ static void premultiply(ncclDataType_t t, void *dst, const void *src, const unsi
   }
 #endif
   if (dst != src) memmove(dst, src, n * SIZE[t]);
+#define SCALE(T) do { \
+    T sc; memcpy(&sc, scalar, sizeof sc); T *d = dst; \
+    for (size_t i = 0; i < n; i++) d[i] *= sc; \
+    return; } while (0)
+  switch (t) {
+  case ncclInt8: case ncclUint8: SCALE(uint8_t);
+  case ncclInt32: case ncclUint32: SCALE(uint32_t);
+  case ncclInt64: case ncclUint64: SCALE(uint64_t);
+  case ncclFloat64: SCALE(double);
+  default: break;
+  }
+#undef SCALE
   const size_t z = SIZE[t];
-  const double s = load(t, scalar);
+  const float sc = load_narrow(t, scalar);
   unsigned char *d = dst;
-  for (size_t i = 0; i < n; i++, d += z) store(t, d, arithmetic(t, load(t, d), s, COMBINE_PROD));
+  for (size_t i = 0; i < n; i++, d += z) store_narrow(t, d, load_narrow(t, d) * sc);
 }
 
 /* FuncSumPostDiv::divide (src/device/reduce_kernel.h, an integer average): the wrapped sum's magnitude over n, with the
@@ -243,7 +247,7 @@ static void truncdiv(ncclDataType_t t, void *dst, const void *src, size_t count,
   switch (t) {
 #define DIVIDE(S, U, SIGNED) { const S *x = src; S *d = dst; for (size_t i = 0; i < count; i++) { \
       const int negative = SIGNED && (((U)x[i] >> (8 * sizeof(U) - 1)) & 1); const U magnitude = negative ? (U)(0 - (U)x[i]) : (U)x[i]; \
-      const U q = (U)(magnitude / (U)n); d[i] = negative ? (S)(0 - q) : (S)q; } return; }
+      const U q = (U)(magnitude / n); d[i] = negative ? (S)(0 - q) : (S)q; } return; }
   case ncclInt8: DIVIDE(int8_t, uint8_t, 1)
   case ncclUint8: DIVIDE(uint8_t, uint8_t, 0)
   case ncclInt32: DIVIDE(int32_t, uint32_t, 1)
@@ -1833,7 +1837,13 @@ static ncclResult_t enqueue(struct call c, cudaStream_t stream) {
     return fail(ncclInvalidArgument, "%s: %s is NULL, and this rank %s it", name, call_reads(&c) && !c.send ? "sendbuff" : "recvbuff",
                 call_reads(&c) && !c.send ? "reads" : "writes");
   c.combine = c.op == ncclAvg ? COMBINE_SUM : (int)c.op;
-  if (reducing && c.op == ncclAvg && floating(c.type)) { store(c.type, c.pre, 1.0 / n); c.premultiplied = 1; }
+  if (reducing && c.op == ncclAvg && floating(c.type)) {
+    if (c.type == ncclFloat64) {
+      const double scale = 1.0 / n;
+      memcpy(c.pre, &scale, sizeof scale);
+    } else store_narrow(c.type, c.pre, 1.0f / n);
+    c.premultiplied = 1;
+  }
   else if (reducing && c.op == ncclAvg) c.post = 1;
   if (!nesting) {
     comm_hold(c.comm);
