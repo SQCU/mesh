@@ -376,23 +376,45 @@ def _ozaki_lattice_reconstruction(data, block, limit, affine, overflow_flag=None
         return None if overflow_flag is None and overflow.item() else result
     if not bool(data.isfinite().all()):
         return None
+    if not affine:
+        return _symmetric_lattice(data, limit)[0]
     significand, exponent = torch.frexp(data)
     bf16_digits = significand * 256
     precision = 8 if bool((bf16_digits == bf16_digits.trunc()).all()) else 24
     nonzero = data != 0
     smallest = torch.where(nonzero, exponent, 128).amin(dim=-1, keepdim=True)
     largest = torch.where(nonzero, exponent, -149).amax(dim=-1, keepdim=True)
-    growth = block.bit_length() + 1 if affine else 0
+    growth = block.bit_length() + 1
     if bool((largest - smallest + precision + growth + limit.bit_length() > 61).any()):
         return None
     unit = torch.minimum(smallest, largest) - precision
     lattice = torch.ldexp(significand, torch.where(nonzero, exponent - unit, 0)).to(torch.int64)
-    offset = lattice.sum(dim=-1, keepdim=True) if affine else 0
-    centered = lattice * block - offset if affine else lattice
+    offset = lattice.sum(dim=-1, keepdim=True)
+    centered = lattice * block - offset
     peak = centered.abs().amax(dim=-1, keepdim=True)
     digits = _round_integer_ratio(centered * limit, peak.clamp_min(1))
     numerator = digits * peak + offset * limit
-    divisor = limit * (block if affine else 1)
+    return _restore_lattice(numerator, unit, limit * block)
+
+
+def _symmetric_lattice(data, limit):
+    import torch
+
+    peak = data.abs().amax(dim=-1, keepdim=True)
+    m, e = torch.frexp(data)
+    p, top = torch.frexp(peak)
+    lane = (m * (1 << 24)).to(torch.int64)
+    base = (p * (1 << 24)).to(torch.int64)
+    # |m/p| < 2. At this gap and beyond the digit is strictly below half a unit.
+    # With at most 23 digit bits the shifted denominator fits in 49 bits.
+    gap = (top - e).clamp(0, limit.bit_length() + 2)
+    digits = _round_integer_ratio(lane * limit, base.clamp_min(1) << gap)
+    return _restore_lattice(digits * base, top - 24, limit), digits, peak
+
+
+def _restore_lattice(numerator, unit, divisor):
+    import torch
+
     mag = numerator.abs()
     # 2^e <= |n|/d < 2^(e+1); then round to the FP32 normal or subnormal lattice.
     _, e = torch.frexp(mag.float() / divisor)
@@ -428,7 +450,6 @@ def pack_ozaki_blocks(
             hat = reconstructed.reshape(blocks.shape).transpose(1, 2).reshape(rows, cp, k)
             return hat.to(device), None, None
     data = data.to("cpu")
-    narrow = torch.empty(data.shape, dtype=torch.int64) if emit_streams and limit.bit_length() <= 63 else None
     wide: list[list[int]] = []
     # Match the folded FP32 scale constants in the single-word Metal epilogue.
     # For wide products form the ratio before conversion to avoid overflowing sqrt(P).
@@ -436,32 +457,40 @@ def pack_ozaki_blocks(
         scale_factor = torch.tensor(1 / limit, dtype=torch.float32) * math.sqrt(product)
     else:
         scale_factor = torch.tensor(math.isqrt(product << 64) / (limit << 32), dtype=torch.float32)
-    restored = torch.empty(data.shape, dtype=torch.float32)
-    metadata = []
-    for i, row in enumerate(data):
-        pairs = [x.as_integer_ratio() for x in row.tolist()]
-        denom = max(d for _, d in pairs)
-        values = [n * (denom // d) for n, d in pairs]
-        offset = sum(values) if affine else 0
-        if affine:
-            values = [x * block - offset for x in values]
-            denom *= block
-        peak = max(map(abs, values))
-        divisor = peak or 1
+    if (not affine and limit.bit_length() <= 23
+            and data.dtype in (torch.float32, torch.float16, torch.bfloat16)
+            and bool(data.isfinite().all())):
+        restored, narrow, peaks = _symmetric_lattice(data.float(), limit)
+        planes = peaks.reshape(rows, -1).T.unsqueeze(0)
+    else:
+        narrow = torch.empty(data.shape, dtype=torch.int64) if emit_streams and limit.bit_length() <= 63 else None
+        restored = torch.empty(data.shape, dtype=torch.float32)
+        metadata = []
+        for i, row in enumerate(data):
+            pairs = [x.as_integer_ratio() for x in row.tolist()]
+            denom = max(d for _, d in pairs)
+            values = [n * (denom // d) for n, d in pairs]
+            offset = sum(values) if affine else 0
+            if affine:
+                values = [x * block - offset for x in values]
+                denom *= block
+            peak = max(map(abs, values))
+            divisor = peak or 1
 
-        q = [_round_integer_ratio(x * limit, divisor) for x in values]
-        if emit_streams and narrow is None:
-            wide.append(q)
-        elif emit_streams:
-            narrow[i] = torch.tensor(q, dtype=torch.int64)
-        scale_den = denom * limit
-        restored[i] = torch.tensor([(v * peak + offset * limit) / scale_den for v in q], dtype=torch.float32)
+            q = [_round_integer_ratio(x * limit, divisor) for x in values]
+            if emit_streams and narrow is None:
+                wide.append(q)
+            elif emit_streams:
+                narrow[i] = torch.tensor(q, dtype=torch.int64)
+            scale_den = denom * limit
+            restored[i] = torch.tensor([(v * peak + offset * limit) / scale_den for v in q], dtype=torch.float32)
+            if emit_streams:
+                metadata.append((peak / denom, offset / denom, (sum(q) * peak) / scale_den))
         if emit_streams:
-            metadata.append((peak / denom, offset / denom, (sum(q) * peak) / scale_den))
+            planes = torch.tensor(metadata, dtype=torch.float32).reshape(rows, -1, 3).permute(2, 1, 0)
     hat = restored.reshape(blocks.shape).transpose(1, 2).reshape(rows, cp, k)
     if not emit_streams:
         return hat.to(device), None, None
-    planes = torch.tensor(metadata, dtype=torch.float32).reshape(rows, -1, 3).permute(2, 1, 0)
     planes[0] *= scale_factor
     slices = []
     for plan in plans:
