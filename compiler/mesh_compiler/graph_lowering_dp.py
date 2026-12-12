@@ -2177,6 +2177,7 @@ def _nax_contraction_moments(sp: _NodeSpec, graph: MeshIRGraph, node: NodeArch) 
     return None
 
 
+_activation_breakpoints = lru_cache(maxsize=128)(synthesize_waterfilling_breakpoint_table)
 _unmeasured_pairs = lru_cache(maxsize=16)(solve_operand_tuple_dp)
 _unmeasured_codecs = lru_cache(maxsize=16)(solve_compositional_codec_dp)
 
@@ -5020,6 +5021,13 @@ def compile_to_solved_tile_graph(
                    pinned_edge_states=pinned_edge_states, extensive_digest=extensive_digest, timing_duals_summary=timing_duals_summary,
                    cluster=cluster, dma_caps=dma_caps, fabric=fabric, transport_profile=transport_profile, error_budget=error_budget,
                    edge_codec_constraints=edge_codec_constraints, world_size=world_size, rank=rank, participants=participants)
+    from .plan_residency import solve_resident
+    return solve_resident(ir_graph, node, weight_codecs, options, _solve_specializations)
+
+
+def _solve_specializations(ir_graph, node, weight_codecs, options):
+    edge_codec_constraints = options["edge_codec_constraints"]
+    error_budget = options["error_budget"]
     if not any(v.phase_dtype for v in ir_graph.values.values()):
         if ir_graph.source_program is not None and weight_codecs:
             weight_codecs = {k: dc_replace(c, is_complex=False) if isinstance(c, OzakiCrtCode) else c
@@ -5976,7 +5984,7 @@ def _compile_physical_graph(
         verify_cert.verify_within_budget(error_budget, context="compile_to_solved_tile_graph")
     ledger = mg.solver_ledger.with_property("error_certificate", "graph", err_cert, producer="graph_lowering_dp.compile_to_solved_tile_graph", consumer_scope=SCOPE_VERIFICATION, allow_refine=True)
     # Synthesize closed-loop online activation WaterfillingBreakpointTable via the single compositional solver
-    act_bp_table: WaterfillingBreakpointTable = synthesize_waterfilling_breakpoint_table(
+    act_bp_table: WaterfillingBreakpointTable = _activation_breakpoints(
         node_arch=node,
         m=max(1, max((op.tile_program.m for op in final_ops if op.tile_program is not None), default=8)),
         n=max(64, max((op.tile_program.n for op in final_ops if op.tile_program is not None), default=4096)),

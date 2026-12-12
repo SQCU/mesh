@@ -1,0 +1,69 @@
+"""Source-scoped snapshots of the declarative inputs to physical planning."""
+from __future__ import annotations
+
+from dataclasses import fields, is_dataclass, replace
+from enum import Enum
+from functools import cache
+import marshal
+from types import MappingProxyType
+
+from .solver_ledger import SolverLedger
+
+
+class _DynamicOperand(Exception):
+    pass
+
+
+@cache
+def _record_fields(cls):
+    return tuple(f.name for f in fields(cls))
+
+
+def _record(value):
+    t = type(value)
+    if value is None or t in (bool, int, float, complex, str, bytes):
+        return value
+    tag = (t.__module__, t.__qualname__)
+    if isinstance(value, Enum):
+        return (tag, value.name, _record(value.value))
+    if t in (tuple, list, set, frozenset):
+        return (tag, tuple(map(_record, value)))
+    if t in (dict, MappingProxyType):
+        return (tag, tuple((_record(k), _record(v)) for k, v in value.items()))
+    if t is SolverLedger:
+        return (tag, _record(value.items()), _record(value._remaps), _record(value._history))
+    if is_dataclass(t) and t.__module__.startswith(__package__ + "."):
+        return (tag, tuple(_record(getattr(value, k)) for k in _record_fields(t)))
+    raise _DynamicOperand
+
+
+def _snapshot(graph, node, weights, options):
+    try:
+        data = (graph.nodes, graph.values, graph.metadata, graph.preds, graph._non_collective_preds,
+                graph.solver_ledger, graph.pass_log, graph.source_program is not None, node, weights, options)
+        return marshal.dumps(_record(data), 2)
+    except (_DynamicOperand, RecursionError):
+        return None
+
+
+def _fork(plan, source):
+    table = plan.page_table_plan
+    table = replace(table, program_buffer_offsets={k: dict(v) for k, v in table.program_buffer_offsets.items()},
+                    persistent_offsets=dict(table.persistent_offsets), slab_offsets=dict(table.slab_offsets))
+    dp = replace(plan.dp_plan, choices=dict(plan.dp_plan.choices), _plan_cache={})
+    return replace(plan, source_graph=source, edges=dict(plan.edges), scratch_offsets=dict(plan.scratch_offsets),
+                   dp_plan=dp, page_table_plan=table,
+                   scalar_specialization=_fork(plan.scalar_specialization, source) if plan.scalar_specialization else None)
+
+
+def solve_resident(graph, node, weights, options, solve):
+    key = _snapshot(graph, node, weights, options)
+    if key is None:
+        return solve(graph, node, weights, options)
+    hit = getattr(graph, "_resident_plan", None)
+    if hit is not None and hit[0] == key:
+        return _fork(hit[1], graph)
+    plan = solve(graph, node, weights, options)
+    if plan.source_graph is graph:
+        graph._resident_plan = key, _fork(plan, None)
+    return plan
