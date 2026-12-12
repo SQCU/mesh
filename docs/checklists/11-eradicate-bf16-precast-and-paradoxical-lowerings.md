@@ -143,3 +143,24 @@ Local Metal medians in microseconds, seed offset 0, FP32 inputs and weights. Eac
 | 512³ heavy | split 256 | 12.1875 | 55.4263 / 68.1205 | 31.667 / 29.625 | 63.625 / 62.333 |
 
 External commands used `PYTHONPATH=compiler:bin:/tmp ~/vllm/.venv/bin/python -Bu` with `/tmp/mega_serial.py TSFH`, the auto rows of `/tmp/mega_finalmetal.py TSFH`, `/tmp/s1g.py` and `/tmp/s1gb.py`. Garner m = 5, 6 and 9 gave FP32 relative errors 8.282309e−8, 6.537882e−8 and 7.405669e−8. BF16 matched 4093/4096 rounded values in each case. No M5 Ultra run or fleet certification.
+
+## F1-S3-FINAL · 2026-12-12
+
+- [\] B2 implementation `4a55d4d4498ac946805a40959cc966aed87bef70` on main awaits independent review.
+
+Both FP16 block-512 scale widths use the existing typed scale layout through packing, micro-IR, activation encoding, AIR GEMM and roofline pricing. Each produced eight blocks at K = 4096. Local M5 Max Metal, 64 × 128 × 4096, FP32 sources, BF16 output, seed offset 0, nine trials. Budget is the reported RMSE certificate at 0.001995. Only Auto54 met both the rate and error targets on each distribution.
+
+| Input | Codec | SNR dB | Median GPU µs | Weight bpe | Budget |
+|---|---|---:|---:|---:|---|
+| Flat | fp16_bk512 | 55.427592 | 53.875 | 16.03125 | True |
+| Flat | fp16_bk512_f32 | 55.435757 | 54.333 | 16.0625 | True |
+| Flat | fp16_row | 55.441524 | 84.000 | 16.0078125 | True |
+| Flat | int8_bk512 | 44.705409 | 42.167 | 8.03125 | False |
+| Flat | Auto54 | 54.816188 | 119.875 | 14.8984375 | True |
+| Heavy | fp16_bk512 | 55.561430 | 53.875 | 16.03125 | True |
+| Heavy | fp16_bk512_f32 | 55.581087 | 53.667 | 16.0625 | True |
+| Heavy | fp16_row | 55.573063 | 83.958 | 16.0078125 | True |
+| Heavy | int8_bk512 | 44.980121 | 41.208 | 8.03125 | False |
+| Heavy | Auto54 | 55.448131 | 62.292 | 8.56640625 | True |
+
+External commands used `PYTHONPATH=compiler:bin:/tmp ~/vllm/.venv/bin/python -Bu` with `/tmp/ticketmetal.py`, `/tmp/s1g.py`, `/tmp/s1gb.py` and `/tmp/mega_checks.py`. Garner m = 5, 6, 9 produced FP32 relative errors 8.282308527896021e−8, 6.537882057955358e−8 and 7.405668611681904e−8. Each BF16 result matched 4093/4096 rounded values. The correlated INT8 witness with both scales forced to FP16 gave relative MSE 9.476608377580582e−9.

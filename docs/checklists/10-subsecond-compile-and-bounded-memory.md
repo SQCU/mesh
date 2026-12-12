@@ -136,3 +136,25 @@ The external exhaustive control set all stratum norm bounds to [0, ∞] and supp
 The original pool with the original pricing reproduced the saved exhaustive results exactly for flat 285/285, heavy 324/324 and cube 34/34. With the original pool and new single-scale pricing the counts were 284, 324 and 35. The expanded pool changes the frontier again. The historical counts apply to the original domain. The correlated INT8 input with both scales forced to FP16 returned relative MSE 9.476608377580582e−9.
 
 External drivers used `PYTHONPATH=compiler:bin:/tmp ~/vllm/.venv/bin/python -Bu` with `/tmp/mega_cal.py CFH exact`, `/tmp/mega_cal.py BL`, `/tmp/mega_repeat.py CSFH`, `/tmp/mega_stats.py CSFH`, `/tmp/mega_prior.py`, `/tmp/mega_legacy.py` and `/tmp/mega_checks.py`. No fleet certification or ledger write.
+
+## F1-S3-FINAL · 2026-12-12
+
+- [\] F1 implementation `4a55d4d4498ac946805a40959cc966aed87bef70` on main awaits independent review.
+- [ ] Calibration latency remains above target.
+
+At K = 4096, row-scaled FP16 and INT8 each ran once on the original K order. On the two cubes, block-512 FP16 dominated FP16 row before measurement. The 447 interval self-Grams and 567 row cross-Grams from the flat baseline fell to zero. Waterfilling takes its diagonal from the ordered self-table. Planned cross rectangles and self rectangles both use four exact integer prefix reads in units of 2⁻¹⁴⁹. Tables spill to file-backed storage beyond the in-memory budget.
+
+Local M5 Max, FP32 sources, BF16 output, seed offset 0, RMSE cap 0.001995. Heavy concentrates 95% of energy in 256 channels. Serial measurements used `PYTHONPATH=compiler:bin:/tmp ~/vllm/.venv/bin/python -Bu /tmp/ticketserial.py CSFHBL`. Calibration includes setup and all deferred covariance calls. Wall time also includes the solve. Peak is sampled incremental live MPS memory at 1 ms intervals. The total counts the signal Gram in setup as well as the deferred calls used in the earlier tables.
+
+| Input | Setup ms | Calibration ms | Wall ms | Peak MiB | Uniform | Ordered | Cross | Total | Points |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 256³ flat | 121.023 | 385.129 | 743.681 | 7.500 | 23 | 50 | 28 | 102 | 6 |
+| 512³ flat | 5.288 | 552.796 | 876.859 | 17.126 | 23 | 50 | 61 | 135 | 13 |
+| 64 × 128 × 4096 flat | 17.702 | 2901.904 | 13378.220 | 24.032 | 23 | 50 | 134 | 208 | 8 |
+| 64 × 128 × 4096 heavy | 5.804 | 1926.720 | 6523.903 | 18.666 | 23 | 50 | 119 | 193 | 1 |
+| 2048 × 4096 × 4096 flat | 188.759 | 49980.521 | 62876.771 | 13.666 | 23 | 50 | 174 | 248 | 57 |
+| 2048 × 4096 × 4096 heavy | 222.652 | 42472.925 | 45755.684 | 13.228 | 23 | 50 | 176 | 250 | 5 |
+
+The price order places FP16 row ninth on the 4096-wide fixtures. A uniform witness prunes a strictly dominated complete candidate. Applying that rule to its components would change the answer. FP16 block-512 costs 11.142925 µs at 16.03125 bpe on the small flat fixture, yet participates in its fastest feasible split with 3072 coordinates. The remaining cross tables cover full candidates still competitive on time or rate after checking price and norm bounds. The ordered tables also supply the waterfilling assignment for all three resource axes.
+
+The external `/tmp/ticketfull.py CFH exact` control disabled norm pruning with [0, ∞] and witness pruning with a cost callback, then projected the feasible three-axis frontier onto time and bpe. Full structural point sets matched for 256³ (6/6 from 37), flat (8/8 from 284) and heavy (1/1 from 323). No fleet run or ledger write.
