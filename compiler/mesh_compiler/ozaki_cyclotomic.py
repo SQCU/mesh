@@ -603,33 +603,4 @@ __all__ = [
     "primitive_phase_root",
     "reconstruct_supercomplex_ozaki_iiic_torch",
     "select_ozaki_moduli",
-    "verify_ozaki_cyclotomic_invariants",
 ]
-
-
-def verify_ozaki_cyclotomic_invariants() -> str:
-    """Verify exact cyclotomic NTT, fused Barrett-Garner, and bilateral DC-stripped invariants."""
-    for p in (1, 2, 3, 4):
-        c_p = 1 << (p - 1)
-        mods = select_ozaki_moduli(mantissa_bits=11, k_dim=4096, phase_bits=p, num_moduli=4)
-        _, plans = build_ozaki_modulus_plans(mods, phase_bits=p, active_channels=c_p, k_dim=4096)
-        for pl in plans:
-            mi = pl.modulus
-            if p >= 2 and pow(pl.zeta, c_p, mi) != mi - 1:
-                raise AssertionError(f"Primitive root invariant failed: zeta={pl.zeta}, p={p}, m={mi}")
-            for test_vec in ([0] * c_p, [(-1) ** r * (r + 1) * 1234567 for r in range(c_p)]):
-                got = cyclotomic_inv_ntt_garner_py(test_vec, pl)
-                inv_cp = pow(c_p % mi, -1, mi)
-                for t in range(c_p):
-                    acc = 0
-                    for r in range(c_p):
-                        inv_w = pow(pow(pl.zeta, t * (2 * r + 1), mi), -1, mi) if (c_p > 1 and t > 0) else 1
-                        acc += (test_vec[r] % mi) * inv_w
-                    exp = (acc * inv_cp * pl.inv_mj) % mi
-                    if got[t] != exp:
-                        raise AssertionError(f"Barrett inv-NTT mismatch at p={p}, m={mi}, t={t}: {got[t]} != {exp}")
-    return "Ozaki-IIIC cyclotomic invariants PASSED (p in {1,2,3,4}: primitive roots, branchless BIAS_J Barrett, fused inv-NTT Garner)"
-
-
-if __name__ == "__main__":
-    print(verify_ozaki_cyclotomic_invariants())

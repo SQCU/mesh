@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from .codec_types import ScaleGranularity, StratumKind
+from .codec_types import ExecCodomain, ScaleGranularity, StratumKind
 
 from collections.abc import Callable
 from math import lcm
@@ -22,7 +22,15 @@ from .tile_air_lowering import (
     _f32_llvm_hex,
 )
 
-StreamLayout = tuple[str, str, tuple[int, ...]]
+STREAM_AIR_TYPE = {
+    ExecCodomain.I8: "i8", ExecCodomain.I32: "i32", ExecCodomain.BF16: "bfloat",
+    ExecCodomain.F16: "half", ExecCodomain.F32: "float",
+}
+STREAM_BYTES = {
+    ExecCodomain.I8: 1, ExecCodomain.I32: 4, ExecCodomain.BF16: 2,
+    ExecCodomain.F16: 2, ExecCodomain.F32: 4,
+}
+StreamLayout = tuple[str, ExecCodomain, tuple[int, ...]]
 StreamLayouts = tuple[StreamLayout, ...]
 SourceArgs = tuple[tuple[str, str, str], ...]
 Expression = Callable[[_AirFuncEmitter, str, str], str]
@@ -32,7 +40,7 @@ _INT8_QMAX = int(ATOM_SPECS[AtomId.INT8_SYM].quant_max_level)
 
 def permutation_streams(spec: CodecTransducerSpec) -> StreamLayouts:
     streams = {p.stream: len(p.indices) for st in spec.strata for p in st.permutations}
-    return tuple((name, "i32", (length,)) for name, length in streams.items())
+    return tuple((name, ExecCodomain.I32, (length,)) for name, length in streams.items())
 
 
 def block_major_data(spec, st, rows, cacheline_bytes):
@@ -55,19 +63,19 @@ def _streams(st: TransducerStratum, rows: int, spec: CodecTransducerSpec) -> Str
     prefix = "a_" + st.stream_path
     k = st.k_len
     if st.stratum_kind == StratumKind.BF16:
-        return ((prefix + "data", "bfloat", (rows, k)),)
+        return ((prefix + "data", ExecCodomain.BF16, (rows, k)),)
     if st.stratum_kind == StratumKind.FP16 and not st.scale_block_k:
-        return ((prefix + "data", "half", (rows, k)),)
+        return ((prefix + "data", ExecCodomain.F16, (rows, k)),)
     if st.stratum_kind == StratumKind.FP16:
-        return ((prefix + "data", "half", (rows, k)), (prefix + "scale", st.activation_scale_type(spec), (rows, (k+st.scale_block_k-1)//st.scale_block_k)))
+        return ((prefix + "data", ExecCodomain.F16, (rows, k)), (prefix + "scale", st.activation_scale_type(spec), (rows, (k+st.scale_block_k-1)//st.scale_block_k)))
     if oz := st.ozaki_spec:
         channels = oz.active_phase_channels
         width = (k + channels - 1) // channels
         blocks = width // st.scale_block_k
         planes = 3 if oz.unsigned_intra_block and channels == 1 else 1
         return (
-            (prefix + "data", "i8", (len(oz.moduli) * channels, rows, width)),
-            (prefix + "rscale", "float", (planes, blocks, rows)),
+            (prefix + "data", ExecCodomain.I8, (len(oz.moduli) * channels, rows, width)),
+            (prefix + "rscale", ExecCodomain.F32, (planes, blocks, rows)),
         )
     radix = st.activation_radix_spec
     pack = radix.row_pack if radix else 1
@@ -78,7 +86,7 @@ def _streams(st: TransducerStratum, rows: int, spec: CodecTransducerSpec) -> Str
     shape = ((2,) if affine else ()) + (rows,) + (((k + block - 1) // block,) if block else ())
     lanes = 8 // st.residual_bits
     return (
-        (prefix + "data", "i8", ((rows + pack - 1) // pack, (k+lanes-1)//lanes)),
+        (prefix + "data", ExecCodomain.I8, ((rows + pack - 1) // pack, (k+lanes-1)//lanes)),
         (prefix + ("scale" if block else "rscale"), st.activation_scale_type(spec), shape),
     )
 
@@ -94,8 +102,8 @@ def _coarse_streams(
     _, scale = _streams(st, rows, spec)
     shape = ((rows + rad.row_pack - 1) // rad.row_pack, st.k_len)
     return (
-        (prefix + "data", "i8", shape),
-        (prefix + ("scale" if st.scale_block_k else "rscale"), "float", scale[2]),
+        (prefix + "data", ExecCodomain.I8, shape),
+        (prefix + ("scale" if st.scale_block_k else "rscale"), ExecCodomain.F32, scale[2]),
     )
 
 
@@ -120,10 +128,10 @@ def activation_layout(spec: CodecTransducerSpec, rows: int):
         offset = (offset + 15) & -16
         views.extend((
             f"  %ptr_{key} = getelementptr inbounds i8, i8 addrspace(1)* %a_packed, i64 {offset}",
-            f"  %{key} = bitcast i8 addrspace(1)* %ptr_{key} to {ty} addrspace(1)*",
+            f"  %{key} = bitcast i8 addrspace(1)* %ptr_{key} to {STREAM_AIR_TYPE[ty]} addrspace(1)*",
         ))
-        offset += prod(shape) * {"float": 4, "bfloat": 2, "half": 2, "i8": 1}[ty]
-    return (("a_packed", "i8", (offset,)),), tuple(views)
+        offset += prod(shape) * STREAM_BYTES[ty]
+    return (("a_packed", ExecCodomain.I8, (offset,)),), tuple(views)
 
 
 def _encoding_stages(spec: CodecTransducerSpec):
@@ -314,7 +322,7 @@ def emit_activation_seam(
             return eval_col(em, row, col)
 
         if len(streams) == 1:
-            ty = streams[0][1]
+            ty = STREAM_AIR_TYPE[streams[0][1]]
 
             def write_float(i, _):
                 v = em.op("bf", f"fptrunc float {read('%row_idx', i)} to {ty}")
@@ -432,7 +440,7 @@ def emit_activation_seam(
                     scale = maximum if st.stratum_kind == StratumKind.FP16 else em.f32_div(
                         maximum, _f32_llvm_hex(_INT8_QMAX if is_residual else limit))
                     if is_residual:
-                        if base_scale_stream[1] == "half":
+                        if base_scale_stream[1] is ExecCodomain.F16:
                             stored = em.op("base_half", f"fptrunc float {scale} to half")
                             scale = em.op("base_f", f"fpext half {stored} to float")
                         base_scale = scale
@@ -446,7 +454,7 @@ def emit_activation_seam(
                         )
                         base_fields.append((base_scale, coarse_scale, row))
                         scale = em.f32_div(scale, _f32_llvm_hex(8 if bits == 2 else 2 * limit + 1))
-                    if scale_ty == "half":
+                    if scale_ty is ExecCodomain.F16:
                         stored = em.op("scale_half", f"fptrunc float {scale} to half")
                         scale = em.op("scale_f", f"fpext half {stored} to float")
                     threshold = scale
@@ -455,7 +463,7 @@ def emit_activation_seam(
                     scale_idx = em.linear_offset_i64([(row, blocks), (b, 1)])
 
                     def write_scale():
-                        store(scale_name, scale_ty, scale_idx, stored if scale_ty == "half" else scale)
+                        store(scale_name, STREAM_AIR_TYPE[scale_ty], scale_idx, stored if scale_ty is ExecCodomain.F16 else scale)
                         if rs and rs.unsigned_intra_block and st.residual_of is None:
                             store(
                                 scale_name,
@@ -466,9 +474,9 @@ def emit_activation_seam(
                         if is_residual:
                             store(
                                 base_scale_stream[0],
-                                base_scale_stream[1],
+                                STREAM_AIR_TYPE[base_scale_stream[1]],
                                 scale_idx,
-                                em.op("bs", f"fptrunc float {base_scale} to half") if base_scale_stream[1] == "half" else base_scale,
+                                em.op("bs", f"fptrunc float {base_scale} to half") if base_scale_stream[1] is ExecCodomain.F16 else base_scale,
                             )
                             if coarse_rs:
                                 store(coarse_scale_stream[0], "float", scale_idx, coarse_scale)
@@ -607,8 +615,8 @@ def emit_activation_seam(
     em.br(ret)
     args = (
         *source_args,
-        *(("buf_r", ty, n) for n, ty, _ in permutation_streams(spec)),
-        *(("buf_w", ty, n) for n, ty, _ in outputs),
+        *(("buf_r", STREAM_AIR_TYPE[ty], n) for n, ty, _ in permutation_streams(spec)),
+        *(("buf_w", STREAM_AIR_TYPE[ty], n) for n, ty, _ in outputs),
         ("tid", "", "tid"),
         ("group_u2", "", "group"),
     )

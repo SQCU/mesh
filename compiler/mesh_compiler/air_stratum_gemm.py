@@ -215,7 +215,7 @@ def emit_stratum_gemm(
     native_k: int | None = None,
     cacheline_bytes: int = 0,
 ) -> AirKernelSpec:
-    from .nax_activation import block_major_data
+    from .nax_activation import STREAM_AIR_TYPE, block_major_data
 
     if m is None or not ts.products:
         raise ValueError("Per-stratum contraction requires solved extents and bilinear products")
@@ -414,7 +414,7 @@ def emit_stratum_gemm(
                         else "float"
                     )
                     if side == OperandSide.A:
-                        scale_ty = st.activation_scale_type(ts)
+                        scale_ty = STREAM_AIR_TYPE[st.activation_scale_type(ts)]
                     suffix = "scale" if st.scale_block_k and not oz else "rscale"
                     scale = stream(prefix + suffix, scale_ty, StreamBinding(side, path + suffix))
                 origin, ext, _, _ = axes[side]

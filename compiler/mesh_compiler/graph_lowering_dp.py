@@ -1389,7 +1389,7 @@ def _can_reuse_attached_program(spec: _NodeSpec, in_state: PhysicalEdgeRepr, out
     if isinstance(op, ContractOp) and isinstance(tp_op, ContractOp):
         if not op.trans_b and (tp_op.trans_a != op.trans_a or tp_op.trans_b): return False
         exp_wr = (int(in_state.basis.walsh_row) & 63) if isinstance(in_state.basis, Fwht64Basis) else (int(spec.layer_idx) & 63)
-        expected_act = ad.act if ad.act is not None else ad.act_kind or ActivationKind.NONE
+        expected_act = ad.resolve_activation()
         if expected_act != ActivationKind(dict(tp.epilogue.params).get("act") or ActivationKind.NONE) or exp_wr != int(tm.get("walsh_row", 0)): return False
         if spec.weight_b_domain is not None and len(tp.inputs) >= 2 and tp.inputs[1].domain != spec.weight_b_domain: return False
         if int(tm.get("skip_mask_block", 0) or 0) != in_state.skip_mask_block: return False
@@ -1493,7 +1493,7 @@ def _build_tile_program_for_node(spec: _NodeSpec, in_state: PhysicalEdgeRepr, ou
         eff_wc = _propagate_antithetic_walsh_row(spec.weight_codec, w_row) if isinstance(spec.weight_codec, CodecExpr) else spec.weight_codec
         b_dom = _resolve_b_domain_for_linear(spec, a_dom, eff_wc)
         ec_ep = spec.attached_contract.epilogue if spec.attached_contract is not None else EpilogueSpec()
-        merged_ep = dc_replace(ec_ep, act=ad.act if ad.act is not None else ad.act_kind if ad.act_kind is not None else ec_ep.act, softcap=float((ad.softcap if ad.softcap is not None else ec_ep.softcap)), scale=float((ad.scale if ad.scale is not None else ad.alpha if ad.alpha is not None else ec_ep.scale)))
+        merged_ep = dc_replace(ec_ep, act=ad.resolve_activation(ec_ep.act), softcap=float((ad.softcap if ad.softcap is not None else ec_ep.softcap)), scale=float((ad.scale if ad.scale is not None else ad.alpha if ad.alpha is not None else ec_ep.scale)))
         ec_built = dc_replace(spec.attached_contract, a_domain=a_dom, b_domain=b_dom, trans_a=ta, trans_b=tb, epilogue=merged_ep) if spec.attached_contract is not None else dc_replace(TensorContract.from_matmul(a_sh, b_sh, trans_a=ta, trans_b=tb, a_domain=a_dom, b_domain=b_dom), trans_a=ta, trans_b=tb, epilogue=merged_ep)
         c_attrs = ad.updated(
             walsh_row=w_row, weight_codec=eff_wc if eff_wc is not None else ad.weight_codec,
@@ -5551,10 +5551,10 @@ def _compile_physical_graph(
         prog = dc_replace(prog, metadata=tuple(prog.metadata) + tuple(annotations.present_fields()))
         solved, plan = _solve_program_and_plan(prog, node)
         streams = []
-        for arg, air_type, shape in activation_streams(ts, rows):
+        for arg, dtype, shape in activation_streams(ts, rows):
             edge = f"{cid}__{arg}"
-            state = {"bfloat": STD_BF16_STATE, "half": _NAX_F16_STATE, "float": STD_F32_STATE,
-                     "i8": _NAX_I8_STATE}[air_type]
+            state = {ExecCodomain.BF16: STD_BF16_STATE, ExecCodomain.F16: _NAX_F16_STATE, ExecCodomain.F32: STD_F32_STATE,
+                     ExecCodomain.I8: _NAX_I8_STATE}[dtype]
             _reg_edge(edge, tuple(shape), math.prod(shape), state, cid, est_us)
             streams.append((arg, edge))
         bindings = tuple(streams)

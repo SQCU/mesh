@@ -118,29 +118,37 @@ class EpilogueOp:
 
 def normalize_epilogue_ops(epilogue_ops: Sequence[Any]) -> tuple[EpilogueOp, ...]:
     """Normalize heterogeneous epilogue specs into canonical ``EpilogueOp`` tuples."""
+    def kind(value: PointwiseKind | ActivationKind | str) -> PointwiseKind | None:
+        if isinstance(value, PointwiseKind):
+            return value
+        if isinstance(value, ActivationKind):
+            return None if value in (ActivationKind.NONE, ActivationKind.IDENTITY, ActivationKind.NONE_ACT) else PointwiseKind(value)
+        token = value.strip().lower()
+        return None if token in _NOOP_KINDS else PointwiseKind(token)
+
     out: list[EpilogueOp] = []
     for item in epilogue_ops:
         if isinstance(item, EpilogueOp):
             out.append(item)
         elif isinstance(item, EpilogueNode) or (hasattr(item, "kind") and hasattr(item, "params")):
-            k = str(item.expr_kind if isinstance(item, EpilogueNode) else item.kind).strip().lower()
-            if k not in _NOOP_KINDS:
-                out.append(EpilogueOp(kind=k, params=tuple(item.params)))
+            if (k := kind(item.expr_kind if isinstance(item, EpilogueNode) else item.kind)) is not None:
+                out.append(EpilogueOp(k, tuple(item.params)))
         elif isinstance(item, str):
-            k = item.strip().lower()
-            if k not in _NOOP_KINDS:
-                out.append(EpilogueOp(kind=k))
+            if (k := kind(item)) is not None:
+                out.append(EpilogueOp(k))
         elif isinstance(item, dict):
-            out.append(EpilogueOp(kind=str(item["kind"]).strip().lower(), params=tuple(sorted((x, v) for x, v in item.items() if x != "kind"))))
+            if (k := kind(item["kind"])) is not None:
+                out.append(EpilogueOp(k, tuple(sorted((x, v) for x, v in item.items() if x != "kind"))))
         elif isinstance(item, (tuple, list)) and len(item) >= 1:
-            k = str(item[0]).strip().lower()
+            if (k := kind(item[0])) is None:
+                continue
             if len(item) == 1:
-                out.append(EpilogueOp(kind=k))
+                out.append(EpilogueOp(k))
             elif len(item) == 2 and isinstance(item[1], dict):
-                out.append(EpilogueOp(kind=k, params=tuple(sorted(item[1].items()))))
+                out.append(EpilogueOp(k, tuple(sorted(item[1].items()))))
             elif len(item) == 2:
-                pk = {"softcap": "cap", "scale": "alpha", "residual_add": "beta"}.get(k, "value")
-                out.append(EpilogueOp(kind=k, params=((pk, item[1]),)))
+                pk = {PointwiseKind.SOFTCAP: "cap", PointwiseKind.SCALE: "alpha", PointwiseKind.RESIDUAL_ADD: "beta"}.get(k, "value")
+                out.append(EpilogueOp(k, ((pk, item[1]),)))
             else:
                 raise ValueError(f"Cannot parse epilogue tuple: {item!r}")
         else:
@@ -235,13 +243,16 @@ def _collect_effective_epilogues(
                 merged.append(op)
                 seen.add(op.kind)
 
-        def _add_act(act: str | None) -> None:
-            if not act or act in _NOOP_KINDS or (is_moe and (scalar_expr_unary_activation(scalar_expr_from_op(act)) is not None or act in (ActivationKind.SWIGLU, ActivationKind.GEGLU))):
+        def _add_act(act: ActivationKind | None) -> None:
+            if not act or act in (ActivationKind.IDENTITY, ActivationKind.NONE_ACT):
                 return
-            _add(EpilogueOp(act))
+            kind = PointwiseKind(act)
+            if is_moe and (act in (ActivationKind.SWIGLU, ActivationKind.GEGLU) or scalar_expr_unary_activation(scalar_expr_from_op(kind)) is not None):
+                return
+            _add(EpilogueOp(kind))
 
         if cep.scalar_expr is not None:
-            _add(EpilogueOp("scalar_expr", (("expr", cep.scalar_expr),)))
+            _add(EpilogueOp(PointwiseKind.SCALAR_EXPR, (("expr", cep.scalar_expr),)))
         else:
             if cep.alpha != 1.0:
                 _add(EpilogueOp(PointwiseKind.SCALE, (("alpha", float(cep.alpha)),)))
@@ -736,10 +747,8 @@ def _emit_indirect_grouped_moe_kernel(
     assert ind is not None and ind.mode == IndirectMode.GROUPED_MOE
     is_bwd = ind.direction is IndirectDirection.BACKWARD
     c_node = next((n for n in prog.fold.body if isinstance(n, ContractNode)), None)
-    _, act_pd = _step_params(prog)
-    meta, ep_pd = dict(prog.metadata), dict(prog.epilogue.params)
-    activation = "none" if is_bwd else str(ep_pd.get("activation", act_pd.get("activation", meta.get("activation", "none")))).strip().lower()
-    is_gated = (not is_bwd) and (activation in (ActivationKind.SWIGLU, ActivationKind.GEGLU))
+    activation = ActivationKind.NONE if is_bwd else (resolve_canonical_epilogue(prog).act or ActivationKind.NONE)
+    is_gated = activation in (ActivationKind.SWIGLU, ActivationKind.GEGLU)
 
     x_bf16 = _atom_is_bf16(c_node.lhs.primary_atom if c_node is not None else (prog.inputs[0].primary_atom if prog.inputs else TensorAtom.BF16))
     w_bf16 = _atom_is_bf16(c_node.rhs.primary_atom if c_node is not None else (prog.inputs[1].primary_atom if len(prog.inputs) > 1 else TensorAtom.BF16))
@@ -748,7 +757,7 @@ def _emit_indirect_grouped_moe_kernel(
     ep_stmts, ep_params, ep_feats = _emit_scalar_epilogue_stmts("val", ep_ops, col_expr="col", out_idx_expr="out_idx", res_is_bf16=o_bf16, indent="        ")
     x_ty, w_ty, o_ty = _c_elem_type(x_bf16), _c_elem_type(w_bf16), _c_elem_type(o_bf16)
     extra_h: list[str] = []
-    feats = ["indirect:grouped_moe", f"direction:{'backward' if is_bwd else 'forward'}", f"act:{activation}", f"fp:{fp_contract.value}"]
+    feats = ["indirect:grouped_moe", f"direction:{'backward' if is_bwd else 'forward'}", f"act:{activation.value or 'none'}", f"fp:{fp_contract.value}"]
     w_rows_e = "(static_cast<int64_t>(N_out) * 2LL)" if is_gated else "static_cast<int64_t>(N_out)"
 
     if weight_micro is not None:
@@ -792,11 +801,11 @@ def _emit_indirect_grouped_moe_kernel(
         ]
 
     act_e = {
-        "swiglu": "(ag / (1.0f + expf(-ag))) * au",
-        "geglu": "(0.5f * ag * (1.0f + tanhf(0.7978845608f * (ag + 0.044715f * ag * ag * ag)))) * au",
-        "silu": "ag / (1.0f + expf(-ag))",
-        "gelu": "0.5f * ag * (1.0f + tanhf(0.7978845608f * (ag + 0.044715f * ag * ag * ag)))",
-        "relu": "fmaxf(ag, 0.0f)",
+        ActivationKind.SWIGLU: "(ag / (1.0f + expf(-ag))) * au",
+        ActivationKind.GEGLU: "(0.5f * ag * (1.0f + tanhf(0.7978845608f * (ag + 0.044715f * ag * ag * ag)))) * au",
+        ActivationKind.SILU: "ag / (1.0f + expf(-ag))",
+        ActivationKind.GELU: "0.5f * ag * (1.0f + tanhf(0.7978845608f * (ag + 0.044715f * ag * ag * ag)))",
+        ActivationKind.RELU: "fmaxf(ag, 0.0f)",
     }.get(activation, "ag")
     store_st = ("            atomicAdd_bf16(&O[out_idx], val);" if o_bf16 else "            atomicAdd(&O[out_idx], val);") if is_bwd else f"            O[out_idx] = {_store_expr('val', o_bf16)};"
     params = [

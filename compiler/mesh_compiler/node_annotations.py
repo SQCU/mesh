@@ -332,7 +332,7 @@ class NodeAnnotations:
     act_hi_edge: str | None = None
     act_kind: ActivationKind | None = None
     act_scale_edge: str | None = None
-    activation: str | None = None
+    activation: ActivationKind | None = None
     attention_kind: str | None = None
     counts_buf: str | None = None
     dst_basis: str | None = None
@@ -382,6 +382,8 @@ class NodeAnnotations:
     def __post_init__(self) -> None:
         if self.act is not None:
             object.__setattr__(self, "act", ActivationKind(self.act))
+        if self.activation is not None:
+            object.__setattr__(self, "activation", ActivationKind(self.activation))
         if self.act_kind is not None:
             object.__setattr__(self, "act_kind", ActivationKind(self.act_kind))
         if self.epilogue_ops:
@@ -392,6 +394,9 @@ class NodeAnnotations:
             object.__setattr__(self, "ad_phase", ADPhase(self.ad_phase))
         if self.split_stage is not None:
             object.__setattr__(self, "split_stage", SplitStage(self.split_stage))
+
+    def resolve_activation(self, default: ActivationKind = ActivationKind.NONE) -> ActivationKind:
+        return next((a for a in (self.act, self.act_kind, self.activation) if a is not None), default)
 
     def present_fields(self) -> Iterator[tuple[str, object]]:
         for key in self.__slots__:

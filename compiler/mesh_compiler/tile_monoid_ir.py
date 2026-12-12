@@ -618,7 +618,7 @@ def lift_contract_to_tile_ir(
     ad_m = NodeAnnotations.ingest(attrs)
     raw_eps = (*epilogue_ops, *(ad_m.epilogue_ops or ()), *(ad_m.epilogue_op_kinds or ()), *(ad_m.ops or ()))
     ep_names = tuple(dict.fromkeys(PointwiseKind(getattr(e, "expr_kind", e)) for e in raw_eps))
-    eff_act = ActivationKind(act or ad_m.act or ad_m.act_kind or ec.epilogue.act or
+    eff_act = ActivationKind(act or ad_m.resolve_activation(ec.epilogue.act) or
                              next((e for e in ep_names if _is_hw_unary_act(e)), ActivationKind.NONE))
     eff_softcap = float(ec.epilogue.softcap) if float(ec.epilogue.softcap) != 0.0 else float(ad_m.softcap or 0.0)
     base_alpha = float(ec.scale_a) * float(ec.epilogue.scale)
@@ -719,13 +719,15 @@ def lift_rms_norm_to_tile_ir(rows: int, dim: int, eps: float = 1e-6, *, gemma_of
     return TileMonoidProgram(name or f"rms_norm{'_bwd' if is_bwd else ''}_r{R}_d{D}", "rms_norm_bwd" if is_bwd else "rms_norm", 1, R, D, D, (_uniform_tensor("X", (1, R, D), ia), _uniform_tensor("W", (D,), ia)), fold, ep, RowFoldOp(combine=RMS_SQ_SUM_COMBINE_IR, has_affine_weight=True, is_bwd=bool(is_bwd)), metadata=meta, ad_phase=ADPhase.BACKWARD if is_bwd else None, epilogue_op_kinds=tuple(map(PointwiseKind, ek)))
 
 def lift_pointwise_to_tile_ir(numel: int, op_kind: PointwiseKind = PointwiseKind.ADD, *, rows: int = 1, cols: int | None = None, in_atom: TensorAtom = TensorAtom.BF16, out_atom: TensorAtom = TensorAtom.BF16, alpha: float = 1.0, beta: float = 0.0, epilogue_ops: tuple[EpilogueNode, ...] = (), expr: ScalarExpr | None = None, broadcast_mod: int = 0, is_bwd: bool = False, bwd_of: str = "", name: str | None = None) -> TileMonoidProgram:
-    op, R, C = (str(op_kind).strip().lower() or "add"), max(1, int(rows)), max(1, int(cols) if cols is not None else int(numel))
+    R, C = max(1, int(rows)), max(1, int(cols) if cols is not None else int(numel))
     ia, oa, eops = validate_library_compute_atom(in_atom), validate_library_compute_atom(out_atom), tuple(epilogue_ops)
-    pw_expr = expr if expr is not None else scalar_expr_from_op(op, alpha=float(alpha), beta=float(beta))
-    forward = POINTWISE_ADJOINTS.get(op)
-    eff_bwd = is_bwd or forward is not None or op in (PointwiseKind.POINTWISE_BWD, PointwiseKind.BIAS_BWD)
+    forward = POINTWISE_ADJOINTS.get(op_kind)
+    op = PointwiseKind.POINTWISE_BWD if forward is not None else PointwiseKind(op_kind)
+    pw_expr = expr if expr is not None else scalar_expr_from_op(op_kind, alpha=float(alpha), beta=float(beta))
+    eff_bwd = is_bwd or op in (PointwiseKind.POINTWISE_BWD, PointwiseKind.BIAS_BWD)
     eff_bwd_of = bwd_of or forward or (PointwiseKind.BIAS if op == PointwiseKind.BIAS_BWD else "")
-    op = PointwiseKind.POINTWISE_BWD if eff_bwd else PointwiseKind(op)
+    if eff_bwd:
+        op = PointwiseKind.POINTWISE_BWD
     eff_bmod = int(broadcast_mod) if int(broadcast_mod) > 0 else (C if op == PointwiseKind.BIAS_ADD else 0)
     pw_op = PointwiseOp(expr=pw_expr, broadcast_mod=eff_bmod, is_bwd=eff_bwd, bwd_of=eff_bwd_of)
     in_names = ("X", "Y", "U", "V")
@@ -1123,6 +1125,10 @@ def resolve_canonical_epilogue(prog: TileMonoidProgram, epilogue_expr: Any = Non
     ortho_transform = ep.get("ortho_transform", meta.get("ortho_transform", None))
     eff_act = next((ActivationKind(src[key] or ActivationKind.NONE) for src in (ep, meta)
                     for key in ("act", "activation", "act_kind") if key in src), ActivationKind.NONE)
+    if prog.indirect_domain is not None and prog.indirect_domain.mode is IndirectMode.GROUPED_MOE:
+        step = next((dict(n.params) for n in prog.fold.body if isinstance(n, MapCoordNode)), {})
+        eff_act = next((ActivationKind(src["activation"] or ActivationKind.NONE)
+                        for src in (ep, step, meta) if "activation" in src), eff_act)
     act_conflict = False
     if _is_hw_unary_act(expr_k):
         if not eff_act: eff_act = ActivationKind(expr_k)
@@ -1828,7 +1834,7 @@ def _nax_product_work(
                          a.ozaki_spec.moduli if a.ozaki_spec else (), bool(a.ozaki_spec),
                          bool(w.gain_stream), 1 if product.a_stratum != product.w_stratum else _nax_scale_planes(a),
                          _nax_scale_bytes(w, product.w_coarse), m, n, exchange, m_tiles, n_tiles, batch,
-                         a.residual_bits, w.residual_bits, 2 if a.activation_scale_type(ts) == "half" else 4)
+                         a.residual_bits, w.residual_bits, 2 if a.activation_scale_type(ts) is ExecCodomain.F16 else 4)
 
 
 @lru_cache(maxsize=8192)
@@ -1983,16 +1989,15 @@ def nax_activation_seam_cost_us(
     ts: CodecTransducerSpec, rows: int, node: NodeArch, source_bytes_per_elem: float, *,
     producer_alu_ops: int = 0, producer_sfu_ops: int = 0, include_launch: bool = True,
 ) -> float:
-    from .nax_activation import activation_encode_work, activation_streams, permutation_streams
+    from .nax_activation import STREAM_BYTES, activation_encode_work, activation_streams, permutation_streams
 
-    type_bytes = {"i8": 1, "half": 2, "bfloat": 2, "float": 4, "i32": 4}
     reads, index_reads, scalar_ops = activation_encode_work(ts, rows, node.primary_cu.warp_size)
-    packed_bytes = sum(math.prod(shape) * type_bytes[dtype]
+    packed_bytes = sum(math.prod(shape) * STREAM_BYTES[dtype]
                        for _, dtype, shape in activation_streams(ts, rows))
-    index_bytes = sum(math.prod(shape) * type_bytes[dtype]
+    index_bytes = sum(math.prod(shape) * STREAM_BYTES[dtype]
                       for _, dtype, shape in permutation_streams(ts))
     compulsory = rows * ts.k_dim * source_bytes_per_elem + index_bytes + packed_bytes
-    total_io = reads * source_bytes_per_elem + index_reads * type_bytes["i32"] + packed_bytes
+    total_io = reads * source_bytes_per_elem + index_reads * STREAM_BYTES[ExecCodomain.I32] + packed_bytes
     dram_io = compulsory if compulsory <= min(d.l2_bytes for d in node.dies) else total_io
     dram_us = dram_io / (node.total_dram_bw_gbs * node.mem_bw_efficiency * 1e3)
     l2_us = total_io / (sum(d.l2_bw_gbs for d in node.dies) * 1e3)

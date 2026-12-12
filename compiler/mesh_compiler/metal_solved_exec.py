@@ -869,7 +869,7 @@ class _MetalKernelDispatch:
     arg_schema: tuple[tuple[str, str, str], ...] = (); stream_id: int = 0
     needs_barrier_before: bool = False; self_sync_prev: bool = False
     air_ir: str = ""; kernel_name: str = ""
-    parent_op_id: str = ""
+    parent_op_id: str | None = None
     effects: KernelEffects = KernelEffects()
     stream_bindings: tuple[StreamBinding | None, ...] = ()
     high_stratum: bool = False
@@ -1466,7 +1466,7 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
                     patched_d: list[_MetalKernelDispatch] = []
                     for di, d in enumerate(op_d):
                         nb = (bar0 if di == 0 else (not d.self_sync_prev)) if (d.blit_step is None and d.host_fn is None) else False
-                        patched_d.append(replace(d, stream_id=op_sid, needs_barrier_before=nb))
+                        patched_d.append(replace(d, parent_op_id=op.op_id, stream_id=op_sid, needs_barrier_before=nb))
                     op_d = patched_d
                     s_i, e_i = len(dispatches), len(dispatches) + len(op_d) - 1
                     op_pos[op.op_id], op_span[op.op_id] = (e_i, op), (s_i, e_i)
@@ -2084,14 +2084,13 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
         all_sids = (0, *sec)
         self._stream_events = {sid: self.device.new_shared_event() for sid in all_sids}
         edge_prod = {oe: op.op_id for op in solved.ops for oe in op.out_edges}
-        op_first: dict[str, int] = {}
-        op_last: dict[str, int] = {}
+        spans: dict[str, tuple[int, int]] = {}
         for i, d in enumerate(dispatches):
-            base_id = d.op_id.split("__", 1)[0]
-            for oid in (d.op_id, base_id):
-                if oid not in op_first:
-                    op_first[oid] = i
-                op_last[oid] = i
+            owner = d.op_id if d.parent_op_id is None else d.parent_op_id
+            first = spans[owner][0] if owner in spans else i
+            spans[owner] = (first, i)
+        for oid, span in op_span.items():
+            spans.setdefault(oid, span)
         q_rel_pairs = {(src_q, dst_q) for dst_q, src_q, _g in (getattr(self._execution_schedule, "quotient_release_deps", ()) or ())}
         cross_pairs: list[tuple[int, int]] = []
         seen_pairs: set[tuple[int, int]] = set()
@@ -2100,9 +2099,9 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
                 # Quotient-epoch per-group doorbell release handles producer->consumer sync
                 # (matches price_quotient_epoch_makespan without blocking on producer's final dispatch).
                 return
-            if src_op not in op_last or dst_op not in op_first:
+            if src_op not in spans or dst_op not in spans:
                 return
-            si, di = op_last[src_op], op_first[dst_op]
+            si, di = spans[src_op][1], spans[dst_op][0]
             if si < di and dispatches[si].stream_id != dispatches[di].stream_id and (si, di) not in seen_pairs:
                 seen_pairs.add((si, di))
                 cross_pairs.append((si, di))
