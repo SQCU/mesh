@@ -6,6 +6,7 @@ from enum import Enum
 from functools import cache
 from itertools import count
 import marshal
+import sys
 from types import MappingProxyType
 
 from .solver_ledger import SolverLedger
@@ -46,6 +47,10 @@ def _record(value):
         return (tag, _record(value.items()), _record(value._remaps), _record(value._history))
     if is_dataclass(t) and t.__module__.startswith(__package__ + "."):
         return (tag, tuple(_record(getattr(value, k)) for k in _record_fields(t)))
+    if t.__module__ == "torch":
+        torch = sys.modules.get("torch")
+        if torch is not None and t in (torch.dtype, torch.device, torch.layout, torch.memory_format):
+            return tag, str(value)
     raise _DynamicOperand
 
 
@@ -62,7 +67,7 @@ def _fork(plan, source):
     table = plan.page_table_plan
     table = replace(table, program_buffer_offsets={k: dict(v) for k, v in table.program_buffer_offsets.items()},
                     persistent_offsets=dict(table.persistent_offsets), slab_offsets=dict(table.slab_offsets))
-    dp = replace(plan.dp_plan, choices=dict(plan.dp_plan.choices), _plan_cache={})
+    dp = replace(plan.dp_plan, choices=dict(plan.dp_plan.choices))
     duals = plan.timing_duals_summary
     if duals is not None:
         duals = {key: dict(row) for key, row in duals.items()}

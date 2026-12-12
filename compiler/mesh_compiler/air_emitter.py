@@ -14,6 +14,7 @@ import tempfile
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from .abi_schema import RAD_SIGN_MASK64 as _RAD_SIGN64_BASE
+from .tile_monoid_ir import layout_strides_2d as _extract_air_layout_2d
 from .hardware_model import AirCapability, AirToolchain, find_air_toolchain
 from .artifact_cache import ArtifactCache, ArtifactKey, sha256_hex
 
@@ -757,20 +758,6 @@ def _emit_gptr_i8(buf: str, off: str, out_var: str, *, is_bf16: bool, pfx: str) 
 def _emit_air_swizzle_offset(layout: Any, byte_off_var: str, *, int_ty: str = "i32", out_var: Optional[str] = None) -> str:
     """Lower a ``LayoutMorphism`` GF(2)^k TG-SRAM XOR swizzle directly to LLVM/AIR64 IR."""
     return str(layout.emit_swizzle_expr(byte_off_var, lang="air", int_ty=int_ty, out_var=out_var))
-
-
-def _extract_air_layout_2d(
-    layout: Any,
-    *,
-    def_sr: int,
-    def_sc: int = 1,
-) -> Tuple[int, int, int]:
-    """Extract ``(row_stride, col_stride, offset_elems)`` from a ``LayoutMorphism`` (or defaults)."""
-    if layout is None or not hasattr(layout, "strides") or len(layout.strides) < 2:
-        return (int(def_sr), int(def_sc), 0)
-    eb = max(1, int(getattr(layout, "elem_bytes", 2)))
-    off_el = int(getattr(layout, "offset_bytes", 0)) // eb
-    return (int(layout.strides[-2]), int(layout.strides[-1]), off_el)
 
 
 def _emit_nax_ab_tensors(

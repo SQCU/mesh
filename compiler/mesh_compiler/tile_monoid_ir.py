@@ -62,6 +62,20 @@ def _cancel_adjacent_swizzles(stages: Sequence[tuple[int, int, int]]) -> tuple[t
     return tuple(stack)
 
 
+def layout_strides_2d(
+    layout: Any,
+    *,
+    def_sr: int,
+    def_sc: int = 1,
+) -> tuple[int, int, int]:
+    """Extract ``(row_stride, col_stride, offset_elems)`` from a ``LayoutMorphism`` (or defaults)."""
+    if layout is None or not hasattr(layout, "strides") or len(layout.strides) < 2:
+        return (int(def_sr), int(def_sc), 0)
+    eb = max(1, int(getattr(layout, "elem_bytes", 2)))
+    off_el = int(getattr(layout, "offset_bytes", 0)) // eb
+    return (int(layout.strides[-2]), int(layout.strides[-1]), off_el)
+
+
 @dataclass(frozen=True)
 class LayoutMorphism:
     """Affine + composable bijective GF(2)^k SRAM XOR-swizzle morphism: Coord -> byte offset."""
@@ -2225,6 +2239,16 @@ def pass_select_pareto_tile_plans(
     measure_fn: Callable[[ParetoTilePlan], float] | None = None,
     engine_id: str | None = None, exec_codomain: str | None = None,
 ) -> TileMonoidProgram:
+    priced = pass_price_tile_plans(prog, node, max_frontier=max_frontier, measure_fn=measure_fn,
+                                   engine_id=engine_id, exec_codomain=exec_codomain)
+    return replace(priced, selected_plan=priced.pareto_frontier[0] if priced.pareto_frontier else None)
+
+
+def pass_price_tile_plans(
+    prog: TileMonoidProgram, node: NodeArch, *, max_frontier: int | None = None,
+    measure_fn: Callable[[ParetoTilePlan], float] | None = None,
+    engine_id: str | None = None, exec_codomain: str | None = None,
+) -> TileMonoidProgram:
     """Single hardware-polytope tile & target solver driven by ``node.supported_isas`` + ``prog.fold``."""
     args = prog, node, max_frontier, engine_id, exec_codomain
     if measure_fn is None:
@@ -2234,16 +2258,16 @@ def pass_select_pareto_tile_plans(
             pass
         else:
             frontier = _cached_tile_frontier(*args)
-            return replace(prog, pareto_frontier=frontier, selected_plan=frontier[0] if frontier else None)
-    return _select_tile_plans(*args, measure_fn)
+            return replace(prog, pareto_frontier=frontier, selected_plan=None)
+    return _price_tile_candidates(*args, measure_fn)
 
 
 @lru_cache(maxsize=512)
 def _cached_tile_frontier(*args):
-    return _select_tile_plans(*args, None).pareto_frontier
+    return _price_tile_candidates(*args, None).pareto_frontier
 
 
-def _select_tile_plans(prog, node, max_frontier, engine_id, exec_codomain, measure_fn):
+def _price_tile_candidates(prog, node, max_frontier, engine_id, exec_codomain, measure_fn):
     reject_dense_int8_materialization(prog)
     meta = dict(prog.metadata)
     ac, skip_fwht = _effective_contraction_codec(prog, prog.is_two_contract_stream), bool(meta.get("skip_fwht", False))
@@ -2271,14 +2295,13 @@ def _select_tile_plans(prog, node, max_frontier, engine_id, exec_codomain, measu
     cands.sort(key=_plan_key)
     frontier: list[ParetoTilePlan] = []
     for c in cands:
-        if len(frontier) >= max_frontier: break
+        if max_frontier is not None and len(frontier) >= max_frontier: break
         c_warps = c.active_tgs_per_cu * c.num_subgroups
         if not any((f.exec_codomain == c.exec_codomain and f.exec_mode == c.exec_mode and f.est_us <= c.est_us and f.active_tgs_per_cu >= c.active_tgs_per_cu and (f.active_tgs_per_cu * f.num_subgroups) >= c_warps and f.arithmetic_intensity >= c.arithmetic_intensity and f.split_factor <= c.split_factor) and (f.est_us < c.est_us or f.active_tgs_per_cu > c.active_tgs_per_cu or (f.active_tgs_per_cu * f.num_subgroups) > c_warps or f.arithmetic_intensity > c.arithmetic_intensity or f.split_factor < c.split_factor) for f in frontier):
             frontier.append(c)
     if measure_fn is not None and frontier:
         frontier = sorted((replace(c, est_us=round(float(measure_fn(c)), 3)) for c in frontier), key=_plan_key)
-    selected = frontier[0] if frontier else None
-    return replace(prog, pareto_frontier=tuple(frontier), selected_plan=selected)
+    return replace(prog, pareto_frontier=tuple(frontier), selected_plan=None)
 
 # 6. Collectives, Pipeline Driver, Adjoint Functor, & Machine Backends
 
@@ -2388,7 +2411,7 @@ __all__ = [
     "lift_recurrent_carry_to_tile_ir", "lift_repr_convert_to_tile_ir", "lift_rms_norm_to_tile_ir", "lift_rope_to_tile_ir",
     "lift_streaming_fold_to_tile_ir", "lift_streaming_softmax_to_tile_ir", "lift_welford_to_tile_ir", "matrix_scan_monoid", "online_lse_monoid",
     "online_softmax_monoid", "pass_elaborate_multi_stratum_domains", "pass_elaborate_uniformity_and_lifetimes",
-    "pass_select_pareto_tile_plans", "pass_solve_sram_swizzle", "pass_split_affine_domains",
+    "pass_price_tile_plans", "pass_select_pareto_tile_plans", "pass_solve_sram_swizzle", "pass_split_affine_domains",
     "pass_split_reduction_axis", "reject_dense_int8_materialization", "resolve_canonical_epilogue", "solve_zero_conflict_swizzle", "sparse_tile_max_tasks", "sum_monoid",
     "tile_algebra_for_target", "verify_disjoint_aliases", "verify_linear_collective_tokens",
     "verify_linear_tokens", "welford_monoid",

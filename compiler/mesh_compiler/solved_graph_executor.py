@@ -822,7 +822,12 @@ class BaseSolvedGraphExecutor:
 
     @cached_property
     def activation_breakpoint_table(self):
-        return self._online_table if self._online_table is not None or self._online_problem is None else self._online_problem.solve()
+        if self._online_table is not None:
+            return self._online_table
+        if self._online_problem is not None:
+            return self._online_problem.solve()
+        from .graph_lowering_dp import ActivationWaterfilling
+        return ActivationWaterfilling.standalone(self.solved_tile_graph, self.node_arch).solve()
 
     @cached_property
     def waterfilling_table_bytes(self):
