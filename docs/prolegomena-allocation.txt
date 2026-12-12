@@ -1,0 +1,250 @@
+Prolegomena to Any Future Interpretability
+Allocation under a required SNR    2026-12-11
+
+The compiler should give the precision budget to the cheapest legal
+allocation that achieves it. “Cheapest” needs an objective. Minimizing
+elapsed time subject to a memory cap and minimizing bytes subject to a
+latency cap are different queries. A third useful answer is the entire
+nondominated set. In each case keep the allocation as a witness.
+
+A local error above the program budget is grounds for pruning only if
+a valid lower bound proves that every completion violates the budget.
+A final check still matters. If measurement contradicts prediction,
+update the affected point and solve again. Distinguish “no candidate
+in this search met the budget” from a proof of infeasibility.
+
+
+1    Where the requirement came from
+
+These are repository design records. Their authority differs from a
+verbatim operator instruction. The mathematical formulation below is
+my reconstruction of how to implement their joint intent.
+
+  design/SPEC-total-closure-extensive-magnitudes.md, §§1 and 2.6
+    Precision is meaningful relative to an observable. The schedule
+    supplies the marginal time cost of bytes, slack and contention.
+    Allocate across weights, activations, residuals, KV and transport,
+    then reschedule. An edge with spare bandwidth can carry extra
+    precision at no increase in elapsed time, freeing error budget
+    elsewhere. Use a positive marginal cost for extra bytes, or the
+    corresponding saving for bytes removed. The minus sign in §2.6
+    needs this convention made explicit.
+
+  design/SPEC-02-lp-dp-solvers-and-unified-ad.md, §1
+    Basis × codec × placement forms the edge state. Charge conversion
+    at the transition. The local state DP and global Lagrange prices
+    are complementary. The shape-family polytopes in the same section
+    describe where a plan applies, a separate use of convex geometry.
+
+  design/rate-distortion-resnet-fixed-points.md, §§1–2
+    Bias and covariance propagate through downstream Jacobians.
+    A coherent perturbation can add linearly in norm. Independent
+    centered perturbations add in energy. An SNR scalar does not tell
+    the scheduler which composition law applies.
+
+  docs/checklists/03-codec-ring-rate-distortion-and-micro-ir.md,
+  items at lines 20 and 36–38, and checklist 08, opening mandate
+    The implementation goals include joint operand selection, dynamic
+    activation encoding, Jacobian-weighted network allocation and
+    per-stratum hardware costs. Checklist 09 adds the operator's
+    requirement for refinement within the same number system.
+
+  History of the scheduling loop
+    b8fee8ced introduced the schedule/codec fixed point. 8d94e03de,
+    885b4cec5 and c8249a2fd consolidated the machinery. The deletion
+    diff in aaad88186 removes extract_edge_timing_duals, _asap_alap
+    and solve_representations from codec_optimizer.py. In the current
+    graph_lowering_dp.py, timing_duals_summary is accepted, copied and
+    returned. I found no consumption of those prices by the measured
+    NAX bitrate search. Restoring the old functions verbatim would
+    still require checking their assumptions against the present IR.
+
+
+2    The mathematical program
+
+For a nonzero signal Y and target S dB, the distortion allowance is
+
+    ||ΔY||² ≤ ||Y||² 10^(−S/10),    relative RMSE ≤ 10^(−S/20).
+
+Use the same readout, normalization and output representation in both
+the search and final certificate. Define an absolute budget for zero
+signals. Let xᵢⱼ choose legal implementation j for block or edge i,
+including its pair of operand encodings, integer window, physical
+layout and costed inverse. A simple relaxation uses
+
+    minimize T
+    Σⱼ xᵢⱼ = 1                         for each i
+    Σᵢⱼ bytesᵢⱼ xᵢⱼ ≤ memory cap
+    Σᵢⱼ dᵢⱼ xᵢⱼ ≤ 10^(−S/10)           for additive relative energy
+    T ≥ loadᵣ(x)                       for each resource r
+    0 ≤ xᵢⱼ ≤ 1.
+
+Add precedence, residency and transition variables. A resource load
+alone is only a lower bound on a schedule. A fractional choice needs
+realizable subdivisions or repetitions. For indivisible blocks use
+integer choices, or DP on legal boundaries retaining Pareto labels for
+time, bytes, distortion and the interface to the next block. Enforce
+alignment, carry and CRT range when constructing the legal states.
+
+For Eᵢⱼ the transported residual, exact squared error is xᵀGx with
+Gᵢⱼ,ₖₗ = ⟨Eᵢⱼ,Eₖₗ⟩ / ||Y||². A fixed Gram matrix is positive
+semidefinite. This gives a convex quadratic constraint in the relaxation.
+Use cross terms in discrete evaluation, or a justified bound. A DP that
+forgets the residual direction cannot generally prune on local energy.
+A measured Gram for a linearization does not certify nonlinear behavior
+on unseen inputs.
+
+The Lagrangian sweep is useful for bounds and seeds. It misses some
+discrete optima. Consider one indivisible block with options
+
+    cost        1       2       3
+    distortion .010    .007    .001
+
+At cap .007 the best costs 2. To win cost + λ distortion the middle
+point needs λ ≥ 333⅓ against the first and λ ≤ 166⅔ against the last.
+No λ works. The LP permits a mixture the block cannot execute. Keep
+the discrete frontier alongside the lower convex envelope.
+
+
+3    Where the translation loses choices
+
+Paths in this section are under compiler/mesh_compiler/.
+
+  Candidate generation    codec_algebra.py, native_nax_codec_pool
+    Two, three and four moduli each get one integer peak determined
+    by floor(log₂(Qsafe+1)). The separate single-stratum enumerator
+    uses Qsafe.bit_length(). Those requests can produce different
+    lattices at identical storage cost. The measurements below show
+    a feasible point lost before optimization. Keep both when
+    distinct, then fit scale and offset against actual block data.
+    The earlier page on phase and sign shows why always maximizing
+    Q is also insufficient.
+
+  Generic waterfilling    codec_algebra.py
+    _exact_waterfilling_multipliers calls _sample_critical_midpoints
+    with cap=24. The measured variant uses cap=28. The stride can
+    skip price intervals. A single critical value can even yield no
+    midpoint without bracketing. These names overstate completeness.
+
+  Measured NAX frontier    _solve_nax_contraction_frontier
+    This separate route uses slopes and midpoints, then explicitly
+    adds two-run cuts with the more expensive resource first. This
+    recovers some jumps. It does not enumerate all aligned multi-run
+    assignments. Alignment is checked after constructing runs.
+    A joint covariance callback scores generated splits. Accurate
+    scoring cannot recover an assignment never generated. Build
+    legal intervals first and use the slope sweep as a relaxation.
+
+  Network    graph_lowering_dp.py and codec_optimizer.py
+    _compute_jacobian_contract_allocations assigns inverse-sensitivity
+    shares of RMSE and KL. optimize_network_codecs uses a heap and
+    local refinements. Its result is a seed. The measured NAX branch
+    in _weight_codec_candidates_for_node returns before incorporating
+    net_seed_codec. Equal sensitivities and a .01 correlated norm
+    budget illustrate the problem. A .009 and .001 pair fits, but
+    .005 per layer excludes it. The example concerns the allocation
+    rule, not a measured two-layer failure.
+
+  Online    WaterfillingBreakpointTable.dispatch_blocks_online
+    Weighted breakpoint search initializes to the highest price.
+    If even this exceeds the cap it can still return those groups
+    without a feasibility flag. Conversely, identical weights can
+    jump together past a cheaper discrete mix. The graph builds a
+    table after verification with align_k=64 and the KL target.
+    Metal and SM120 expose run_online_waterfilling. I found no call
+    to that method from the ordinary graph execution path inspected.
+    A callable GPU encoder and a closed-loop allocation during
+    ordinary inference are different milestones.
+
+  Accounting    graph_lowering_dp.py, _aggregate_error_certificate
+    The measured pair already includes the activation quantization.
+    On Gemma the final certificate added the inserted activation
+    conversion again. The 24 dB request received .08725 instead of
+    .05391 RMSE and the 40 dB request .01057 instead of .00663.
+    Change 454882712 counts the conversion once where every consumer
+    includes its matching operand and it is not a graph output. The
+    original budget checks remain. This repairs accounting only.
+
+
+4    Measured example    Gemma 4 E2B it, first attention key projection
+
+Raw observations in ../measurements/gemma-ozaki-allocation-20261211.json.
+Local Apple M5 Max. The working tree included concurrent checklist 09
+changes. The run describes that tree, not a clean fleet certificate.
+The compiler's calibration pass was supplied by that concurrent work.
+
+Tokenize the first 512 positions of docs/prolegomena.txt using the
+checkpoint tokenizer. Gather the token embeddings, scale by √1536,
+apply layer 0 input RMS normalization with ε=10⁻⁶ and its learned
+weight, and project by layer 0 self_attn.k_proj. BF16 input and output
+are the actual interface. This isolated projection uses no generation
+loop. M=512, N=256, K=1536. B=128. All 131072 outputs were included.
+
+Integer refinement
+    Inputs x and w lie on dyadic lattices with denominators 2²⁰ and
+    2³⁰. Lift to integers exactly, encode centered residues, contract
+    in 32-row tiles and reconstruct with ozaki_integer_contraction.
+    Use moduli 251,243,241,239,233,229,227,223,211 and refine with
+    199. The nine-modulus product 2002163397223036296069 exceeds
+    2K max|x_int| max|w_int| = 363859324694144483328. Thus the first
+    result is already unique in the centered interval. The tenth
+    modulus reproduced signal and residual energies for the original
+    three candidates and signed controls. The extra lattice and full
+    pool rows used nine. Accumulate integer squared differences at
+    denominator 2¹⁰⁰ including the actual device output rounding.
+    No floating-point reference matmul was used.
+
+    moduli   peak    bits/weight   output dB   GPU µs   i8 TOPS  % peak
+      2        15       16.75        25.40      76.58    10.52     8.02
+      3       127       24.75        43.62      95.63    12.63     9.64
+      3       239       24.75        48.55      96.04    12.58     9.60
+      4      2047       32.75        55.36     144.13    11.18     8.53
+      4      3704       32.75        55.52     143.25    11.24     8.58
+
+    Medians of 71 calls after 32 warmups. Device counters span both
+    activation encoding and GEMM. Integer throughput counts 2MNK per
+    residue divided by that span, relative to the hardware model's
+    131.072 TOPS. These are algorithmic operation counts, not measured
+    instruction occupancy. Tiny timing differences have no established
+    significance. Resident weights include three metadata planes.
+
+    At 46 dB the three-modulus Q=239 option meets the target. The
+    measured native pool only offered Q=127 for that rate. Moving
+    directly to four moduli would spend 393216 extra resident bytes
+    and about 48 µs more GPU time on this projection. A measured
+    selection within the five displayed options suffices to find
+    this gain. It does not establish global optimality.
+
+Runtime selection
+    Restricting the measured moments to the three native Ozaki rows
+    without mixed splits isolated the whole-layer decision. The final
+    Gram pass predicted 25.37, 43.57 and 55.36 dB. At 24, 40 and
+    54 dB the solved graphs selected two, three and four moduli and
+    reproduced the corresponding explicit outputs bit for bit.
+    Ordinary wall medians were 102.71, 110.88 and 152.04 µs. The
+    calibration call took about .58 s separately. At 56 dB the Ozaki
+    frontier was empty. An earlier concurrent rounding estimate had
+    predicted 56.31 dB and admitted the four-modulus option. The
+    changed rounding model agrees here but remains an estimate.
+
+    With the full native pool the runtime chose BF16 for all three
+    targets, around 60 µs ordinary wall time. This is an actual
+    competing implementation, evaluated against the same integer
+    refinement. The faster unrestricted choice matters when the
+    objective is elapsed time. The rate gap above is internal to the
+    integer family.
+
+Real-plane reduction
+    Use identical moduli 241,233,229,197, signed Q=2047 and B=128
+    for all three controls. Interleave explicit zeros for both
+    operands and request two output coordinates. All imaginary
+    outputs vanished. Every real component matched both the explicit
+    one-channel p=2 path and the corresponding p=1 path bitwise.
+    Each one-channel plan used 1585152 weight bytes versus 3158016
+    with both coordinates. Sampled wall medians were 185.13 and
+    184.71 µs for collapsed and real, 417.38 µs for explicit complex.
+    The complex graph used a persistent megakernel without GPU
+    counters while the others used persistent ICB. This comparison
+    establishes equivalence for these operands. Channel collapse
+    was explicitly selected. Automatic discovery of zero imaginary
+    support has not been established.
