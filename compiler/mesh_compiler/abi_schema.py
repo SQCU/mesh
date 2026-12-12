@@ -171,6 +171,7 @@ class AtomId(IntEnum):
 
 class ScaleFmt(IntEnum):
     NONE = 0; BLK64_FP16 = 1; BLK16_FP8_E4M3 = 2; BLK32_E8M0 = 3; BLK64_FP16_ZP = 4; PER_ROW_FP32 = 5
+    BLK128_FP16 = 6; BLK64_FP32 = 7; BLK128_FP32 = 8
 
 
 class BasisKind(IntEnum):

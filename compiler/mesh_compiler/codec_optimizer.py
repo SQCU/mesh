@@ -667,6 +667,22 @@ def _quantize_atom_2d(
     nb = k // 64
     is_row = per_row_i8 or (scale_fmt == ScaleFmt.PER_ROW_FP32)
     streams: dict[str, torch.Tensor] = {}
+    if atom_id == AtomId.INT8_SYM and scale_fmt is not None:
+        block_k, dtype, _ = ca.INT8_SCALE_LAYOUTS[scale_fmt]
+        block_k = block_k or k
+        nblocks = (k + block_k - 1) // block_k
+        blocks = torch.nn.functional.pad(wf, (0, nblocks * block_k - k)).reshape(n, nblocks, block_k)
+        qmax = ca.ATOM_SPECS[atom_id].quant_max_level
+        scales = (blocks.abs().amax(dim=-1) / qmax).to(torch.float16 if dtype == "f16" else torch.float32)
+        scale_f32 = scales.float().unsqueeze(-1)
+        divisor = torch.where(scale_f32 == 0, 1.0, scale_f32)
+        data = (blocks / divisor).round().clamp(-qmax, qmax).to(torch.int8)
+        if emit_streams:
+            streams["data"] = data.reshape(n, -1)[:, :k].contiguous()
+            streams["rscale" if scale_fmt == ScaleFmt.PER_ROW_FP32 else "scale"] = (
+                scales[:, 0] if scale_fmt == ScaleFmt.PER_ROW_FP32 else scales
+            ).contiguous()
+        return (data.float() * scale_f32).reshape(n, -1)[:, :k].contiguous(), streams
     if atom_id == AtomId.ZERO:
         return torch.zeros_like(wf), streams
     if atom_id == AtomId.BF16:
@@ -829,6 +845,16 @@ def _quantize_carry_free_mr_2d(w_mr: torch.Tensor, qmax: int, *, unsigned_intra_
             sc = ((wc * qf).sum(dim=-1) / (qf * qf).sum(dim=-1).clamp_min(1.0)).clamp_min(1e-7)
         q = torch.round(wc / sc.unsqueeze(-1)).clamp(-qm, qm).to(torch.int32)
     return q, sc, bias
+
+
+def _pack_mr_digits(q: torch.Tensor, col_pack: int, base_w: int) -> torch.Tensor:
+    n, k = q.shape
+    n_pad = (-n) % col_pack
+    digits = torch.nn.functional.pad(q, (0, 0, 0, n_pad)) if n_pad else q
+    packed = torch.zeros(((n + n_pad) // col_pack, k), dtype=torch.int32, device=q.device)
+    for lane in range(col_pack):
+        packed += digits[lane::col_pack] * (base_w ** lane)
+    return packed.clamp(-128, 127).to(torch.int8).contiguous()
 
 
 def pack_ozaki_iii_2d(wf: torch.Tensor, expr: ca.OzakiCrtCode) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -1114,6 +1140,23 @@ def _pack_streams_recursive(wf: torch.Tensor, expr: CodecExpr, pfx: str, out: di
     if isinstance(expr, ca.ResidualCode):
         inner_per_row = per_row_i8 and (expr.rank_r > 0)
         b_hat = _pack_streams_recursive(wf, expr.base, f"{pfx}base_", out, absorb_fwht64=absorb_fwht64, per_row_i8=inner_per_row)
+        if expr.is_bilinear_i8_mr:
+            block_k, _, _ = ca.INT8_SCALE_LAYOUTS[expr.base.scale_fmt]
+            base_scale = out[f"{pfx}base_{'scale' if block_k else 'rscale'}"].float().reshape(n, -1)
+            mr = expr.residual
+            radix = 2 * mr.q_w_max + 1
+            # s_res = s_base / (2q_max + 1).
+            res_scale = base_scale / radix
+            step = res_scale.repeat_interleave(block_k or k, dim=-1)[:, :k]
+            digits = ((wf - b_hat) / torch.where(step == 0, 1.0, step)).round().clamp(-mr.q_w_max, mr.q_w_max).to(torch.int32)
+            out[f"{pfx}res_data"] = _pack_mr_digits(digits, mr.col_pack, mr.base_w)
+            out[f"{pfx}res_{'scale' if block_k else 'rscale'}"] = res_scale if block_k else res_scale[:, 0].contiguous()
+            total = b_hat + digits.float() * step
+            if expr.mmse_gauge:
+                gain = ((wf * total).sum() / total.square().sum().clamp_min(torch.finfo(total.dtype).tiny)).reshape(1)
+                out[f"{pfx}mmse_gain"] = gain
+                total = gain * total
+            return total
         if expr.rank_r > 0 and min(n, k) > 1:
             res_bits = 16 if (isinstance(expr.residual, ca.CodecAtom) and expr.residual.kind in (AtomKind.BF16, AtomKind.FP32)) else (4 if ca.effective_bpe(expr.residual) <= 4.75 else 8)
             svd_pk = pack_residual_svd_mmse(wf, b_hat, int(expr.rank_r), residual_bits=res_bits, mmse_gauge=bool(expr.mmse_gauge))
@@ -1136,9 +1179,21 @@ def _pack_streams_recursive(wf: torch.Tensor, expr: CodecExpr, pfx: str, out: di
             out[f"{pfx}rscale"] = (tot.abs().amax(dim=-1) / 126.0).clamp_min(1e-7).to(torch.float32).contiguous()
         return tot
     if (k_strata := ca.resolve_k_axis_block_split_strata(expr, k)) is not None:
+        perm = expr.k_permutation(k)
+        index = None
+        if perm and perm != tuple(range(k)):
+            index = torch.tensor(perm, dtype=torch.long, device=wf.device)
+            out[f"{pfx}perm_indices"] = index.to(torch.uint32)
+            wf = wf.index_select(-1, index)
+            if act_rms is not None:
+                act_rms = act_rms.reshape(-1).to(wf.device).index_select(0, index)
         hat = torch.zeros_like(wf)
         for i, (k0, kl, s_codec) in enumerate(k_strata):
-            hat[:, k0 : k0 + kl] = _pack_streams_recursive(wf[:, k0 : k0 + kl].contiguous(), s_codec, f"{pfx}s{i}_", out, absorb_fwht64=absorb_fwht64, per_row_i8=per_row_i8)
+            cols = slice(k0, k0 + kl)
+            rms = act_rms.reshape(-1)[cols] if act_rms is not None else None
+            hat[:, cols] = _pack_streams_recursive(wf[:, cols].contiguous(), s_codec, f"{pfx}s{i}_", out, absorb_fwht64=absorb_fwht64, per_row_i8=per_row_i8, act_rms=rms)
+        if index is not None:
+            hat = torch.empty_like(hat).index_copy_(-1, index, hat)
         return hat
     if isinstance(expr, ca.BlockSplitSum):
         active = [s for s in expr.strata if s.width > 0]
@@ -1299,14 +1354,12 @@ def _pack_streams_recursive(wf: torch.Tensor, expr: CodecExpr, pfx: str, out: di
             return rec[:n].reshape(n, k)
         bw = int(expr.base_w)
         q, sc, bias = _quantize_carry_free_mr_2d(w_mr, int(expr.q_w_max), unsigned_intra_block=bool(expr.unsigned_intra_block))
-        pk = torch.zeros((n_mr // cp, k), dtype=torch.int32, device=wf.device)
-        for v in range(cp): pk = pk + q[v::cp, :] * (bw ** v)
-        out[f"{pfx}data"] = pk.clamp(-128, 127).to(torch.int8).contiguous()
+        out[f"{pfx}data"] = _pack_mr_digits(q, cp, bw)
         out[f"{pfx}rscale"] = (torch.cat([sc[:n], bias[:n]], dim=0) if expr.unsigned_intra_block else sc[:n]).to(torch.float32).contiguous()
         return (q[:n].float() * sc[:n].unsqueeze(-1) + bias[:n].unsqueeze(-1))
     if isinstance(expr, ca.CodecAtom):
         aid = ca._ATOM_KIND_TO_ID[expr.kind]
-        w_hat, st_map = _quantize_atom_2d(wf, aid, per_row_i8=per_row_i8, emit_streams=True)
+        w_hat, st_map = _quantize_atom_2d(wf, aid, scale_fmt=expr.scale_fmt, per_row_i8=per_row_i8, emit_streams=True)
         for k_s, v_s in st_map.items(): out[f"{pfx}{k_s}"] = v_s
         return w_hat
     raise ValueError(f"pack_codec_streams_for_micro_ir: unsupported CodecExpr {expr!r}")
@@ -1937,7 +1990,18 @@ def pack_weights_for_solved_graph(
             is_had = bool(st.is_fwht64) or lk.startswith("had") or ck.startswith("had") or (cexpr is not None and any(b.kind in (OrthoKind.PLAIN_FWHT, OrthoKind.RADEMACHER_FWHT) and int(b.block_size) == 64 for b in cexpr.unwrap_transforms().ortho_bases))
             tsoff, sc_cnt, eff_label = None, 0, st.codec_label
             s_offsets: tuple[tuple[str, int, int], ...] = ()
-            if cexpr is not None and not is_plain_atom and w_raw.ndim == 2 and sh[1] >= 64 and (sh[1] % 64) == 0:
+            uses_explicit_k_layout = cexpr is not None and any(
+                (isinstance(part, ca.CodecAtom) and part.scale_fmt is not None)
+                or (isinstance(part, ca.BlockSplitSum) and (bool(part.perm_indices) or part.tail_to_k))
+                for part in cexpr.walk()
+            )
+            if cexpr is not None and w_raw.ndim == 2 and not uses_explicit_k_layout:
+                logical_k = sh[0] if all_tb_false_w else sh[1]
+                uses_explicit_k_layout = ca.resolve_k_axis_block_split_strata(cexpr, logical_k) is not None
+            packed_input = w_raw.transpose(0, 1) if uses_explicit_k_layout and w_raw.ndim == 2 and all_tb_false_w else w_raw
+            if cexpr is not None and not is_plain_atom and packed_input.ndim == 2 and (
+                uses_explicit_k_layout or (sh[1] >= 64 and sh[1] % 64 == 0)
+            ):
                 use_per_row_i8 = any(
                     ename in op.in_edges and op.plan is not None
                     and str(op.plan.exec_codomain).strip().lower() in ("i8", "int8", "mpp_i8")
@@ -1962,7 +2026,7 @@ def pack_weights_for_solved_graph(
                             act_rms_w = raw_as.act_rms()
                     elif isinstance(raw_as, torch.Tensor):
                         act_rms_w = raw_as
-                pt, s_offsets = pack_codec_streams_for_micro_ir(w_raw, cexpr, align_bytes=EDGE_BUFFER_ALIGN_BYTES, absorb_fwht64=True, per_row_i8=use_per_row_i8, act_rms=act_rms_w)
+                pt, s_offsets = pack_codec_streams_for_micro_ir(packed_input, cexpr, align_bytes=EDGE_BUFFER_ALIGN_BYTES, absorb_fwht64=True, per_row_i8=use_per_row_i8, act_rms=act_rms_w)
                 pb, sdt, did_fwht, eff_label = int(pt.numel()), cexpr.label(), bool(is_had or out_had_basis is not None), cexpr.label()
                 if did_fwht: fwht_edges.append(ename)
             else:

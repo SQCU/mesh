@@ -193,6 +193,8 @@ def _emit_apple_nax_contract(prog: TileMonoidProgram, plan: ParetoTilePlan, node
         sfx = f"{sfx}_coh{'' if coh_out_vol else 'nv'}"
     cb_s, cb_g = int(getattr(plan, "codebook_space_s", 0)), int(getattr(plan, "codebook_group_dim", 1))
     tspec = lower_codec_to_transducer(eff_wc, int(prog.k), node, skip_fwht=skip_fwht)
+    if tspec.requires_per_stratum_nax:
+        raise ValueError(f"APPLE_NAX({prog.name!r}): {eff_wc.label()} requires per-stratum NAX emission")
     meta_d = dict(prog.metadata)
     trav_kw: dict[str, Any] = {}
     if meta_d.get("cta_traversal") is not None:

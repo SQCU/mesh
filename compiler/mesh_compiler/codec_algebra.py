@@ -31,6 +31,8 @@ from .ozaki_cyclotomic import (
     OzakiModulusPlan,
     build_ozaki_modulus_plans,
     crt_garner_constants,
+    ozaki_effective_block_size,
+    ozaki_safe_mantissa_qmax,
     ozaki_scale_stride,
     primitive_phase_root,
     select_ozaki_moduli,
@@ -170,13 +172,37 @@ _ATOM_STRUCTURES: dict[AtomKind, CodecStructure] = {
     AtomKind.ZERO: CodecStructure(0.0, 1, 1, unpack_ops_by_operand=((HwOperand.I8, 0.0), (HwOperand.BF16, 0.0))),
 }
 
+INT8_SCALE_LAYOUTS = {
+    ScaleFmt.PER_ROW_FP32: (0, "f32", 4),
+    ScaleFmt.BLK64_FP16: (64, "f16", 2),
+    ScaleFmt.BLK128_FP16: (128, "f16", 2),
+    ScaleFmt.BLK64_FP32: (64, "f32", 4),
+    ScaleFmt.BLK128_FP32: (128, "f32", 4),
+}
+
+
 @dataclass(frozen=True)
 class CodecAtom(_MicroIRMixin):
     kind: AtomKind; bpe: float
     is_orthogonal_friendly: bool = True; rounding: RoundingMode = RoundingMode.RTN; is_adjoint: bool = False
-    def label(self) -> str: return f"{self.kind.value}{'/ldlq' if self.rounding == RoundingMode.LDLQ_HESSIAN else ''}{'^T' if self.is_adjoint else ''}"
+    scale_fmt: ScaleFmt | None = None
+    def __post_init__(self) -> None:
+        if self.scale_fmt is not None and (self.kind is not AtomKind.INT8 or self.scale_fmt not in INT8_SCALE_LAYOUTS):
+            raise ValueError("Explicit scale formats on CodecAtom require a supported INT8 layout")
+    def label(self) -> str:
+        scale = self.scale_fmt
+        suffix = ""
+        if scale is not None:
+            block, dtype, _ = INT8_SCALE_LAYOUTS[scale]
+            suffix = (f"_bk{block}" + ("_f32" if dtype == "f32" else "")) if block else "_row"
+        return f"{self.kind.value}{suffix}{'/ldlq' if self.rounding == RoundingMode.LDLQ_HESSIAN else ''}{'^T' if self.is_adjoint else ''}"
     def with_rounding(self, mode: RoundingMode) -> CodecAtom: return replace(self, rounding=mode)
-    def codec_structure(self) -> CodecStructure: return _ATOM_STRUCTURES.get(self.kind, CodecStructure(self.bpe, 64, 64, unpack_ops_by_operand=((HwOperand.BF16, 1.0),)))
+    def codec_structure(self) -> CodecStructure:
+        structure = _ATOM_STRUCTURES.get(self.kind, CodecStructure(self.bpe, 64, 64, unpack_ops_by_operand=((HwOperand.BF16, 1.0),)))
+        if self.scale_fmt is None:
+            return structure
+        block, _, _ = INT8_SCALE_LAYOUTS[self.scale_fmt]
+        return replace(structure, bpe_payload=effective_bpe(self), block_elems=block or structure.block_elems)
     def supported_hw_operands(self) -> tuple[HwOperand, ...]: return self.codec_structure().supported_operands()
     def best_hw_operand(self, node: NodeArch) -> HwOperand:
         return best if (best := node.best_mma_operand(self.supported_hw_operands())) is not None else (HwOperand.BF16 if node.supports_mma(HwOperand.BF16) else HwOperand.F32)
@@ -288,6 +314,12 @@ class BlockStratum:
 @dataclass(frozen=True)
 class BlockSplitSum(_MicroIRMixin):
     strata: tuple[BlockStratum, ...]; perm_indices: tuple[int, ...] = (); k_total: int = 0; is_adjoint: bool = False
+    tail_to_k: bool = False
+    def k_permutation(self, width: int) -> tuple[int, ...]:
+        perm = self.perm_indices
+        if perm and (len(perm) != width or set(perm) != set(range(width))):
+            raise ValueError(f"BlockSplitSum requires a permutation of all {width} K coordinates")
+        return perm
     def children(self) -> tuple[CodecExpr, ...]: return tuple(s.codec for s in self.strata)
     def label(self) -> str: return f"BlockSplit{'^T' if self.is_adjoint else ''}(" + " + ".join(f"{s.name}:{s.width}@{s.codec.label()}" for s in self.strata if s.width > 0) + ")"
 
@@ -300,7 +332,22 @@ class SubspaceSplitSum(_MicroIRMixin):
 @dataclass(frozen=True)
 class ResidualCode(_MicroIRMixin):
     base: CodecExpr; residual: CodecExpr; rank_r: int = 0; n_total: int = 0; k_total: int = 0; mmse_gauge: bool = True; is_adjoint: bool = False
+    def __post_init__(self) -> None:
+        if self.is_bilinear_i8_mr:
+            mr = self.residual
+            max_code = ATOM_SPEC_BY_NAME[AtomKind.INT8.value].quant_max_level
+            for count, base, qmax in ((mr.row_pack, mr.base_a, mr.q_a_max), (mr.col_pack, mr.base_w, mr.q_w_max)):
+                if qmax < 1 or (count > 1 and base < 2 * qmax + 1) or qmax * sum(base**lane for lane in range(count)) > max_code:
+                    raise ValueError(f"Residual mixed-radix digits do not fit INT8: count={count}, base={base}, qmax={qmax}")
+            if self.base.scale_fmt is None:
+                object.__setattr__(self, "base", replace(self.base, scale_fmt=ScaleFmt.BLK64_FP16))
     def children(self) -> tuple[CodecExpr, ...]: return (self.base, self.residual)
+    @property
+    def is_bilinear_i8_mr(self) -> bool:
+        return (
+            self.rank_r == 0 and isinstance(self.base, CodecAtom) and self.base.kind is AtomKind.INT8
+            and isinstance(self.residual, MixedRadixPack) and self.residual.carry_free_mma
+        )
     def label(self) -> str:
         rhs = f"LR[r={self.rank_r}@{self.residual.label()}]" if self.rank_r > 0 else self.residual.label()
         return f"{'MMSE.' if self.mmse_gauge else ''}Residual{'^T' if self.is_adjoint else ''}({self.base.label()} + {rhs})"
@@ -633,18 +680,31 @@ def unwrap_codec_transforms(expr: CodecExpr) -> UnwrappedCodecExpr:
     return UnwrappedCodecExpr(cur, tuple(gauges), tuple(bases), tuple(wraps), tuple(seq))
 
 def resolve_k_axis_block_split_strata(expr: CodecExpr, k_dim: int) -> tuple[tuple[int, int, CodecExpr], ...] | None:
-    """Resolve a multi-stratum ``BlockSplitSum`` into 64-aligned K-axis direct-sum partitions."""
+    """Resolve a K-axis direct sum, or a legacy repeated 64-lane block template."""
     k_i = int(k_dim)
-    if k_i < 128 or (k_i % 64) != 0: return None
     unw = unwrap_codec_transforms(expr)
     if any(not g.folded_into_norm for g in unw.gauges) or not isinstance(unw.core, BlockSplitSum) or any((not b.is_hadamard) or int(b.block_size) != 64 for b in unw.ortho_bases):
         return None
-    active, nb = [s for s in unw.core.strata if int(s.width) > 0], k_i // 64
-    if len(active) < 2 or nb < len(active): return None
+    split = unw.core
+    active, nb = [s for s in split.strata if int(s.width) > 0], k_i // 64
     tot_w = sum(int(s.width) for s in active)
-    if tot_w == k_i and all((int(s.width) % 64) == 0 for s in active):
+    if split.tail_to_k:
+        head = [int(s.width) for s in active[:-1]]
+        tail = k_i - sum(head)
+        if tail <= 0:
+            raise ValueError(f"BlockSplitSum prefix of {sum(head)} lanes leaves no tail at K={k_i}")
+        widths = head + [tail]
+    elif split.perm_indices:
+        perm = split.k_permutation(k_i)
+        if tot_w != k_i:
+            raise ValueError(f"Permuted BlockSplitSum covers {tot_w} lanes at K={k_i}")
+        if len(active) == 1 and perm == tuple(range(k_i)):
+            return None
+        widths = [int(s.width) for s in active]
+    elif tot_w == k_i and k_i > 64 and len(active) > 1:
         widths = [int(s.width) for s in active]
     else:
+        if k_i < 128 or (k_i % 64) != 0 or len(active) < 2 or nb < len(active): return None
         blks = [max(1, int(round(nb * float(s.width) / float(tot_w)))) for s in active]
         if (diff := nb - sum(blks)) != 0:
             idx_adj = max(range(len(blks)), key=lambda i: blks[i])
@@ -794,7 +854,8 @@ def _stratum_compact_block_bits(expr: CodecExpr, w_s: int) -> float:
         if ak is AtomKind.ZERO: return 0.0
         if ak is AtomKind.FP32: return float(w_s * 32)
         if ak is AtomKind.BF16: return float(w_s * 16)
-        if ak is AtomKind.INT8: return float(w_s * 8 + 16)
+        if ak is AtomKind.INT8:
+            return float(w_s) * _bpe_of(core, False, w_s) if core.scale_fmt is not None else float(w_s * 8 + 16)
         if ak is AtomKind.INT6: return float(((w_s * 6 + 7) // 8) * 8 + 16)
         if ak is AtomKind.INT4: return float(((w_s * 4 + 7) // 8) * 8 + 16)
         if ak is AtomKind.INT4_ASYM: return float(((w_s * 4 + 7) // 8) * 8 + 32)
@@ -806,7 +867,6 @@ def _stratum_compact_block_bits(expr: CodecExpr, w_s: int) -> float:
         meta = 16 if core.scale_fmt == ScaleFmt.BLK64_FP16 else 0
         return float(pay + meta)
     if isinstance(core, OzakiCrtCode):
-        from .ozaki_cyclotomic import ozaki_effective_block_size
         is_cplx = bool(core.is_complex and int(core.active_phase_channels) > 1)
         active_cp = int(core.active_phase_channels) if is_cplx else 1
         k_ws = max(1, (w_s + active_cp - 1) // active_cp) if is_cplx else w_s
@@ -817,13 +877,26 @@ def _stratum_compact_block_bits(expr: CodecExpr, w_s: int) -> float:
     return float(w_s) * _bpe_of(expr, False)
 
 
-def _bpe_of(expr: CodecExpr, bulk: bool) -> float:
-    if isinstance(expr, CodecAtom): return expr.bpe
-    if isinstance(expr, (StreamLutCode, LogRangeCode, OzakiCrtCode)): return expr.effective_rate_bpe
+def _bpe_of(expr: CodecExpr, bulk: bool, width: int | None = None, rows: int | None = None) -> float:
+    if isinstance(expr, CodecAtom):
+        if expr.scale_fmt is None:
+            return expr.bpe
+        block, _, nbytes = INT8_SCALE_LAYOUTS[expr.scale_fmt]
+        scale_bpe = (8 * nbytes * math.ceil(width / (block or width)) / width) if width else (8 * nbytes / block if block else 0.0)
+        return 8.0 + scale_bpe
+    if isinstance(expr, OzakiCrtCode):
+        return _stratum_compact_block_bits(expr, width) / width if width else expr.effective_rate_bpe
+    if isinstance(expr, (StreamLutCode, LogRangeCode)): return expr.effective_rate_bpe
     if isinstance(expr, MixedRadixPack):
+        if width and expr.carry_free_mma:
+            if rows:
+                data_bpe = 8.0 * math.ceil(rows / expr.col_pack) / rows
+            else:
+                data_bpe = 8.0 / expr.col_pack
+            return data_bpe + (0.0 if bulk else 32.0 * (1 + int(expr.unsigned_intra_block)) / width)
         scale_bpe = 0.0 if (bulk or expr.scale_fmt in (ScaleFmt.NONE, ScaleFmt.PER_ROW_FP32)) else (16.0 / 64.0)
         return ((float(expr.hw_w_bits) / float(expr.col_pack)) + scale_bpe) if expr.col_pack > 1 else (_bpe_of(expr.inner, bulk) + scale_bpe)
-    if isinstance(expr, (DiagonalGauge, OrthoWrap)): return _bpe_of(expr.inner, bulk)
+    if isinstance(expr, (DiagonalGauge, OrthoWrap)): return _bpe_of(expr.inner, bulk, width, rows)
     if isinstance(expr, SparseOutlierSplit): return _bpe_of(expr.bulk, bulk) + (0.0 if bulk else expr.effective_meta_bits_per_block / max(1, expr.block_size))
     if isinstance(expr, BlockSplitSum):
         active = [s for s in expr.strata if s.width > 0]
@@ -831,6 +904,12 @@ def _bpe_of(expr: CodecExpr, bulk: bool) -> float:
         if bulk:
             return _bpe_of(max(active, key=lambda s: s.width).codec, True)
         tot_w = sum(int(s.width) for s in active)
+        resolved_width = width or expr.k_total or tot_w
+        intervals = resolve_k_axis_block_split_strata(expr, resolved_width)
+        if intervals is not None:
+            perm = expr.k_permutation(resolved_width)
+            perm_bpe = 32.0 / rows if rows and perm and perm != tuple(range(resolved_width)) else 0.0
+            return sum(kl * _bpe_of(sc, False, kl, rows) for _, kl, sc in intervals) / resolved_width + perm_bpe
         if len(active) > 1 and tot_w <= 64:
             return sum(_stratum_compact_block_bits(s.codec, int(s.width)) for s in active) / float(tot_w)
         return sum(s.width * _bpe_of(s.codec, False) for s in active) / float(tot_w)
@@ -841,6 +920,17 @@ def _bpe_of(expr: CodecExpr, bulk: bool) -> float:
         f_lr = (float(expr.rank_r * (expr.n_total + expr.k_total)) / float(expr.n_total * expr.k_total)) if expr.n_total > 0 else min(1.0, 2.0 * float(expr.rank_r) / float(expr.k_total))
         return b_comp + f_lr * b_sub
     if isinstance(expr, ResidualCode):
+        if expr.is_bilinear_i8_mr:
+            k = width or expr.k_total or None
+            bits = _bpe_of(expr.base, bulk, k, rows)
+            if bulk:
+                return bits
+            block = INT8_SCALE_LAYOUTS[expr.base.scale_fmt][0]
+            scale = (32.0 * math.ceil(k / (block or k)) / k) if k else (32.0 / block if block else 0.0)
+            cp = expr.residual.col_pack
+            data = 8.0 * (math.ceil(rows / cp) / rows if rows else 1.0 / cp)
+            gain = 32.0 / (rows * k) if expr.mmse_gauge and rows and k else 0.0
+            return bits + data + scale + gain
         b0 = _bpe_of(expr.base, bulk)
         if bulk: return b0
         br = _bpe_of(expr.residual, False)
@@ -852,14 +942,15 @@ def _bpe_of(expr: CodecExpr, bulk: bool) -> float:
         return (hf * _bpe_of(expr.hot, False) + (1.0 - hf) * _bpe_of(expr.cold, False)) * expr.effective_storage_factor
     raise TypeError(f"Unsupported CodecExpr: {type(expr)}")
 
-def effective_bpe(expr: CodecExpr) -> float: return _bpe_of(expr, False)
+def effective_bpe(expr: CodecExpr, *, k_dim: int | None = None, rows: int | None = None) -> float:
+    return _bpe_of(expr, False, k_dim, rows)
 def bulk_bpe_of(expr: CodecExpr) -> float: return _bpe_of(expr, True)
 
 def _measured_sub_key(expr: CodecExpr) -> str | None:
     """Canonical measurement key for leaf atoms inside composed SparseOutlierSplit / ResidualCode lookups."""
     core = unwrap_codec_transforms(expr).core
     if isinstance(core, CodecAtom):
-        return core.kind.value
+        return core.label() if core.scale_fmt is not None else core.kind.value
     if isinstance(core, StreamLutCode):
         return core.label()
     if isinstance(core, MixedRadixPack):
@@ -869,7 +960,26 @@ def _measured_sub_key(expr: CodecExpr) -> str | None:
     return None
 
 
-def _leaf_moments(expr: CodecExpr, *, tensor_moments: TensorMoments | None = None, inside_basis: bool = False, inside_sparse_k: int = 0, partner_bases: Sequence[OrthoBasis] | None = None) -> tuple[float, float, float, float]:
+def _scaled_int8_mse_bound(
+    atom: CodecAtom, k_dim: int | None, tensor_moments: TensorMoments | None, *, rotated: bool,
+    k_outliers: int, residual_qmax: int | None = None,
+) -> float:
+    block, dtype, _ = INT8_SCALE_LAYOUTS[atom.scale_fmt]
+    span = min(block, k_dim) if block and k_dim else (block or k_dim)
+    peak_ratio = float(span) if span else 1.0
+    if tensor_moments is not None and tensor_moments.is_measured and block == tensor_moments.block_size:
+        peak_ratio = tensor_moments.lookup(rotated=rotated, k_outliers=k_outliers)[0]
+    scale_error = 2.0 ** (-11 if dtype == "f16" else -24)
+    qmax = ATOM_SPEC_BY_NAME[AtomKind.INT8.value].quant_max_level
+    peak_error = (1 + scale_error) / (2 * qmax)
+    if residual_qmax is None:
+        peak_error += scale_error
+    else:
+        peak_error /= 2 * residual_qmax + 1
+    return peak_ratio * peak_error**2
+
+
+def _leaf_moments(expr: CodecExpr, *, tensor_moments: TensorMoments | None = None, inside_basis: bool = False, inside_sparse_k: int = 0, partner_bases: Sequence[OrthoBasis] | None = None, k_dim: int | None = None) -> tuple[float, float, float, float]:
     def _tm(rot: bool, sk: int) -> float:
         if tensor_moments is None: return 1.0
         pr2, et = tensor_moments.lookup(rotated=rot, k_outliers=sk)
@@ -879,13 +989,16 @@ def _leaf_moments(expr: CodecExpr, *, tensor_moments: TensorMoments | None = Non
         if expr.kind is AtomKind.ZERO:
             return (0.0, 0.0, 0.0, 0.0)
         if tensor_moments is not None and tensor_moments.is_measured:
-            mk = f"{'rot' if inside_basis else 'raw'}:{expr.kind.value}"
+            mk = f"{'rot' if inside_basis else 'raw'}:{_measured_sub_key(expr)}"
             if (mm := tensor_moments.lookup_measured_mse(mk)) is not None:
                 return (0.0, mm, 0.0, 0.0)
         sp = ATOM_SPEC_BY_NAME[expr.kind.value]
         if sp.mantissa_bits > 0:
             u = 2.0 ** (-(int(sp.mantissa_bits) + 1))
             return (0.0, (u * u) / 3.0, 0.0, 0.0)
+        if expr.scale_fmt is not None:
+            eps = _scaled_int8_mse_bound(expr, k_dim, tensor_moments, rotated=inside_basis, k_outliers=inside_sparse_k)
+            return (0.0, eps, 0.0, 0.0)
         q_lvl = max(1.0, float(sp.quant_max_level))
         eps = min(1.0, _tm(inside_basis, inside_sparse_k) / (4.0 * q_lvl * q_lvl))
         return (0.0, eps, 0.0, 0.0)
@@ -912,7 +1025,12 @@ def _leaf_moments(expr: CodecExpr, *, tensor_moments: TensorMoments | None = Non
             mk = f"{'rot' if inside_basis else 'raw'}:{expr.label()}"
             if (mm := tensor_moments.lookup_measured_mse(mk)) is not None:
                 return (0.0, mm, 0.0, 0.0)
-        q_lvl = max(1.0, (2.0 ** float(expr.effective_mantissa_bits)) - 1.0)
+        if k_dim:
+            cp = expr.active_phase_channels
+            block = ozaki_effective_block_size(math.ceil(k_dim / cp), expr.block_size)
+            q_lvl = ozaki_safe_mantissa_qmax(math.prod(expr.moduli), block, expr.mantissa_bits, cp)
+        else:
+            q_lvl = max(1.0, (2.0 ** float(expr.effective_mantissa_bits)) - 1.0)
         eps = min(1.0, _tm(inside_basis, inside_sparse_k) / (4.0 * q_lvl * q_lvl))
         return (0.0, eps, 0.0, 0.0)
     if isinstance(expr, MixedRadixPack):
@@ -952,7 +1070,7 @@ def _leaf_moments(expr: CodecExpr, *, tensor_moments: TensorMoments | None = Non
                     bn, en, rn, ln = _leaf_moments(expr.norm_codec, tensor_moments=tensor_moments)
                     return (bn, mm + en, rn, ln)
                 return (0.0, mm, 0.0, 0.0)
-        b, e, r, l = _leaf_moments(expr.inner, tensor_moments=tensor_moments, inside_basis=inside_basis, inside_sparse_k=inside_sparse_k, partner_bases=partner_bases)
+        b, e, r, l = _leaf_moments(expr.inner, tensor_moments=tensor_moments, inside_basis=inside_basis, inside_sparse_k=inside_sparse_k, partner_bases=partner_bases, k_dim=k_dim)
         if expr.folded_into_norm:
             if tensor_moments is not None and tensor_moments.is_measured:
                 fr = max(0.25, float(tensor_moments.fold_distortion_ratio_rot if in_rot else tensor_moments.fold_distortion_ratio_raw))
@@ -965,7 +1083,7 @@ def _leaf_moments(expr: CodecExpr, *, tensor_moments: TensorMoments | None = Non
         return (b, e, r, l)
     if isinstance(expr, OrthoWrap):
         rot = expr.basis != IDENTITY_BASIS
-        b, e, r, l = _leaf_moments(expr.inner, tensor_moments=tensor_moments, inside_basis=rot, inside_sparse_k=inside_sparse_k, partner_bases=partner_bases)
+        b, e, r, l = _leaf_moments(expr.inner, tensor_moments=tensor_moments, inside_basis=rot, inside_sparse_k=inside_sparse_k, partner_bases=partner_bases, k_dim=k_dim)
         if tensor_moments is not None and tensor_moments.is_measured:
             if rot:
                 in_c = expr.inner
@@ -1018,6 +1136,14 @@ def _leaf_moments(expr: CodecExpr, *, tensor_moments: TensorMoments | None = Non
         bc, ec, rc, lc = _leaf_moments(expr.complement, tensor_moments=tensor_moments, partner_bases=partner_bases)
         return (f * bs + (1.0 - f) * bc * 0.25, f * es + (1.0 - f) * ec, rc * 0.25, f * ls + (1.0 - f) * lc * 0.20)
     if isinstance(expr, ResidualCode):
+        if expr.is_bilinear_i8_mr:
+            key = f"{'rot' if inside_basis else 'raw'}:{expr.label()}"
+            empirical = tensor_moments.lookup_measured_mse(key) if tensor_moments is not None and tensor_moments.is_measured else None
+            eps = empirical if empirical is not None else _scaled_int8_mse_bound(
+                expr.base, k_dim, tensor_moments, rotated=inside_basis, k_outliers=inside_sparse_k,
+                residual_qmax=expr.residual.q_w_max,
+            )
+            return (0.0, eps, 0.0, 0.0)
         if expr.rank_r == 0 and tensor_moments is not None and tensor_moments.is_measured:
             b_s, r_s = _measured_sub_key(expr.base), _measured_sub_key(expr.residual)
             b_rot = any(b != IDENTITY_BASIS for b in unwrap_codec_transforms(expr.base).ortho_bases)
@@ -1027,8 +1153,8 @@ def _leaf_moments(expr: CodecExpr, *, tensor_moments: TensorMoments | None = Non
                 if (mm := tensor_moments.lookup_measured_mse(f"{bas_r}:res:{b_s}+{r_s}")) is not None:
                     be_m = math.sqrt(mm) * (0.08 if expr.mmse_gauge else 0.12)
                     return (be_m, mm, 0.05, be_m * (0.35 if expr.mmse_gauge else 0.50))
-        bb, eb, rb, lb = _leaf_moments(expr.base, tensor_moments=tensor_moments, inside_basis=inside_basis, inside_sparse_k=inside_sparse_k, partner_bases=partner_bases)
-        br, er, rr, lr = _leaf_moments(expr.residual, partner_bases=partner_bases)
+        bb, eb, rb, lb = _leaf_moments(expr.base, tensor_moments=tensor_moments, inside_basis=inside_basis, inside_sparse_k=inside_sparse_k, partner_bases=partner_bases, k_dim=k_dim)
+        br, er, rr, lr = _leaf_moments(expr.residual, partner_bases=partner_bases, k_dim=k_dim)
         if expr.rank_r > 0:
             vc_meas = tensor_moments.subspace_energy(expr.rank_r, residual=True) if tensor_moments is not None else None
             if vc_meas is None and tensor_moments is not None:
@@ -1055,32 +1181,48 @@ def _leaf_moments(expr: CodecExpr, *, tensor_moments: TensorMoments | None = Non
         return (hf * bh + (1.0 - hf) * bc * sc, hf * eh + (1.0 - hf) * ec, min(0.05, hf * rh + (1.0 - hf) * rc * 0.5), hf * lh + (1.0 - hf) * lc * sc)
     raise TypeError(f"Unsupported CodecExpr: {type(expr)}")
 
-def evaluate_operator_moments(expr: CodecExpr, *, channel_energies: Sequence[float] | None = None, tensor_moments: TensorMoments | None = None, partner_bases: Sequence[OrthoBasis] | None = None) -> OperatorMoments:
-    bpe = effective_bpe(expr)
-    if isinstance(expr, BlockSplitSum) and (channel_energies or (tensor_moments is not None and tensor_moments.has_block_mse)):
-        bs = int(tensor_moments.block_size) if (tensor_moments is not None and int(tensor_moments.block_size) > 0) else 64
-        kt_eff = int(expr.k_total) if int(expr.k_total) > 0 else sum(int(s.width) for s in expr.strata if s.width > 0)
-        use_blk = bool(tensor_moments is not None and tensor_moments.has_block_mse and kt_eff > 0 and (kt_eff % bs == 0) and len(tensor_moments.block_energy_fracs) == (kt_eff // bs))
-        if use_blk or channel_energies:
-            nb = len(tensor_moments.block_energy_fracs) if (use_blk and tensor_moments is not None) else 0
-            perm = expr.perm_indices if len(expr.perm_indices) == kt_eff else tuple(range(kt_eff))
-            ordered_ce = ([float(channel_energies[i]) for i in expr.perm_indices] if len(expr.perm_indices) == len(channel_energies) else [float(x) for x in channel_energies]) if channel_energies else []
-            tot_ce = max(sum(float(x) for x in channel_energies), 1e-18) if (channel_energies and (not use_blk or len(channel_energies) == kt_eff)) else 0.0
-            cur, b2, eps, rho, lyap = 0, 0.0, 0.0, 0.0, 0.0
-            for s in expr.strata:
-                if s.width <= 0: continue
-                if use_blk and tensor_moments is not None:
-                    cols = perm[cur : cur + s.width]
-                    blk_ids = tuple(dict.fromkeys(int(c) // bs for c in cols if 0 <= (int(c) // bs) < nb))
-                    ef = (sum(float(channel_energies[c]) for c in cols) / tot_ce) if (tot_ce > 0.0 and channel_energies is not None) else sum(float(tensor_moments.block_energy_fracs[b]) for b in blk_ids)
-                    tm_s: TensorMoments | None = tensor_moments.slice_for_blocks(blk_ids)
+def evaluate_operator_moments(expr: CodecExpr, *, channel_energies: Sequence[float] | None = None, tensor_moments: TensorMoments | None = None, partner_bases: Sequence[OrthoBasis] | None = None, k_dim: int | None = None) -> OperatorMoments:
+    core = unwrap_codec_transforms(expr).core
+    if isinstance(core, BlockSplitSum):
+        width = k_dim or core.k_total or sum(s.width for s in core.strata if s.width > 0)
+        intervals = resolve_k_axis_block_split_strata(expr, width)
+        if intervals is not None:
+            perm = core.k_permutation(width)
+            energies = tuple(channel_energies) if channel_energies is not None else ()
+            if energies and len(energies) != width:
+                raise ValueError(f"Expected {width} channel energies, got {len(energies)}")
+            energy_total = sum(energies)
+            tm = tensor_moments
+            bs = tm.block_size if tm is not None else 0
+            block_energy = tm.block_energy_fracs if tm is not None and bs > 0 and width == bs * len(tm.block_energy_fracs) else ()
+            b2 = eps = rho = lyap = 0.0
+            for start, length, codec in intervals:
+                cols = perm[start : start + length] if perm else tuple(range(start, start + length))
+                complete_blocks = bool(bs) and length % bs == 0 and all(
+                    cols[i] % bs == 0 and cols[i : i + bs] == tuple(range(cols[i], cols[i] + bs))
+                    for i in range(0, length, bs)
+                )
+                block_ids = tuple(cols[i] // bs for i in range(0, length, bs)) if complete_blocks else ()
+                local_energies = tuple(energies[i] for i in cols) if energies else ()
+                if energies:
+                    frac = sum(local_energies) / energy_total if energy_total else 0.0
+                elif block_energy:
+                    if not complete_blocks:
+                        raise ValueError("Channel energies are required when the intervals split calibrated blocks")
+                    frac = sum(block_energy[i] for i in block_ids)
                 else:
-                    ef, tm_s = sum(ordered_ce[cur : cur + s.width]) / tot_ce, tensor_moments
-                cur += s.width
-                bs_m, es, rs, ls = _leaf_moments(s.codec, tensor_moments=tm_s, partner_bases=partner_bases)
-                b2, eps, rho, lyap = b2 + ef * bs_m * bs_m, eps + ef * es, rho + ef * rs, lyap + ef * ls
-            return OperatorMoments(round(bpe, 3), math.sqrt(max(b2, 0.0)), eps, rho, lyap, round(10.0 * math.log10(1.0 / max(eps + b2, 1e-30)), 2))
-    b_rms, eps, rho, lyap = _leaf_moments(expr, tensor_moments=tensor_moments, partner_bases=partner_bases)
+                    frac = length / width
+                local_tm = tm.slice_for_blocks(block_ids) if tm is not None and block_energy and complete_blocks else (None if block_energy else tm)
+                if isinstance(unwrap_codec_transforms(codec).core, BlockSplitSum):
+                    sub = evaluate_operator_moments(codec, channel_energies=local_energies, tensor_moments=local_tm, partner_bases=partner_bases, k_dim=length)
+                    sb, se, sr, sl = sub.bias_rms, sub.variance_eps, sub.cross_layer_rho, sub.lyapunov_shift
+                else:
+                    sb, se, sr, sl = _leaf_moments(codec, tensor_moments=local_tm, partner_bases=partner_bases, k_dim=length)
+                b2, eps, rho, lyap = b2 + frac * sb**2, eps + frac * se, rho + frac * sr, lyap + frac * sl
+            bpe = effective_bpe(expr, k_dim=width)
+            return OperatorMoments(round(bpe, 3), math.sqrt(b2), eps, rho, lyap, round(10.0 * math.log10(1.0 / max(eps + b2, 1e-30)), 2))
+    bpe = effective_bpe(expr, k_dim=k_dim)
+    b_rms, eps, rho, lyap = _leaf_moments(expr, tensor_moments=tensor_moments, partner_bases=partner_bases, k_dim=k_dim)
     return OperatorMoments(round(bpe, 3), b_rms, eps, rho, lyap, round(10.0 * math.log10(1.0 / max(eps + b_rms * b_rms, 1e-30)), 2))
 
 def _combine_weighted_roofline(parts: Sequence[tuple[float, tuple[float, float, int]]]) -> tuple[float, float, int]:
@@ -1362,7 +1504,9 @@ def lower_expr_to_descriptor(expr: CodecExpr) -> CodecDescriptor | None:
         return CodecDescriptor(AtomId.STREAM_LUT_I8, cur.scale_fmt, basis, walsh_row, sparse_k, sparse_dt, LutKind.LUT_I8_SRAM if cur.codebook_codomain == "int8" else LutKind.LUT16_F32)
     if not isinstance(cur, CodecAtom) or cur.kind not in _ATOM_KIND_TO_ID: return None
     aid = _ATOM_KIND_TO_ID[cur.kind]
-    return CodecDescriptor(aid, _ATOM_DEFAULT_SCALE[aid], basis, walsh_row, sparse_k, sparse_dt, _ATOM_DEFAULT_LUT.get(aid, LutKind.NONE))
+    if cur.scale_fmt is not None and cur.scale_fmt not in (ScaleFmt.BLK64_FP16, ScaleFmt.PER_ROW_FP32):
+        return None
+    return CodecDescriptor(aid, cur.scale_fmt or _ATOM_DEFAULT_SCALE[aid], basis, walsh_row, sparse_k, sparse_dt, _ATOM_DEFAULT_LUT.get(aid, LutKind.NONE))
 
 def codec_expr_tag(expr: CodecExpr) -> str:
     unw = unwrap_codec_transforms(expr)
@@ -1405,28 +1549,46 @@ def project_codec_expr(expr: CodecExpr) -> tuple[str, str, float, int]:
         blk = max(1, int(core.block_size)) if isinstance(core, StreamLutCode) else (64 if basis != "id" else 1)
     return name, basis, bpe, blk
 
+_DIRECT_I8_NAMES = {
+    "i8_row": ScaleFmt.PER_ROW_FP32,
+    "i8_bk64": ScaleFmt.BLK64_FP16,
+    "i8_bk128": ScaleFmt.BLK128_FP16,
+    "i8_bk64_f32": ScaleFmt.BLK64_FP32,
+    "i8_bk128_f32": ScaleFmt.BLK128_FP32,
+}
+_DIRECT_I8_NAMES.update({f"int8{key[2:]}": fmt for key, fmt in tuple(_DIRECT_I8_NAMES.items())})
+
+
 def parse_codec_expr(name: str, bits_per_elem: float = -1.0, basis: str = "") -> CodecExpr:
     key, bkey = name.strip().lower(), basis.strip().lower()
     if key in ("zero", "null", "atom_zero") or bits_per_elem == 0.0: return ATOM_ZERO
-    if key.startswith("bs") and "__" in key and "_" in key.split("__", 1)[0]:
-        bs_left, lo_s = key.split("__", 1)
-        bs_head, hi_s = bs_left.split("_", 1)
-        if bs_head[2:].isdigit():
-            k_hi_v = int(bs_head[2:])
-            e_hi, e_lo = parse_codec_expr(hi_s, -1.0, bkey), parse_codec_expr(lo_s, -1.0, bkey)
-            return BlockSplitSum((BlockStratum("hi", k_hi_v, e_hi), BlockStratum("lo", max(64, 4096 - k_hi_v), e_lo)), k_total=max(k_hi_v + 64, 4096))
-    if key.startswith("carry_") and "__" in key:
-        p0, p1 = key[6:].split("__", 1)
-        e0, e1 = parse_codec_expr(p0, -1.0, bkey), parse_codec_expr(p1, -1.0, bkey)
-        if isinstance(e0, OrthoWrap) and isinstance(e1, OrthoWrap) and e0.basis == e1.basis:
-            return OrthoWrap(e0.basis, RecurrentCarryCodec(e0.inner, e1.inner, True, 64))
-        return RecurrentCarryCodec(e0, e1, True, 64)
-    if key.startswith("res_") and "__" in key:
-        p0, p1 = key[4:].split("__", 1)
-        e0, e1 = parse_codec_expr(p0, -1.0, bkey), parse_codec_expr(p1, -1.0, bkey)
-        if isinstance(e0, OrthoWrap) and isinstance(e1, OrthoWrap) and e0.basis == e1.basis:
-            return OrthoWrap(e0.basis, ResidualCode(e0.inner, e1.inner, 0, 0, 0, False))
-        return ResidualCode(e0, e1, 0, 0, 0, False)
+    if "__" in key:
+        parts = iter(key.split("__"))
+
+        def parse_part(part: str) -> CodecExpr:
+            head, _, leaf = part.partition("_")
+            if head in ("carry", "res") or (head.startswith("bs") and head[2:].isdigit()):
+                left = parse_part(leaf)
+                if (rhs := next(parts, None)) is None:
+                    raise ValueError(f"Missing right operand in codec {name!r}")
+                right = parse_part(rhs)
+                if head.startswith("bs"):
+                    k_hi = int(head[2:])
+                    k_total = max(k_hi + 64, 4096)
+                    return BlockSplitSum((BlockStratum("hi", k_hi, left), BlockStratum("lo", k_total - k_hi, right)), k_total=k_total, tail_to_k=True)
+                same_basis = isinstance(left, OrthoWrap) and isinstance(right, OrthoWrap) and left.basis == right.basis
+                if same_basis:
+                    lhs, rhs_codec = left.inner, right.inner
+                else:
+                    lhs, rhs_codec = left, right
+                combined = RecurrentCarryCodec(lhs, rhs_codec, True, 64) if head == "carry" else ResidualCode(lhs, rhs_codec, mmse_gauge=False)
+                return OrthoWrap(left.basis, combined) if same_basis else combined
+            return parse_codec_expr(part, -1.0, bkey)
+
+        parsed = parse_part(next(parts))
+        if next(parts, None) is not None:
+            raise ValueError(f"Unexpected extra operand in codec {name!r}")
+        return parsed
     sparse_k, sparse_out = 0, ATOM_WIRE_BF16
     if key.startswith("sp") and "_" in key:
         head, tail = key.split("_", 1)
@@ -1441,7 +1603,8 @@ def parse_codec_expr(name: str, bits_per_elem: float = -1.0, basis: str = "") ->
         sparse_k = next((kc for kc in (4, 2, 1) if f"top{kc}" in key or f"sel{kc}" in key), 0)
     use_had = bkey in ("fwht64", "had64", "fwht") or ("had" in key) or ("slut" in key) or ("stream_lut" in key)
     use_rot = bkey in ("rht64", "rot", "rotation")
-    if "bf16" in key or "bfloat16" in key: core: CodecExpr = ATOM_WIRE_BF16; use_had = False
+    if key in _DIRECT_I8_NAMES: core: CodecExpr = replace(ATOM_INT8, scale_fmt=_DIRECT_I8_NAMES[key])
+    elif "bf16" in key or "bfloat16" in key: core = ATOM_WIRE_BF16; use_had = False
     elif "fp32" in key or "f32" in key or "float32" in key: core = ATOM_FP32; use_had = False
     elif "nvfp4" in key or "fp4" in key: core = ATOM_FP4_E2M1
     elif "fp8" in key or "mxfp8" in key: core = ATOM_FP8_E4M3
@@ -1541,6 +1704,8 @@ class BilinearTerm:
     name: str; support_kind: str; width: int; total_width: int; codec: CodecExpr
     ortho_bases: tuple[OrthoBasis, ...] = (); gauge_alpha: float = 0.0; gauge_folded: bool = True
     radix_spec: RadixSpec | None = None; stage_idx: int = 0; k_outliers: int = 0; rank_r: int = 0; energy_frac: float = 1.0
+    k_start: int = 0
+    source_indices: tuple[int, ...] = ()
     @property
     def width_frac(self) -> float: return float(self.width) / float(max(1, self.total_width))
     @property
@@ -1549,6 +1714,7 @@ class BilinearTerm:
 @dataclass(frozen=True)
 class BilinearTermExpr:
     source: CodecExpr; terms: tuple[BilinearTerm, ...]; total_width: int = 4096
+    first_order_residuals: tuple[tuple[int, int], ...] = ()
     @property
     def is_multi_stratum(self) -> bool: return sum(1 for t in self.terms if t.support_kind == "interval") > 1
 
@@ -1570,60 +1736,81 @@ class OperandTupleChoice:
     coupled_kl: float; total_us: float; mma_operand: HwOperand; basis_cancelled: bool
 
 
-def to_bilinear_terms(expr: CodecExpr, *, total_width: int = 4096, channel_energies: Sequence[float] | None = None) -> BilinearTermExpr:
-    tw = max(1, int(total_width))
-    ordered_e = [float(x) for x in channel_energies] if channel_energies else None
-    tot_e, out = (max(sum(ordered_e), 1e-18) if ordered_e else 1.0), []
+def to_bilinear_terms(expr: CodecExpr, *, total_width: int | None = None, channel_energies: Sequence[float] | None = None) -> BilinearTermExpr:
+    root = unwrap_codec_transforms(expr).core
+    split_width = (root.k_total or len(root.perm_indices)) if isinstance(root, BlockSplitSum) else 0
+    tw = total_width or split_width or 4096
+    ordered_e = tuple(float(x) for x in channel_energies) if channel_energies is not None else ()
+    if ordered_e and len(ordered_e) != tw:
+        raise ValueError(f"Expected {tw} channel energies, got {len(ordered_e)}")
+    tot_e, out = sum(ordered_e), []
+    first_order_residuals: list[tuple[int, int]] = []
     _tag = lambda nm, sfx: f"{nm}:{sfx}" if nm else sfx
 
-    def _emit(sub: CodecExpr, name: str, sup: str, w: int, e_off: int, e_frac: float, bases: tuple[OrthoBasis, ...], ga: float, gf: bool, stage: int) -> None:
+    def _emit(sub: CodecExpr, name: str, sup: str, w: int, e_off: int, e_frac: float, bases: tuple[OrthoBasis, ...], ga: float, gf: bool, stage: int, cols: tuple[int, ...] = ()) -> None:
         unw = unwrap_codec_transforms(sub)
         nb, nga, ngf, core = bases + unw.ortho_bases, (unw.gauges[-1].alpha if unw.gauges else ga), (all(g.folded_into_norm for g in unw.gauges) if unw.gauges else gf), unw.core
+        def emit_term(term: BilinearTerm) -> None:
+            out.append(replace(term, k_start=e_off, source_indices=cols))
+
         if isinstance(core, BlockSplitSum):
             if not (active := [s for s in core.strata if int(s.width) > 0]): return
             sw_sum = max(1, sum(int(s.width) for s in active))
-            perm_e = [ordered_e[i] for i in core.perm_indices] if (ordered_e and len(core.perm_indices) == len(ordered_e)) else ordered_e
-            cur_e = e_off
-            for s in active:
-                sw = int(s.width) if sw_sum == w else max(1, int(round(w * float(s.width) / float(sw_sum))))
-                ef = (sum(perm_e[cur_e : cur_e + sw]) / tot_e) if (perm_e is not None and cur_e + sw <= len(perm_e)) else (e_frac * float(sw) / float(max(1, w)))
-                _emit(s.codec, _tag(name, s.name), "interval", sw, cur_e, ef, nb, nga, ngf, stage); cur_e += sw
+            perm = core.k_permutation(w)
+            src = cols or tuple(range(e_off, e_off + w))
+            if perm:
+                src = tuple(src[i] for i in perm)
+            intervals = resolve_k_axis_block_split_strata(core, w)
+            cur = 0
+            for i, s in enumerate(active):
+                sw = intervals[i][1] if intervals is not None else (int(s.width) if sw_sum == w else max(1, int(round(w * float(s.width) / float(sw_sum)))))
+                lane_ids = src[cur : cur + sw]
+                ef = (sum(ordered_e[j] for j in lane_ids) / tot_e if tot_e else 0.0) if ordered_e else e_frac * sw / w
+                _emit(s.codec, _tag(name, s.name), "interval", sw, e_off + cur, ef, nb, nga, ngf, stage, lane_ids if cols or perm else ())
+                cur += sw
         elif isinstance(core, SparseOutlierSplit):
             k_o = max(0, int(core.k_outliers))
             et = min(1.0, float(k_o) / float(max(1, int(core.block_size))))
-            out.append(BilinearTerm(_tag(name, f"sp{k_o}"), "topk_mask", w, tw, core.outlier, nb, nga, ngf, None, stage, k_o, 0, e_frac * et))
-            _emit(core.bulk, _tag(name, "bulk"), sup, w, e_off, e_frac * (1.0 - et), nb, nga, ngf, stage)
+            emit_term(BilinearTerm(_tag(name, f"sp{k_o}"), "topk_mask", w, tw, core.outlier, nb, nga, ngf, None, stage, k_o, 0, e_frac * et))
+            _emit(core.bulk, _tag(name, "bulk"), sup, w, e_off, e_frac * (1.0 - et), nb, nga, ngf, stage, cols)
         elif isinstance(core, ResidualCode):
-            _emit(core.base, _tag(name, f"s{stage}"), sup, w, e_off, e_frac, nb, nga, ngf, stage)
-            bb_m, eb_m, _, _ = _leaf_moments(core.base, inside_basis=any(b.is_hadamard for b in nb))
-            res_ef = e_frac * min(0.25, max(1e-7, eb_m + bb_m * bb_m))
-            if int(core.rank_r) > 0:
-                out.append(BilinearTerm(_tag(name, f"res{stage+1}"), "low_rank", w, tw, core.residual, nb, nga, ngf, None, stage + 1, 0, int(core.rank_r), res_ef))
+            base_idx = len(out)
+            _emit(core.base, _tag(name, f"s{stage}"), sup, w, e_off, e_frac, nb, nga, ngf, stage, cols)
+            bb_m, eb_m, _, _ = _leaf_moments(core.base, inside_basis=any(b.is_hadamard for b in nb), k_dim=w if core.is_bilinear_i8_mr else None)
+            if core.is_bilinear_i8_mr:
+                res_idx = len(out)
+                _emit(core.residual, _tag(name, f"res{stage+1}"), "full_plane", w, e_off, e_frac * (eb_m + bb_m**2), nb, nga, ngf, stage + 1, cols)
+                first_order_residuals.append((base_idx, res_idx))
             else:
-                _emit(core.residual, _tag(name, f"res{stage+1}"), "full_plane", w, e_off, res_ef, nb, nga, ngf, stage + 1)
+                res_ef = e_frac * min(0.25, max(1e-7, eb_m + bb_m * bb_m))
+                if int(core.rank_r) > 0:
+                    emit_term(BilinearTerm(_tag(name, f"res{stage+1}"), "low_rank", w, tw, core.residual, nb, nga, ngf, None, stage + 1, 0, int(core.rank_r), res_ef))
+                else:
+                    _emit(core.residual, _tag(name, f"res{stage+1}"), "full_plane", w, e_off, res_ef, nb, nga, ngf, stage + 1, cols)
         elif isinstance(core, SubspaceSplitSum):
             f = min(1.0, float(core.rank_r) / max(1.0, float(core.k_total or w)))
-            out.append(BilinearTerm(_tag(name, "sub"), "low_rank", w, tw, core.subspace, nb, nga, ngf, None, stage, 0, int(core.rank_r), e_frac * f))
-            _emit(core.complement, _tag(name, "comp"), sup, w, e_off, e_frac * (1.0 - f), nb, nga, ngf, stage)
+            emit_term(BilinearTerm(_tag(name, "sub"), "low_rank", w, tw, core.subspace, nb, nga, ngf, None, stage, 0, int(core.rank_r), e_frac * f))
+            _emit(core.complement, _tag(name, "comp"), sup, w, e_off, e_frac * (1.0 - f), nb, nga, ngf, stage, cols)
         elif isinstance(core, StreamLutCode) and int(core.stages) > 1:
             st_leaf = replace(core, stages=1)
-            out.extend(BilinearTerm(_tag(name, f"rvq{i}"), "full_plane", w, tw, st_leaf, nb, nga, ngf, None, stage + i, 0, 0, e_frac * (0.05 ** i)) for i in range(int(core.stages)))
+            for i in range(int(core.stages)):
+                emit_term(BilinearTerm(_tag(name, f"rvq{i}"), "full_plane", w, tw, st_leaf, nb, nga, ngf, None, stage + i, 0, 0, e_frac * (0.05 ** i)))
         elif isinstance(core, MixedRadixPack):
-            out.append(BilinearTerm(name or "mr", sup, w, tw, core, nb, nga, ngf, core.radix_spec, stage, 0, 0, e_frac))
+            emit_term(BilinearTerm(name or "mr", sup, w, tw, core, nb, nga, ngf, core.radix_spec, stage, 0, 0, e_frac))
         elif isinstance(core, OzakiCrtCode):
-            out.append(BilinearTerm(name or "ozaki3", sup, w, tw, core, nb, nga, ngf, None, stage, 0, 0, e_frac))
+            emit_term(BilinearTerm(name or "ozaki3", sup, w, tw, core, nb, nga, ngf, None, stage, 0, 0, e_frac))
         elif isinstance(core, RecurrentCarryCodec):
-            _emit(core.base, _tag(name, "base"), sup, w, e_off, e_frac, nb, nga, ngf, stage)
-            _emit(core.carry, _tag(name, "carry"), "full_plane", w, e_off, e_frac * 0.01, nb, nga, ngf, stage + 1)
+            _emit(core.base, _tag(name, "base"), sup, w, e_off, e_frac, nb, nga, ngf, stage, cols)
+            _emit(core.carry, _tag(name, "carry"), "full_plane", w, e_off, e_frac * 0.01, nb, nga, ngf, stage + 1, cols)
         elif isinstance(core, KVCacheCodec):
             hf = core.hot_fraction; hw = max(1, int(round(w * hf)))
-            _emit(core.hot, _tag(name, "hot"), "seq_window", hw, e_off, e_frac * hf, nb, nga, ngf, stage)
-            _emit(core.cold, _tag(name, "cold"), "seq_window", max(1, w - hw), e_off, e_frac * (1.0 - hf), nb, nga, ngf, stage)
+            _emit(core.hot, _tag(name, "hot"), "seq_window", hw, e_off, e_frac * hf, nb, nga, ngf, stage, cols)
+            _emit(core.cold, _tag(name, "cold"), "seq_window", max(1, w - hw), e_off, e_frac * (1.0 - hf), nb, nga, ngf, stage, cols)
         else:
-            out.append(BilinearTerm(name or "main", sup, w, tw, core, nb, nga, ngf, None, stage, 0, 0, e_frac))
+            emit_term(BilinearTerm(name or "main", sup, w, tw, core, nb, nga, ngf, None, stage, 0, 0, e_frac))
 
     _emit(expr, "", "interval", tw, 0, 1.0, (), 0.0, True, 0)
-    return BilinearTermExpr(expr, tuple(out), tw)
+    return BilinearTermExpr(expr, tuple(out), tw, tuple(first_order_residuals))
 
 
 def term_homomorphic_classes(expr: CodecExpr, monoid_kind: str, *, block_scalar_gain: bool = True, total_width: int = 4096) -> tuple[tuple[BilinearTerm, HomomorphismClass], ...]:

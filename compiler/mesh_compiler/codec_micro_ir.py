@@ -22,10 +22,11 @@ from .abi_schema import (
     SYM_UNIFORM_4_MAG as _SYM_UNIFORM_4_MAG, SYM_UNIFORM_4_MID as _SYM_UNIFORM_4_MID,
 )
 from .codec_algebra import (
-    IDENTITY_BASIS, RAD_FWHT64_BASIS, AtomKind, BlockSplitSum, CodecAtom, CodecExpr,
+    IDENTITY_BASIS, INT8_SCALE_LAYOUTS, RAD_FWHT64_BASIS, AtomKind, BilinearTermExpr, BlockSplitSum, CodecAtom, CodecExpr,
     DiagonalGauge, KVCacheCodec, LogRangeCode, MixedRadixPack, OrthoKind, OrthoWrap, OzakiCrtCode, RecurrentCarryCodec, ResidualCode,
-    ScaleFmt, SparseOutlierSplit, StreamLutCode, SubspaceSplitSum, effective_bpe,
+    RadixSpec, ScaleFmt, SparseOutlierSplit, StreamLutCode, SubspaceSplitSum, effective_bpe,
 )
+from .ozaki_cyclotomic import ozaki_effective_block_size
 
 _MASK64 = (1 << 64) - 1
 _RAD_BASE_MASK64 = int(RAD_FWHT64_BASIS.rad_sign_mask) & _MASK64
@@ -138,6 +139,8 @@ class RadixPackOp:
     q_a_max: int = 1; q_w_max: int = 1; k_window: int = 64
     scale_fmt: str = "f32"; hw_w_bits: int = 8
     mr_unsigned_dense: bool = False; mr_radices: tuple[int, ...] = ()
+    base_scale_buf: str | None = None
+    scale_block_k: int = 0
 
 @dataclass(frozen=True)
 class RadixUnpackOp:
@@ -399,7 +402,7 @@ class _LowerBuilder:
             return sv_w
         return self._emit_stream_lut_scale(expr, cur, pfx) if apply_scale else cur
 
-    def lower_decode(self, expr: CodecExpr, pfx: str = "") -> str:
+    def lower_decode(self, expr: CodecExpr, pfx: str = "", *, residual_block_k: int = 0) -> str:
         if isinstance(expr, StreamLutCode): return self._lower_stream_lut_decode(expr, pfx, apply_scale=True)
         if isinstance(expr, LogRangeCode):
             bw = int(expr.bits)
@@ -453,13 +456,16 @@ class _LowerBuilder:
                     ScaleApplyOp(sv, dv, sb, "fp16", 64),
                 ])
                 return sv
-            dn, rb, rv, dv, sv = f"{pfx}data", f"{pfx}rscale", self.next_ssa("mr_bits"), self.next_ssa("mr_deq"), self.next_ssa("mr_sc")
+            dn = f"{pfx}data"
+            rb = f"{pfx}{'scale' if residual_block_k else 'rscale'}"
+            rv, dv, sv = self.next_ssa("mr_bits"), self.next_ssa("mr_deq"), self.next_ssa("mr_sc")
             self.add_input(BufferSpec(dn, "i8", "payload", 64, row_pack_stride=cp))
-            self.add_input(BufferSpec(rb, "f32", "row_scale", 4))
+            self.add_input(BufferSpec(rb, "f32", "scale" if residual_block_k else "row_scale", 4))
+            scale = ScaleApplyOp(sv, dv, rb, "f32", residual_block_k) if residual_block_k else ScaleApplyOp(sv, dv, None, "none", 64, rb, "row_f32")
             self.ops.extend([
                 LoadBitsOp(rv, dn, 8, "byte", 64, signed=True, stratum=pfx.rstrip("_")),
                 DequantAtomOp(dv, rv, "MIXED_RADIX_I8", None, 0, 0, "i8", mr_col_pack=cp, mr_base_w=bw),
-                ScaleApplyOp(sv, dv, None, "none", 64, rb, "row_f32"),
+                scale,
             ])
             return sv
         if isinstance(expr, OrthoWrap): return self._emit_ortho(expr, self.lower_decode(expr.inner, pfx), is_encode=False)
@@ -485,6 +491,14 @@ class _LowerBuilder:
             self.add_input(BufferSpec(dn, dt, "payload", bb))
             if lb: self.add_input(BufferSpec(lb, "f32", "lut", 64))
             self.ops.extend([LoadBitsOp(rv, dn, bw, pk, 64, signed=sg, stratum=pfx.rstrip("_")), DequantAtomOp(dv, rv, ak, lb, bias, 16 if expr.kind != AtomKind.STREAM_LUT_I8 else 4)])
+            if expr.scale_fmt is not None:
+                block, dtype, nbytes = INT8_SCALE_LAYOUTS[expr.scale_fmt]
+                name = f"{pfx}scale" if block else f"{pfx}rscale"
+                sv = self.next_ssa("sc")
+                self.add_input(BufferSpec(name, dtype, "scale" if block else "row_scale", nbytes))
+                op = ScaleApplyOp(sv, dv, name, "fp16" if dtype == "f16" else "f32", block) if block else ScaleApplyOp(sv, dv, None, "none", 64, name, "row_f32")
+                self.ops.append(op)
+                return sv
             if sf != "none" or gm != "none":
                 sc_buf: str | None = f"{pfx}scale" if sf != "none" else None
                 gb: str | None = f"{pfx}gscale" if gm != "none" else None
@@ -513,7 +527,10 @@ class _LowerBuilder:
             self.ops.append(CombineStrataOp(ov, tuple(vals_list), "add", tuple(ranges), kind="block_split"))
             return ov
         if isinstance(expr, ResidualCode):
-            vb, vr, sv = self.lower_decode(expr.base, f"{pfx}base_"), self.lower_decode(expr.residual, f"{pfx}res_"), self.next_ssa("resadd")
+            block = INT8_SCALE_LAYOUTS[expr.base.scale_fmt][0] if expr.is_bilinear_i8_mr else 0
+            vb = self.lower_decode(expr.base, f"{pfx}base_")
+            vr = self.lower_decode(expr.residual, f"{pfx}res_", residual_block_k=block)
+            sv = self.next_ssa("resadd")
             rsb = f"{pfx}res_scale" if expr.rank_r > 0 else None
             if rsb: self.add_input(BufferSpec(rsb, "f32", "global_scale", 4))
             self.ops.append(CombineStrataOp(sv, (vb, vr), "fma" if rsb else "add", kind="residual", residual_rank=int(expr.rank_r), residual_scale_buf=rsb))
@@ -556,7 +573,7 @@ class _LowerBuilder:
                 return ov
         raise TypeError(f"Unsupported CodecExpr: {type(expr)}")
 
-    def lower_encode(self, expr: CodecExpr, src: str, pfx: str = "", *, need_recon: bool = False) -> str:
+    def lower_encode(self, expr: CodecExpr, src: str, pfx: str = "", *, need_recon: bool = False, base_scale_buf: str | None = None, residual_block_k: int = 0) -> str:
         if isinstance(expr, LogRangeCode):
             bw = int(expr.bits)
             dt_lr, pk_lr, bb_lr = ("u8", "byte", 64) if bw <= 8 else ("u16", "u16", 128)
@@ -598,10 +615,10 @@ class _LowerBuilder:
                 self.add_output(BufferSpec(mr_sb, "f16", "scale", 2, read_only=False))
                 self.ops.append(RadixPackOp(ro, src, ob, mr_sb, int(expr.row_pack), int(expr.col_pack), int(expr.base_a), int(expr.base_w), int(expr.q_a_max), int(expr.q_w_max), int(expr.k_window), scale_fmt="fp16", hw_w_bits=cb, mr_unsigned_dense=True, mr_radices=rads))
                 return ro
-            rsb = f"{pfx}rscale"
+            rsb = f"{pfx}{'scale' if residual_block_k else 'rscale'}"
             self.add_output(BufferSpec(ob, "i8", "output", 64, read_only=False))
-            self.add_output(BufferSpec(rsb, "f32", "row_scale", 4, read_only=False))
-            self.ops.append(RadixPackOp(ro, src, ob, rsb, int(expr.row_pack), int(expr.col_pack), int(expr.base_a), int(expr.base_w), int(expr.q_a_max), int(expr.q_w_max), int(expr.k_window), scale_fmt="f32", hw_w_bits=8))
+            self.add_output(BufferSpec(rsb, "f32", "scale" if residual_block_k else "row_scale", 4, read_only=False))
+            self.ops.append(RadixPackOp(ro, src, ob, rsb, int(expr.row_pack), int(expr.col_pack), int(expr.base_a), int(expr.base_w), int(expr.q_a_max), int(expr.q_w_max), int(expr.k_window), scale_fmt="f32", hw_w_bits=8, base_scale_buf=base_scale_buf, scale_block_k=residual_block_k))
             return ro
         if isinstance(expr, OrthoWrap):
             rec = self.lower_encode(expr.inner, self._emit_ortho(expr, src, is_encode=True), pfx, need_recon=need_recon)
@@ -694,6 +711,16 @@ class _LowerBuilder:
         if isinstance(expr, CodecAtom):
             if expr.kind == AtomKind.ZERO: return src
             ak, bw, pk, dt, bb, _sg, bias, sf, sdt, sbs, sbb, gm, _nlut = _ATOM_SPEC[expr.kind]
+            if expr.scale_fmt is not None:
+                block, dtype, nbytes = INT8_SCALE_LAYOUTS[expr.scale_fmt]
+                ob = f"{pfx}data"
+                sc = f"{pfx}scale" if block else f"{pfx}rscale"
+                qo = self.next_ssa("qenc")
+                self.add_output(BufferSpec(ob, dt, "output", bb, read_only=False))
+                self.add_output(BufferSpec(sc, dtype, "scale" if block else "row_scale", nbytes, read_only=False))
+                fmt = ("fp16" if dtype == "f16" else "f32") if block else "row_f32"
+                self.ops.append(QuantEncodeOp(qo, src, ob, sc, ak, fmt, bw, pk, block))
+                return qo
             if self.wire_page_mode and sf == "fp16":
                 sf, sdt, sbb = "f32", "f32", 4
             ob, sb_c, gb, qo = f"{pfx}data", (f"{pfx}scale" if sf != "none" else None), (f"{pfx}gscale" if gm != "none" else None), self.next_ssa("qenc")
@@ -742,7 +769,9 @@ class _LowerBuilder:
             rem = self.next_ssa("rem")
             self.ops.append(ResidualSubOp(rem, src, b_rec))
             need_sum = bool(need_recon or expr.mmse_gauge)
-            r_rec = self.lower_encode(expr.residual, rem, f"{pfx}res_", need_recon=need_sum)
+            block = INT8_SCALE_LAYOUTS[expr.base.scale_fmt][0] if expr.is_bilinear_i8_mr else 0
+            base_scale = f"{pfx}base_{'scale' if block else 'rscale'}" if expr.is_bilinear_i8_mr else None
+            r_rec = self.lower_encode(expr.residual, rem, f"{pfx}res_", need_recon=need_sum, base_scale_buf=base_scale, residual_block_k=block)
             if expr.rank_r > 0:
                 rsb = f"{pfx}res_scale"
                 self.add_output(BufferSpec(rsb, "f32", "global_scale", 4, read_only=False))
@@ -776,11 +805,11 @@ class _LowerBuilder:
         raise TypeError(f"Unsupported CodecExpr: {type(expr)}")
 
 
-def lower_codec_expr(expr: CodecExpr, *, direction: str = "decode", skip_fwht: bool = False, wire_page_mode: bool = False) -> CodecMicroProgram:
+def lower_codec_expr(expr: CodecExpr, *, direction: str = "decode", skip_fwht: bool = False, wire_page_mode: bool = False, residual_block_k: int = 0) -> CodecMicroProgram:
     if direction not in ("decode", "encode"): raise ValueError(f"direction must be 'decode' or 'encode', got {direction!r}")
     dir_lit: Literal["decode", "encode"] = "decode" if direction == "decode" else "encode"
     b = _LowerBuilder(direction=dir_lit, skip_fwht=skip_fwht, wire_page_mode=wire_page_mode)
-    res = b.lower_decode(expr) if dir_lit == "decode" else b.lower_encode(expr, "in_pair")
+    res = b.lower_decode(expr, residual_block_k=residual_block_k) if dir_lit == "decode" else b.lower_encode(expr, "in_pair")
     outputs = (BufferSpec("out_pair", "f32", "output", 256, read_only=False),) if dir_lit == "decode" else tuple(b.outputs)
     return CodecMicroProgram(tuple(b.ops), tuple(b.inputs), outputs, res, dir_lit, expr, effective_bpe(expr), _expr_is_adjoint(expr), bool(skip_fwht), 64, b.metal4_kernel, tuple(b.metal4_helpers), b.fc_lut_bits, b.fc_sparse_outlier)
 
@@ -974,10 +1003,16 @@ class CodecMicroEmitter:
             elif isinstance(op, OrthoTransformOp): vmap[op.out] = be.apply_ortho(op, vmap[op.src], target_name, q, out)
             elif isinstance(op, CombineStrataOp): vmap[op.out] = be.combine_strata(op, [vmap[s] for s in op.sources], target_name, q, out)
             elif isinstance(op, SparseSelectOp): vmap[op.out] = be.sparse_select(op, vmap[op.src], target_name, q, out)
-            elif isinstance(op, QuantEncodeOp): vmap[op.out] = be.quant_encode(op, vmap[op.src], target_name, q, out)
+            elif isinstance(op, QuantEncodeOp):
+                if op.atom_kind == "INT8" and (op.block_size == 0 or op.block_size > prog.block_size):
+                    raise NotImplementedError("INT8 scale reduction spans more than one codec micro-tile")
+                vmap[op.out] = be.quant_encode(op, vmap[op.src], target_name, q, out)
             elif isinstance(op, ResidualSubOp): vmap[op.dst] = be.residual_sub(op, vmap[op.lhs], vmap[op.rhs], q, out)
             elif isinstance(op, SliceStratumOp): vmap[op.dst] = be.slice_stratum(op, vmap[op.src], target_name, q, out)
-            elif isinstance(op, RadixPackOp): vmap[op.out] = be.radix_pack(op, vmap[op.src], target_name, q, out)
+            elif isinstance(op, RadixPackOp):
+                if op.base_scale_buf is not None:
+                    raise NotImplementedError("Residual radix encoding requires the per-stratum base scale")
+                vmap[op.out] = be.radix_pack(op, vmap[op.src], target_name, q, out)
             elif isinstance(op, RadixUnpackOp): vmap[op.out] = be.radix_unpack(op, vmap[op.src], q, out)
             elif isinstance(op, MmseGainOp): vmap[op.out] = be.mmse_gain(op, vmap[op.orig_src], vmap[op.recon_src], q, out)
             else: raise NotImplementedError(f"Unsupported CodecMicroOp {type(op).__name__} in {type(be).__name__}")
@@ -1696,7 +1731,7 @@ class AirSsaBackend:
             if not has_blk and not has_glob: return src
             if self.defer_row_scale and not has_blk and op.global_scale_mode in ("row_f32", "global_f32"):
                 out.append(f"  ; deferred epilogue {op.global_scale_mode} scale %{op.row_scale_buf}"); return src
-            if self.defer_blk_scale and op.scale_fmt in ("fp16", "none"):
+            if self.defer_blk_scale and op.scale_fmt in ("f32", "fp16", "none"):
                 out.append(f"  ; deferred row-folded scale ({op.scale_fmt})"); return src
             if op.scale_fmt in ("e4m3", "fp16") and op.scale_buf and self.inv_row_scale_var is not None:
                 if op.scale_fmt == "e4m3" and op.block_size in (16, 32) and 0 < int(op.stratum_width) < 64:
@@ -3689,6 +3724,22 @@ _I8_DECODABLE_ATOMS = frozenset({
 
 
 @dataclass(frozen=True)
+class TransducerPermutation:
+    k_start: int
+    indices: tuple[int, ...]
+    stream: str
+
+
+@dataclass(frozen=True)
+class TransducerProduct:
+    a_stratum: int
+    w_stratum: int
+
+
+StratumKind = Literal["bf16", "direct_i8", "mr", "ozaki", "pipe_i8", "pipe_bf16", "fp8", "fp4"]
+
+
+@dataclass(frozen=True)
 class TransducerStratum:
     k_start: int
     k_len: int
@@ -3696,7 +3747,7 @@ class TransducerStratum:
     micro: CodecMicroProgram
     legal_codomains: tuple[str, ...]
     direct_hw_atoms: tuple[str, ...] = ()
-    radix_spec: Any = None
+    radix_spec: RadixSpec | None = None
     is_hadamard: bool = False
     stratum_name: str = ""
     uses_e4m3_scale: bool = False
@@ -3708,7 +3759,12 @@ class TransducerStratum:
     sparse_nvfp4: tuple[int, str] | None = None
     stage_idx: int = 0
     gain_stream: str = ""
-    ozaki_spec: Any = None
+    ozaki_spec: OzakiCrtCode | None = None
+    stratum_kind: StratumKind = "pipe_bf16"
+    scale_block_k: int = 0
+    scale_fmt: ScaleFmt | None = None
+    permutations: tuple[TransducerPermutation, ...] = ()
+    residual_of: int | None = None
 
 
 @dataclass(frozen=True)
@@ -3728,11 +3784,11 @@ class CodecTransducerSpec:
     acc_guard_k: int = 0
     bulk_macs_per_hw_op: float = 1.0
     bulk_active_fraction: float = 1.0
-    radix_spec: Any = None
+    radix_spec: RadixSpec | None = None
     mr_strata: tuple[TransducerStratum, ...] = ()
-    ozaki_spec: Any = None
+    ozaki_spec: OzakiCrtCode | None = None
     ozaki_strata: tuple[TransducerStratum, ...] = ()
-    bilinear_terms: Any = None
+    bilinear_terms: BilinearTermExpr | None = None
     codebook_space_s: int = 0
     codebook_group_dim: int = 1
     is_hadamard: bool = False
@@ -3745,6 +3801,33 @@ class CodecTransducerSpec:
     peak_live_vregs: int = 0
     num_input_streams: int = 1
     final_gain_param: str = ""
+    perm_indices: tuple[int, ...] = ()
+    products: tuple[TransducerProduct, ...] = ()
+
+    @property
+    def is_heterogeneous_i8_nax(self) -> bool:
+        end = 0
+        for st in sorted(self.strata, key=lambda s: s.k_start):
+            if st.k_start > end:
+                return False
+            end = max(end, st.k_start + st.k_len)
+        return (
+            "i8" in self.legal_codomains
+            and len(self.strata) > 1
+            and (self.k_dim == 0 or end == self.k_dim)
+            and all(s.stratum_kind in ("bf16", "direct_i8", "mr", "ozaki") for s in self.strata)
+        )
+
+    @property
+    def requires_per_stratum_nax(self) -> bool:
+        return (
+            any(s.permutations or s.scale_fmt is not None for s in self.strata)
+            or (bool(self.perm_indices) and self.perm_indices != tuple(range(len(self.perm_indices))))
+            or (bool(self.ozaki_strata) and self.ozaki_spec is None)
+            or (bool(self.mr_strata) and self.radix_spec is None)
+            or (not self.direct_hw_i8 and any(s.stratum_kind == "direct_i8" for s in self.strata))
+            or (bool(self.hi_strata) and (self.k_hi == 0 or len(self.hi_strata) > 1) and "i8" in self.legal_codomains)
+        )
 
 
 @dataclass(frozen=True)
@@ -3918,6 +4001,8 @@ def lift_domain_to_codec_expr(domain: Any) -> CodecExpr | None:
     from .contract_ir import MixedTensorDomain, TensorAtom
     if not isinstance(domain, MixedTensorDomain) or not domain.strata:
         return None
+    if domain.has_perm:
+        return domain.to_codec_expr()
     strata: list[BlockStratum] = []
     tot_k = 0
     for i, s in enumerate(domain.strata):
@@ -3973,20 +4058,46 @@ def lower_codec_to_transducer(
     is_had_top = any(b.is_hadamard for b in unw_top.ortho_bases)
     unfolded_diag = any(not g.folded_into_norm for g in unw_top.gauges)
     micro_top = lower_codec_expr(codec, direction="decode", skip_fwht=bool(skip_fwht))
-    bpw = float(effective_bpe(codec))
+    explicit_rate = isinstance(unw_top.core, BlockSplitSum) or any(
+        isinstance(part, CodecAtom) and part.scale_fmt is not None for part in codec.walk()
+    )
+    bpw = effective_bpe(codec, k_dim=(int(k_dim) or None) if explicit_rate else None)
     lut_b = sum(int(sp.block_bytes) for sp in micro_top.inputs if sp.role in ("lut", "codebook", "rans_lut"))
     macs_op, act_frac, guard_k = codec_roofline_factors(codec)
     dec_ops = _micro_decode_alu_ops(micro_top)
     core = _unwrap(codec)
 
-    def _build_stratum(k0: int, kl: int, sc: CodecExpr, s_nm: str, pfx: str = "", stage: int = 0, gain_s: str = "") -> TransducerStratum:
+    def _build_stratum(
+        k0: int, kl: int, sc: CodecExpr, s_nm: str, pfx: str, stage: int, gain_s: str,
+        perms: tuple[TransducerPermutation, ...], *, residual_of: int | None = None, residual_block_k: int = 0,
+    ) -> TransducerStratum:
         sc_u = _unwrap(sc)
         sc_had = any(b.is_hadamard for b in sc.unwrap_transforms().ortho_bases)
-        sm = lower_codec_expr(sc, direction="decode", skip_fwht=bool(skip_fwht))
+        sm = lower_codec_expr(sc, direction="decode", skip_fwht=bool(skip_fwht), residual_block_k=residual_block_k)
         mr_s = sc_u.radix_spec if (isinstance(sc_u, MixedRadixPack) and sc_u.carry_free_mma) else None
         oz_s = sc_u if isinstance(sc_u, OzakiCrtCode) else None
         uses_e4m3 = _micro_needs_i8_blk_scale(sm)
         cds, direct_atoms = _micro_structural_codomains(sm, hw_i4_ok=hw_i4_ok, mr_spec=mr_s, ozaki_spec=oz_s, supports_i8_micro=supports_i8_micro, supports_fp8_micro=supports_fp8_micro)
+        pure_bf16, pure_fp8, pure_fp4 = _micro_is_pure_bf16(sm), _micro_is_pure_fp8(sm), _micro_is_pure_nvfp4(sm)
+        scale_fmt = sc_u.scale_fmt if isinstance(sc_u, CodecAtom) else None
+        scale_block_k = INT8_SCALE_LAYOUTS[scale_fmt][0] if scale_fmt is not None else residual_block_k
+        kind: StratumKind
+        if mr_s is not None:
+            kind = "mr"
+        elif oz_s is not None:
+            kind = "ozaki"
+            k_eff = (kl + oz_s.active_phase_channels - 1) // oz_s.active_phase_channels
+            scale_block_k = ozaki_effective_block_size(k_eff, oz_s.block_size) if kl else oz_s.block_size
+        elif pure_bf16:
+            kind = "bf16"
+        elif "i8" in direct_atoms:
+            kind = "direct_i8"
+        elif pure_fp8:
+            kind = "fp8"
+        elif pure_fp4:
+            kind = "fp4"
+        else:
+            kind = "pipe_i8" if "i8" in cds else "pipe_bf16"
         sp_nv4: tuple[int, str] | None = None
         if isinstance(sc_u, SparseOutlierSplit) and int(sc_u.block_size) == 64 and int(sc_u.k_outliers) > 0:
             if _micro_is_pure_nvfp4(lower_codec_expr(sc_u.bulk, direction="decode", skip_fwht=bool(skip_fwht))):
@@ -3995,34 +4106,54 @@ def lower_codec_to_transducer(
                     sp_nv4 = (int(sc_u.k_outliers), "bf16" if sp_v.dtype in ("bf16", "u16") else ("fp8" if sp_v.dtype in ("fp8", "u8") else "f32"))
         return TransducerStratum(
             k0, kl, sc, sm, cds, direct_atoms, mr_s, sc_had, s_nm, uses_e4m3,
-            _micro_has_cross_lane_ops(sm), pfx, _micro_is_pure_nvfp4(sm), _micro_is_pure_bf16(sm), _micro_is_pure_fp8(sm), sp_nv4, stage, gain_s, oz_s,
+            _micro_has_cross_lane_ops(sm), pfx, pure_fp4, pure_bf16, pure_fp8, sp_nv4, stage, gain_s, oz_s,
+            kind, scale_block_k, scale_fmt, perms, residual_of,
         )
 
     strata_list: list[TransducerStratum] = []
     final_gain_param = ""
 
-    def _flatten(k0: int, kl: int, ex: CodecExpr, s_nm: str, pfx: str, stage: int, gain_s: str) -> None:
+    def _flatten(k0: int, kl: int, ex: CodecExpr, s_nm: str, pfx: str, stage: int, gain_s: str, perms: tuple[TransducerPermutation, ...] = ()) -> None:
         nonlocal is_had_top, final_gain_param
         unw_e = ex.unwrap_transforms()
         if any(b.is_hadamard for b in unw_e.ortho_bases):
             is_had_top = True
         ex_u = _unwrap(ex)
         if isinstance(ex_u, BlockSplitSum):
-            ks_res = resolve_k_axis_block_split_strata(ex, int(kl))
+            split_k = kl or ex_u.k_total or sum(s.width for s in ex_u.strata if s.width > 0)
+            perm = ex_u.k_permutation(split_k)
+            if perm and perm != tuple(range(split_k)):
+                perms = (*perms, TransducerPermutation(k0, perm, f"{pfx}perm_indices"))
+            ks_res = resolve_k_axis_block_split_strata(ex_u if skip_fwht else ex, split_k)
             raw_st: list[tuple[int, int, CodecExpr]] = list(ks_res) if ks_res is not None else []
+            active = tuple(s for s in ex_u.strata if s.width > 0)
             if not raw_st:
                 pos = 0
-                for s in ex_u.strata:
-                    if int(s.width) > 0: raw_st.append((pos, int(s.width), s.codec)); pos += int(s.width)
-            for si, (sk0, skl, sc) in enumerate(raw_st):
-                sn = ex_u.strata[si].name if si < len(ex_u.strata) else f"s{si}"
-                _flatten(k0 + sk0, skl, sc, f"{s_nm}:{sn}" if s_nm else sn, f"{pfx}s{si}_", stage, gain_s)
+                for s in active:
+                    raw_st.append((pos, int(s.width), s.codec))
+                    pos += int(s.width)
+                if len(active) == 1:
+                    raw_st = [(0, split_k, active[0].codec)]
+            for si, ((sk0, skl, sc), source) in enumerate(zip(raw_st, active)):
+                sn = source.name
+                spfx = f"{pfx}s{si}_" if len(active) > 1 or ks_res is not None else pfx
+                _flatten(k0 + sk0, skl, sc, f"{s_nm}:{sn}" if s_nm else sn, spfx, stage, gain_s, perms)
+            return
+        if isinstance(ex_u, ResidualCode) and ex_u.is_bilinear_i8_mr:
+            sub_gain = f"{pfx}mmse_gain" if ex_u.mmse_gauge else gain_s
+            base_idx = len(strata_list)
+            base = _build_stratum(k0, kl, ex_u.base, f"{s_nm}:base" if s_nm else "base", f"{pfx}base_", stage, sub_gain, perms)
+            residual = _build_stratum(
+                k0, kl, ex_u.residual, f"{s_nm}:res" if s_nm else "res", f"{pfx}res_", stage + 1,
+                sub_gain, perms, residual_of=base_idx, residual_block_k=base.scale_block_k,
+            )
+            strata_list.extend((base, residual))
             return
         if isinstance(ex_u, ResidualCode) and int(ex_u.rank_r) <= 0 and int(kl) > 0 and (int(kl) % 64) == 0:
             sub_gain = (f"{pfx}mmse_gain" if ex_u.mmse_gauge else gain_s)
             before_n = len(strata_list)
-            _flatten(k0, kl, ex_u.base, f"{s_nm}:base" if s_nm else "base", f"{pfx}base_", stage, sub_gain)
-            _flatten(k0, kl, ex_u.residual, f"{s_nm}:res" if s_nm else "res", f"{pfx}res_", stage + 1, sub_gain)
+            _flatten(k0, kl, ex_u.base, f"{s_nm}:base" if s_nm else "base", f"{pfx}base_", stage, sub_gain, perms)
+            _flatten(k0, kl, ex_u.residual, f"{s_nm}:res" if s_nm else "res", f"{pfx}res_", stage + 1, sub_gain, perms)
             added = strata_list[before_n:]
             if added and (all(st.radix_spec is not None for st in added) or all(st.is_pure_nvfp4 for st in added)):
                 if ex_u.mmse_gauge and not final_gain_param:
@@ -4031,13 +4162,13 @@ def lower_codec_to_transducer(
             del strata_list[before_n:]
         if isinstance(ex_u, RecurrentCarryCodec) and int(kl) > 0 and (int(kl) % 64) == 0:
             before_n = len(strata_list)
-            _flatten(k0, kl, ex_u.base, f"{s_nm}:base" if s_nm else "base", f"{pfx}base_", stage, gain_s)
-            _flatten(k0, kl, ex_u.carry, f"{s_nm}:carry" if s_nm else "carry", f"{pfx}carry_", stage + 1, gain_s)
+            _flatten(k0, kl, ex_u.base, f"{s_nm}:base" if s_nm else "base", f"{pfx}base_", stage, gain_s, perms)
+            _flatten(k0, kl, ex_u.carry, f"{s_nm}:carry" if s_nm else "carry", f"{pfx}carry_", stage + 1, gain_s, perms)
             added = strata_list[before_n:]
             if added and (all(st.radix_spec is not None for st in added) or all(st.is_pure_nvfp4 for st in added)):
                 return
             del strata_list[before_n:]
-        st_obj = _build_stratum(k0, kl, ex, s_nm or "main", pfx, stage, gain_s)
+        st_obj = _build_stratum(k0, kl, ex, s_nm or "main", pfx, stage, gain_s, perms)
         is_had_top = is_had_top or st_obj.is_hadamard
         strata_list.append(st_obj)
 
@@ -4050,8 +4181,7 @@ def lower_codec_to_transducer(
     lo_strata = tuple(s for s in strata_list if s.legal_codomains != ("bf16",))
     hi_contiguous_prefix = all(s in hi_strata for s in strata_list[: len(hi_strata)])
     k_hi_cand = sum(s.k_len for s in hi_strata) if hi_contiguous_prefix else 0
-    k_lo_cand = max(0, int(k_dim) - k_hi_cand) if int(k_dim) > 0 else sum(s.k_len for s in lo_strata)
-    i8_ok = bool(lo_strata) and all("i8" in s.legal_codomains for s in lo_strata) and hi_contiguous_prefix and (k_hi_cand == 0 or (k_hi_cand % 16) == 0) and (int(k_dim) <= 0 or (k_lo_cand % 64) == 0)
+    i8_ok = bool(lo_strata) and all("i8" in s.legal_codomains for s in lo_strata)
     fp4_ok = all("fp4" in s.legal_codomains or s.sparse_nvfp4 is not None for s in strata_list)
     fp8_ok = all("fp8" in s.legal_codomains for s in strata_list)
     mr_strata = tuple(s for s in lo_strata if s.radix_spec is not None)
@@ -4061,8 +4191,8 @@ def lower_codec_to_transducer(
     )
     mr_spec = mr_strata[0].radix_spec if all_lo_mr else None
     oz_strata = tuple(s for s in lo_strata if s.ozaki_spec is not None)
-    oz_spec = oz_strata[0].ozaki_spec if (bool(oz_strata) and len(oz_strata) == len(lo_strata)) else None
-    dir_i8 = len(lo_strata) == 1 and ("i8" in lo_strata[0].direct_hw_atoms) and (oz_spec is None)
+    oz_spec = core if isinstance(core, OzakiCrtCode) else None
+    dir_i8 = len(lo_strata) == 1 and lo_strata[0].stratum_kind == "direct_i8" and lo_strata[0].scale_fmt is None
     dir_i4 = len(lo_strata) == 1 and ("i4" in lo_strata[0].direct_hw_atoms)
     uses_e4m3_any = any(s.uses_e4m3_scale for s in lo_strata)
     is_direct_bf16 = (len(strata_list) == 1) and ("bf16" in strata_list[0].direct_hw_atoms) and (not unfolded_diag) and (not strata_list[0].has_cross_lane_ops)
@@ -4091,6 +4221,14 @@ def lower_codec_to_transducer(
     elif isinstance(core, (SubspaceSplitSum, ResidualCode)) and int(core.rank_r) > 0:
         cb_s, cb_g = int(core.rank_r), 1
 
+    products: list[TransducerProduct] = []
+    for i, stratum in enumerate(strata_list):
+        base = stratum.residual_of
+        if base is None:
+            products.append(TransducerProduct(i, i))
+        else:
+            products.extend((TransducerProduct(base, i), TransducerProduct(i, base)))
+    split = unw_top.core if isinstance(unw_top.core, BlockSplitSum) else None
     return CodecTransducerSpec(
         codec=codec, k_dim=int(k_dim), strata=tuple(strata_list),
         legal_codomains=tuple(dict.fromkeys(legal_cds)),
@@ -4100,13 +4238,15 @@ def lower_codec_to_transducer(
         bulk_macs_per_hw_op=bulk_m, bulk_active_fraction=bulk_af,
         radix_spec=mr_spec, mr_strata=mr_strata,
         ozaki_spec=oz_spec, ozaki_strata=oz_strata,
-        bilinear_terms=to_bilinear_terms(codec, total_width=max(64, int(k_dim) or 4096)),
+        bilinear_terms=to_bilinear_terms(codec, total_width=int(k_dim) or None),
         codebook_space_s=cb_s, codebook_group_dim=cb_g,
         is_hadamard=is_had_top, unfolded_diag=unfolded_diag,
         direct_hw_i4=dir_i4, direct_hw_i8=dir_i8, uses_e4m3_scale=uses_e4m3_any,
         is_direct_bf16=is_direct_bf16, is_direct_f32=is_direct_f32,
         peak_live_vregs=peak_vregs, num_input_streams=len(micro_top.inputs),
         final_gain_param=final_gain_param,
+        perm_indices=split.perm_indices if split is not None else (),
+        products=tuple(products),
     )
 
 
@@ -4492,7 +4632,8 @@ __all__ = [
     "AirSsaBackend", "AppleNaxSramLayout", "BufferSpec", "CodecMicroEmitter", "CodecMicroOp", "CodecMicroProgram",
     "CodecPageLayout", "CodecTransducerSpec", "CombineStrataOp", "CudaBackend", "DequantAtomOp", "DiagonalGaugeOp", "LoadBitsOp", "MmseGainOp", "OrthoTransformOp",
     "QuantEncodeOp", "RadixPackOp", "RadixUnpackOp", "ResidualSubOp", "ScaleApplyOp", "SliceStratumOp",
-    "SparseSelectOp", "TransducerFootprint", "TransducerStratum", "codec_page_layout", "compute_apple_nax_sram_layout",
+    "SparseSelectOp", "StratumKind", "TransducerFootprint", "TransducerPermutation", "TransducerProduct", "TransducerStratum",
+    "codec_page_layout", "compute_apple_nax_sram_layout",
     "describe_transducer_footprint", "emit_codec_air_ssa", "emit_codec_cuda", "emit_codec_page_pack_cuda",
     "emit_codec_page_unpack_cuda", "emit_waterfilling_dispatch_air_ssa", "emit_waterfilling_dispatch_cuda",
     "lift_domain_to_codec_expr", "lower_codec_expr", "lower_codec_to_transducer", "pack_waterfilling_breakpoint_table",

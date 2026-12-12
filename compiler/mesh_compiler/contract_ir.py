@@ -142,8 +142,8 @@ class MixedTensorDomain:
         """Project any ``CodecExpr`` losslessly into ``MixedTensorDomain``."""
         from .abi_schema import ATOM_SPEC_BY_NAME
         from .codec_algebra import (
-            AtomKind, BlockSplitSum, CodecAtom, SparseOutlierSplit,
-            StreamLutCode, unwrap_codec_transforms,
+            INT8_SCALE_LAYOUTS, AtomKind, BlockSplitSum, CodecAtom, SparseOutlierSplit,
+            StreamLutCode, resolve_k_axis_block_split_strata, unwrap_codec_transforms,
         )
 
         kind_to_ta = {
@@ -168,18 +168,21 @@ class MixedTensorDomain:
             if isinstance(cur, StreamLutCode):
                 return TensorAtom.STREAM_LUT_I8, ATOM_SPEC_BY_NAME["stream_lut_i8"].scale_group, basis
             if isinstance(cur, CodecAtom) and cur.kind in kind_to_ta:
-                sg = ATOM_SPEC_BY_NAME[cur.kind.value].scale_group if cur.kind.value in ATOM_SPEC_BY_NAME else 64
+                if cur.scale_fmt is not None:
+                    sg = INT8_SCALE_LAYOUTS[cur.scale_fmt][0]
+                else:
+                    sg = ATOM_SPEC_BY_NAME[cur.kind.value].scale_group
                 return kind_to_ta[cur.kind], sg, basis
             return TensorAtom.STREAM_LUT_I8, -1, basis
 
         if isinstance(expr, BlockSplitSum):
             specs, col = [], 0
-            for idx, bs in enumerate(expr.strata):
-                if bs.width <= 0:
-                    continue
-                at, sg, bas = _unwrap(bs.codec)
-                specs.append(StratumSpec(col, int(bs.width), at, sg, bas, buf_slot=idx, scale_slot=2 if idx > 0 else -1, codec_expr=bs.codec))
-                col += int(bs.width)
+            intervals = resolve_k_axis_block_split_strata(expr, k_total)
+            widths = ((length, codec) for _, length, codec in intervals) if intervals is not None else ((s.width, s.codec) for s in expr.strata if s.width > 0)
+            for idx, (width, codec) in enumerate(widths):
+                at, sg, bas = _unwrap(codec)
+                specs.append(StratumSpec(col, width, at, sg, bas, buf_slot=idx, scale_slot=2 if idx > 0 else -1, codec_expr=codec))
+                col += width
             return cls(tuple(specs), perm_indices=tuple(int(i) for i in expr.perm_indices), k_raw=int(k_total))
         at, sg, bas = _unwrap(expr)
         return cls.uniform(int(k_total), at, scale_group=sg, basis=bas, codec_expr=expr)
