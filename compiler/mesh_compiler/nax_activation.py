@@ -299,8 +299,8 @@ def emit_activation_seam(
 
         scale_name, scale_ty, _ = streams[1]
         if oz := st.ozaki_spec:
-            channels = oz.active_phase_channels
-            padded = ((k + channels - 1) // channels) * channels
+            layout = oz.layout(k)
+            padded = layout.width * layout.channels
             done = em.lbl("ozaki_done")
 
             def oz_read(i, tag):
@@ -331,15 +331,8 @@ def emit_activation_seam(
                 eval_pair_vec=None,
                 ret_blk=done,
                 tg_pfx=data,
-                ozaki_cfg=(
-                    oz.moduli,
-                    channels,
-                    oz.mantissa_bits,
-                    rows,
-                    oz.unsigned_intra_block,
-                    oz.block_size,
-                    oz.phase_bits,
-                ),
+                ozaki_cfg=layout,
+                rows_tot=rows,
             )
             em.label(done)
             return

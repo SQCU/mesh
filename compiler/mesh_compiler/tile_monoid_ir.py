@@ -1978,14 +1978,11 @@ def _gen_apple_nax_cands(prog: TileMonoidProgram, node: NodeArch, tspec: CodecTr
                         legal_sp = [1]
                         for sp in (2, 4, 8):
                             if is_oz_cd:
-                                from .ozaki_cyclotomic import ozaki_effective_block_size
                                 oz = tspec.ozaki_spec
                                 assert oz is not None
-                                c_p = max(1, int(oz.active_phase_channels))
-                                is_cplx = (c_p > 1) and ((int(prog.k) % c_p) == 0)
-                                k_eff_oz = (int(prog.k) // c_p) if is_cplx else int(prog.k)
-                                n_blk_oz = max(1, k_eff_oz // ozaki_effective_block_size(k_eff_oz, int(oz.block_size)))
-                                if (not is_cplx) and n_blk_oz >= sp and (n_blk_oz % sp) == 0:
+                                layout = oz.layout(prog.k)
+                                n_blk_oz = layout.width // layout.block
+                                if layout.channels == 1 and n_blk_oz % sp == 0:
                                     legal_sp.append(sp)
                             elif not is_direct_cd:
                                 st_list = tspec.lo_strata if (cd == "i8" and len(tspec.strata) >= 2) else (tspec.strata if cd != "i8" else ((tspec.lo_strata[0],) if tspec.lo_strata else ()))
@@ -2101,11 +2098,9 @@ def _gen_sm120_tc_cands(prog: TileMonoidProgram, node: NodeArch, tspec: CodecTra
         mr_p_sm = tspec.radix_spec if cd in ("i8", "fp4") else None
         min_bk = 32 if (tspec.is_direct_bf16 or tspec.is_direct_f32 or mr_p_sm is not None or is_oz_sm) else node.fwht_quantum
         max_bk_sm = 128
-        if is_oz_sm and tspec.ozaki_spec is not None and int(tspec.ozaki_spec.block_size) > 0:
-            from .ozaki_cyclotomic import ozaki_effective_block_size
-            oz_cp_sm = max(1, int(tspec.ozaki_spec.active_phase_channels))
-            oz_ke_sm = (int(prog.k) // oz_cp_sm) if (oz_cp_sm > 1 and (int(prog.k) % oz_cp_sm) == 0) else int(prog.k)
-            max_bk_sm = min(128, max(32, ozaki_effective_block_size(oz_ke_sm, int(tspec.ozaki_spec.block_size))))
+        if is_oz_sm and tspec.ozaki_spec is not None:
+            layout = tspec.ozaki_spec.layout(prog.k)
+            max_bk_sm = min(max_bk_sm, max(min_bk, layout.block))
         bks_sm = _pow2_range(min_bk, max_bk_sm)
         em_sm = "ozaki_crt" if is_oz_sm else "mma"
         for bm in bm_tiles:

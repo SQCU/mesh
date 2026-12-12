@@ -734,22 +734,12 @@ def _emit_unified_tc_gemm(
         smem_bytes = eff_stages * stg_v4 * 16
         swz_fn_src, swz_tag = emit_smem_swizzle_fn("tc_oz_swz", _build_smem_layout(max(eff_bm, eff_bn), eff_bk, 1, **swz_kw))
         o_ty = "uint16_t" if eff_out_bf16 else "float"
-        from .ozaki_cyclotomic import build_ozaki_modulus_plans, ozaki_effective_block_size
-        mods, c_p, oz_unsigned = tuple(int(m) for m in oz.moduli), int(oz.active_phase_channels), bool(oz.unsigned_intra_block)
-        k_hint = int(prog.k) if (prog is not None and int(prog.k) > 0) else 4096
-        is_cplx_out = (c_p > 1) and ((k_hint % c_p) == 0)
-        k_eff = (k_hint // c_p) if is_cplx_out else k_hint
-        eff_oz_bk = ozaki_effective_block_size(k_eff, int(oz.block_size))
-        n_blk = max(1, k_eff // eff_oz_bk)
-        eff_unsigned = bool(oz_unsigned and not is_cplx_out)
-        max_oz_bk = (eff_oz_bk // 2) if (n_blk > 1 and eff_oz_bk >= 128 and ((eff_oz_bk // 2) % 32) == 0) else eff_oz_bk
-        if eff_bk > max_oz_bk and (max_oz_bk % 32) == 0:
-            eff_bk = max_oz_bk
-            row_v4, k_per_stage = eff_bk // 16, eff_bk // 32
-            smem_a_v4, smem_b_v4 = eff_bm * row_v4, eff_bn * row_v4
-            stg_v4 = smem_a_v4 + smem_b_v4
-            smem_bytes = eff_stages * stg_v4 * 16
-            swz_fn_src, swz_tag = emit_smem_swizzle_fn("tc_oz_swz", _build_smem_layout(max(eff_bm, eff_bn), eff_bk, 1, **swz_kw))
+        from .ozaki_cyclotomic import build_ozaki_modulus_plans
+        layout = oz.layout(int(prog.k))
+        mods, c_p, eff_unsigned = layout.moduli, layout.channels, layout.affine
+        is_cplx_out = c_p > 1
+        k_eff, eff_oz_bk = layout.width, layout.block
+        n_blk = k_eff // eff_oz_bk
         kt_per_blk = max(1, (eff_oz_bk + eff_bk - 1) // eff_bk)
         fast_fhi = (c_p == 1) and (len(mods) <= 4)
         _, mod_plans = build_ozaki_modulus_plans(mods, phase_bits=int(oz.phase_bits), active_channels=c_p, k_dim=eff_oz_bk)
@@ -768,7 +758,7 @@ def _emit_unified_tc_gemm(
                     *_emit_tc_gemm_cp_async_stage(smem_ptr="sB", total_v4=smem_b_v4, row_v4=row_v4, threads=threads, row_base="bn0", row_lim="N", k_off_expr="k_off", k_lim_expr="k_blk_end", epv=16, elem_bytes=1, g_ptr_expr="W_s + (int64_t)gr * k_eff + gc", fast_flag="fast_w", swz_fn="tc_oz_swz", indent="                "),
                     "                cp_async_commit();",
                 ]
-                pipe = _emit_stratum_pipeline(stages=eff_stages, split_k=1, sk_tot_expr="", stg_v4=stg_v4, sa_v4=smem_a_v4, sb_v4=smem_b_v4, bm=eff_bm, kps=k_per_stage, k_off_expr=f"k_tile * {eff_bk}", ld_body=ld_oz, mma_lines=mma_s8, kt_setup_lines=[f"            const int32_t kt0 = b * {kt_per_blk}, n_kt = min({kt_per_blk}, n_kt_all - kt0);"], post_sync=True)
+                pipe = _emit_stratum_pipeline(stages=eff_stages, split_k=1, sk_tot_expr="", stg_v4=stg_v4, sa_v4=smem_a_v4, sb_v4=smem_b_v4, bm=eff_bm, kps=k_per_stage, k_off_expr=f"b * {eff_oz_bk} + k_tile * {eff_bk}", ld_body=ld_oz, mma_lines=mma_s8, kt_setup_lines=[f"            const int32_t kt0 = 0, n_kt = {kt_per_blk};"], post_sync=True)
                 if fast_fhi:
                     bar_lines = (
                         [
@@ -828,7 +818,7 @@ def _emit_unified_tc_gemm(
                         *_emit_tc_gemm_cp_async_stage(smem_ptr="sB", total_v4=smem_b_v4, row_v4=row_v4, threads=threads, row_base="bn0", row_lim="N", k_off_expr="k_off", k_lim_expr="k_blk_end", epv=16, elem_bytes=1, g_ptr_expr="W_s + (int64_t)gr * k_eff + gc", fast_flag="fast_w", swz_fn="tc_oz_swz", indent="                    "),
                         "                    cp_async_commit();",
                     ]
-                    pipe = _emit_stratum_pipeline(stages=eff_stages, split_k=1, sk_tot_expr="", stg_v4=stg_v4, sa_v4=smem_a_v4, sb_v4=smem_b_v4, bm=eff_bm, kps=k_per_stage, k_off_expr=f"k_tile * {eff_bk}", ld_body=ld_oz, mma_lines=mma_s8, kt_setup_lines=[f"                const int32_t kt0 = b * {kt_per_blk}, n_kt = min({kt_per_blk}, n_kt_all - kt0);"], post_sync=True)
+                    pipe = _emit_stratum_pipeline(stages=eff_stages, split_k=1, sk_tot_expr="", stg_v4=stg_v4, sa_v4=smem_a_v4, sb_v4=smem_b_v4, bm=eff_bm, kps=k_per_stage, k_off_expr=f"b * {eff_oz_bk} + k_tile * {eff_bk}", ld_body=ld_oz, mma_lines=mma_s8, kt_setup_lines=[f"                const int32_t kt0 = 0, n_kt = {kt_per_blk};"], post_sync=True)
                     ntt_updates = [f"                    ntt_acc[{t_i}][mi][ni][e] += r_mod * {int(pl.fused_inv_ntt_garner[t_i][r_idx])}U;" for t_i in range(c_p)]
                     r_expr = (
                         [

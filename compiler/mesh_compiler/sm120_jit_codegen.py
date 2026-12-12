@@ -926,7 +926,6 @@ def _emit_row_transform_kernel(
     n_warps = _plan_num_warps(plan)
     meta, (_, st_pd) = dict(prog.metadata), _step_params(prog)
     rows_total = max(1, int(prog.batch * prog.m))
-    cols_total = max(1, int(prog.n))
     ty_map = {"f32": "float", "bf16": "uint16_t", "i8": "int8_t", "fp8": "uint8_t", "nvfp4": "uint8_t"}
     is_rc = in_params is None
     src_basis = str(meta.get("src_basis", st_pd.get("src_basis", "identity"))).strip().lower()
@@ -947,10 +946,9 @@ def _emit_row_transform_kernel(
     rad_mask = int(meta.get("rad_sign_mask", st_pd.get("rad_sign_mask", resolve_canonical_epilogue(prog).rad_sign_mask)) or resolve_canonical_epilogue(prog).rad_sign_mask) & ((1 << 64) - 1)
     src_scale_mode = str(meta.get("src_scale_mode", st_pd.get("src_scale_mode", "")) or "").strip().lower() if is_rc else ""
     src_pr_i8 = is_rc and eff_src_cod == "i8" and src_scale_mode == "per_row"
-    raw_oz_mods = meta.get("ozaki_moduli")
-    oz_mods = tuple(int(m) for m in raw_oz_mods) if (isinstance(raw_oz_mods, (tuple, list)) and raw_oz_mods) else ()
+    oz_layout = meta.get("ozaki_layout")
     out_mode = (
-        "ozaki_crt" if (eff_dst_cod == "i8" and oz_mods)
+        "ozaki_crt" if (eff_dst_cod == "i8" and oz_layout is not None)
         else ("per_row_i8" if (eff_dst_cod == "i8" and scale_mode == "per_row")
         else ("blk64" if eff_dst_cod in ("i8", "fp8")
         else ("nvfp4" if eff_dst_cod == "nvfp4" else "dense")))
@@ -1008,23 +1006,13 @@ def _emit_row_transform_kernel(
     rad_flip_post = rad_flip if (rad_flip and is_inv_fwht) else ""
 
     if out_mode == "ozaki_crt":
-        from .ozaki_cyclotomic import (
-            build_ozaki_modulus_plans,
-            ozaki_effective_block_size,
-            ozaki_safe_mantissa_qmax,
-        )
-        oz_p = int(meta.get("ozaki_phase_bits", 1) or 1)
-        oz_b = max(2, min(int(meta.get("ozaki_mantissa_bits", 14) or 14), 23))
-        oz_unsigned = bool(meta.get("ozaki_unsigned_intra_block", True))
-        c_p = max(1, int(meta.get("ozaki_active_channels", 1) or 1))
-        oz_blk_req = int(meta.get("ozaki_block_size", 256) or 0)
-        is_cplx_ntt = (c_p > 1) and ((cols_total % c_p) == 0)
-        cols_eff = (cols_total // c_p) if is_cplx_ntt else cols_total
-        eff_bk = ozaki_effective_block_size(cols_eff, oz_blk_req)
-        n_blk = max(1, cols_eff // eff_bk)
-        eff_unsigned = bool(oz_unsigned and not is_cplx_ntt)
+        from .ozaki_cyclotomic import build_ozaki_modulus_plans
+        oz_mods, oz_p = oz_layout.moduli, oz_layout.phase_bits
+        c_p, cols_eff, eff_bk = oz_layout.channels, oz_layout.width, oz_layout.block
+        is_cplx_ntt = c_p > 1
+        n_blk = cols_eff // eff_bk
+        q_max_i, eff_unsigned = oz_layout.peak, oz_layout.affine
         m_prod, mod_plans = build_ozaki_modulus_plans(oz_mods, phase_bits=oz_p, active_channels=c_p, k_dim=eff_bk)
-        q_max_i = ozaki_safe_mantissa_qmax(m_prod, eff_bk, oz_b, active_channels=c_p)
         q_max_f, sqrt_m = float(q_max_i), math.sqrt(float(m_prod))
         mod_stmts: list[str] = []
         s_idx = 0
@@ -1066,7 +1054,7 @@ def _emit_row_transform_kernel(
         body_oz.append("        const int32_t k0 = b * eff_bk; const int64_t sc_i = static_cast<int64_t>(b) * rows + row;")
         if is_cplx_ntt:
             body_oz.extend([
-                f"        const int32_t k0_raw = k0 * {c_p}, blk_raw = eff_bk * {c_p}; float am = 0.0f;",
+                f"        const int32_t k0_raw = k0 * {c_p}, blk_raw = min(eff_bk * {c_p}, {dim_param} - k0_raw); float am = 0.0f;",
                 f"        for (int32_t cl = tid; cl < blk_raw; cl += static_cast<int32_t>(blockDim.x)) am = fmaxf(am, fabsf({_val_expr('rb', '(k0_raw + cl)', 'rstd_u')}));",
                 "        am = warp_reduce_max(am); if (lane == 0) sm[wid] = am; __syncthreads();",
                 "        float ram = 0.0f; for (int32_t w = 0; w < nw; ++w) ram = fmaxf(ram, sm[w]);",
@@ -1074,7 +1062,7 @@ def _emit_row_transform_kernel(
                 f"        if (tid == 0) SY_OUT[sc_i] = rsc * {_fmt_f32(sqrt_m)};",
                 "        for (int32_t cl = tid; cl < eff_bk; cl += static_cast<int32_t>(blockDim.x)) {",
                 f"            const int32_t cg = k0 + cl; int32_t q_c[{c_p}];",
-                f"            #pragma unroll\n            for (int t_i = 0; t_i < {c_p}; ++t_i) q_c[t_i] = __float2int_rn(({_val_expr('rb', f'(cg * {c_p} + t_i)', 'rstd_u')}) * inv_sc);",
+                f"            #pragma unroll\n            for (int t_i = 0; t_i < {c_p}; ++t_i) q_c[t_i] = cg * {c_p} + t_i < {dim_param} ? __float2int_rn(({_val_expr('rb', f'(cg * {c_p} + t_i)', 'rstd_u')}) * inv_sc) : 0;",
                 *mod_stmts,
                 "        } __syncthreads();",
             ])
@@ -1484,7 +1472,7 @@ def _emit_pointwise_kernel(
         )
         return f"([&](){{ {loads} return {cuda_expr}; }}())"
 
-    if has_fwht64 or quant_mode != "none" or (scale_mode == "per_row") or bool(meta.get("ozaki_moduli")):
+    if has_fwht64 or quant_mode != "none" or (scale_mode == "per_row") or "ozaki_layout" in meta:
         return _emit_row_transform_kernel(
             prog, ep_ops, kernel_name, transfer_mode, plan=plan,
             stage_role="pointwise", features=[f"pointwise:{pw_lbl}"],

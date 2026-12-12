@@ -37,6 +37,7 @@ from .algebra import (
     ScalarBinary, ScalarConst, ScalarExpr, ScalarSelect, ScalarUnary, ScalarVar, ScanOp,
     classify_monoid_algebra,
 )
+from .codec_algebra import OzakiLayout
 from .basis_gauge_types import type_check_program
 from .codec_algebra import CodecExpr
 from .codec_micro_ir import BufferSpec, CodecMicroProgram, emit_codec_air_ssa, lower_codec_expr
@@ -1654,7 +1655,7 @@ def _emit_row_quant_or_fwht_tail(
     outlier_split_k: int, rad_hoist_mask: int | None, use_tg_cache: bool, eval_col: Callable[[str, str], str],
     eval_pair_vec: Callable[[str, str], tuple[str, str]] | None, ret_blk: str, tg_pfx: str,
     deadzone_thresh: float = 0.0, skip_mask_block: int = 0, km_row64: str = "",
-    ozaki_cfg: tuple[tuple[int, ...], int, int, int, bool, int, int] | None = None,
+    ozaki_cfg: OzakiLayout | None = None,
     rows_tot: int = 0, is_inv_fwht: bool = False,
 ) -> None:
     """Single composable per-row transform tail (FWHT64, outlier-split, per-row i8/ternary, block64, Ozaki CRT)."""
@@ -1662,22 +1663,14 @@ def _emit_row_quant_or_fwht_tail(
     if outlier_split_k > 0:
         em.emit_for_loop(t_init, outlier_split_k, t_step, lambda k, _: em.store_elem_f32("%O_hi", em.i64_offset(rbase, k, 1, "ohi"), eval_col(k, "oh"), TensorAtom.BF16, "stoh"), pfx="os_hi")
     if ozaki_cfg is not None:
-        from .ozaki_cyclotomic import (
-            build_ozaki_modulus_plans,
-            ozaki_effective_block_size,
-            ozaki_safe_mantissa_qmax,
-        )
-        moduli, c_p, mantissa_bits, oz_rows_tot, oz_unsigned, oz_block_size, oz_p = ozaki_cfg
-        c_p = max(1, int(c_p))
-        oz_p = max(1, int(oz_p))
-        is_cplx_ntt = (c_p > 1) and ((int(cols) % c_p) == 0)
-        cols_eff = (int(cols) // c_p) if is_cplx_ntt else int(cols)
-        eff_bk = ozaki_effective_block_size(cols_eff, int(oz_block_size))
-        n_blk = max(1, cols_eff // eff_bk)
-        m_prod, mod_plans = build_ozaki_modulus_plans(moduli, phase_bits=oz_p, active_channels=c_p, k_dim=eff_bk)
-        q_max_i = ozaki_safe_mantissa_qmax(m_prod, eff_bk, int(mantissa_bits), active_channels=c_p)
+        from .ozaki_cyclotomic import build_ozaki_modulus_plans
+        c_p, cols_eff, eff_bk = ozaki_cfg.channels, ozaki_cfg.width, ozaki_cfg.block
+        is_cplx_ntt = c_p > 1
+        n_blk, oz_rows_tot = cols_eff // eff_bk, rows_tot
+        m_prod, mod_plans = build_ozaki_modulus_plans(
+            ozaki_cfg.moduli, phase_bits=ozaki_cfg.phase_bits, active_channels=c_p, k_dim=eff_bk)
+        q_max_i, eff_unsigned = ozaki_cfg.peak, ozaki_cfg.affine
         q_max_f = float(q_max_i)
-        eff_unsigned = bool(oz_unsigned and not is_cplx_ntt)
         slice_elems = int(oz_rows_tot) * int(cols_eff)
         sm_mx = em.add_tg_array(f"{tg_pfx}_ozmx", nsg, "float") if nsg > 1 else ""
         sm_mn = em.add_tg_array(f"{tg_pfx}_ozmn", nsg, "float") if (nsg > 1 and eff_unsigned) else ""
@@ -1703,9 +1696,14 @@ def _emit_row_quant_or_fwht_tail(
                 return em.i32_add(k0_v, loc, pfx_c) if b_idx_v is not None else loc
             if is_cplx_ntt:
                 k0_raw = em.op("ozc_k0", f"mul nuw i32 {b_idx_v}, {eff_bk * c_p}") if b_idx_v is not None else ""
+                def read_coordinate(index: str, tag: str) -> str:
+                    if cols_eff * c_p == cols:
+                        return eval_col(index, tag)
+                    return em.emit_if_val(em.i32_cmp("ult", index, cols), lambda: eval_col(index, tag), _F32_ZERO)
+
                 def _oz_p1c(col: str, c: tuple[str, ...]) -> tuple[str, ...]:
                     gc = em.i32_add(k0_raw, col, "ozc_g") if b_idx_v is not None else col
-                    v = eval_col(gc, "oz1c")
+                    v = read_coordinate(gc, "oz1c")
                     return (em.air_fmax(c[0], em.air_f32("fast_fabs", v, pfx="ozac"), "ozmc"),)
                 p1_res = em.emit_for_loop(t_init, eff_bk * c_p, t_step, _oz_p1c, carried=(("mx", "float", _F32_ZERO),), pfx="ozp1")
                 safe_mx = em.air_fmax(_emit_wg_max_f32(em, p1_res[0], nsg, sm_mx, "ozrmx"), _f32_llvm_hex(1e-12), "oz_smx2")
@@ -1720,7 +1718,7 @@ def _emit_row_quant_or_fwht_tail(
                     q_coords: list[str] = []
                     for t_i in range(c_p):
                         kc_t = em.i32_add(k_in0, t_i, f"p2c_kt{t_i}") if t_i > 0 else k_in0
-                        vt = eval_col(kc_t, f"oz2c{t_i}")
+                        vt = read_coordinate(kc_t, f"oz2c{t_i}")
                         q_coords.append(em.op(f"p2c_q{t_i}", f"fptosi float {em.air_f32('fast_rint', em.f32_mul(vt, inv_sc, f'p2c_s{t_i}'), pfx=f'p2c_r{t_i}')} to i32"))
                     s_idx = 0
                     for pl in mod_plans:
@@ -1936,7 +1934,7 @@ def _emit_row_transform_kernel(
     eval_col_fn: Callable[[_AirFuncEmitter, str, str, str], str] | None = None,
     eval_pair_fn: Callable[[_AirFuncEmitter, str, str, str], tuple[str, str]] | None = None,
     radix_pack_gen_cfg: tuple[int, int, int, tuple[float, bool, TensorAtom, TensorAtom] | None] | None = None,
-    ozaki_cfg: tuple[tuple[int, ...], int, int, bool, int, int] | None = None,
+    ozaki_cfg: OzakiLayout | None = None,
     deadzone_thresh: float = 0.0, skip_mask_block: int = 0, skip_mask_bm: int = 32,
     coherent_in_va: bool = False, is_inv_fwht: bool = False,
 ) -> tuple[AirKernelSpec, str]:
@@ -2058,7 +2056,7 @@ def _emit_row_transform_kernel(
         eval_pair_vec=(lambda col, p: eval_pair_fn(em, rbase, col, p)) if eval_pair_fn is not None else None,
         ret_blk=ret_blk, tg_pfx=tg_pfx, deadzone_thresh=deadzone_thresh,
         skip_mask_block=skip_mask_block, km_row64=km_row64,
-        ozaki_cfg=(ozaki_cfg[0], ozaki_cfg[1], ozaki_cfg[2], rows, ozaki_cfg[3], ozaki_cfg[4], ozaki_cfg[5]) if ozaki_cfg is not None else None,
+        ozaki_cfg=ozaki_cfg,
         rows_tot=rows, is_inv_fwht=is_inv_fwht,
     )
     return em.finish_kernel(args, ret_blk, max_wg=max_wg)
@@ -2401,15 +2399,15 @@ def _lower_repr_convert_kernel(prog: TileMonoidProgram, kernel_name: str, plan: 
         if coh_in_va else
         (lambda e, rb, k, p: e.load_elem_f32("%X", e.i64_offset(rb, k, 1, f"{p}_i"), src_a, p))
     )
-    raw_oz_mods = meta.get("ozaki_moduli")
-    if dst_a == TensorAtom.INT8_SYM and isinstance(raw_oz_mods, (tuple, list)) and raw_oz_mods:
+    oz_layout = meta.get("ozaki_layout")
+    if dst_a == TensorAtom.INT8_SYM and isinstance(oz_layout, OzakiLayout):
         vec_oz = (src_a == TensorAtom.BF16) and ((C % 2) == 0)
         args_oz = tuple([("buf_r", x_in_ty, "X"), ("buf_w", "i8", "Y"), ("buf_w", "float", "SY_OUT")] + rc_sys)
         return _emit_row_transform_kernel(
             kernel_name, rows=R, cols=C, nsg=rc_nsg, args=args_oz, out_buf="%Y", scale_buf="%SY_OUT", tg_pfx="oz",
             eval_col_fn=rc_eval_one,
             eval_pair_fn=(lambda e, rb, col, p: _load_bf16_pair_f32(e, x_buf_v, e.i64_offset(rb, col, 1, f"{p}_i"), f"{p}_ozx", coherent=coh_in_va)) if vec_oz else None,
-            ozaki_cfg=(tuple(int(m) for m in raw_oz_mods), int(meta.get("ozaki_active_channels", 1) or 1), int(meta.get("ozaki_mantissa_bits", 14) or 14), bool(meta.get("ozaki_unsigned_intra_block", True)), int(meta.get("ozaki_block_size", 128) or 0), int(meta.get("ozaki_phase_bits", 1) or 1)),
+            ozaki_cfg=oz_layout,
             coherent_in_va=coh_in_va,
         )
     radix_pack, _ = _parse_streaming_ext_meta(meta, C, f"repr_convert ({prog.name!r})")

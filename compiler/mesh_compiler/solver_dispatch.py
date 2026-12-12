@@ -230,7 +230,7 @@ def _emit_apple_nax_contract(prog: TileMonoidProgram, plan: ParetoTilePlan, node
             f"air_nax_oz3_p{oz.phase_bits}_m{len(oz.moduli)}_{'u' if oz.unsigned_intra_block else 's'}_{prog.name}_{bm}x{bn}_sg{nsg}{sk_sfx}{sfx}",
             K=int(prog.k), N=int(prog.n), BM=bm, BN=bn,
             nsg=nsg, M_exact=int(prog.m), epilogue_spec=ep_spec, plan=plan,
-            ozaki_cfg=(tuple(int(m) for m in oz.moduli), int(oz.active_phase_channels), bool(oz.unsigned_intra_block), int(oz.phase_bits), int(oz.block_size)),
+            ozaki_cfg=oz.layout(prog.k),
             coherent_out=coh_out, coherent_out_volatile=coh_out_vol, split_k=splits, **trav_kw,
         )
         extra_md = (("dyn_args", tuple(spec.dyn_args)), ("fast_mma_image", f"ozaki3:p{oz.phase_bits}:m{len(oz.moduli)}")) + extra_md
@@ -704,8 +704,6 @@ def _emit_with_split_stage(
     prog: TileMonoidProgram,
     plan: ParetoTilePlan,
     node: NodeArch,
-    *,
-    measure_fn: Callable[[ParetoTilePlan], float] | None = None,
 ) -> LoweredDispatchArtifact:
     prog_meta = dict(prog.metadata)
     split_stage = int(prog_meta.get("split_stage", 0) or 0)
@@ -714,18 +712,14 @@ def _emit_with_split_stage(
         eff_orig = orig_prog
         if split_stage == 2 and (ep_k := prog_meta.get("epilogue_op_kinds")):
             eff_orig = _merge_epilogue_op_kinds(eff_orig, ep_k if isinstance(ep_k, (tuple, list)) else (ep_k,))
-        eff_plan = plan
-        if not _plan_compatible_with_node(eff_orig, eff_plan, node):
-            eff_orig = pass_select_pareto_tile_plans(pass_elaborate_multi_stratum_domains(eff_orig, node), node, measure_fn=measure_fn)
-            assert eff_orig.selected_plan is not None
-            eff_plan = eff_orig.selected_plan
-        full_art = EMITTERS[eff_plan.lowering_isa](eff_orig, eff_plan, node)
+        eff_orig = replace(eff_orig, selected_plan=plan)
+        full_art = EMITTERS[plan.lowering_isa](eff_orig, plan, node)
         if len(full_art.kernel_names) >= 2:
             return _slice_split_stage_artifact(full_art, split_stage)
-        if eff_plan.lowering_isa is LoweringISA.SM120_SIMT and split_stage == 2:
+        if plan.lowering_isa is LoweringISA.SM120_SIMT and split_stage == 2:
             from .sm120_jit_codegen import emit_sm120_monoid_fold_cuda
             fold_src = emit_sm120_monoid_fold_cuda(prog.monoid.resolved_combine_ir, carrier_vec_len=int(prog.n))
-            return _cuda_artifact(LoweringISA.SM120_SIMT, prog, eff_plan, node, (fold_src,))
+            return _cuda_artifact(LoweringISA.SM120_SIMT, prog, plan, node, (fold_src,))
         return full_art
     return EMITTERS[plan.lowering_isa](prog, plan, node)
 
@@ -734,12 +728,12 @@ def solve_and_lower(prog: TileMonoidProgram, node: NodeArch, *, measure_fn: Call
     prog_meta = dict(prog.metadata)
     if int(prog_meta.get("split_stage", 0) or 0) in (1, 2) and isinstance(orig_prog := prog_meta.get("split_original_prog"), TileMonoidProgram):
         eff_plan = prog.selected_plan or orig_prog.selected_plan
-        if eff_plan is None or not _plan_compatible_with_node(orig_prog, eff_plan, node):
+        if force_resolve or eff_plan is None or not _plan_compatible_with_node(orig_prog, eff_plan, node):
             solved_orig = pass_select_pareto_tile_plans(pass_elaborate_multi_stratum_domains(orig_prog, node), node, measure_fn=measure_fn)
             eff_plan = solved_orig.selected_plan
         if eff_plan is None:
             raise RuntimeError(f"No feasible lowering plan for split stage of {prog.name!r} on {node.sku_id!r}")
-        return _emit_with_split_stage(prog, eff_plan, node, measure_fn=measure_fn)
+        return _emit_with_split_stage(prog, eff_plan, node)
     type_check_program(prog, weight_codec=prog.weight_codec, kv_codec=prog.kv_codec)
     existing = prog.selected_plan
     if not force_resolve and existing is not None and _plan_compatible_with_node(prog, existing, node):
@@ -792,7 +786,7 @@ def lower_solved_tile_graph(solved: SolvedTileGraph, node: NodeArch, *, measure_
             prog = replace(prog, selected_plan=plan, pareto_frontier=_replace_plan_in_frontier(prog.pareto_frontier, orig_plan, plan))
             updated_ops.append(replace(op, plan=plan, est_us=float(plan.est_us), tile_program=prog))
         else: updated_ops.append(op if prog is op.tile_program else replace(op, tile_program=prog))
-        lowered.append((op.op_id, _emit_with_split_stage(prog, plan, node, measure_fn=measure_fn)))
+        lowered.append((op.op_id, _emit_with_split_stage(prog, plan, node)))
     if measure_fn is not None:
         total_est_us = round(sum(float(art.est_us) for _, art in lowered), 3)
         out_solved = replace(solved, ops=tuple(updated_ops), dp_plan=replace(solved.dp_plan, total_est_us=total_est_us))

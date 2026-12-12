@@ -629,6 +629,22 @@ class MixedRadixPack(_MicroIRMixin):
 
 
 @dataclass(frozen=True)
+class OzakiLayout:
+    moduli: tuple[int, ...]
+    phase_bits: int
+    channels: int
+    width: int
+    block: int
+    peak: int
+    affine: bool
+
+    @property
+    def row_bits(self) -> int:
+        return (8 * len(self.moduli) * self.channels * self.width
+                + 32 * ozaki_scale_stride(self.affine) * (self.width // self.block))
+
+
+@dataclass(frozen=True)
 class OzakiCrtCode(_MicroIRMixin):
     """Grassmann phase-block-scaled Ozaki-III / Ozaki-IIIC CRT codec over R_p = Z[X]/(X^{2^{p-1}} + 1)."""
     moduli: tuple[int, ...] = (251, 243, 241, 239)
@@ -664,15 +680,25 @@ class OzakiCrtCode(_MicroIRMixin):
     def total_slices(self) -> int: return self.num_moduli * self.active_phase_channels
     @property
     def crt_product_bits(self) -> float: return sum(math.log2(float(m)) for m in self.moduli)
+    def layout(self, scalar_width: int) -> OzakiLayout:
+        channels = self.active_phase_channels
+        width = (scalar_width + channels - 1) // channels
+        block = ozaki_effective_block_size(width, self.block_size)
+        peak = ozaki_safe_mantissa_qmax(math.prod(self.moduli), block, self.mantissa_bits, channels)
+        return OzakiLayout(self.moduli, self.phase_bits, channels, width, block, peak,
+                           self.unsigned_intra_block and channels == 1)
+
     @property
     def effective_mantissa_bits(self) -> float:
-        q = ozaki_safe_mantissa_qmax(math.prod(self.moduli), self.block_size or 4096,
-                                     self.mantissa_bits, self.active_phase_channels)
-        return math.log2(q + 1)
+        return math.log2(self.layout((self.block_size or 4096) * self.active_phase_channels).peak + 1)
+
     @property
     def effective_rate_bpe(self) -> float:
-        meta_bits = (96.0 if self.unsigned_intra_block else 32.0) / float(max(32, int(self.block_size))) if int(self.block_size) > 0 else 0.0
-        return float(self.elem_bits * self.total_slices) + meta_bits + float(self.phase_bits) / float(max(1, int(self.block_size)))
+        if self.block_size <= 0:
+            return float(self.elem_bits * self.num_moduli)
+        width = self.block_size * self.active_phase_channels
+        return self.layout(width).row_bits / width
+
     @property
     def phase_roots(self) -> tuple[int, ...]:
         return tuple(primitive_phase_root(int(m), int(self.phase_bits)) for m in self.moduli)
@@ -689,7 +715,9 @@ class OzakiCrtCode(_MicroIRMixin):
     def label(self) -> str:
         c_tag = "c" if int(self.phase_bits) >= 2 else ""
         u_tag = "u" if self.unsigned_intra_block else "s"
-        return f"ozaki3{c_tag}_{u_tag}p{self.phase_bits}_m{len(self.moduli)}_b{self.mantissa_bits}{'^T' if self.is_adjoint else ''}"
+        geometry = f"_bk{self.block_size}" if self.block_size else "_row"
+        support = "_complex" if self.is_complex else ""
+        return f"ozaki3{c_tag}_{u_tag}p{self.phase_bits}_m{len(self.moduli)}_b{self.mantissa_bits}{geometry}{support}{'^T' if self.is_adjoint else ''}"
 
 
 CodecExpr = (
@@ -947,13 +975,7 @@ def _stratum_compact_block_bits(expr: CodecExpr, w_s: int) -> float:
         meta = 16 if core.scale_fmt == ScaleFmt.BLK64_FP16 else 0
         return float(pay + meta)
     if isinstance(core, OzakiCrtCode):
-        is_cplx = bool(core.is_complex and int(core.active_phase_channels) > 1)
-        active_cp = int(core.active_phase_channels) if is_cplx else 1
-        k_ws = max(1, (w_s + active_cp - 1) // active_cp) if is_cplx else w_s
-        eff_bk = ozaki_effective_block_size(k_ws, int(core.block_size))
-        n_oz_blks = max(1, k_ws // eff_bk)
-        n_planes = 3 if (bool(core.unsigned_intra_block) and not is_cplx) else 1
-        return float(k_ws * active_cp * len(core.moduli) * 8 + n_planes * n_oz_blks * 32)
+        return float(core.layout(w_s).row_bits)
     return float(w_s) * _bpe_of(expr, False)
 
 
@@ -1651,7 +1673,7 @@ def project_codec_expr(expr: CodecExpr) -> tuple[str, str, float, int]:
     if isinstance(core, CodecAtom):
         blk = {AtomKind.BF16: 1, AtomKind.FP32: 1, AtomKind.ZERO: 1, AtomKind.FP4_E2M1: 16, AtomKind.FP8_E4M3: 32}.get(core.kind, 64)
     else:
-        blk = max(1, int(core.block_size)) if isinstance(core, StreamLutCode) else (64 if basis != "id" else 1)
+        blk = max(1, int(core.block_size)) if isinstance(core, (StreamLutCode, OzakiCrtCode)) else (64 if basis != "id" else 1)
     return name, basis, bpe, blk
 
 _DIRECT_I8_NAMES = {
@@ -2211,18 +2233,6 @@ def _hull_critical_slopes(hull: Sequence[tuple[int, float, float]], *, eps: floa
     ]
 
 
-def _sample_critical_midpoints(crits: Iterable[float], *, cap: int = 24, bracket_single: bool = False) -> tuple[float, ...]:
-    s_crits = sorted(c for c in crits if c > 0.0)
-    if not s_crits:
-        return ()
-    mids = [math.sqrt(s_crits[i] * s_crits[i + 1]) for i in range(len(s_crits) - 1) if s_crits[i + 1] > s_crits[i] * (1.0 + 1e-9)]
-    if not mids and bracket_single:
-        mids = [s_crits[0] * 0.5, s_crits[0] * 2.0]
-    if len(mids) > cap:
-        mids = mids[:: max(1, len(mids) // cap)]
-    return tuple(mids)
-
-
 def _lower_envelope_hull_indexed(
     items: Sequence[tuple[int, float, float]], *, eps: float = 1e-15,
 ) -> list[tuple[int, float, float]]:
@@ -2309,27 +2319,22 @@ def synthesize_waterfilling_breakpoint_table(
     )
 
 
-def _exact_waterfilling_multipliers(
-    pairs_r_d: Sequence[tuple[float, float]], block_energies: Sequence[float],
-) -> tuple[float, ...]:
-    """Derive exact critical Lagrangian breakpoints from lower-envelope hull slopes and block energy shares."""
-    slopes = _hull_critical_slopes(_lower_envelope_hull_indexed([(i, float(r), float(d)) for i, (r, d) in enumerate(pairs_r_d)]))
-    if not slopes:
-        return ()
-    distinct_ef = sorted({round(float(ef), 12) for ef in block_energies if ef > 1e-15})
-    return _sample_critical_midpoints({s / ef for s in slopes for ef in distinct_ef if s > 0.0}, cap=24)
-
-
-def _exact_per_block_multipliers(
-    r_vals: Sequence[float], d_blk: Sequence[Sequence[float]], blk_ef: Sequence[float],
-) -> tuple[float, ...]:
-    """Derive exact critical Lagrangian breakpoints across heterogeneous per-block literal R-D hulls."""
-    crits_set: set[float] = set()
-    nc = len(r_vals)
-    for b, ef in enumerate(blk_ef):
-        if ef > 1e-15:
-            crits_set.update(_hull_critical_slopes(_lower_envelope_hull_indexed([(i, float(r_vals[i]), float(ef) * float(d_blk[b][i])) for i in range(nc)])))
-    return _sample_critical_midpoints(crits_set, cap=28, bracket_single=True)
+def _waterfilling_assignments(
+    resources: Sequence[float], distortion: Iterable[Sequence[float]],
+) -> Iterator[tuple[int, ...]]:
+    # design/SPEC-13-annotated-program-and-joint-allocation.md
+    choices: list[int] = []
+    events: list[tuple[float, int, int]] = []
+    for block, row in enumerate(distortion):
+        hull = _lower_envelope_hull_indexed(
+            [(i, r, d) for i, (r, d) in enumerate(zip(resources, row, strict=True))], eps=0.0)
+        choices.append(hull[0][0])
+        for (_, r0, d0), (index, r1, d1) in zip(hull, hull[1:]):
+            events.append(((r1 - r0) / (d0 - d1), block, index))
+    yield tuple(choices)
+    for _, block, index in sorted(events, key=lambda event: event[0]):
+        choices[block] = index
+        yield tuple(choices)
 
 
 def solve_blocksplit_waterfilling(
@@ -2383,10 +2388,9 @@ def solve_blocksplit_waterfilling(
         seen_blk_sig: set[tuple[tuple[tuple[int, ...], str], ...]] = set()
         for r_fn in r_fns:
             r_vals = [float(r_fn(p)) for p in pareto_pool]
-            for lam in _exact_per_block_multipliers(r_vals, d_blk, blk_ef):
+            for assignment in _waterfilling_assignments(r_vals, ([ef * d for d in row] for ef, row in zip(blk_ef, d_blk, strict=True))):
                 by_ci: dict[int, list[int]] = {}
-                for b in range(nb):
-                    ci = min(range(len(pareto_pool)), key=lambda idx: r_vals[idx] + lam * blk_ef[b] * d_blk[b][idx])
+                for b, ci in enumerate(assignment):
                     by_ci.setdefault(ci, []).append(b)
                 if len(by_ci) < 2:
                     continue
@@ -2407,10 +2411,9 @@ def solve_blocksplit_waterfilling(
     for r_fn in r_fns:
         r_vals = [float(r_fn(p)) for p in pareto_pool]
         d_vals = [float(eff_cost_fn(p)[-1]) for p in pareto_pool]
-        for lam in _exact_waterfilling_multipliers(list(zip(r_vals, d_vals)), blk_ef):
+        for assignment in _waterfilling_assignments(r_vals, ([ef * d for d in d_vals] for ef in blk_ef)):
             runs: list[tuple[int, int]] = []
-            for ef in blk_ef:
-                ci = min(range(len(pareto_pool)), key=lambda idx: r_vals[idx] + lam * ef * d_vals[idx])
+            for ci in assignment:
                 if runs and runs[-1][0] == ci: runs[-1] = (ci, runs[-1][1] + ak)
                 else: runs.append((ci, ak))
             if len(runs) < 2 or (sig := tuple((w_r, pareto_pool[ci_r].expr.label()) for ci_r, w_r in runs)) in seen_sig: continue
@@ -2418,14 +2421,12 @@ def solve_blocksplit_waterfilling(
             names = _stratum_names(len(runs))
             out_splits.append(BlockSplitSum(tuple(BlockStratum(names[ri], w_r, pareto_pool[ci_r].expr) for ri, (ci_r, w_r) in enumerate(runs)), perm_hi, kt))
         hull = _lower_envelope_hull_indexed([(i, r_vals[i], d_vals[i]) for i in range(len(pareto_pool))])
-        step_b = max(1, nb // 16)
-        n_hi_grid = sorted({h for h in (*range(step_b, nb, step_b), 1, 2, nb // 2) if 0 < h < nb})
         for h_i in range(len(hull) - 1):
             lo_ci, hi_ci = hull[h_i][0], hull[h_i + 1][0]
             if lo_ci == hi_ci:
                 continue
             hi_ex, lo_ex = pareto_pool[hi_ci].expr, pareto_pool[lo_ci].expr
-            for n_hi_b in n_hi_grid:
+            for n_hi_b in range(1, nb):
                 w_hi, w_lo = n_hi_b * ak, (nb - n_hi_b) * ak
                 sig = ((w_hi, hi_ex.label()), (w_lo, lo_ex.label()))
                 if sig in seen_sig:
@@ -2484,6 +2485,27 @@ def select_roofline_pareto_optimal(
     return min(pts, key=lambda p: (p.kl, p.time_us, p.bpe))
 
 
+def _integer_crt_candidates(arch: NodeArch, k: int) -> Iterator[OzakiCrtCode]:
+    # design/SPEC-13-annotated-program-and-joint-allocation.md
+    mma = arch.primary_cu.mma_for(HwOperand.I8)
+    if mma is None:
+        return
+    lane = ATOM_SPEC_BY_NAME[AtomKind.INT8.value].bitwidth
+    sizes = {OzakiCrtCode.block_size}
+    if arch.supports_isa("apple_nax"):
+        from .hardware_model import air_capability_for_node
+        sizes.add(max(air_capability_for_node(arch).nax_matrix_extents))
+    blocks = sorted({ozaki_effective_block_size(k, size) for size in sizes})
+    residues = select_ozaki_moduli(mantissa_bits=lane, k_dim=k, hw_max_mod=(1 << lane) - 1,
+                                    num_moduli=mma.acc_bits // lane)
+    for count in range(1, len(residues) + 1):
+        moduli = residues[:count]
+        for block in blocks:
+            limit = ozaki_safe_mantissa_qmax(math.prod(moduli), block)
+            for bits in sorted({(limit + 1).bit_length() - 1, limit.bit_length()} - {0}):
+                yield OzakiCrtCode(moduli=moduli, mantissa_bits=bits, block_size=block)
+
+
 def _enumerate_single_stratum_polycodecs(
     arch: NodeArch, *, is_link: bool, basis: OrthoBasis, rm: RoundingMode,
     nt: int, kt: int, tensor_moments: TensorMoments | None,
@@ -2517,11 +2539,8 @@ def _enumerate_single_stratum_polycodecs(
     l0_atoms: list[CodecExpr] = [a.with_rounding(rm) if isinstance(a, CodecAtom) else a for a in (ATOM_INT4, ATOM_INT4_ASYM, ATOM_FP4_E2M1, lut4_i8, lut2_i8, ATOM_LUT4_16, rvq2_2b, rvq3_2b, rvq2_4b, ATOM_INT6, ATOM_INT8, ATOM_FP8_E4M3, ATOM_WIRE_BF16)]
     if not is_link and nt >= 256 and kt >= 64:
         l0_atoms.append(StreamLutCode(4, 64, 1, "int8", False, scale_fmt=ScaleFmt.PER_ROW_FP32))
-    if not is_link and arch.supports_mma(HwOperand.I8):
-        for n_mod in (2, 3, 4):
-            oz_m = select_ozaki_moduli(mantissa_bits=11, k_dim=max(64, kt), phase_bits=1, hw_max_mod=255, num_moduli=n_mod)
-            oz_b = ozaki_safe_mantissa_qmax(math.prod(oz_m), ozaki_effective_block_size(kt, 256)).bit_length()
-            l0_atoms.append(OzakiCrtCode(moduli=oz_m, phase_bits=1, mantissa_bits=oz_b, unsigned_intra_block=True))
+    if not is_link:
+        l0_atoms.extend(_integer_crt_candidates(arch, kt))
     if not is_link and (nt == 1 or kt == 1) and tensor_moments is not None and tensor_moments.is_measured and (tensor_moments.norm_log2_span_global > 0.0 or tensor_moments.norm_log2_span_blk64 > 0.0):
         l0_atoms.extend(log_cands)
     if not is_link and nt > 1 and kt >= 64:
@@ -2741,14 +2760,8 @@ def _solve_joint_bilinear_blocksplit(
     if k < 2 * ak or (k % ak) != 0 or len(channel_energies) != k:
         return []
     nb = k // ak
-    # Keep compact endpoint-preserving non-BlockSplit single-stratum operands across full R-D range
-    def _span_sample(seq: list[CodecFrontierPoint], cap: int) -> list[CodecFrontierPoint]:
-        if len(seq) <= cap:
-            return seq
-        idxs = sorted({0, len(seq) - 1, *(int(round(i * (len(seq) - 1) / (cap - 1))) for i in range(cap))})
-        return [seq[i] for i in idxs]
-    a_single = _span_sample([p for p in fa if not isinstance(p.expr, BlockSplitSum)], 8)
-    w_single = _span_sample([p for p in fw if not isinstance(p.expr, BlockSplitSum)], 10)
+    a_single = [p for p in fa if not isinstance(p.expr, BlockSplitSum)]
+    w_single = [p for p in fw if not isinstance(p.expr, BlockSplitSum)]
     if not a_single or not w_single:
         return []
     pair_specs: list[tuple[CodecExpr, CodecExpr, float, float]] = []
@@ -2785,10 +2798,9 @@ def _solve_joint_bilinear_blocksplit(
     out: list[tuple[BlockSplitSum, BlockSplitSum]] = []
     seen_sig: set[tuple[tuple[tuple[int, ...], str, str], ...]] = set()
     for r_vals in ([ps[2] for ps in pair_specs], [ps[3] for ps in pair_specs]):  # time_us and total_bpe basis functionals
-        for lam in _exact_per_block_multipliers(r_vals, d_blk, blk_ef):
+        for assignment in _waterfilling_assignments(r_vals, ([ef * d for d in row] for ef, row in zip(blk_ef, d_blk, strict=True))):
             by_pi: dict[int, list[int]] = {}
-            for b in range(nb):
-                pi = min(range(len(pair_specs)), key=lambda idx: r_vals[idx] + lam * blk_ef[b] * d_blk[b][idx])
+            for b, pi in enumerate(assignment):
                 by_pi.setdefault(pi, []).append(b)
             if len(by_pi) < 2:
                 continue
@@ -2847,8 +2859,6 @@ def solve_operand_tuple_dp(
 
 
 def native_nax_codec_pool(node: NodeArch, k: int) -> tuple[CodecExpr, ...]:
-    from .hardware_model import air_capability_for_node
-
     if not node.supports_isa("apple_nax"):
         return ()
     mma = node.primary_cu.mma_for(HwOperand.I8)
@@ -2876,18 +2886,8 @@ def native_nax_codec_pool(node: NodeArch, k: int) -> tuple[CodecExpr, ...]:
     mrs = [_radix_codec(ATOM_INT8, rad) for rad in pareto_nondominated(
         tuple(by_digits.values()), lambda r: (-r.k_window, step_bound(r)), eps=0.0,
     )]
-    crt_block = ozaki_effective_block_size(k, max(air_capability_for_node(node).nax_matrix_extents))
-    ozaki = []
-    for count in (2, 3, 4):
-        moduli = select_ozaki_moduli(mantissa_bits=i8.bitwidth, k_dim=crt_block, phase_bits=1,
-                                    hw_max_mod=(1 << i8.bitwidth) - 1, num_moduli=count)
-        # Every integer dot fits in the centered CRT interval, including
-        # products of the same sign at the maximum digit magnitude.
-        safe_q = ozaki_safe_mantissa_qmax(math.prod(moduli), crt_block)
-        mantissa_bits = (safe_q + 1).bit_length() - 1
-        ozaki.append(OzakiCrtCode(moduli=moduli, mantissa_bits=mantissa_bits, block_size=crt_block))
     pool: list[CodecExpr] = [ATOM_WIRE_BF16, base, wide, base_f32, wide_f32,
-                            ResidualCode(base, base, mmse_gauge=False), *ozaki]
+                            ResidualCode(base, base, mmse_gauge=False), *_integer_crt_candidates(node, k)]
     pool.extend(ResidualCode(base, mr, mmse_gauge=False) for mr in mrs)
     if k % i8.scale_block_elems == 0:
         pool.extend(replace(mr, scale_fmt=ScaleFmt.BLK64_FP32) for mr in mrs)
@@ -2932,27 +2932,13 @@ def _solve_nax_contraction_frontier(
                                           include_launch=False, include_output=False) / k for codec in strata)
     alignments = tuple(_contraction_block_alignment(codec, k, block) for codec in strata)
     distortion = tuple(zip(*(blk_mse[codec] for codec in strata), strict=True))
-    critical = sorted({
-        slope for row in distortion
-        for slope in _hull_critical_slopes(_lower_envelope_hull_indexed(
-            [(i, r, row[i]) for i, r in enumerate(resources)], eps=0.0,
-        ), eps=0.0)
-    })
-    probes = (*critical, *((lo + (hi - lo) / 2) for lo, hi in zip(critical, critical[1:])))
-    def runs_for(assignment: Sequence[int]) -> tuple[tuple[int, int], ...]:
-        return tuple((c, sum(1 for _ in run)) for c, run in groupby(assignment))
-
-    # The waterfilling hull can jump over a feasible discrete width when many
-    # blocks have the same slope. Include every two-stratum boundary on that grid.
     runs_set = {
-        runs_for(tuple(min(range(len(strata)), key=lambda i: (resources[i] + lam * row[i], row[i]))
-                       for row in distortion))
-        for lam in probes
+        tuple((c, sum(1 for _ in run)) for c, run in groupby(assignment))
+        for assignment in _waterfilling_assignments(resources, distortion)
     }
-    rates = tuple(effective_bpe(codec, k_dim=k) for codec in strata)
     for hi in range(len(strata)):
         for lo in range(len(strata)):
-            if resources[lo] < resources[hi] or rates[lo] < rates[hi]:
+            if lo != hi:
                 runs_set.update(((hi, cut), (lo, len(distortion) - cut)) for cut in range(1, len(distortion)))
     rounding_mse = tm.output_codec_mse(output_codec) if output_codec is not None and tm.signal_energy > 0 else 0.0
     splits = []

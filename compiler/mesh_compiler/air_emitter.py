@@ -18,7 +18,7 @@ from .hardware_model import AirCapability, AirToolchain, find_air_toolchain
 from .artifact_cache import ArtifactCache, ArtifactKey, sha256_hex
 
 if TYPE_CHECKING:
-    from .codec_algebra import RadixSpec
+    from .codec_algebra import OzakiLayout, RadixSpec
 
 _BK_FULL = 2147483647
 _AIR_CACHE = ArtifactCache(namespace="air")
@@ -1455,7 +1455,7 @@ class AirModuleBuilder:
         sparse_tiles: bool = False, sparse_gather_a: bool = False, sparse_n_stride: Optional[int] = None,
         mr_strata: Optional[Sequence[Tuple[int, int, str, str, int, int, Optional[int], str]]] = None,
         codebook_cfg: Optional[Tuple[int, int]] = None,
-        ozaki_cfg: Optional[Tuple[Any, ...]] = None,
+        ozaki_cfg: Optional[OzakiLayout] = None,
         transducer_spec: Any = None, simd_width: Optional[int] = None, output_float: bool = False,
         mr_unsigned: bool = False, mr_radix: RadixSpec | None = None,
         mr_stratum_radices: Sequence[RadixSpec] = (),
@@ -1616,12 +1616,8 @@ class AirModuleBuilder:
             return self._register(AirKernelSpec(name, "air_dyn", max_wg, dyn_args=cb_args), ir)
 
         if ozaki_cfg is not None:
-            from .ozaki_cyclotomic import build_ozaki_modulus_plans, ozaki_effective_block_size
-            moduli = tuple(int(m) for m in ozaki_cfg[0])
-            c_p = max(1, int(ozaki_cfg[1]))
-            oz_unsigned = bool(ozaki_cfg[2]) if len(ozaki_cfg) >= 3 else True
-            oz_p = int(ozaki_cfg[3]) if len(ozaki_cfg) >= 4 else (2 if c_p > 1 else 1)
-            oz_block_size = int(ozaki_cfg[4]) if len(ozaki_cfg) >= 5 else 0
+            from .ozaki_cyclotomic import build_ozaki_modulus_plans
+            moduli, c_p, oz_p = ozaki_cfg.moduli, ozaki_cfg.channels, ozaki_cfg.phase_bits
             _check_plan_tile("emit_nax_composed_gemm", plan, BM, BN, nsg, split=sk)
             max_wg = nsg * 32
             sg_sh, bm_sh, bn_sh = _log2_exact(nsg), _log2_exact(BM), _log2_exact(BN)
@@ -1631,13 +1627,12 @@ class AirModuleBuilder:
             if name in self._seen:
                 return self._spec_by_name[name]
             m_stride = int(M_exact) if M_exact is not None else BM
-            is_cplx_out = (c_p > 1) and ((int(K) % c_p) == 0)
-            k_eff = (int(K) // c_p) if is_cplx_out else int(K)
-            eff_bk = ozaki_effective_block_size(k_eff, oz_block_size)
-            n_blk = max(1, k_eff // eff_bk)
+            is_cplx_out = c_p > 1
+            k_eff, eff_bk = ozaki_cfg.width, ozaki_cfg.block
+            n_blk = k_eff // eff_bk
             if is_sk and (n_blk < sk or (n_blk % sk) != 0):
                 raise ValueError(f"Ozaki-III split_k={sk} requires n_blk={n_blk} divisible by split_k")
-            eff_unsigned = bool(oz_unsigned and not is_cplx_out)
+            eff_unsigned = ozaki_cfg.affine
             slice_a, slice_w = m_stride * k_eff, int(N) * k_eff
             product, mod_plans = build_ozaki_modulus_plans(moduli, phase_bits=oz_p, active_channels=c_p, k_dim=eff_bk)
             dc, tdc = self.cap.dtype_codes, self.cap.tensor_dtype_codes

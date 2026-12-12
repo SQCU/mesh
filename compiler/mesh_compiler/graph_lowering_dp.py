@@ -5134,16 +5134,7 @@ def compile_to_solved_tile_graph(
                 ]
         oz_st = tgt_st.codec.unwrap_transforms().core
         if isinstance(oz_st, OzakiCrtCode):
-            seam_md += [
-                ("ozaki_moduli", tuple(int(m) for m in oz_st.moduli)),
-                ("ozaki_phase_bits", int(oz_st.phase_bits)),
-                ("ozaki_active_channels", int(oz_st.active_phase_channels)),
-                ("ozaki_mantissa_bits", int(oz_st.mantissa_bits)),
-                ("ozaki_total_slices", int(oz_st.total_slices)),
-                ("ozaki_unsigned_intra_block", bool(oz_st.unsigned_intra_block)),
-                ("ozaki_is_complex", bool(oz_st.is_complex)),
-                ("ozaki_block_size", int(oz_st.block_size)),
-            ]
+            seam_md.append(("ozaki_layout", oz_st.layout(s_cols)))
         if tgt_st.has_skip_mask:
             seam_md += [("skip_mask_block", tgt_st.skip_mask_block), ("active_block_frac", tgt_st.active_block_frac)]
         if seam_md: sprog = dc_replace(sprog, metadata=tuple(sprog.metadata) + tuple(seam_md))

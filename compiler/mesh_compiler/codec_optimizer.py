@@ -924,6 +924,27 @@ def bilinear_i8_operand_components(
     return base, coarse, residual
 
 
+@allow_compiler_frontend("codec_optimizer.bind_ozaki_operands")
+def bind_ozaki_operands(
+    a: torch.Tensor, w: torch.Tensor, expr: ca.OzakiCrtCode,
+) -> tuple[torch.Tensor, torch.Tensor, ca.OzakiCrtCode]:
+    # design/SPEC-13-annotated-program-and-joint-allocation.md
+    complex_support = any(t.is_complex() and bool(torch.count_nonzero(t.imag)) for t in (a, w))
+    if complex_support and expr.phase_channels < 2:
+        raise ValueError("Nonreal operands require a complex residue ring")
+    bound = replace(expr, is_complex=complex_support)
+
+    def coordinates(t: torch.Tensor) -> torch.Tensor:
+        real = t.real if t.is_complex() else t
+        if not complex_support:
+            return real.contiguous()
+        zero = torch.zeros_like(real)
+        imag = t.imag if t.is_complex() else zero
+        return torch.stack([real, imag] + [zero] * (bound.active_phase_channels - 2), dim=-1).flatten(-2)
+
+    return coordinates(a), coordinates(w), bound
+
+
 def pack_ozaki_iii_2d(
     wf: torch.Tensor, expr: ca.OzakiCrtCode, *, emit_streams: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
@@ -939,22 +960,28 @@ def pack_ozaki_iii_2d(
       - When ``is_cplx`` is True, evaluates exact forward cyclotomic NTT roots
         ``omega_{r,t} = zeta_j^{t(2r+1)} mod m_j`` across all ``c_p = 2^{p-1}`` supercomplex coordinates.
     """
-    from .ozaki_cyclotomic import ozaki_effective_block_size, pack_ozaki_blocks
+    from .ozaki_cyclotomic import pack_ozaki_blocks
 
-    cp = expr.phase_channels if expr.is_complex or wf.is_complex() else 1
     rows, k = wf.shape
+    cp = expr.active_phase_channels
     if wf.is_complex():
-        if cp < 2:
-            raise ValueError("Complex Ozaki inputs require at least two phase channels")
-        coords = [wf.real, wf.imag] + [torch.zeros_like(wf.real)] * (cp - 2)
+        if cp == 1:
+            if bool(torch.count_nonzero(wf.imag)):
+                raise ValueError("Use bind_ozaki_operands before packing a nonreal weight in a scalar layout")
+            coords = [wf.real]
+        else:
+            coords = [wf.real, wf.imag] + [torch.zeros_like(wf.real)] * (cp - 2)
     else:
-        coords = torch.nn.functional.pad(wf, (0, -k % cp)).reshape(rows, -1, cp).unbind(-1)
-    block = ozaki_effective_block_size(coords[0].shape[-1], expr.block_size)
+        coords = list(torch.nn.functional.pad(wf, (0, -k % cp)).reshape(rows, -1, cp).unbind(-1))
+    layout = expr.layout(k * cp if wf.is_complex() else k)
     hat, packed, scales = pack_ozaki_blocks(
-        coords, expr.moduli, expr.phase_bits, expr.mantissa_bits, block, cp == 1 and expr.unsigned_intra_block,
+        coords, layout.moduli, layout.phase_bits, expr.mantissa_bits, layout.block, layout.affine,
         emit_streams=emit_streams,
     )
-    w_hat = hat[:, 0] if wf.is_complex() else hat.transpose(1, 2).reshape(rows, -1)[:, :k]
+    if wf.is_complex() and cp > 1:
+        w_hat = torch.complex(hat[:, 0], hat[:, 1])
+    else:
+        w_hat = hat.transpose(1, 2).reshape(rows, -1)[:, :k]
     return w_hat.contiguous(), packed, scales
 
 
