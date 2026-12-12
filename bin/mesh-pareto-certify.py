@@ -40,6 +40,7 @@ import subprocess
 import sys
 import time
 from typing import Any, Mapping, Sequence
+from uuid import uuid4
 
 _BIN_DIR = Path(__file__).resolve().parent
 if str(_BIN_DIR) not in sys.path:
@@ -2117,7 +2118,9 @@ def cmd_certify(args: argparse.Namespace) -> int:
     return 0
 
 
-def _prepare_stage_dir(repo_root: Path, stage_dir: Path, git_rev: str) -> None:
+def _prepare_stage_dir(
+    repo_root: Path, stage_dir: Path, git_rev: str, *, committed_driver: bool = False,
+) -> None:
     if stage_dir.exists():
         shutil.rmtree(stage_dir)
     stage_dir.mkdir(parents=True, exist_ok=True)
@@ -2128,6 +2131,8 @@ def _prepare_stage_dir(repo_root: Path, stage_dir: Path, git_rev: str) -> None:
             "etc/node-capabilities.json",
             "etc/air-capabilities.json",
         ]
+        if committed_driver:
+            cmd.extend(("bin/mesh-pareto-certify.py", "bin/mesh_pareto_stats.py", "bin/mesh_pareto_dist.py"))
         arc = subprocess.run(cmd, capture_output=True, check=False)
         if arc.returncode != 0:
             raise RuntimeError(f"git archive {git_rev} failed: {arc.stderr.decode('utf-8', errors='replace')}")
@@ -2139,10 +2144,34 @@ def _prepare_stage_dir(repo_root: Path, stage_dir: Path, git_rev: str) -> None:
         (stage_dir / "etc").mkdir(parents=True, exist_ok=True)
         for fn in ("node-capabilities.json", "air-capabilities.json"):
             shutil.copy2(repo_root / "etc" / fn, stage_dir / "etc" / fn)
-    (stage_dir / "bin").mkdir(parents=True, exist_ok=True)
-    shutil.copy2(repo_root / "bin" / "mesh_pareto_stats.py", stage_dir / "bin" / "mesh_pareto_stats.py")
-    shutil.copy2(repo_root / "bin" / "mesh_pareto_dist.py", stage_dir / "bin" / "mesh_pareto_dist.py")
-    shutil.copy2(repo_root / "bin" / "mesh-pareto-certify.py", stage_dir / "bin" / "mesh-pareto-certify.py")
+    if not committed_driver:
+        (stage_dir / "bin").mkdir(parents=True, exist_ok=True)
+        for name in ("mesh-pareto-certify.py", "mesh_pareto_stats.py", "mesh_pareto_dist.py"):
+            shutil.copy2(repo_root / "bin" / name, stage_dir / "bin" / name)
+
+
+def _prepare_remote_branch(
+    host: str, stage_dir: str, branch: str, git_sha: str, live_fabric: str,
+) -> None:
+    repo = f"{stage_dir}/repo"
+    cmd = (
+        f"mkdir -p {stage_dir} && "
+        f'git clone --quiet --no-local --single-branch --branch {shlex.quote(branch)} -- "$HOME/mesh" {repo} && '
+        f'test "$(git -C {repo} rev-parse HEAD)" = {shlex.quote(git_sha)} && '
+        f'test "$(git -C {repo} symbolic-ref --short HEAD)" = {shlex.quote(branch)} && '
+        f'git -C {repo} status --porcelain --untracked-files=all > {stage_dir}/git-status && '
+        f"test ! -s {stage_dir}/git-status && "
+        f"cat > {stage_dir}/live_fabric_tb5.json"
+    )
+    res = subprocess.run(
+        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", host, cmd],
+        input=live_fabric, capture_output=True, text=True, check=False, timeout=120,
+    )
+    if res.returncode:
+        raise RuntimeError(
+            f"{host}: clean checkout of {branch} at {git_sha} failed against ~/mesh "
+            f"(exit {res.returncode}): {res.stderr.strip()}"
+        )
 
 
 def _run_target_cert(
@@ -2158,6 +2187,7 @@ def _run_target_cert(
     rolling_seed: int,
     verbose: bool,
     extra_flags: Sequence[str] = (),
+    checkout_stage: str = "",
 ) -> tuple[PoolTarget, ParetoCertificate | None, str]:
     tp_str = ",".join(str(w) for w in target.tp_ladder)
     common_flags = [
@@ -2200,25 +2230,26 @@ def _run_target_cert(
             return target, None, f"local certify emitted no JSON: {res.stderr[-600:]}"
         return target, ParetoCertificate.from_json_line(lines[-1]), res.stderr
 
-    # Remote host: stage under ~/mesh-pareto-stage, execute, and always clean up
-    remote_dir = f"~/{REMOTE_STAGE_REL}"
+    remote_dir = f"{checkout_stage}/repo" if checkout_stage else f"~/{REMOTE_STAGE_REL}"
     try:
-        mk = subprocess.run(
-            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", target.ssh_host, f"rm -rf {remote_dir} && mkdir -p {remote_dir}"],
-            capture_output=True, text=True, check=False,
-        )
-        if mk.returncode != 0:
-            return target, None, f"ssh mkdir failed on {target.ssh_host}: {mk.stderr.strip()}"
-        rs = subprocess.run(
-            ["rsync", "-az", "--delete", "--exclude", "__pycache__", "--exclude", "*.pyc", f"{local_stage}/", f"{target.ssh_host}:{REMOTE_STAGE_REL}/"],
-            capture_output=True, text=True, check=False,
-        )
-        if rs.returncode != 0:
-            return target, None, f"rsync failed to {target.ssh_host}: {rs.stderr.strip()}"
+        if not checkout_stage:
+            mk = subprocess.run(
+                ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", target.ssh_host, f"rm -rf {remote_dir} && mkdir -p {remote_dir}"],
+                capture_output=True, text=True, check=False,
+            )
+            if mk.returncode != 0:
+                return target, None, f"ssh mkdir failed on {target.ssh_host}: {mk.stderr.strip()}"
+            rs = subprocess.run(
+                ["rsync", "-az", "--delete", "--exclude", "__pycache__", "--exclude", "*.pyc", f"{local_stage}/", f"{target.ssh_host}:{REMOTE_STAGE_REL}/"],
+                capture_output=True, text=True, check=False,
+            )
+            if rs.returncode != 0:
+                return target, None, f"rsync failed to {target.ssh_host}: {rs.stderr.strip()}"
         lf_local = local_stage / f"live_fabric_{target.pool}.json"
-        rem_flags = list(common_flags) + (["--live-fabric-json", f"{remote_dir}/live_fabric_{target.pool}.json"] if lf_local.exists() else [])
-        flag_str = " ".join(f"'{a}'" for a in rem_flags)
-        remote_cmd = f"PYTHONPATH={remote_dir}/compiler {target.python_bin} {remote_dir}/bin/mesh-pareto-certify.py {flag_str}"
+        flag_str = shlex.join(common_flags)
+        if lf_local.exists():
+            flag_str += f" --live-fabric-json {checkout_stage or remote_dir}/live_fabric_{target.pool}.json"
+        remote_cmd = f"PYTHONDONTWRITEBYTECODE=1 PYTHONPATH={remote_dir}/compiler {target.python_bin} {remote_dir}/bin/mesh-pareto-certify.py {flag_str}"
         res = subprocess.run(
             ["ssh", "-o", "BatchMode=yes", target.ssh_host, remote_cmd],
             capture_output=True, text=True, check=False,
@@ -2230,10 +2261,11 @@ def _run_target_cert(
             return target, None, f"remote certify on {target.ssh_host} emitted no JSON: {res.stderr[-600:]}"
         return target, ParetoCertificate.from_json_line(lines[-1]), res.stderr
     finally:
-        subprocess.run(
-            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", target.ssh_host, f"rm -rf {remote_dir}"],
-            capture_output=True, text=True, check=False,
-        )
+        if not checkout_stage:
+            subprocess.run(
+                ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", target.ssh_host, f"rm -rf {remote_dir}"],
+                capture_output=True, text=True, check=False,
+            )
 
 
 def cmd_dist_worker(args: argparse.Namespace) -> int:
@@ -2329,13 +2361,27 @@ def cmd_fleet(args: argparse.Namespace) -> int:
         return 2
 
     git_sha, parent_sha, git_dirty = _git_metadata(repo_root, args.git_rev)
+    checkout_stage = ""
+    checkout_hosts: set[str] = set()
+    branch = ""
+    if want_pools == {"tb5"} and args.git_rev == "HEAD":
+        branch = subprocess.check_output(
+            ["git", "-C", str(repo_root), "symbolic-ref", "--short", "HEAD"], text=True,
+        ).strip()
+        checkout_stage = f"~/.cache/mesh/pareto-checkout-{uuid4().hex}"
     local_stage = Path.home() / f".cache/mesh/pareto-stage-{os.getpid()}"
     print(f"Minting Pareto certificates for rev={args.git_rev} (sha={git_sha[:10]}, dirty={git_dirty}) across {len(targets)} hosts ({sorted(want_pools)})...")
 
     certs: list[ParetoCertificate] = []
     failures: list[str] = []
     try:
-        _prepare_stage_dir(repo_root, local_stage, args.git_rev)
+        _prepare_stage_dir(repo_root, local_stage, branch or args.git_rev, committed_driver=bool(branch))
+        if branch:
+            for name in ("mesh-pareto-certify.py", "mesh_pareto_dist.py", "mesh_pareto_stats.py"):
+                if (_BIN_DIR / name).read_bytes() != (local_stage / "bin" / name).read_bytes():
+                    raise RuntimeError(f"Controller driver {name} differs from the {branch} checkout")
+            if _git_metadata(repo_root, branch)[0] != git_sha:
+                raise RuntimeError(f"Branch {branch} moved while preparing the certification")
         sys.path.insert(0, str(local_stage / "compiler"))
         pools_to_probe: dict[str, list[PoolTarget]] = {}
         for t in targets:
@@ -2375,6 +2421,20 @@ def cmd_fleet(args: argparse.Namespace) -> int:
                     )
                 except Exception as exc:
                     print(f"  [TOPO] {p:5s} probe warning: {exc}", file=sys.stderr)
+        if checkout_stage:
+            checkout_hosts.update(t.ssh_host for t in (*targets, *OOD_SHARD_POOLS["tb5_ood"]))
+            checkout_hosts.update(
+                str(st["ssh_host"]) for st in live_fabric_by_pool.get("tb5", {}).get("stats", ())
+                if st.get("up") and st.get("ssh_host")
+            )
+            live_fabric = json.dumps(live_fabric_by_pool.get("tb5", {}))
+            with ThreadPoolExecutor(max_workers=len(checkout_hosts)) as checkout_exec:
+                prep = [
+                    checkout_exec.submit(_prepare_remote_branch, h, checkout_stage, branch, git_sha, live_fabric)
+                    for h in sorted(checkout_hosts)
+                ]
+                for fut in as_completed(prep):
+                    fut.result()
         with ThreadPoolExecutor(max_workers=len(targets)) as pool_exec:
             futs = {
                 pool_exec.submit(
@@ -2389,6 +2449,7 @@ def cmd_fleet(args: argparse.Namespace) -> int:
                     n_fresh=args.n_fresh,
                     rolling_seed=args.rolling_seed,
                     verbose=args.verbose,
+                    checkout_stage=checkout_stage,
                 ): t
                 for t in targets
             }
@@ -2436,6 +2497,7 @@ def cmd_fleet(args: argparse.Namespace) -> int:
                     [s for s in tp_specs if s.topology == "tp_linear" and s.world_size > 1],
                     fabric_data=live_fabric_by_pool.get(p, {}), local_stage=local_stage, trials=args.trials,
                     available_cluster_ranks=avail_r, peak_bf16=_peak_bf16_tflops, standalone_gpu_us=baseline_gpu_us,
+                    remote_checkout=f"{checkout_stage}/repo" if checkout_stage else "",
                 )
             other_dist_entries = run_live_distributed_suite(
                 p,
@@ -2447,6 +2509,7 @@ def cmd_fleet(args: argparse.Namespace) -> int:
                 sm120_python=sm_t.python_bin if sm_t is not None else "/home/user/vllm/.venv/bin/python",
                 sm120_hosts=tuple(t.ssh_host for t in sm_targets),
                 repo_root=repo_root,
+                remote_checkout=f"{checkout_stage}/repo" if checkout_stage else "",
             )
             dist_entries = tp_entries + other_dist_entries
             for de in dist_entries:
@@ -2476,6 +2539,15 @@ def cmd_fleet(args: argparse.Namespace) -> int:
                     ),
                 )
     finally:
+        if checkout_hosts:
+            def remove_checkout(host: str) -> None:
+                subprocess.run(
+                    ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", host, f"rm -rf {checkout_stage}"],
+                    capture_output=True, text=True, check=False,
+                )
+
+            with ThreadPoolExecutor(max_workers=len(checkout_hosts)) as cleanup_exec:
+                list(cleanup_exec.map(remove_checkout, checkout_hosts))
         if str(local_stage / "compiler") in sys.path:
             sys.path.remove(str(local_stage / "compiler"))
         if local_stage.exists():

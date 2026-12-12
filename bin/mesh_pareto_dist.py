@@ -1682,6 +1682,7 @@ def _entry_from_tp_results(
 def run_live_metal_tp_suite(
     specs: Sequence[Any], *, fabric_data: Mapping[str, Any], local_stage: Path, trials: int,
     available_cluster_ranks: int, peak_bf16: Callable[[Any], float], standalone_gpu_us: float | None,
+    remote_checkout: str = "",
 ) -> list[ProgramCertEntry]:
     """Run the best solved placement for each feasible compute/relay capability mix."""
     from dataclasses import replace
@@ -1704,14 +1705,15 @@ def run_live_metal_tp_suite(
     if not candidates:
         return []
 
-    used_hosts = sorted({hosts[nid] for candidate in candidates for nid in candidate.participants})
     sync_errors = {}
-    with ThreadPoolExecutor(max_workers=len(used_hosts)) as pool:
-        for future in as_completed(pending := {pool.submit(_sync_stage_to_host, local_stage, host): host for host in used_hosts}):
-            try:
-                future.result()
-            except (OSError, subprocess.SubprocessError) as exc:
-                sync_errors[pending[future]] = str(exc)
+    if not remote_checkout:
+        used_hosts = sorted({hosts[nid] for candidate in candidates for nid in candidate.participants})
+        with ThreadPoolExecutor(max_workers=len(used_hosts)) as pool:
+            for future in as_completed(pending := {pool.submit(_sync_stage_to_host, local_stage, host): host for host in used_hosts}):
+                try:
+                    future.result()
+                except (OSError, subprocess.SubprocessError) as exc:
+                    sync_errors[pending[future]] = str(exc)
 
     def run_rank(rank: int, host: str, cmd: str) -> dict[str, Any]:
         try:
@@ -1736,7 +1738,8 @@ def run_live_metal_tp_suite(
         }))
         comm_id = f"tp_{uuid4().hex}"
         cmd = (
-            "cd ~/mesh-pareto-stage && PYTHONPATH=compiler:bin ~/.venv-mesh-uv/bin/python "
+            f"cd {remote_checkout or '~/mesh-pareto-stage'} && "
+            "PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=compiler:bin ~/.venv-mesh-uv/bin/python "
             f"bin/mesh-pareto-certify.py dist-worker --backend metal --mode tp_linear --tp-plan {payload} "
             f"--comm-id {comm_id} --trials {trials}"
         )
@@ -1778,6 +1781,7 @@ def _run_ssh_metal_collective(
     trials: int,
     available_cluster_ranks: int,
     wire_codec: str = "bf16",
+    remote_checkout: str = "",
 ) -> ProgramCertEntry:
     ws = len(clique)
     comm_id = f"p3_{program_id}_{os.getpid()}_{int(time.time() * 1000) % 100000}"
@@ -1786,7 +1790,8 @@ def _run_ssh_metal_collective(
 
     def _run_one(rank_i: int, ssh_host: str) -> dict[str, Any]:
         cmd = (
-            "cd ~/mesh-pareto-stage && PYTHONPATH=compiler:bin ~/.venv-mesh-uv/bin/python "
+            f"cd {remote_checkout or '~/mesh-pareto-stage'} && "
+            "PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=compiler:bin ~/.venv-mesh-uv/bin/python "
             f"bin/mesh-pareto-certify.py dist-worker --backend metal --mode {shlex.quote(mode)} "
             f"--rank {rank_i} --world-size {ws} --comm-id {shlex.quote(comm_id)} "
             f"--rows {int(rows)} --cols {int(cols)} --shard-rows {shlex.quote(sh_csv)} "
@@ -1945,6 +1950,7 @@ def run_live_distributed_suite(
     sm120_python: str = "/home/user/vllm/.venv/bin/python",
     sm120_hosts: Sequence[str] = (),
     repo_root: Path | None = None,
+    remote_checkout: str = "",
 ) -> list[ProgramCertEntry]:
     """Run mandatory live multi-node / multi-GPU Point-3 ridgeline anchors on real hardware."""
     entries: list[ProgramCertEntry] = []
@@ -2132,8 +2138,9 @@ def run_live_distributed_suite(
         )
         return entries
 
-    with ThreadPoolExecutor(max_workers=len(clique)) as ex:
-        list(ex.map(lambda item: _sync_stage_to_host(local_stage, item[2]), clique))
+    if not remote_checkout:
+        with ThreadPoolExecutor(max_workers=len(clique)) as ex:
+            list(ex.map(lambda item: _sync_stage_to_host(local_stage, item[2]), clique))
 
     if pool == "tb5":
         by_hid = {hid: item for item in clique for hid in (item[1],)}
@@ -2144,7 +2151,7 @@ def run_live_distributed_suite(
                 _run_ssh_metal_collective(
                     "ref_dist_packed_tree_relay_3n", "packed_tree_relay",
                     clique=c3, rows=128, cols=2048, shard_rows=(128, 0, 128), relay_ranks=(1,),
-                    trials=trials, available_cluster_ranks=available_cluster_ranks,
+                    trials=trials, available_cluster_ranks=available_cluster_ranks, remote_checkout=remote_checkout,
                 )
             )
         # 2) Full live TB5 clique packed_tree_allreduce with m4-mini as s_r=0 switch relay
@@ -2155,7 +2162,7 @@ def run_live_distributed_suite(
                 _run_ssh_metal_collective(
                     f"ref_dist_packed_tree_relay_{len(clique)}n", "packed_tree_relay",
                     clique=clique, rows=128, cols=2048, shard_rows=sh_tree, relay_ranks=tuple(relay_idx),
-                    trials=trials, available_cluster_ranks=available_cluster_ranks,
+                    trials=trials, available_cluster_ranks=available_cluster_ranks, remote_checkout=remote_checkout,
                 )
             )
         # 3 & 4) Live ragged v-collectives across full TB5 clique (non-uniform, non-divisible!)
@@ -2165,14 +2172,14 @@ def run_live_distributed_suite(
             _run_ssh_metal_collective(
                 "ref_dist_vcoll_allgatherv", "vcoll_allgatherv",
                 clique=clique, rows=sum(ragged_tb5), cols=2048, shard_rows=ragged_tb5, relay_ranks=(),
-                trials=trials, available_cluster_ranks=available_cluster_ranks,
+                trials=trials, available_cluster_ranks=available_cluster_ranks, remote_checkout=remote_checkout,
             )
         )
         entries.append(
             _run_ssh_metal_collective(
                 "ref_dist_vcoll_reducescatterv", "vcoll_reducescatterv",
                 clique=clique, rows=sum(ragged_tb5), cols=2048, shard_rows=ragged_tb5, relay_ranks=(),
-                trials=trials, available_cluster_ranks=available_cluster_ranks,
+                trials=trials, available_cluster_ranks=available_cluster_ranks, remote_checkout=remote_checkout,
             )
         )
     else:
