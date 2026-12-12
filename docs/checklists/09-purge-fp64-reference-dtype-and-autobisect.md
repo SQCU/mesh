@@ -13,7 +13,8 @@
 
 ## Checklist Items (Committed `[ ]` A Priori)
 
-- [\] **R1 (Delete Forbidden §24 Tests & Replace Ozaki FP64 + Statistical CRT Bounds — `gpt-6.3-astra`):** Remove all 5 repository-owned test files under `compiler/tests/test_*.py` per `design/SPECIFICATION.md §24`. Replace every FP64 tensor/cast (`ozaki_cyclotomic.py:305,344–361`, `codec_optimizer.py:953–1010`) with deterministic integer modular packing, exact integer modular contraction, and integer Garner CRT reconstruction, and replace the statistical `safety = 0.22/0.30` bound (`ozaki_cyclotomic.py:167–171`) with the proven deterministic worst-case CRT bound $q_{\max} = \lfloor\sqrt{(P-1)/(2K)}\rfloor$ generalized across all moduli and phase channels (zero `.double(` / `torch.float64` / `np.float64` in `ozaki_cyclotomic.py` and Ozaki packers).
+- [X] **R1 (Delete Forbidden §24 Tests & Replace Ozaki FP64 + Statistical CRT Bounds — `gpt-6.3-astra`):** Remove all 5 repository-owned test files under `compiler/tests/test_*.py` per `design/SPECIFICATION.md §24`. Replace every FP64 tensor/cast (`ozaki_cyclotomic.py:305,344–361`, `codec_optimizer.py:953–1010`) with deterministic integer modular packing, exact integer modular contraction, and integer Garner CRT reconstruction, and replace the statistical `safety = 0.22/0.30` bound (`ozaki_cyclotomic.py:167–171`) with the proven deterministic worst-case CRT bound $q_{\max} = \lfloor\sqrt{(P-1)/(2K)}\rfloor$ generalized across all moduli and phase channels (zero `.double(` / `torch.float64` / `np.float64` in `ozaki_cyclotomic.py` and Ozaki packers).
+  - Independent Review #3 recorded `AFFIRM_X` for R1 (Codex `gpt-6.3-astra`, session `01a269ca-28f4-7d70-badd-2ab91711ad67`, commit `10d8deaa0`, 2026-12-12). The reviewer affirmed closure of the §24 and integer Ozaki work.
   - Implementation `14e50f3f093f64563f91e520fb35fe43747e9b92`, 2026-12-11, pending independent review. `git ls-files compiler/tests` returned no files. `rg -n '\.double\(|float64' compiler/mesh_compiler/ozaki_cyclotomic.py` and `sed -n '940,1030p' compiler/mesh_compiler/codec_optimizer.py | rg -n '\.double\(|float64'` both returned zero matches.
   - Ran inline `PYTHONPATH=compiler /Users/mdot/vllm/.venv/bin/python -B -`. At K=256, both signs of the maximal coefficient reconstructed with zero wrap error for p=1,2 at m=4,6,8,16,24 and p=3,4 at m=4. Affine constant and alternating blocks recovered exactly.
   - Inline K=16 residual refinement used seed 31 and integer coordinates of magnitude below $10^{15}$. After $h$ passes each operand residual is bounded by $10^{15}r$ with $r=(2q)^{-h}$. The coefficient error is bounded by $16c_p10^{30}(2r+r^2)$. Four passes with exact rational scale accumulation certified 52/84/115 relative bits for real inputs and 49/79/109 for complex inputs at m=4/6/8. These are multi-pass results before output rounding.
@@ -69,7 +70,7 @@ Signal and residual energies use the full Gram sum over radix limbs including ev
 
 ## P-CLOSE · 2026-12-12
 
-Implementation `f6998d31655a1971e5ee8841f0fdcf69adfeda9a` on `main`. R1 awaits independent review. R2 received the sign-off above.
+Implementation `f6998d31655a1971e5ee8841f0fdcf69adfeda9a` on `main`. R1 was pending review at P-CLOSE. R2 received the sign-off above.
 
 - Removed the tracked `bin/mesh-antithesis-pbt.py`. The only matches from `git ls-tree -r --name-only HEAD | grep -Ei '(test|pbt)'` were five historical records under `measurements/`.
 - The calibration AST contains one contraction, `acc.addmm_(x.T, y, beta=int(row != 0))`, between K panels of the same operand. There are no activation-by-weight tiles or output sums. The solver uses the existing analytic output rounding law. Actual execution is scored separately by dyadic refinement.
@@ -78,4 +79,4 @@ Implementation `f6998d31655a1971e5ee8841f0fdcf69adfeda9a` on `main`. R1 awaits i
 
 ## FINAL-4 · 2026-12-12
 
-R1 remains `[\]` pending independent review of `27eba6053c33e9d33c5a868d42b7b8865e5337e8`. Removed the Ozaki invariant routine, export and entry point. Ran `rg -n 'if __name__ == .__main__.' compiler/mesh_compiler/` and inspected both remaining CLIs, the ABI generator and the NumPy linter. No embedded invariant harness remains. The external m = 5 Garner run at 64×64×128 produced FP32 relative error 8.282308527896021e−8 and maximum absolute error 3.5762786865234375e−7. Checklist 12 records the commands and compiler checks.
+R1 was `[\]` pending independent review of `27eba6053c33e9d33c5a868d42b7b8865e5337e8`. Removed the Ozaki invariant routine, export and entry point. Ran `rg -n 'if __name__ == .__main__.' compiler/mesh_compiler/` and inspected both remaining CLIs, the ABI generator and the NumPy linter. No embedded invariant harness remains. The external m = 5 Garner run at 64×64×128 produced FP32 relative error 8.282308527896021e−8 and maximum absolute error 3.5762786865234375e−7. Checklist 12 records the commands and compiler checks.

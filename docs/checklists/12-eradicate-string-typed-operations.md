@@ -101,3 +101,19 @@ Implementation `27eba6053c33e9d33c5a868d42b7b8865e5337e8` on `main`. S1, S2 and 
 Ran external drivers with `PYTHONPATH=compiler:bin:/tmp ~/vllm/.venv/bin/python -Bu`. `/tmp/s1ref.py` built 58/58 reference graphs with FP32 inputs and parameters. `/tmp/s3proof.py C` matched 15/15 comparisons including Metal output bytes, with 80 candidates and 34 frontier points. Both outputs had SHA-256 `c574f029f9fb18123cb6b6bd34b2a0fcc2aeeb01a503870643c656743d4520a1`. Ran `/tmp/s1g.py` through stdin with the loop restricted to m = 5. Checklist 09 records the errors. `/tmp/s2code.py` emitted seven AIR and seven SM120 programs plus dense, FP8 and NVFP4 tensor-core CUDA sources. Cross-language ABI verification passed. No CUDA device or fleet run was involved.
 
 Python `py_compile.compile` with temporary output paths passed for 58 tracked Python files. `ruff check --no-cache --select F821,F811 compiler/mesh_compiler bin/*.py` and `git diff --cached --check` passed. Source and AST scans found zero double conversions, float64, randn, Gaussian, attrs.get, BF16 input pre-casts, internal codec parsing or ID prefix splits. Both BF16 conversions belong to codec packing. The calibration products remain same-side Gram products. The only comparison against a targeted dtype spelling in the pricing modules was the unrelated RoPE half-layout option.
+
+## FINAL-3S · 2026-12-12
+
+Implementation `eb1a1cfd0bc473febbb6e7572c0637577ff022af` on `main` addresses Independent Review #3 (`01a269ca-28f4-7d70-badd-2ab91711ad67`). S1, S2 and S3 remain `[\]` pending independent review.
+
+- **S1** uses `IndexDtype` for index identity and byte width and `BufferDtype.byte_width` for auxiliary buffers. Inline Python verified distinct signed and unsigned external states. For 37 elements, I32, U32 and I64 allocated 148, 148 and 296 bytes.
+- **S2** carries the forward kind and backward flag with the scalar expression. Inline FP32 SiLU and GELU pullbacks matched the expressions lifted directly with `is_bwd=True` and used inputs `(dy, x)`. RMSNorm produced both input and weight gradients. All three emitted AIR and SM120 sources. The linear reference produced two backward contracts.
+- **S3** uses `_dispatch_indices_by_op` for persistent assembly, ICB selection and stream spans. Inline Python exercised both explicit and absent parent IDs on streams 0, 1, 0. For a → b, renaming independent c to `a__c` preserved signal `{0: 2}` and wait `{1: ((0, 2),)}`. For b → c, the shared grouping preserved `[a, b, a__stagec]` and wait `{2: ((1, 1),)}`. Two dispatches assigned to a stayed together. A two-program page table bound owners `a__s1` and `a` to unrelated slab names at distinct offsets in program `x::y`.
+
+Ran `python -m py_compile` on the 11 changed modules and `ruff check --no-cache --select F821,F811 compiler/mesh_compiler`. Source scans found no synthetic pointwise adjoint keys, string index comparisons or operation/buffer ID splits. The only double-underscore split reads external codec syntax.
+
+Ran `PYTHONPATH=compiler:bin:/tmp ~/vllm/.venv/bin/python -Bu` with the following external drivers. No repository harness was added.
+
+- `/tmp/s1ref.py` built 58/58 reference graphs with FP32 inputs and parameters.
+- `/tmp/s3proof.py C` matched 15/15 comparisons on Metal 256³ with 80 candidates and 34 frontier points. Both output byte streams hashed to `c574f029f9fb18123cb6b6bd34b2a0fcc2aeeb01a503870643c656743d4520a1`.
+- `/tmp/s2ops.py` compiled five Metal direct-ring modes and emitted seven SM120 monoid folds. `/tmp/s2code.py` emitted seven AIR and seven SM120 programs plus dense, FP8 and NVFP4 tensor-core sources. Cross-language ABI verification passed. These checks included no live multi-node ring or CUDA execution.
