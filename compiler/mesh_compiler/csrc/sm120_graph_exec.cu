@@ -413,3 +413,26 @@ int32_t sm120_graph_num_ops(const void* handle) { const auto* p = reinterpret_ca
 int32_t sm120_graph_is_captured(const void* handle) { const auto* p = reinterpret_cast<const Sm120GraphPlan*>(handle); return p ? p->has_captured : 0; }
 
 }  // extern "C"
+
+static __global__ void mesh_phase_scan(const unsigned char *src, size_t n, int bytes, int *result) {
+    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const auto *imag = src + (2*i + 1)*bytes;
+    for (int j = 0; j < bytes; ++j) {
+        if (imag[j] & (j+1 == bytes ? 127 : 255)) {
+            atomicExch(result, 1);
+            return;
+        }
+    }
+}
+
+extern "C" int mesh_phase_support(const unsigned char *src, size_t n, int bytes, int *flag, cudaStream_t stream) {
+    int result = 0;
+    if (!n) return 0;
+    if (cudaMemsetAsync(flag, 0, sizeof(int), stream) != cudaSuccess) return -1;
+    mesh_phase_scan<<<(n+255)/256, 256, 0, stream>>>(src, n, bytes, flag);
+    if (cudaGetLastError() != cudaSuccess ||
+        cudaMemcpyAsync(&result, flag, sizeof(int), cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+        cudaStreamSynchronize(stream) != cudaSuccess) return -1;
+    return result;
+}

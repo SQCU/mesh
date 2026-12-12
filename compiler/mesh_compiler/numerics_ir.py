@@ -136,6 +136,9 @@ def _effective_collective_for_node(node: IRNode) -> CollectiveEffect | None:
     return None
 
 
+SOURCE_DTYPE = -1
+
+
 @dataclass
 class IRValue:
     """Factored IR edge/buffer carrying ``CodecExpr`` + ``OrthoBasis`` + ``DataDomain``."""
@@ -160,6 +163,11 @@ class IRValue:
     codec_descriptor: CodecDescriptor | None = None
     mixed_domain: Any = None
     metadata: dict[str, Any] = field(default_factory=dict)
+    source_dtype: Any = None
+
+    @property
+    def phase_dtype(self) -> Any:
+        return self.source_dtype if getattr(self.source_dtype, "is_complex", False) else None
 
     def __post_init__(self) -> None:
         if self.in_hadamard_basis and self.basis == IDENTITY_BASIS:
@@ -172,6 +180,14 @@ class IRValue:
     @property
     def is_weight(self) -> bool:
         return int(self.buf_kind) == MG_BUF_WEIGHT or self.domain == DataDomain.WEIGHT
+
+
+@dataclass(frozen=True)
+class SourceCall:
+    """An unexpanded source expression, addressed in MeshIRGraph.source_program."""
+    name: str
+    kind: str
+    target: str
 
 
 @dataclass
@@ -191,7 +207,7 @@ class IRNode:
     effects: EffectSpec = field(default_factory=EffectSpec)
     numerics: NumericsContract = NumericsContract.BIT_EXACT
     cert: LoweringCertificate | None = None
-    op: TileOp = field(default=None)  # type: ignore[assignment]
+    op: TileOp | SourceCall = field(default=None)  # type: ignore[assignment]
 
     def __post_init__(self) -> None:
         if self.op is None:
@@ -227,6 +243,7 @@ class MeshIRGraph:
     metadata: dict[str, Any] = field(default_factory=dict)
     solver_ledger: SolverLedger = field(default_factory=lambda: EMPTY_SOLVER_LEDGER)
     _non_collective_preds: dict[int, frozenset[int]] = field(default_factory=dict, repr=False, compare=False)
+    source_program: Any = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         require_solver_ledger(self.solver_ledger, context="MeshIRGraph")
@@ -251,6 +268,7 @@ class MeshIRGraph:
             preds=dict(self.preds) if keep_preds else {},
             metadata=dict(self.metadata) if metadata is None else metadata,
             solver_ledger=eff_ledger,
+            source_program=self.source_program,
             _non_collective_preds=dict(self._non_collective_preds)
             if (keep_preds and len(self._non_collective_preds) == len(self.nodes))
             else {},

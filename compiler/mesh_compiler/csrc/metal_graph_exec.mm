@@ -2834,3 +2834,12 @@ int mesh_metal_graph_run_sync(
 }
 
 } // extern "C"
+
+extern "C" int mesh_phase_support(const unsigned char *src, size_t n, int bytes) {
+    for (size_t i = 0; i < n; ++i) {
+        const auto *imag = src + (2*i + 1)*bytes;
+        for (int j = 0; j < bytes; ++j)
+            if (imag[j] & (j+1 == bytes ? 127 : 255)) return 1;
+    }
+    return 0;
+}

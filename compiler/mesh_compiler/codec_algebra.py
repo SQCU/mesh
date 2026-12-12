@@ -2518,7 +2518,9 @@ def select_roofline_pareto_optimal(
     return min(pts, key=lambda p: (p.kl, p.time_us, p.bpe))
 
 
-def _integer_crt_candidates(arch: NodeArch, k: int) -> Iterator[OzakiCrtCode]:
+def _integer_crt_candidates(
+    arch: NodeArch, k: int, *, phase_bits: int = 1, complex_support: bool = False,
+) -> Iterator[OzakiCrtCode]:
     # design/SPEC-13-annotated-program-and-joint-allocation.md
     mma = arch.primary_cu.mma_for(HwOperand.I8)
     if mma is None:
@@ -2529,14 +2531,16 @@ def _integer_crt_candidates(arch: NodeArch, k: int) -> Iterator[OzakiCrtCode]:
         from .hardware_model import air_capability_for_node
         sizes.add(max(air_capability_for_node(arch).nax_matrix_extents))
     blocks = sorted({ozaki_effective_block_size(k, size) for size in sizes})
-    residues = select_ozaki_moduli(mantissa_bits=lane, k_dim=k, hw_max_mod=(1 << lane) - 1,
+    channels = 1 << (phase_bits - 1) if complex_support else 1
+    residues = select_ozaki_moduli(mantissa_bits=lane, k_dim=k, phase_bits=phase_bits, hw_max_mod=(1 << lane) - 1,
                                     num_moduli=mma.acc_bits // lane)
     for count in range(1, len(residues) + 1):
         moduli = residues[:count]
         for block in blocks:
-            limit = ozaki_safe_mantissa_qmax(math.prod(moduli), block)
+            limit = ozaki_safe_mantissa_qmax(math.prod(moduli), block, active_channels=channels)
             for bits in sorted({(limit + 1).bit_length() - 1, limit.bit_length()} - {0}):
-                yield OzakiCrtCode(moduli=moduli, mantissa_bits=bits, block_size=block)
+                yield OzakiCrtCode(moduli=moduli, mantissa_bits=bits, block_size=block, phase_bits=phase_bits,
+                                   unsigned_intra_block=phase_bits == 1, is_complex=complex_support)
 
 
 def _enumerate_single_stratum_polycodecs(

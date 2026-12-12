@@ -59,7 +59,7 @@ from .codec_micro_ir import CodecTransducerSpec, lift_domain_to_codec_expr, lowe
 from .contract_ir import EpilogueSpec, MixedTensorDomain, StreamingSoftmaxContract, TensorAtom, TensorContract, row_major_strides
 from .numerics_ir import (
     COLLECTIVE_ALIASES as _COLL_KIND_MAP,
-    IRNode, IRValue, MG_BUF_ARENA, MG_BUF_WEIGHT, MG_DTYPE_BF16, MG_DTYPE_F16, MG_DTYPE_F32, MG_DTYPE_I32,
+    IRNode, IRValue, SOURCE_DTYPE, SourceCall, MG_BUF_ARENA, MG_BUF_WEIGHT, MG_DTYPE_BF16, MG_DTYPE_F16, MG_DTYPE_F32, MG_DTYPE_I32,
     MG_DTYPE_U32, MG_EW_ADD, MG_OP_ELEMENTWISE, MG_OP_LINEAR, MeshIRGraph,
 )
 from .solver_ledger import EMPTY_SOLVER_LEDGER, SCOPE_EXECUTION_BACKEND, SCOPE_LOWERING, SCOPE_VERIFICATION, SolverLedger, require_solver_ledger
@@ -2823,6 +2823,9 @@ class SolvedTileGraph:
     fabric: Any = field(default=None, repr=False)
     participants: tuple[Any, ...] = field(default=(), repr=False)
 
+    phase_channels: int = 1
+    scalar_specialization: SolvedTileGraph | None = field(default=None, repr=False)
+
     def __post_init__(self) -> None: require_solver_ledger(self.solver_ledger, context="SolvedTileGraph")
 
     @property
@@ -4930,7 +4933,100 @@ def _basis_str(st: PhysicalEdgeRepr) -> str:
     return "fwht64" if st.is_fwht64 else ("rope" if st.is_rope else "identity")
 
 
+def _phase_graph(
+    graph: MeshIRGraph, node: NodeArch, codecs: Mapping[str, CodecExpr], channels: int, phase_bits: int,
+    constraints: dict[str, Sequence[CodecExpr]], budget: ErrorBudget | None,
+) -> tuple[MeshIRGraph, dict[str, CodecExpr]]:
+    """Materialize coefficient strides before the DP prices edges and tiles."""
+    from .codec_algebra import _integer_crt_candidates
+    from .ozaki_cyclotomic import select_ozaki_moduli
+
+    def physical(code: CodecExpr) -> OzakiCrtCode:
+        if not isinstance(code, OzakiCrtCode):
+            raise ValueError(f"Missing complex multiplication law for {code}")
+        if code.phase_bits != phase_bits:
+            mods = select_ozaki_moduli(mantissa_bits=code.mantissa_bits, phase_bits=phase_bits, num_moduli=code.num_moduli)
+            code = dc_replace(code, phase_bits=phase_bits, moduli=mods)
+        return dc_replace(code, is_complex=channels > 1, unsigned_intra_block=False)
+
+    values = dict(graph.values)
+    bindings = dict(codecs)
+    nodes = []
+    for name, v in graph.values.items():
+        if v.phase_dtype is None:
+            continue
+        shape = (*v.shape[:-1], v.shape[-1] * channels)
+        values[name] = dc_replace(v, shape=shape, nbytes=2 * math.prod(shape), mg_dtype=MG_DTYPE_BF16,
+                                  source_dtype=None, mixed_domain=None, codec_expr=ATOM_WIRE_BF16,
+                                  codec_descriptor=lower_expr_to_descriptor(ATOM_WIRE_BF16))
+    for nd in graph.nodes:
+        if nd.attrs.get("is_graph_output") or not any(graph.values[e].phase_dtype for e in (*nd.inputs, *nd.outputs) if e):
+            nodes.append(nd)
+            continue
+        attrs = {k: v for k, v in nd.attrs.items() if k not in ("tile_program", "contract", "b_domain", "torch_dtype", "weight_dtype")}
+        u = list(nd.u)
+        if isinstance(nd.op, ContractOp) and not nd.op.trans_a and nd.op.trans_b:
+            weight = nd.inputs[1]
+            assert weight is not None
+            code = _lookup_weight_codec(weight, codecs, val=values[weight], node_attrs=nd.attrs) or nd.attrs.get("weight_codec")
+            if weight in constraints:
+                constraints[weight] = tuple(physical(c) for c in constraints[weight])
+            elif code is None and budget is not None:
+                constraints[weight] = tuple(_integer_crt_candidates(node, u[2], phase_bits=phase_bits, complex_support=channels > 1))
+            if code is not None or weight not in constraints:
+                bindings[weight] = attrs["weight_codec"] = physical(code or OzakiCrtCode())
+            u[2] *= channels
+        elif nd.kind == MG_OP_ELEMENTWISE and u[1] == MG_EW_ADD:
+            u[0] *= channels
+        else:
+            raise NotImplementedError(f"Missing phase propagation rule for {nd.op}")
+        nodes.append(dc_replace(nd, mg_dtype=MG_DTYPE_BF16, attrs=attrs, u=u))
+    return graph.derive(values=values, nodes=nodes, pass_name="phase_coordinates"), bindings
+
+
 def compile_to_solved_tile_graph(
+    ir_graph: MeshIRGraph, node: NodeArch, *,
+    candidate_states: Sequence[PhysicalEdgeRepr] | None = None, input_names: Sequence[str] | None = None,
+    output_names: Sequence[str] | None = None, memory_budget_bytes: int | None = None,
+    state_pairs: Sequence[tuple[str, str]] = (), persistent_ports: Sequence[PersistentStatePort] = (),
+    pinned_edge_states: Mapping[str, PhysicalEdgeRepr] | None = None, extensive_digest: str | None = None,
+    timing_duals_summary: Mapping[str, Mapping[str, Any]] | None = None, cluster: ClusterGraph | None = None,
+    dma_caps: DmaDriverCaps | None = None, fabric: Any = None, transport_profile: TransportProfile | None = None,
+    error_budget: ErrorBudget | None = None, weight_codecs: Mapping[str, CodecExpr] | None = None,
+    edge_codec_constraints: Mapping[str, Sequence[CodecExpr]] | None = None,
+    world_size: int = 1, rank: int = 0, participants: Sequence[Any] | None = None,
+) -> SolvedTileGraph:
+    """Compile a canonical ``MeshIRGraph`` into a seam-closed ``SolvedTileGraph``."""
+    unresolved = [f"{nd.op.name}={nd.op.target}" for nd in ir_graph.nodes if isinstance(nd.op, SourceCall)]
+    unresolved.extend(f"{v.name}={v.source_dtype}" for v in ir_graph.values.values() if v.mg_dtype == SOURCE_DTYPE)
+    if unresolved:
+        raise NotImplementedError("Missing physical lowering for captured expressions " + ", ".join(unresolved))
+    options: dict[str, Any] = dict(candidate_states=candidate_states, input_names=input_names, output_names=output_names,
+                   memory_budget_bytes=memory_budget_bytes, state_pairs=state_pairs, persistent_ports=persistent_ports,
+                   pinned_edge_states=pinned_edge_states, extensive_digest=extensive_digest, timing_duals_summary=timing_duals_summary,
+                   cluster=cluster, dma_caps=dma_caps, fabric=fabric, transport_profile=transport_profile, error_budget=error_budget,
+                   edge_codec_constraints=edge_codec_constraints, world_size=world_size, rank=rank, participants=participants)
+    if not any(v.phase_dtype for v in ir_graph.values.values()):
+        if ir_graph.source_program is not None and weight_codecs:
+            weight_codecs = {k: dc_replace(c, is_complex=False) if isinstance(c, OzakiCrtCode) else c
+                             for k, c in weight_codecs.items()}
+        return _compile_physical_graph(ir_graph, node, weight_codecs=weight_codecs, **options)
+    codes = weight_codecs or {}
+    widths = {code.phase_channels for code in codes.values() if isinstance(code, OzakiCrtCode) and code.phase_bits > 1}
+    if len(widths) > 1:
+        raise ValueError("A change of complex ring degree requires a coordinate conversion")
+    degree = next(iter(widths), 2)
+
+    def solve(channels: int) -> SolvedTileGraph:
+        constraints = dict(edge_codec_constraints or {})
+        physical, bindings = _phase_graph(ir_graph, node, codes, channels, degree.bit_length(), constraints, error_budget)
+        plan = _compile_physical_graph(physical, node, weight_codecs=bindings, **{**options, "edge_codec_constraints": constraints})
+        return dc_replace(plan, source_graph=ir_graph, phase_channels=channels)
+
+    return dc_replace(solve(degree), scalar_specialization=solve(1))
+
+
+def _compile_physical_graph(
     ir_graph: MeshIRGraph, node: NodeArch, *,
     candidate_states: Sequence[PhysicalEdgeRepr] | None = None, input_names: Sequence[str] | None = None,
     output_names: Sequence[str] | None = None, memory_budget_bytes: int | None = None,

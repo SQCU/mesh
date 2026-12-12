@@ -924,7 +924,6 @@ def bilinear_i8_operand_components(
     return base, coarse, residual
 
 
-@allow_compiler_frontend("codec_optimizer.bind_ozaki_operands")
 def _complex_coordinates(t: torch.Tensor, channels: int) -> list[torch.Tensor]:
     """Embed i as X^(channels/2) in the quotient by X^channels + 1."""
     real = t.real if t.is_complex() else t
@@ -932,24 +931,6 @@ def _complex_coordinates(t: torch.Tensor, channels: int) -> list[torch.Tensor]:
     if t.is_complex():
         coords[channels // 2] = t.imag
     return coords
-
-
-def bind_ozaki_operands(
-    a: torch.Tensor, w: torch.Tensor, expr: ca.OzakiCrtCode,
-) -> tuple[torch.Tensor, torch.Tensor, ca.OzakiCrtCode]:
-    # design/SPEC-13-annotated-program-and-joint-allocation.md
-    complex_support = any(t.is_complex() and bool(torch.count_nonzero(t.imag)) for t in (a, w))
-    if complex_support and expr.phase_channels < 2:
-        raise ValueError("Nonreal operands require a complex residue ring")
-    bound = replace(expr, is_complex=complex_support)
-
-    def coordinates(t: torch.Tensor) -> torch.Tensor:
-        real = t.real if t.is_complex() else t
-        if not complex_support:
-            return real.contiguous()
-        return torch.stack(_complex_coordinates(t, bound.active_phase_channels), dim=-1).flatten(-2)
-
-    return coordinates(a), coordinates(w), bound
 
 
 def pack_ozaki_iii_2d(
@@ -974,7 +955,7 @@ def pack_ozaki_iii_2d(
     if wf.is_complex():
         if cp == 1:
             if bool(torch.count_nonzero(wf.imag)):
-                raise ValueError("Use bind_ozaki_operands before packing a nonreal weight in a scalar layout")
+                raise ValueError("Nonreal weight reached scalar Ozaki packing without phase lowering")
             coords = [wf.real]
         else:
             coords = _complex_coordinates(wf, cp)

@@ -436,6 +436,21 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
         self._waterfill_cuda_mods: dict[int, tuple[int, int]] = {}; self._waterfill_driver: Any = None
         self.num_io = self.num_slots = self.num_ops = self.fused_ops = self.arena_bytes = self.scratch_bytes = 0
         solved = self._resolve_to_solved_tile_graph(graph_or_program, sample_inputs=sample_inputs, input_names=input_names, output_names=output_names)
+        if not param_tensors and solved.source_graph is not None and solved.source_graph.source_program is not None:
+            param_tensors = solved.source_graph.source_program.parameters()
+            self.param_tensors = merge_param_tensors(param_tensors, self.packed_weights, packed_overrides_param=False)
+        self._phase = None
+        if solved.scalar_specialization is not None:
+            from .phase_execution import PhaseExecution
+            arch = self.node_arch
+            def instantiate(graph: Any, weights: dict[str, torch.Tensor]) -> CompiledSM120MeshGraph:
+                return CompiledSM120MeshGraph(graph, node=arch, param_tensors=weights, min_snr_db=min_snr_db,
+                    input_names=input_names, output_names=output_names, world_size=world_size, rank=rank,
+                    peer_ipc_handles=peer_ipc_handles, peer_device_ids=peer_device_ids, peer_ptrs=peer_ptrs,
+                    nic_rail_handle=nic_rail_handle)
+            self._phase = PhaseExecution(solved, param_tensors or {}, instantiate)
+            solved, param_tensors = self._phase.physical(self._phase.channels)
+            self.param_tensors = param_tensors
         if (pw := auto_pack_weights(solved, param_tensors, self.packed_weights)) is not self.packed_weights:
             self.packed_weights = pw
             self.param_tensors = merge_param_tensors(param_tensors, self.packed_weights, packed_overrides_param=True)
@@ -1795,6 +1810,12 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
         return self._out_views[0] if len(self._out_views) == 1 else tuple(self._out_views)
 
     def __call__(self, *inputs: torch.Tensor) -> Any:
+        if self._phase is None:
+            return self._run_physical(inputs)
+        alternate, args, channels = self._phase.prepare(inputs)
+        return self._phase.decode((alternate or self)._run_physical(args), channels)
+
+    def _run_physical(self, inputs: tuple[torch.Tensor, ...]) -> Any:
         if len(inputs) != len(self.user_ph_names): raise ValueError(f"Expected {len(self.user_ph_names)} inputs ({self.user_ph_names}), got {len(inputs)}")
         dev = inputs[0].device if inputs else (self.shared_page_table_buf.device if self.shared_page_table_buf is not None else torch.device("cuda"))
         if dev.type != "cuda": raise RuntimeError(f"CompiledSM120MeshGraph requires CUDA tensors; got {dev}")
@@ -1813,7 +1834,7 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
     def run_steps(self, step_inputs: Sequence[torch.Tensor | Sequence[torch.Tensor]]) -> Any:
         if not step_inputs: return None
         steps = [((s,) if isinstance(s, torch.Tensor) else tuple(s)) for s in step_inputs]
-        if len(steps) <= 1 or not self.user_ph_names:
+        if self._phase is not None or len(steps) <= 1 or not self.user_ph_names:
             out: Any = None
             for args in steps: out = self(*args)
             return out
@@ -1835,6 +1856,8 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
         return outs[0] if len(outs) == 1 else tuple(outs)
 
     def close(self) -> None:
+        if getattr(self, "_phase", None) is not None:
+            self._phase.close()
         if (lib := getattr(self, "_lib", None)) is not None and (handle := getattr(self, "_handle", 0)) != 0:
             with contextlib.suppress(OSError, ctypes.ArgumentError): lib.sm120_graph_destroy(ctypes.c_void_p(handle))
         self._handle, self._device, self._io_ptrs_buf = 0, None, None

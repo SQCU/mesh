@@ -41,7 +41,7 @@ from .hardware_model import NodeArch, get_node_arch
 from .numerics_ir import (
     COLLECTIVE_ALIASES as _COLLECTIVE_ALIASES,
     EW_SUB_TO_OP as _EW_SUB_TO_OP,
-    IRNode, IRValue, MeshIRGraph, run_numerics_ir_pipeline,
+    IRNode, IRValue, MeshIRGraph, SOURCE_DTYPE, SourceCall, run_numerics_ir_pipeline,
 )
 from .tile_monoid_ir import (
     AffineGuard, DualViewPayloadMorphism, EpilogueNode, IndirectTileDomain,
@@ -117,9 +117,10 @@ def shapes_structurally_equal(raw_a: tuple[Any, ...] | None, raw_b: tuple[Any, .
 
 def torch_to_mg_dtype(dt: torch.dtype | None) -> int:
     if dt is None: return _a.MG_DTYPE_U32
+    if getattr(dt, "is_complex", False): return _a.MG_DTYPE_F32
     if dt in _TORCH_DT_MAP: return _TORCH_DT_MAP[dt]
     if dt in (getattr(torch, "float8_e4m3fn", None), getattr(torch, "float8_e5m2", None)): return _a.MG_DTYPE_U32
-    raise ValueError(f"Unsupported dtype for mesh-graph lowering: {dt!r}")
+    return SOURCE_DTYPE
 
 def target_name(target: Any) -> str:
     if target in _CANON_TARGETS: return _CANON_TARGETS[target]
@@ -381,12 +382,12 @@ def _emit_bias_add(c: _LiftCtx, x_nm: str, bias_nm: str, out_nm: str, dt: torch.
 def _register_transient(c: _LiftCtx, name: str, shape: tuple[int, ...], dt: torch.dtype | None) -> None:
     expr, desc = _default_codec_for_torch_dtype(dt or c.dt)
     mg_dt = torch_to_mg_dtype(dt) if dt is not None else c.mg_dt
-    c.values[name] = IRValue(name, shape, mg_dt, shape_nbytes(shape, dt or c.dt) or (math.prod(shape) * dtype_itemsize(mg_dt) if shape else 0), buf_kind=_a.MG_BUF_TRANSIENT, domain=DataDomain.RESIDUAL_ACT, codec_expr=expr, codec_descriptor=desc)
+    c.values[name] = IRValue(name, shape, mg_dt, shape_nbytes(shape, dt or c.dt) or (math.prod(shape) * dtype_itemsize(mg_dt) if shape else 0), buf_kind=_a.MG_BUF_TRANSIENT, domain=DataDomain.RESIDUAL_ACT, codec_expr=expr, codec_descriptor=desc, source_dtype=dt or c.dt)
 
 def _register_param_value(c: _LiftCtx, name: str, t: torch.Tensor) -> None:
     if name not in c.values:
         sh = tuple(int(d) for d in t.shape); expr, desc = _default_codec_for_torch_dtype(t.dtype)
-        c.values[name] = IRValue(name, sh, torch_to_mg_dtype(t.dtype), torch_nbytes(sh, t.dtype), buf_kind=_a.MG_BUF_WEIGHT, is_persistent=True, domain=DataDomain.WEIGHT, codec_expr=expr, codec_descriptor=desc)
+        c.values[name] = IRValue(name, sh, torch_to_mg_dtype(t.dtype), torch_nbytes(sh, t.dtype), buf_kind=_a.MG_BUF_WEIGHT, is_persistent=True, domain=DataDomain.WEIGHT, codec_expr=expr, codec_descriptor=desc, source_dtype=t.dtype)
 
 def _lift_add(n: fx.Node, c: _LiftCtx) -> bool:
     if n.kwargs.get("alpha", 1) != 1 or len(n.args) != 2: return False
@@ -837,26 +838,64 @@ _PREFIX_LIFTERS: tuple[tuple[str, Callable[[fx.Node, _LiftCtx], bool]], ...] = (
     ("aten::zeros", _lift_structural(_a.MG_OP_ZERO_F32, PointwiseOp(expr=ScalarConst(0.0)))), ("aten::zeros_like", _lift_structural(_a.MG_OP_ZERO_F32, PointwiseOp(expr=ScalarConst(0.0)))),
 )
 
+@dataclass(frozen=True)
+class FXProgram:
+    """Source dialect. Preserve graph identity, symbolic metadata, pytrees and state."""
+    source: Any
+    graph: fx.Graph
+    root: fx.GraphModule | None
+    weights: frozenset[str]
+
+    def parameters(self) -> dict[str, torch.Tensor]:
+        if isinstance(self.source, torch.export.ExportedProgram):
+            state = {**self.source.state_dict, **self.source.constants}
+            return {spec.arg.name: state[spec.target] for spec in self.source.graph_signature.input_specs
+                    if spec.target in state and isinstance(state[spec.target], torch.Tensor)}
+        if self.root is None:
+            return {}
+        state = dict(self.root.state_dict())
+        for fn in self.graph.nodes:
+            if fn.op == "get_attr" and fn.target in state:
+                state[fn.name] = state[fn.target]
+        return state
+
+    def module(self) -> fx.GraphModule:
+        if isinstance(self.source, torch.export.ExportedProgram):
+            return self.source.module()
+        if self.root is not None:
+            return self.root
+        return fx.GraphModule({}, self.graph)
+
+
+def capture_fx_program(source: Any) -> FXProgram:
+    if isinstance(source, FXProgram):
+        return source
+    root = source.owning_module if isinstance(source, fx.Graph) else getattr(source, "graph_module", source)
+    graph = source if isinstance(source, fx.Graph) else root.graph
+    sig = getattr(source, "graph_signature", None)
+    weights = {s.arg.name for s in getattr(sig, "input_specs", ())
+               if s.kind in (InputKind.PARAMETER, InputKind.CONSTANT_TENSOR, InputKind.BUFFER)}
+    if isinstance(root, fx.GraphModule):
+        weights.update(dict(root.named_parameters()))
+    return FXProgram(source, graph, root, frozenset(weights))
+
+
 def lift_fx_to_mesh_ir(
     graph: fx.Graph | fx.GraphModule | Any, *, opaque_op_kind: int = FX_OP_OPAQUE_USE,
 ) -> tuple[MeshIRGraph, dict[str, fx.Node]]:
-    """Pure table-driven FX/ATen/einsum -> factored ``MeshIRGraph`` lifter."""
-    if isinstance(graph, fx.Graph): fx_graph, sig_weights, root_gm = graph, set(), None
-    elif isinstance(graph, fx.GraphModule): fx_graph, sig_weights, root_gm = graph.graph, set(dict(graph.named_parameters())), graph
-    elif hasattr(graph, "graph_module"):
-        sig = getattr(graph, "graph_signature", None)
-        fx_graph, sig_weights, root_gm = graph.graph_module.graph, {s.arg.name for s in getattr(sig, "input_specs", ()) if s.kind in (InputKind.PARAMETER, InputKind.CONSTANT_TENSOR)}, graph.graph_module
-    else: raise TypeError(f"Expected fx.Graph, fx.GraphModule, or ExportedProgram; got {type(graph).__name__}")
+    """Annotate captured source calls without inventing semantics for unexpanded calls."""
+    source = capture_fx_program(graph)
+    fx_graph, sig_weights, root_gm = source.graph, source.weights, source.root
     values: dict[str, IRValue] = {}; nodes: list[IRNode] = []; fx_map: dict[str, fx.Node] = {}
     strided_views: dict[str, tuple[str, tuple[int, ...], tuple[int, ...] | None]] = {}
     for fn in fx_graph.nodes:
         fx_map[fn.name] = fn
         shape, dt, dev = node_meta_info(fn)
         mg_dt, nbytes, reg, br = torch_to_mg_dtype(dt), shape_nbytes(shape, dt), int(fn.meta.get("region_id", 0)), int(fn.meta.get("branch_id", 0))
-        def_expr, def_desc = _default_codec_for_torch_dtype(dt)
+        def_expr, def_desc = (None, None) if mg_dt == SOURCE_DTYPE else _default_codec_for_torch_dtype(dt)
         if fn.op in ("placeholder", "get_attr"):
             is_w = fn.op == "get_attr" or fn.name in sig_weights or "weight" in fn.name
-            values[fn.name] = IRValue(fn.name, shape or (), mg_dt, nbytes, buf_kind=_a.MG_BUF_WEIGHT if is_w else _a.MG_BUF_ARENA, is_persistent=True, domain=DataDomain.WEIGHT if is_w else DataDomain.RESIDUAL_ACT, codec_expr=def_expr, codec_descriptor=def_desc)
+            values[fn.name] = IRValue(fn.name, shape or (), mg_dt, nbytes, buf_kind=_a.MG_BUF_WEIGHT if is_w else _a.MG_BUF_ARENA, is_persistent=True, domain=DataDomain.WEIGHT if is_w else DataDomain.RESIDUAL_ACT, codec_expr=def_expr, codec_descriptor=def_desc, source_dtype=dt)
             continue
         if fn.op == "output":
             esc: list[str | None] = []; collect_fx_node_inputs(fn.args, esc)
@@ -864,10 +903,12 @@ def lift_fx_to_mesh_ir(
                 if nm is not None and nm in values: values[nm].is_persistent = True
             nodes.append(IRNode(opaque_op_kind, _a.MG_DTYPE_U32, esc, [], region_id=reg, branch_id=br, attrs={"fx_node": fn.name, "is_graph_output": True}, op=IndexMapOp(kind="graph_output")))
             continue
-        values[fn.name] = IRValue(fn.name, shape or (), mg_dt, nbytes, buf_kind=_a.MG_BUF_TRANSIENT, domain=DataDomain.RESIDUAL_ACT, codec_expr=def_expr, codec_descriptor=def_desc)
+        values[fn.name] = IRValue(fn.name, shape or (), mg_dt, nbytes, buf_kind=_a.MG_BUF_TRANSIENT, domain=DataDomain.RESIDUAL_ACT, codec_expr=def_expr, codec_descriptor=def_desc, source_dtype=dt)
         ctx = _LiftCtx(mg_dt, dt, dev, shape, math.prod(shape) if shape else 0, reg, br, strided_views, values, nodes, root_gm)
         tname, matched = (target_name(fn.target) if fn.op == "call_function" else str(fn.target)), False
-        if fn.op == "call_function":
+        if mg_dt == SOURCE_DTYPE:
+            matched = False
+        elif fn.op == "call_function":
             if is_einsum_op(fn): matched = _lift_einsum(fn, ctx)
             elif (handler := _EXACT_LIFTERS.get(tname)) is not None: matched = handler(fn, ctx)
             else:
@@ -876,8 +917,10 @@ def lift_fx_to_mesh_ir(
         elif fn.op == "call_method" and (mh := _METHOD_LIFTERS.get(tname)) is not None: matched = mh(fn, ctx)
         elif fn.op == "call_module": matched = _lift_call_module(fn, ctx)
         if not matched:
-            raise NotImplementedError(f"Unsupported FX node {fn.op}:{tname!r} (name={fn.name!r}); silent fallback_op synthesis is forbidden")
-    return MeshIRGraph(nodes=nodes, values=values), fx_map
+            names = [arg.name for arg in fn.all_input_nodes]
+            nodes.append(IRNode(opaque_op_kind, mg_dt, names, [fn.name], region_id=reg, branch_id=br,
+                                attrs={"fx_node": fn.name}, op=SourceCall(fn.name, fn.op, tname)))
+    return MeshIRGraph(nodes=nodes, values=values, source_program=source), fx_map
 
 def lower_fx_to_mesh_ir(
     program_or_graph: fx.Graph | fx.GraphModule | Any, *, world_size: int = 1, rank: int = 0,
@@ -1193,7 +1236,7 @@ __all__ = [
     "DRAFT_GATHER_GQA_BWD_CTX_TARGETS", "DRAFT_GATHER_GQA_BWD_TARGETS", "DRAFT_GATHER_GQA_FWD_TARGETS",
     "FUNCTIONAL_ADDMM_TARGETS", "FUNCTIONAL_ADD_TARGETS", "FUNCTIONAL_BMM_TARGETS", "FUNCTIONAL_LINEAR_TARGETS",
     "FUNCTIONAL_MM_TARGETS", "FUNCTIONAL_MUL_TARGETS", "FUNCTIONAL_RMS_NORM_TARGETS", "FUNCTIONAL_SUB_TARGETS",
-    "FX_OP_OPAQUE_USE", "LM_HEAD_TOPK_CE_BWD_TARGETS", "MG_OP_AIR_KERNEL", "MG_OP_DRAFT_GATHER_GQA_BWD",
+    "FXProgram", "capture_fx_program", "FX_OP_OPAQUE_USE", "LM_HEAD_TOPK_CE_BWD_TARGETS", "MG_OP_AIR_KERNEL", "MG_OP_DRAFT_GATHER_GQA_BWD",
     "MG_OP_DRAFT_GATHER_GQA_BWD_CTX", "MG_OP_DRAFT_GATHER_GQA_FWD", "MG_OP_LM_HEAD_TOPK_CE_BWD",
     "MG_OP_OPT_ADAMW", "MG_OP_OPT_MUON_NS", "OPT_ADAMW_TARGETS", "OPT_MUON_NS_TARGETS",
     "annotate_mesh_ir_with_tile_programs", "collect_fx_node_inputs", "decompose_multi_einsum", "desugar_binary_einsum",

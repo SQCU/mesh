@@ -823,6 +823,9 @@ class _MetalKernelDispatch:
 @dataclass
 class MetalPendingStep:
     step_gen: int; g_slot: int; cmd: MetalPendingCommandBuffer; extra_cmds: tuple[MetalPendingCommandBuffer, ...] = ()
+    phase_channels: int = 0
+    phase_owner: Any = None
+    phase_inputs: tuple[torch.Tensor, ...] = ()
 
 @dataclass(frozen=True)
 class _OutputSpec:
@@ -1083,6 +1086,18 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
             if isinstance(graph_or_solved, SolvedTileGraph)
             else self._compile_mesh_ir_to_solved(graph_or_solved, eff_node, input_names=input_names, output_names=output_names, state_pairs=state_pairs, persistent_ports=persistent_ports, weight_codecs=weight_codecs)
         )
+        if not param_tensors and solved.source_graph is not None and solved.source_graph.source_program is not None:
+            param_tensors = solved.source_graph.source_program.parameters()
+        self._phase = None
+        if solved.scalar_specialization is not None:
+            from .phase_execution import PhaseExecution
+            device_ref = self.device
+            def instantiate(graph: SolvedTileGraph, weights: dict[str, torch.Tensor]) -> CompiledMetalSolvedGraph:
+                return CompiledMetalSolvedGraph(graph, node_arch=eff_node, param_tensors=weights,
+                    input_names=input_names, output_names=output_names, device=device_ref,
+                    gen_slots=gen_slots, world_size=world_size, rank=rank, comm_id=comm_id)
+            self._phase = PhaseExecution(solved, param_tensors or {}, instantiate)
+            solved, param_tensors = self._phase.physical(self._phase.channels)
         packed_weights = auto_pack_weights(solved, param_tensors, packed_weights)
 
         self.solved_tile_graph, self.packed_weights = solved, packed_weights
@@ -1143,7 +1158,8 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
         from .fx_lower import annotate_mesh_ir_with_tile_programs
         from .numerics_ir import MeshIRGraph
         if not isinstance(graph, MeshIRGraph):
-            raise TypeError(f"Expected SolvedTileGraph or MeshIRGraph, got {type(graph).__name__}")
+            from .fx_lower import lift_fx_to_mesh_ir
+            graph, _ = lift_fx_to_mesh_ir(graph)
         work_graph = graph.derive(
             nodes=[replace(nd, inputs=list(nd.inputs), outputs=list(nd.outputs), u=list(nd.u), f=list(nd.f), attrs=dict(nd.attrs)) for nd in graph.nodes],
             values={k: (replace(v, metadata=dict(v.metadata)) if hasattr(v, "metadata") else replace(v)) for k, v in graph.values.items()},
@@ -1200,6 +1216,11 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
         self._owned_bufs.append(buf)
         return buf
 
+    @property
+    def resident_weight_bytes(self) -> int:
+        other = self._phase.alternate if self._phase is not None else None
+        return self._resident_weight_bytes + (other.resident_weight_bytes if other else 0)
+
     def _compile_runtime(self) -> None:
         solved, edges = self.solved_tile_graph, self.solved_tile_graph.edges
         layout = prepare_graph_memory_layout(solved, param_tensors=self.param_tensors, packed_weights=self.packed_weights, page_table_plan=self.page_table_plan, program_id=self.program_id, min_edge_bytes=16)
@@ -1242,7 +1263,7 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
                         elif arg[2:] in stream_map:
                             layouts.setdefault((weight, arg[2:]), set()).add("canonical")
         transformed = {}
-        self.resident_weight_bytes = 0
+        self._resident_weight_bytes = 0
         self.extra_weight_layout_bytes = 0
         for nm in (*solved.weight_edges, *self.param_tensors.keys()):
             if nm not in edge_b and nm in self.param_tensors and nm in edges:
@@ -1250,7 +1271,7 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
                 wb = self._alloc_owned(sz)
                 wb.copy_from_tensor(self.param_tensors[nm])
                 edge_b[nm] = _BufBinding(wb, 0, sz)
-                self.resident_weight_bytes += wb.nbytes
+                self._resident_weight_bytes += wb.nbytes
                 entry = getattr(self.packed_weights, "entries", {}).get(nm)
                 for stream, offset, size in getattr(entry, "stream_offsets", ()):
                     requested = layouts.get((nm, stream), set())
@@ -1266,7 +1287,7 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
                         dest_off = offset if shared else 0
                         if not shared:
                             self.extra_weight_layout_bytes += dst.nbytes
-                            self.resident_weight_bytes += dst.nbytes
+                            self._resident_weight_bytes += dst.nbytes
                         with allow_frontend("Metal immutable NAX operand layout"):
                             src = self.param_tensors[nm].view(torch.uint8).reshape(-1)[offset:offset+size]
                             _copy_block_major_bytes(src.view(rows, k), dst.as_tensor((size,), torch.uint8, dest_off), block)
@@ -2525,7 +2546,12 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
         return self._finish_step_encoder(enc, step_gen, g_slot)
 
     def submit_step(self, *inputs: torch.Tensor) -> MetalPendingStep:
-        return self._submit_impl(inputs)
+        if self._phase is None:
+            return self._submit_impl(inputs)
+        alternate, args, channels = self._phase.prepare(inputs)
+        pending = (alternate or self)._submit_impl(args)
+        pending.phase_channels, pending.phase_owner, pending.phase_inputs = channels, alternate, args
+        return pending
 
     def run_online_waterfilling(
         self, x: torch.Tensor, *, lam_scale: float = 1.0, page_bytes: int = 4096,
@@ -2666,12 +2692,16 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
             return self._finish_step_encoder(enc_fin, step_gen, g_slot, tuple(extra_cmds))
 
     def wait_step(self, pending: MetalPendingStep) -> Any:
+        owner = pending.phase_owner or self
         pending.cmd.wait()
         for ec in pending.extra_cmds:
             ec.wait()
-        if pending in self._inflight: self._inflight.remove(pending)
-        return self._gen_output_rets[pending.g_slot]
+        if pending in owner._inflight: owner._inflight.remove(pending)
+        out = owner._gen_output_rets[pending.g_slot]
+        return self._phase.decode(out, pending.phase_channels) if pending.phase_channels else out
     def wait_all(self) -> None:
+        if self._phase is not None and self._phase.alternate is not None:
+            self._phase.alternate.wait_all()
         while self._inflight:
             p = self._inflight.pop(0)
             p.cmd.wait()
@@ -2736,7 +2766,10 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
         return self.wait_step(self._submit_impl(inputs))
 
     def run(self, *inputs: torch.Tensor) -> Any:
-        return self._run_impl(inputs)
+        if self._phase is None:
+            return self._run_impl(inputs)
+        alternate, args, channels = self._phase.prepare(inputs)
+        return self._phase.decode((alternate or self)._run_impl(args), channels)
     def __call__(self, *inputs: torch.Tensor) -> Any: return self.run(*inputs)
     def run_steps(self, step_inputs: Sequence[torch.Tensor | Sequence[torch.Tensor]], *, max_in_flight: int | None = None) -> Any:
         depth, queue, out = max(1, min(int(max_in_flight) if max_in_flight is not None else (self._gen_slots - 1), self._gen_slots - 1)), list[MetalPendingStep](), None
@@ -2747,6 +2780,8 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
         return out
     def close(self) -> None:
         self.wait_all()
+        if self._phase is not None:
+            self._phase.close()
         for _aln, fin in self._nocopy_registered.values():
             fin.detach()
         self._nocopy_registered.clear()
