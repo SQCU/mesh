@@ -152,3 +152,11 @@ Post-commit verification passed 7/7 counterexamples. Inline Python compared `pro
 Replayed the scheduling and slab section of `/tmp/mega_checks.py`, `/tmp/ticketreal.py` and inline slot checks. Both parent variants preserved the two stream waits and three dispatch groups. The slabs stayed at 0 and 4096, both rematerialization identities survived, staging reused its slot, and all eight input/scratch combinations, 26 same-name slots and colliding packed stream names passed. No CUDA launch.
 
 Temporary-output `py_compile` passed 58/58 tracked Python files. Ran `ruff check --no-cache --select F821,F811 compiler/mesh_compiler bin/*.py` and `git diff --cached --check` successfully. With `PYTHONPATH=compiler:bin:/tmp ~/vllm/.venv/bin/python -Bu`, `/tmp/s1ref.py` built 58/58 FP32 references and `/tmp/s3proof.py C` matched 15/15 Metal 256³ comparisons after renaming three kernel symbols and 34 pointer names. Both output streams hashed to `82111f091da45859ba505dd68fbbf588c86c3e1a3d97e75fb33b8ab6b6c7d621`.
+
+## S3-SM120-TEMP · 2026-12-12
+
+- [\] S3 implementation `d676417fff95dff4f730b24a1ebf0fa0b0f267d2` on main addresses Review #8 (`01a269fc-2867-75a2-9cd5-c8eb3928dca7`). Independent review pending.
+
+Post-commit SM120 host compilation with all 26 roles named `same` and overlapping 4096-byte lifetimes produced 26 distinct slots and 26 distinct offsets from 0 through 102400 in 4096-byte steps. All 26/26 offsets matched `GraphMemoryLayout.role_offsets` with 0 mismatches. TEMPORARY used 0 and USER_EDGE used 8192. Separate input and output runs retained USER_EDGE for graph lookups alongside a same-name temporary. No CUDA launch.
+
+Ran `PYTHONPATH=compiler:bin:/tmp ~/vllm/.venv/bin/python -Bu` with inline allocation and layout checks, the scheduling and slab section of `/tmp/mega_checks.py`, `/tmp/ticketreal.py` and `/tmp/s1ref.py`. Passed 650/650 ordered role pairs, 26/26 packing and layout, 7/7 prior counterexamples and 58/58 FP32 reference builds. Temporary-cache `python -m py_compile` passed 58/58 tracked Python files under compiler and bin. `ruff check --no-cache --select F821,F811 compiler/mesh_compiler bin/*.py` and `git diff --cached --check` passed.
