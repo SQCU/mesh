@@ -1917,8 +1917,8 @@ def measure_nax_contraction_moments(
                 digits, scale, _ = bases[key]
                 end = start + x.shape[1]
                 rows = slice(row, row + len(x))
-                scale = scale[rows, start//width:math.ceil(end/width)].contiguous().to(device)
-                base = digits[rows, start:end].contiguous().to(device).float()
+                scale = scale[rows, start//width:math.ceil(end/width)].contiguous().to(x.device)
+                base = digits[rows, start:end].contiguous().to(x.device).float()
                 base.mul_(scale.repeat_interleave(width, -1)[:, :x.shape[1]])
             if codec == base_codec:
                 return (x - base, base) if activation else (x, x - base)
@@ -1965,7 +1965,7 @@ def measure_nax_contraction_moments(
         return tuple(x.index_select(1, perm) for x in (a, w)) if sorted_k else (a, w)
 
     def covariance(left, right, sorted_k, region=None, panel=False):
-        if device.type == "mps" and any(isinstance(c, ca.OzakiCrtCode) for c in (left, right)):
+        if device.type == "mps" and not panel and any(isinstance(c, ca.OzakiCrtCode) for c in (left, right)):
             overflow = torch.zeros(1, device=device, dtype=torch.int32)
             table = gram(left, right, sorted_k, region, overflow, panel)
             if not overflow.item():
@@ -1991,14 +1991,18 @@ def measure_nax_contraction_moments(
         col_tile = max(tile, min((1 << 21) // widest, (1 << 21) // (tile * nb)))
         col_tile = 1 << (col_tile.bit_length()-1)
 
-        if panel:
+        narrow = not panel and same and widest**2 <= 1 << 21
+        target = torch.device("cpu") if (narrow and overflow is None) or panel is True else device
+        if narrow:
+            tile = col_tile = min(1024, (1 << 21) // widest)
+        if panel is True:
             tile = col_tile = min(128, 1 << (max(1, (1 << 21) // (4 * nb * block)).bit_length() - 1))
 
         def factors(x, start_row, activation):
             def terms(codec, start, end, count):
                 raw = x[start_row:start_row + (tile if activation else col_tile)]
                 raw = raw[:, start:end]
-                raw = raw.contiguous().to(device=device, dtype=torch.float32)
+                raw = raw.contiguous().to(device=target, dtype=torch.float32)
                 if isinstance(codec, ca.OrthoWrap):
                     parts = tuple(torch.cat(group) for group in zip(*(
                         operand_factors(chunk, codec, activation, sorted_k, start, start_row)
@@ -2013,20 +2017,41 @@ def measure_nax_contraction_moments(
             return tuple(terms(*spec) for spec in active)
 
         # C_ij = sum_{I,J} <L_i[I] R_i[J]^T, L_j[I] R_j[J]^T>_F.
-        acc = torch.zeros((specs[0][-1], specs[1][-1]), device=device)
-        if len(a) <= tile and len(w) <= tile and widest <= 1024 and not region:
-            lhs, rhs = factors(inputs[0], 0, True), factors(inputs[1], 0, False)
-            def flatten(i):
-                return tuple(side[i].transpose(0, 1).flatten(1) for side in (lhs, rhs))
-            return _gram_covariance(flatten(0), flatten(-1), nb, nb).to("cpu")
-        if panel:
+        def embed(acc):
+            table = torch.zeros((nb, nb))
+            i, j = bounds[0][0] // block, bounds[1][0] // block
+            table[i:i+acc.shape[0], j:j+acc.shape[1]] = acc.to("cpu")
+            return table
+
+        if narrow:
+            # Contract along the smaller axis. Sum operand Grams before
+            # their product so every output row/column contributes.
+            def side(x, activation):
+                acc = None
+                for row in range(0, len(x), tile):
+                    f = factors(x, row, activation)[0].transpose(0, 1).flatten(1)
+                    if acc is None:
+                        acc = f.T @ f
+                    else:
+                        acc.addmm_(f.T, f)
+                return acc
+            count = specs[0][-1]
+            ag = side(inputs[0], True)
+            ag.mul_(side(inputs[1], False))
+            return embed(ag.reshape(count, -1, count, ag.shape[1] // count).sum(dim=(1, 3)))
+
+        if panel is True:
             row = factors(inputs[0], 0, True)[0]
             col = factors(inputs[1], 0, False)[0]
             residual = torch.bmm(row, col.mT).flatten(1)
             return (residual @ residual.T).to("cpu")
-        for first in range(0, len(a), tile*batch):
-            rows = [factors(inputs[0], i, True) for i in range(first, min(len(a), first+tile*batch), tile)]
-            for j in range(0, len(w), col_tile):
+        acc = torch.zeros((specs[0][-1], specs[1][-1]), device=target)
+        if panel == "projection":
+            inputs = inputs[0][:512], inputs[1][:2048]
+        nr, nc = map(len, inputs)
+        for first in range(0, nr, tile*batch):
+            rows = [factors(inputs[0], i, True) for i in range(first, min(nr, first+tile*batch), tile)]
+            for j in range(0, nc, col_tile):
                 cols = factors(inputs[1], j, False)
                 for row in rows:
                     l = torch.bmm(row[0], cols[0].mT).flatten(1)
@@ -2036,10 +2061,7 @@ def measure_nax_contraction_moments(
                 del cols, row
             del rows
             release()
-        table = torch.zeros((nb, nb))
-        i, j = bounds[0][0] // block, bounds[1][0] // block
-        table[i:i+acc.shape[0], j:j+acc.shape[1]] = acc.to("cpu")
-        return table
+        return embed(acc)
 
     def prefix(table):
         # C_ij in 2^-149 Z. P_ij = sum_{r<i,s<j} 2^149 C_rs.
@@ -2064,6 +2086,30 @@ def measure_nax_contraction_moments(
             return rel_mse(math.fsum(table.flatten().tolist())), tuple(map(rel_mse, table.diag().tolist()))
         finally:
             release()
+
+    @cache
+    @allow_compiler_frontend("codec_optimizer.contraction_projection")
+    def projection(left, right, sorted_k):
+        try:
+            return prefix(covariance(left, right, sorted_k and not identity, panel="projection"))
+        finally:
+            release()
+
+    def restricted_error(left, right=None, cut=0):
+        def energy(c, d, i, j, r, s):
+            if c in exact or d in exact:
+                return 0
+            if order[c] > order[d]:
+                c, d, i, j, r, s = d, c, r, s, i, j
+            p = projection(c, d, right is not None)
+            return p[j][s] - p[j][r] - p[i][s] + p[i][r]
+        if right is None:
+            total = energy(left, left, 0, nb, 0, nb)
+        else:
+            b = cut // block
+            total = (energy(left, left, 0, b, 0, b) + energy(right, right, b, nb, b, nb)
+                     + 2 * energy(left, right, 0, b, b, nb))
+        return math.sqrt(rel_mse(math.ldexp(total, -149)))
 
     @cache
     @allow_compiler_frontend("codec_optimizer.contraction_panel")
@@ -2162,6 +2208,7 @@ def measure_nax_contraction_moments(
         contraction_permutation=tuple(perm.tolist()), signal_energy=signal_energy,
         measured_contraction_mse=tuple((c, 0.0) for c in exact),
         contraction_panel_norm=measurement_snapshot(panel_norm),
+        restricted_error=measurement_snapshot(restricted_error) if len(a) > 512 or len(w) > 2048 else None,
         contraction_strata=strata, contraction_blocks=measurement_snapshot(block_mse),
         measure_contraction_split=measurement_snapshot(measure_split),
         plan_contraction_splits=measurement_snapshot(plan_splits), deferred_contraction_mse=deferred,

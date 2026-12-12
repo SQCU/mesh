@@ -860,6 +860,7 @@ class TensorMoments:
     )
 
     contraction_strata: tuple[CodecExpr, ...] = ()
+    restricted_error: Callable | None = field(default=None, repr=False, compare=False)
     contraction_panel_norm: Callable | None = field(default=None, repr=False, compare=False)
     contraction_blocks: Callable[[CodecExpr], tuple[float, ...]] | None = field(default=None, repr=False, compare=False)
 
@@ -3023,6 +3024,8 @@ def _solve_nax_contraction_frontier(
             try:
                 if bounded and tm.contraction_panel_norm and infeasible(tm.contraction_panel_norm(c, 0, k, False)):
                     continue
+                if bounded and tm.restricted_error and infeasible(tm.restricted_error(c)):
+                    continue
                 score(c, time_us=t)
             except ScaleRepresentabilityError:
                 continue
@@ -3234,6 +3237,12 @@ def _solve_nax_contraction_frontier(
         if bounded and upper:
             accepted.append((time_us, bpe, codec))
         else:
+            if bounded and tm.restricted_error and len(codec.strata) == 2:
+                hi, lo = codec.strata
+                if hi.codec not in zero and lo.codec not in zero and infeasible(
+                    tm.restricted_error(hi.codec, lo.codec, hi.width)
+                ):
+                    continue
             score(codec, time_us=time_us)
     # Materialize exact SNR/KL only for surviving certified points.
     for t, b, codec in accepted:
