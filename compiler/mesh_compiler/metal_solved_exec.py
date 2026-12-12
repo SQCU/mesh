@@ -622,6 +622,7 @@ class MetalDevice:
             self.name = self._rt.nsstring_to_str(self._rt.p(self._device_handle, b"name"))
         self._artifact_cache = ArtifactCache(namespace="metal_metallib", cache_dir=cache_dir, enable_disk=enable_disk_cache)
         self._mesh0: _Mesh0Allocator | None = _Mesh0Allocator.try_attach()
+        self._mesh0_runs: weakref.WeakSet[MetalBuffer] = weakref.WeakSet()
         self._mesh0_extents: tuple[MetalBuffer, ...] = ()
         self._mesh0_extent_vas: tuple[int, ...] = ()
         self._mesh0_extent_res: tuple[Any, int] | None = None
@@ -634,7 +635,12 @@ class MetalDevice:
     @property
     def artifact_cache(self) -> ArtifactCache: return self._artifact_cache
     @property
-    def mesh0_extent_resources(self) -> tuple[Any, int] | None: return self._mesh0_extent_res
+    def mesh0_extent_resources(self) -> tuple[Any, int] | None:
+        handles = [buf.handle for buf in self._mesh0_runs if buf._handle]
+        if not handles:
+            return self._mesh0_extent_res
+        handles.extend(buf.handle for buf in self._mesh0_extents)
+        return (ctypes.c_void_p * len(handles))(*handles), len(handles)
     @property
     def device_handle(self) -> int: return _req(self._device_handle, "MetalDevice has been closed")
     @property
@@ -686,13 +692,13 @@ class MetalDevice:
         if not (h := self._new_nocopy_handle(ptr, map_bytes)):
             self._mesh0.release_run(base_page, npages)
             raise MemoryError(f"newBufferWithBytesNoCopy:{map_bytes} failed for /mesh0 pages [{base_page}, {base_page + npages})")
-        return MetalBuffer(h, alloc_bytes, ptr, owns_handle=True, mesh0_owner=(self._mesh0, base_page, npages))
+        buf = MetalBuffer(h, alloc_bytes, ptr, owns_handle=True, mesh0_owner=(self._mesh0, base_page, npages))
+        self._mesh0_runs.add(buf)
+        return buf
 
     def alloc_buffer(self, nbytes: int) -> MetalBuffer:
         req = max(16, int(nbytes))
         if self._mesh0 is not None:
-            if not self._mesh0_extents:
-                self.ensure_mesh0_extents()
             ptr, alloc_bytes, bp, np = self._mesh0.alloc_aligned(req)
             ctypes.memset(ptr, 0, alloc_bytes)
             return self._wrap_mesh0_run(ptr, alloc_bytes, bp, np)
