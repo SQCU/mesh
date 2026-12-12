@@ -1336,8 +1336,15 @@ def _evaluate_candidate_plan(
     elif is_offload: sram_b, est_regs, swz_row = 0, 0, 64
     elif per_stratum:
         planes = max((_nax_scale_planes(st) for st in transducer.strata), default=0)
-        sram_b = 4 * (bm * bn + planes * (bm + bn)) if planes else 0
-        est_regs = abi_frame_regs + carrier_regs + 2 * math.ceil(bm * bn / threads) + transducer.peak_live_vregs
+        products = _nax_products_work(transducer, node, prog.m, prog.n, math.ceil(prog.m / bm), math.ceil(prog.n / bn))
+        exchange_cells = bm * bn if any(work.exchange for work in products) else 0
+        sram_b = 4 * (exchange_cells + planes * (bm + bn))
+        product_regs = max((
+            work.passes * math.ceil(bm * bn / (threads * work.row_pack * work.col_pack))
+            for work, product in zip(products, transducer.products)
+            if work.exchange or work.operand != HwOperand.BF16 or transducer.strata[product.w_stratum].gain_stream
+        ), default=0)
+        est_regs = abi_frame_regs + carrier_regs + math.ceil(bm * bn / threads) + product_regs + transducer.peak_live_vregs
         swz_row = bm * 4
     else:
         if transducer is None:
@@ -1463,8 +1470,6 @@ def _evaluate_candidate_plan(
             stall_cyc_kt = max(0.0, dram_lat_cyc - float(eff_preload) * kt_mma_cyc) / max(1.0, active_tgs_eff)
             t_sync_us = (float(n_kt * oz_sync_passes) * (ctas_per_cu * bar_cyc_kt / max(1.0, active_tgs_eff) + cu_waves * stall_cyc_kt)) / (max(0.5, float(cu.clock_ghz)) * 1e3)
         if per_stratum:
-            products = tuple(_nax_product_work(transducer, p, node, prog.m, prog.n)
-                             for p in transducer.products)
             aw, bw = _nax_storage(transducer, products)
             bb_eff, ab_eff = bw / (prog.n * prog.k), aw / (prog.m * prog.k)
             ew, ea = l2p(bw, aw)
@@ -1696,6 +1701,7 @@ def _nax_scale_bytes(st: TransducerStratum, coarse: bool) -> int:
 @dataclass(frozen=True)
 class _NaxProductWork:
     operand: HwOperand
+    exchange: bool
     row_pack: int
     col_pack: int
     physical_k: int
@@ -1709,8 +1715,18 @@ class _NaxProductWork:
     weight_bytes: int
 
 
+def _nax_products_work(ts: CodecTransducerSpec, node: NodeArch, m: int, n: int,
+                       m_tiles: int = 1, n_tiles: int = 1) -> tuple[_NaxProductWork, ...]:
+    from .air_stratum_gemm import stratum_accumulator_layout
+
+    _, exchanges = stratum_accumulator_layout(ts)
+    return tuple(_nax_product_work(ts, p, node, m, n, exchange, m_tiles, n_tiles)
+                 for p, exchange in zip(ts.products, exchanges))
+
+
 def _nax_product_work(
-    ts: CodecTransducerSpec, product: TransducerProduct, node: NodeArch, m: int, n: int,
+    ts: CodecTransducerSpec, product: TransducerProduct, node: NodeArch, m: int, n: int, exchange: bool,
+    m_tiles: int, n_tiles: int,
 ) -> _NaxProductWork:
     from .air_stratum_gemm import reconstruction_op_counts, stratum_radix_window
 
@@ -1739,9 +1755,10 @@ def _nax_product_work(
     a_bytes = math.ceil(m / rp) * k * passes * data_bytes
     w_bytes = math.ceil(n / cp) * k * passes * data_bytes
     if operand is HwOperand.BF16:
-        gain_ops = 2 * m * n * windows if w.gain_stream else 0
-        return _NaxProductWork(operand, rp, cp, physical_k, passes, windows, 0, 0, gain_ops, 0,
-                               a_bytes, w_bytes)
+        cells = m * n * windows
+        fold_ops = cells * (bool(w.gain_stream) + bool(exchange or w.gain_stream))
+        return _NaxProductWork(operand, exchange, rp, cp, physical_k, passes, windows,
+                               2 * windows * exchange, 0, fold_ops, 8 * cells * exchange, a_bytes, w_bytes)
 
     planes = 1 if product.a_stratum != product.w_stratum else _nax_scale_planes(a)
     scale_values = (full_blocks + bool(tail_block)) * planes
@@ -1751,9 +1768,9 @@ def _nax_product_work(
     packed_cells = math.ceil(m / rp) * math.ceil(n / cp) * windows
     cells = m * n * windows
     float_ops = packed_cells * float_fold + cells * (2 * planes + 1 + (not ozaki) + bool(w.gain_stream))
-    barriers = full_blocks + bool(tail_block) + 2 * windows
-    scratch_bytes = 4 * (scale_values * (m + n) + (2 * planes + 2) * cells)
-    return _NaxProductWork(operand, rp, cp, physical_k, passes, windows, barriers,
+    barriers = full_blocks + bool(tail_block) + (1 + exchange) * windows
+    scratch_bytes = 4 * (scale_values * (m * n_tiles + n * m_tiles) + (2 * planes + 2 * exchange) * cells)
+    return _NaxProductWork(operand, exchange, rp, cp, physical_k, passes, windows, barriers,
                            packed_cells * int_fold, float_ops, scratch_bytes, a_bytes, w_bytes)
 
 
@@ -1810,7 +1827,7 @@ def nax_codec_roofline_us(
         encoded_bytes = m * k * source_bytes_per_elem + n * k * ts.bpe_bytes + out_bytes
         return launch + max(min(map(mma_decode_us, modes)), encoded_bytes / dram_bytes_per_us)
 
-    products = tuple(_nax_product_work(ts, p, node, m, n) for p in ts.products)
+    products = _nax_products_work(ts, node, m, n)
     aw, ww = _nax_storage(ts, products)
     bms, bns, _ = _nax_matrix_geometry(ts, node)
     physical_cells = min(math.ceil(m / bm) * bm for bm in bms) * min(math.ceil(n / bn) * bn for bn in bns)

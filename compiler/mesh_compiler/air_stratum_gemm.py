@@ -155,6 +155,26 @@ def reconstruction_op_counts(radix: RadixSpec | None, moduli: tuple[int, ...]) -
     return len(body.lines) - float_ops, float_ops
 
 
+def stratum_accumulator_layout(ts: CodecTransducerSpec) -> tuple[str, tuple[bool, ...]]:
+    owners = []
+    folds = {"bf16": 0, "i8": 0}
+    for product in ts.products:
+        ast, wst = ts.strata[product.a_stratum], ts.strata[product.w_stratum]
+        rad = product.radix_spec
+        owner = "bf16" if ast.stratum_kind == "bf16" else "i8"
+        if rad and (rad.row_pack, rad.col_pack) != (1, 1):
+            owner = None
+        owners.append(owner)
+        if owner is not None:
+            block = ast.scale_block_k or wst.scale_block_k or ast.k_len
+            window = min(block, stratum_radix_window(rad)) if rad else block
+            blocks, tail = divmod(ast.k_len, block)
+            folds[owner] += blocks * ((block + window - 1) // window) + (tail + window - 1) // window
+    # Minimize full-tile redistributions across all contraction windows.
+    accumulator = max(folds, key=folds.get)
+    return accumulator, tuple(owner != accumulator for owner in owners)
+
+
 def emit_stratum_gemm(
     builder: AirModuleBuilder,
     name: str,
@@ -214,25 +234,10 @@ def emit_stratum_gemm(
         ),
         default=0,
     )
-    bf_ct = _CtCfg(bm, bn, _BK_FULL, dc["bf16"], dc["bf16"], dc["f32"], mode=1)
-    int_ct = _CtCfg(bm, bn, _BK_FULL, dc["i8"], dc["i8"], dc["i32"])
-    owners = []
-    folds = {bf_ct: 0, int_ct: 0}
-    for product in ts.products:
-        ast, wst = ts.strata[product.a_stratum], ts.strata[product.w_stratum]
-        rad = product.radix_spec
-        owner = bf_ct if ast.stratum_kind == "bf16" else int_ct
-        if rad and (rad.row_pack, rad.col_pack) != (1, 1):
-            owner = None
-        owners.append(owner)
-        if owner is not None:
-            block = ast.scale_block_k or wst.scale_block_k or ast.k_len
-            window = min(block, stratum_radix_window(rad)) if rad else block
-            blocks, tail = divmod(ast.k_len, block)
-            folds[owner] += blocks * ((block + window - 1) // window) + (tail + window - 1) // window
-    # Minimize full-tile redistributions across all contraction windows.
-    acc_ct = max(folds, key=folds.get)
-    needs_exchange = any(owner != acc_ct for owner in owners)
+    owner, exchanges = stratum_accumulator_layout(ts)
+    acc_ct = _CtCfg(bm, bn, _BK_FULL, dc[owner], dc[owner], dc["f32" if owner == "bf16" else "i32"],
+                    mode=int(owner == "bf16"))
+    needs_exchange = any(exchanges)
     exchange_count = bm * bn if needs_exchange else 0
     exchange = scratch("exchange", exchange_count) if needs_exchange else None
     if sram_bytes is not None and 4 * (exchange_count + max_planes * (bm + bn)) > sram_bytes:
@@ -277,11 +282,11 @@ def emit_stratum_gemm(
     b.emit(_ct_setup(acc_ct, "%acc_raw", "%acc_desc", acc_desc, "%nt", "%acc_base", "%acc_ne", "acc"))
     acc_count = b.value("zext i16 %acc_ne to i32")
 
-    if acc_ct == int_ct:
+    if owner == "i8":
         b.emit(f"  %acc_values = alloca float, i32 {acc_count}, align 4")
 
     def acc_ptr(tag, i16):
-        if acc_ct == int_ct:
+        if owner == "i8":
             idx = b.value(f"zext i16 {i16} to i32")
             return b.value(f"getelementptr inbounds float, float* %acc_values, i32 {idx}")
         ptr = f"%{tag}_acc_el"
@@ -333,7 +338,7 @@ def emit_stratum_gemm(
         tag = f"p{pi}"
         desc, raw, base = f"%{tag}_desc", f"%{tag}_raw", f"%{tag}_base"
         global_desc, szfn = f"@{name}_{tag}_desc", f"@{name}_{tag}_size"
-        same_owner = owners[pi] == acc_ct
+        same_owner = not exchanges[pi]
         native_accumulate = atom == "bf16" and same_owner and not wst.gain_stream
         if native_accumulate:
             desc, raw, base = "%acc_desc", "%acc_raw", "%acc_base"
