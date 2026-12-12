@@ -1314,16 +1314,24 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
         slots_by_ref: dict[BufferRef, int] = {}
         self._edge_slots = slot_of
 
+        user_edges = set(getattr(solved, "input_edges", ()) or ()) | set(getattr(solved, "output_edges", ()) or ())
+
+        def _edge_role(name: str) -> BufferRole:
+            if name in self.param_tensors:
+                return BufferRole.PARAM
+            return BufferRole.USER_EDGE if name in user_edges else BufferRole.TEMPORARY
+
         def _ensure_slot(name: str, *, alias_base: int = -1, alias_off: int = 0, nbytes: int | None = None,
                          role: BufferRole | None = None, stream: str | None = None) -> int:
             sid = len(slot_names)
+            edge_role = _edge_role(name)
             if role is None:
-                role = BufferRole.PARAM if name in self.param_tensors else BufferRole.USER_EDGE
+                role = edge_role
             ref = BufferRef(BufferOwnership.PROGRAM, self.program_id, name, role, stream=stream)
             bound = slots_by_ref.setdefault(ref, sid)
             if bound != sid:
                 return bound
-            if role in (BufferRole.USER_EDGE, BufferRole.PARAM):
+            if role == edge_role:
                 slot_of.setdefault(name, sid)
             slot_names.append(name if stream is None else f"{name}__stream__{stream}")
             slot_bytes.append(nbytes if nbytes is not None else resolve_edge_bytes(name, edges, self.param_tensors, min_bytes=4, prefer_param_bytes=True))
@@ -1441,7 +1449,7 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                 ab, ao = _pt_alias(ename)
                 if ab < 0:
                     raise KeyError(f"Transient edge {ename!r} missing from global page table (private bump-allocated arena forbidden)")
-                _ensure_slot(ename, alias_base=ab, alias_off=ao)
+                _ensure_slot(ename, role=_edge_role(ename), alias_base=ab, alias_off=ao)
         sc_slots: dict[str, int] = {}
         for sc_id, sp in layout.scratch_spec_by_id.items():
             ab, ao = self._shared_pt_slot, layout.role_offsets.get((BufferRole.SCRATCH, sc_id))
