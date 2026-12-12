@@ -874,8 +874,11 @@ class FXProgram:
 def capture_fx_program(source: Any) -> FXProgram:
     if isinstance(source, FXProgram):
         return source
-    root = source.owning_module if isinstance(source, fx.Graph) else getattr(source, "graph_module", source)
-    graph = source if isinstance(source, fx.Graph) else root.graph
+    if isinstance(source, fx.Graph):
+        graph, root = source, source.owning_module
+    else:
+        root = getattr(source, "graph_module", source)
+        graph = root.graph
     sig = getattr(source, "graph_signature", None)
     weights = {s.arg.name for s in getattr(sig, "input_specs", ())
                if s.kind in (InputKind.PARAMETER, InputKind.CONSTANT_TENSOR, InputKind.BUFFER)}

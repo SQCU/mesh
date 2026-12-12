@@ -15,7 +15,7 @@ from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace as dc_replace
 from functools import lru_cache
-from typing import Any
+from typing import Any, cast
 
 from .abi_schema import (
     AtomId, BasisKind, CodecDescriptor, ScaleFmt, align_up_bytes,
@@ -823,7 +823,8 @@ def _value_elems(val: IRValue | None) -> int:
 
 
 def _infer_node_op(ir_node: IRNode) -> TileOp:
-    return ir_node.op
+    # SourceCall expansion is checked at the boundary to physical planning.
+    return cast(TileOp, ir_node.op)
 
 
 def _weight_codec_is_hadamard(wc: Any) -> bool:
