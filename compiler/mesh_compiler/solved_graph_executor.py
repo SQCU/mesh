@@ -243,7 +243,8 @@ def apply_discharged_transfer_plans(
     if not stages or (sp_plan is None and active_ranks is None):
         return cex, active_ranks
     eff_row_b = max(1, int(row_bytes or getattr(cex, "row_bytes", 0) or 1))
-    # Derive per-rank row counts / shard bytes AND subgroup collective plan from StratumPlacementPlan
+    # K ownership never determines the M extent of a partial product.
+    # Only explicit row partitions can replace collective row metadata.
     sp_row_counts: tuple[int, ...] = ()
     sp_row_offsets: tuple[int, ...] = ()
     sp_shard_bytes: tuple[int, ...] = ()
@@ -254,10 +255,8 @@ def apply_discharged_transfer_plans(
     if sp_plan is not None and world_size > 0:
         asgns = tuple(getattr(sp_plan, "assignments", None) or ())
         if asgns and bool(getattr(sp_plan, "use_partitioned", True)):
-            r_w = [0.0] * world_size
             leaders: list[int] = []
             for asgn in asgns:
-                kw = float(max(1, int(getattr(asgn, "k_width", 1) or 1)))
                 ps = tuple(int(p) for p in (getattr(asgn, "participants", None) or ()))
                 resolved_rs = tuple(r for r in (_resolve_participant_rank(p) for p in ps) if 0 <= r < world_size)
                 if not resolved_rs:
@@ -270,19 +269,8 @@ def apply_discharged_transfer_plans(
                         subgroup_wire_codec = wc_a.strip().lower()
                     if getattr(asgn, "collective_plan", None) is not None:
                         subgroup_cex = getattr(asgn, "collective_plan")
-                per_r = kw / float(len(resolved_rs))
-                for ri in resolved_rs:
-                    r_w[ri] += per_r
             stratum_leader_ranks = tuple(dict.fromkeys(leaders))
-            wsum = sum(r_w)
-            if total_rows > 0 and wsum > 0.0:
-                cnts = [int(round(total_rows * (w / wsum))) for w in r_w]
-                diff = int(total_rows) - sum(cnts)
-                if diff != 0:
-                    idx_max = max(range(len(cnts)), key=lambda i: cnts[i])
-                    cnts[idx_max] = max(0, cnts[idx_max] + diff)
-                sp_row_counts = tuple(cnts)
-        elif hasattr(sp_plan, "rank_row_counts") and tuple(getattr(sp_plan, "rank_row_counts", None) or ()):
+        if hasattr(sp_plan, "rank_row_counts") and tuple(getattr(sp_plan, "rank_row_counts", None) or ()):
             sp_row_counts = tuple(int(c) for c in getattr(sp_plan, "rank_row_counts"))
         elif hasattr(sp_plan, "rank_fractions") and tuple(getattr(sp_plan, "rank_fractions", None) or ()) and total_rows > 0:
             fracs = tuple(max(0.0, float(f)) for f in getattr(sp_plan, "rank_fractions"))
@@ -294,10 +282,6 @@ def apply_discharged_transfer_plans(
                     idx_max = max(range(len(cnts)), key=lambda i: cnts[i])
                     cnts[idx_max] = max(0, cnts[idx_max] + diff)
                 sp_row_counts = tuple(cnts)
-    if not sp_row_counts and sub_plan is not None and hasattr(sub_plan, "rank_shard_counts"):
-        sub_rc = tuple(int(c) for c in (getattr(sub_plan, "rank_shard_counts", None) or ()))
-        if len(sub_rc) == world_size and sum(sub_rc) > 0:
-            sp_row_counts = sub_rc
     if sp_row_counts and len(sp_row_counts) == world_size:
         acc = 0
         offs: list[int] = []

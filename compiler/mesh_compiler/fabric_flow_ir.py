@@ -658,6 +658,14 @@ class StratumRankAssignment:
     compute_us: float; intra_comm_us: float; total_stratum_us: float
     collective_plan: Optional[CollectiveExecutionPlan] = None
 
+    codec: CodecExpr | None = None
+    k_start: int = 0
+    source_indices: tuple[int, ...] = ()
+
+    @property
+    def source_columns(self) -> Sequence[int]:
+        return self.source_indices or range(self.k_start, self.k_start + self.k_width)
+
 
 @dataclass(frozen=True)
 class StratumPlacementPlan:
@@ -1028,7 +1036,8 @@ def solve_collective_execution_plan(
     elif ws > 1 and rows > 0 and has_hetero_shares:
         rank_row_counts = tuple(allocate_heterogeneous_blocks_minmax(raw_shares, [max(1, int(rows))] * ws, max(1, int(rows))))
     else:
-        rank_row_counts = tuple([max(1, int(rows) // max(1, ws))] * ws if ws > 0 else ())
+        quotient, tail = divmod(int(rows), max(1, ws))
+        rank_row_counts = tuple(quotient + (r < tail) for r in range(ws))
     switch_ranks: frozenset[int] = frozenset(int(r) for r in relay_ranks if 0 <= int(r) < ws) | (
         frozenset(r for r, rc in enumerate(rank_row_counts) if int(rc) == 0) if explicit_ragged else frozenset()
     )
@@ -2021,18 +2030,17 @@ def solve_mixed_stratum_tp_plan(
     op_chain: Sequence[tuple[Any, str]] = (),
     max_wire_kl: float = 0.01,
     elem_bytes: int = 2,
+    wire_expr: CodecExpr | None = None,
 ) -> StratumPlacementPlan:
-    """Exact DP partitioning ``W`` ranks into disjoint subgroups across mixed homomorphic/non-homomorphic strata.
+    """Compare uniform TP to contiguous rank groups over disjoint K intervals.
 
-    Solves e.g. 12 Mac Minis partitioned ``9 + 3`` across a ``BlockSplitSum`` matmul where the
-    non-homomorphic high-precision outlier stratum runs on one subgroup (uncompressed BF16 wire)
-    and the homomorphic FWHT64 bulk stratum runs on the complementary subgroup (compressed wire +
-    streaming reduction), comparing against uniform TP across all ``W`` ranks.
+    Additive planes share their interval's source coordinates and assignment.
+    The rank-count DP minimizes the maximum subgroup time for a fixed ring.
     """
     from .codec_algebra import (
-        HomomorphismClass, codec_expr_structure, codec_expr_tag,
-        effective_bpe, price_chain_homomorphic_flow, select_by_cost_vector,
-        solve_compositional_codec_dp, term_homomorphic_classes,
+        BlockSplitSum, codec_expr_structure, codec_expr_tag, is_homomorphic_for_monoid,
+        resolve_k_axis_block_split_strata,
+        select_by_cost_vector, solve_compositional_codec_dp,
     )
     ws, pn = len(participants), tuple(int(p.node_id) for p in participants)
     arches = {**dict(getattr(fabric, "node_arches", None) or {}), **({int(kk): vv for kk, vv in node_arches.items()} if node_arches else {})}
@@ -2044,52 +2052,62 @@ def solve_mixed_stratum_tp_plan(
         raise ValueError(f"solve_mixed_stratum_tp_plan requires at least one link in InterconnectFabric {fabric.fabric_id!r}")
     link_bw = max(0.1, sum(float(lk.effective_bw_gbs()) for lk in inter_lks) / len(inter_lks))
     link_lat = max(float(lk.latency_us) for lk in inter_lks)
-    cls_list = term_homomorphic_classes(expr, "c0_sum", total_width=max(1, int(k)))
-    # Group terms by interval strata (keep distinct interval strata; if single interval, single group)
-    interval_terms = [(t, c) for t, c in cls_list if t.support_kind == "interval" and t.width > 0]
-    if not interval_terms:
-        interval_terms = list(cls_list[:1])
-    S = len(interval_terms)
+    unwrapped = expr.unwrap_transforms()
+    core = unwrapped.core
+    perm = core.k_permutation(k) if isinstance(core, BlockSplitSum) else ()
+    intervals = resolve_k_axis_block_split_strata(core, k)
+    if intervals:
+        names = tuple(st.name for st in core.strata if st.width > 0)
+    else:
+        names, intervals = ("main",), ((0, k, core),)
+    S = len(intervals)
     out_elems = max(64, int(m) * int(n))
 
-    wlink = DirectedLink(0, 1, 1, link_bw, link_lat)
-    _link_fr = solve_compositional_codec_dp(wlink, depth_L=1, m=1, n=out_elems, k=64, op_chain=op_chain or None)
+    if wire_expr is None:
+        wlink = DirectedLink(0, 1, 1, link_bw, link_lat)
+        frontier = solve_compositional_codec_dp(wlink, node=ref_arch, depth_L=1, m=1, n=out_elems,
+                                                k=64, op_chain=op_chain or None)
+        feas = [pt for pt in frontier if pt.kl <= max_wire_kl + 1e-12
+                and not codec_expr_structure(pt.expr).requires_aot
+                and is_homomorphic_for_monoid(pt.expr, "c0_sum")]
+        if feas:
+            wire_expr = select_by_cost_vector(feas, lambda pt: (pt.time_us, pt.kl, pt.bpe)).expr
+    uni_wc, uni_wr = ((codec_expr_tag(wire_expr), max(0.25, effective_bpe(wire_expr) / 8.0))
+                      if wire_expr is not None else ("fp32" if elem_bytes == 4 else "bf16", float(elem_bytes)))
+    stratum_meta: list[tuple[str, int, CodecExpr, bool, CodecStructure]] = []
+    for name, (_, width, codec) in zip(names, intervals, strict=True):
+        for wrap in reversed(unwrapped.outer_to_inner):
+            codec = replace(wrap, inner=codec)
+        is_hom = is_homomorphic_for_monoid(codec, "c0_sum")
+        stratum_meta.append((name, width, codec, is_hom, codec_expr_structure(codec)))
 
-    stratum_meta: list[tuple[str, int, Any, bool, str, float, CodecStructure]] = []
-    for t, hcls in interval_terms:
-        is_hom = bool(t.is_hadamard or hcls == HomomorphismClass.FRAME_EQUIVARIANT)
-        kl_cap = float(max_wire_kl) if (is_hom and max_wire_kl > 0.0) else 1e-4
-        feas = [pt for pt in _link_fr if float(pt.kl) <= kl_cap + 1e-12 and not codec_expr_structure(pt.expr).requires_aot]
-        chosen = select_by_cost_vector(
-            feas or _link_fr,
-            lambda pt: (float(pt.time_us), float(pt.kl), float(pt.bpe)),
-        )
-        wc_s, wr_s = codec_expr_tag(chosen.expr), max(0.25, float(chosen.bpe) / 8.0)
-        stratum_meta.append((t.name, int(t.width), t.codec, is_hom, wc_s, wr_s, codec_expr_structure(t.codec)))
+    @lru_cache(None)
+    def local_cost(i, nid, count):
+        _, width, codec, _, structure = stratum_meta[i]
+        return derive_local_linear_cost(arches.get(nid, ref_arch), structure, m, n,
+                                        math.ceil(width / count),
+                                        basis_hoisted=bool(codec.unwrap_transforms().ortho_bases)).time_us
 
-    # Evaluate uniform baseline: all W ranks run every stratum sequentially and reduce over W ranks
-    uni_comp = sum(
-        derive_local_linear_cost(ref_arch, st_s, int(m), int(n), max(1, int(math.ceil(kw / max(1, ws)))), basis_hoisted=is_h).time_us
-        for _, kw, _, is_h, _, _, st_s in stratum_meta
-    )
-    if any(not is_h for _, _, _, is_h, _, _, _ in stratum_meta):
-        _uni_pt = select_by_cost_vector(_link_fr, lambda pt: (float(pt.kl), float(pt.time_us), float(pt.bpe)))
-        uni_wc, uni_wr = codec_expr_tag(_uni_pt.expr), max(0.25, float(_uni_pt.bpe) / 8.0)
-    else:
-        uni_wc, uni_wr = stratum_meta[0][4], stratum_meta[0][5]
+    def assignment(i, ids, wire, compute, comm, plan):
+        name, width, codec, hom, *_ = stratum_meta[i]
+        start = intervals[i][0]
+        return StratumRankAssignment(name, width, codec.label(), hom, ids, wire, compute,
+                                     comm, compute + comm, plan, codec, start, perm[start:start + width])
+
+    uni_comp = max(sum(local_cost(i, nid, ws) for i in range(S)) for nid in pn)
     uni_cplan = solve_collective_execution_plan(
         rows=int(m), cols=int(n), elem_bytes=elem_bytes, wire_ratio=uni_wr, is_packed_wire=is_compressed_wire_codec(uni_wc),
         grid_row=max(1, (int(m) + 31) // 32), producer_compute_us=uni_comp, fabric=fabric, participants=participants,
-        node_arches=arches, dma_caps=dma_caps, collective_kind="allreduce", wire_codec=uni_wc,
+        node_arches=arches, dma_caps=dma_caps, collective_kind="allreduce", wire_codec=uni_wc, wire_codec_expr=wire_expr,
     ) if ws >= 2 else None
     uni_us = float(uni_cplan.est_us) if uni_cplan is not None else uni_comp
-    if op_chain and any(is_h for _, _, _, is_h, _, _, _ in stratum_meta) and uni_wc == "bf16":
-        uni_us += price_chain_homomorphic_flow(expr, op_chain, node_arch=ref_arch, num_elems=out_elems, link_gbs=link_bw, total_width=max(1, int(k))).premature_decode_penalty_us
-
     if S <= 1 or ws < S:
-        nm, kw, tc, is_h, wc_s, _, _ = stratum_meta[0]
-        a0 = StratumRankAssignment(nm, kw, tc.label(), is_h, pn, wc_s, round(uni_comp, 4), round(max(0.0, uni_us - uni_comp), 4), round(uni_us, 4), uni_cplan)
-        return StratumPlacementPlan((a0,), 0.0, round(uni_us, 4), round(uni_us, 4), False, 1.0, ws)
+        # All ranks evaluate all strata, then share a single reduction.
+        slowest = max(pn, key=lambda nid: sum(local_cost(i, nid, ws) for i in range(S)))
+        uniform = tuple(assignment(i, pn, uni_wc, local_cost(i, slowest, ws),
+                                   max(0.0, uni_us - uni_comp) if i == S-1 else 0.0,
+                                   uni_cplan if i == S-1 else None) for i in range(S))
+        return StratumPlacementPlan(uniform, 0.0, round(uni_us, 4), round(uni_us, 4), False, 1.0, ws)
 
     # Order participants along fabric ring so contiguous slices minimize cut hops
     perm_nids, _ = solve_fabric_rank_permutation(fabric, participants)
@@ -2099,21 +2117,19 @@ def solve_mixed_stratum_tp_plan(
     # Exact DP over (stratum_idx, ranks_used) minimizing max_s (stratum_total_us)
     # dp[(s, used)] = (makespan_us, tuple of (r_start, r_cnt, StratumRankAssignment))
     def _eval_slice(s_idx: int, r0: int, r_cnt: int) -> StratumRankAssignment:
-        nm, kw, tc, is_h, wc_s, wr_s, st_s = stratum_meta[s_idx]
         sub_p = ordered_p[r0 : r0 + r_cnt]
         sub_nids = tuple(int(p.node_id) for p in sub_p)
-        k_local = max(1, int(math.ceil(float(kw) / float(r_cnt))))
-        c_us = max(derive_local_linear_cost(arches.get(nid, ref_arch), st_s, int(m), int(n), k_local, basis_hoisted=is_h).time_us for nid in sub_nids)
+        c_us = max(local_cost(s_idx, nid, r_cnt) for nid in sub_nids)
         if r_cnt >= 2:
             cplan = solve_collective_execution_plan(
-                rows=int(m), cols=int(n), elem_bytes=elem_bytes, wire_ratio=wr_s, is_packed_wire=is_compressed_wire_codec(wc_s),
+                rows=int(m), cols=int(n), elem_bytes=elem_bytes, wire_ratio=uni_wr, is_packed_wire=is_compressed_wire_codec(uni_wc),
                 grid_row=max(1, (int(m) + 31) // 32), producer_compute_us=c_us, fabric=fabric, participants=sub_p,
-                node_arches=arches, dma_caps=dma_caps, collective_kind="allreduce", wire_codec=wc_s,
+                node_arches=arches, dma_caps=dma_caps, collective_kind="allreduce", wire_codec=uni_wc, wire_codec_expr=wire_expr,
             )
-            tot_s, comm_s = float(cplan.est_us), max(0.0, float(cplan.est_us) - c_us)
+            comm_s = max(0.0, float(cplan.est_us) - c_us)
         else:
-            cplan, tot_s, comm_s = None, c_us, 0.0
-        return StratumRankAssignment(nm, kw, tc.label(), is_h, sub_nids, wc_s, round(c_us, 4), round(comm_s, 4), round(tot_s, 4), cplan)
+            cplan, comm_s = None, 0.0
+        return assignment(s_idx, sub_nids, uni_wc, c_us, comm_s, cplan)
 
     dp: dict[tuple[int, int], tuple[float, tuple[StratumRankAssignment, ...]]] = {(0, 0): (0.0, ())}
     for s_i in range(S):
@@ -2130,9 +2146,8 @@ def solve_mixed_stratum_tp_plan(
         dp = nxt_dp
 
     best_ms, best_asgn = dp[(S, ws)]
-    # Cross-subgroup final merge cost: S-1 inter-group reductions over the leaders (using compressed wire if homomorphic!)
-    merge_wr = min(a.wire_codec == "bf16" and float(elem_bytes) or max(0.25, effective_bpe(stratum_meta[i][2]) / 8.0) for i, a in enumerate(best_asgn))
-    merge_bytes = float(out_elems) * float(merge_wr)
+    # Leaders exchange partial outputs in a common wire representation.
+    merge_bytes = float(out_elems) * uni_wr
     merge_us = (link_lat + (merge_bytes / (link_bw * 1e3))) * float(max(0, S - 1))
     part_us = best_ms + merge_us
     use_part = part_us < uni_us - 1e-6
@@ -2157,9 +2172,9 @@ def solve_stage_participant_subset(
     is_packed_wire: bool = False,
     grain: int = 64,
 ) -> StageParticipantSubsetPlan:
-    """Exact makespan minimization over legal participant subsets S <= V_legal(op) with s_r in Z_>=0."""
+    """Compare candidate participant subsets using integral K shards and arrival times."""
     from .codec_algebra import codec_expr_structure
-    from .hardware_model import allocate_heterogeneous_blocks_minmax, node_supports_codec_expr
+    from .hardware_model import node_supports_codec_expr
 
     ws = len(participants)
     pn = tuple(int(p.node_id) for p in participants)
@@ -2167,12 +2182,15 @@ def solve_stage_participant_subset(
         return StageParticipantSubsetPlan(pn, (), (1 if ws == 1 else 0), (max(1, int(k)),) if ws == 1 else (), 0.0, 0.0, 0.0, 0.0, 1.0)
     arches = {**dict(getattr(fabric, "node_arches", None) or {}), **({int(kk): v for kk, v in node_arches.items()} if node_arches else {})}
     if not any(nid in arches for nid in pn):
-        return StageParticipantSubsetPlan(pn, (), (1 << ws) - 1, tuple([max(1, int(k) // ws)] * ws), 0.0, 0.0, 0.0, 0.0, 1.0)
+        q, rem = divmod(int(k), ws)
+        extents = tuple(q + (r < rem) for r in range(ws))
+        count = min(ws, int(k))
+        return StageParticipantSubsetPlan(pn[:count], pn[count:], (1 << count) - 1, extents, 0.0, 0.0, 0.0, 0.0, 1.0)
     ref_arch = next(arches[nid] for nid in pn if nid in arches)
     c_struct = codec_expr_structure(codec_expr) if codec_expr is not None else CodecStructure(bpe_payload=16.0)
-    g = max(1, int(grain))
-    split_extent = max(g, int(k))
-    tot_grains = max(1, split_extent // g)
+    g = math.gcd(int(k), max(1, int(grain)))
+    split_extent = int(k)
+    tot_grains = split_extent // g
     probe_ext = max(g, split_extent // max(1, ws))
 
     link_bw_by_nid: dict[int, float] = {}

@@ -3634,48 +3634,32 @@ def _solve_collective_plans_into_ledger(
                 cand_exprs_c.append(dp_ex)
         if not cand_exprs_c:
             cand_exprs_c.append(st_in.codec if _coll_codec_legal(st_in.codec) else ATOM_WIRE_BF16)
-        dedup_cands: list[tuple[str, CodecExpr]] = []
-        _seen_ct: set[str] = set()
-        for cx in cand_exprs_c:
-            ct = codec_expr_tag(cx)
-            if ct not in _seen_ct:
-                _seen_ct.add(ct)
-                dedup_cands.append((ct, cx))
+        dedup_cands = [(codec_expr_tag(cx), cx) for cx in dict.fromkeys(cand_exprs_c)]
         dram_bw_c = _eff_dram_bytes_per_us(node)
-        stage_sub_plan = None
-        active_parts = eff_parts
+        placements = {}
         if len(eff_parts) >= 2 and peer_arches and (prod_is_contract or "global_k" in ma or (prod_op is not None and prod_op.op_kind == "transfer")):
             from .fabric_flow_ir import solve_stage_participant_subset
-            prod_sub_plan = None
-            if prod_op is not None and prod_op.op_kind == "transfer":
-                prod_grp = str(dict(prod_op.attrs).get("group", "tp"))
-                cur_grp = str(ma.get("group", "tp"))
-                if prod_grp == cur_grp:
-                    prod_sub_plan = ledger.get("stage_participant_subset", prod_op.op_id)
-            if prod_sub_plan is not None:
-                stage_sub_plan = prod_sub_plan
-            else:
-                p_wc = getattr(prod_op.tile_program, "weight_codec", None) if (prod_op is not None and prod_op.tile_program is not None) else None
-                p_k = max(64, int(ma.get("global_k", 0) or (int(prod_op.tile_program.k) if (prod_op is not None and prod_op.tile_program is not None and int(prod_op.tile_program.k) > 0) else int(cols))))
-                sub_wc_lbl, sub_wce = min(dedup_cands, key=lambda kv: float(effective_bpe(kv[1])))
-                sub_is_comp = is_compressed_wire_codec(sub_wc_lbl)
-                sub_wr = max(0.25, float(effective_bpe(sub_wce)) / 8.0)
-                sub_pk = True if sub_is_comp else False
-                stage_sub_plan = solve_stage_participant_subset(
+            inherited = None
+            if prod_op is not None and prod_op.op_kind == "transfer" and dict(prod_op.attrs).get("group", "tp") == ma.get("group", "tp"):
+                inherited = ledger.get("stage_participant_subset", prod_op.op_id)
+            p_wc = prod_op.tile_program.weight_codec if prod_op is not None and prod_op.tile_program else None
+            p_k = max(64, int(ma.get("global_k", 0) or (prod_op.tile_program.k if prod_op and prod_op.tile_program else 0) or cols))
+            for tag, cx in dedup_cands:
+                subset = inherited or solve_stage_participant_subset(
                     codec_expr=p_wc, m=max(1, int(rows)), n=max(1, int(cols)), k=p_k,
                     fabric=eff_fab, participants=eff_parts, node_arches=peer_arches, dma_caps=eff_caps,
-                    elem_bytes=elem_b, collective_kind=ck, wire_codec=sub_wc_lbl, wire_ratio=sub_wr, is_packed_wire=sub_pk,
+                    elem_bytes=elem_b, collective_kind=ck, wire_codec=tag,
+                    wire_ratio=max(0.25, float(effective_bpe(cx)) / 8.0), is_packed_wire=is_compressed_wire_codec(tag),
                 )
-            act_set = set(stage_sub_plan.active_participants)
-            if act_set and len(act_set) < len(eff_parts):
-                active_parts = tuple(p for p in eff_parts if int(p.node_id) in act_set)
-            ledger = ledger.with_property("stage_participant_subset", op.op_id, stage_sub_plan, producer="fabric_flow_ir.solve_stage_participant_subset", consumer_scope=SCOPE_EXECUTION_BACKEND, allow_refine=True)
+                selected = set(subset.active_participants)
+                placements[cx] = subset, tuple(p for p in eff_parts if p.node_id in selected) or eff_parts
         best_cexec, best_wc, best_fused, best_prod_plan, best_key = None, dedup_cands[0][0], False, (prod_op.plan if prod_op is not None else None), (float("inf"), float("inf"))
         sram_cap_c = int(node.primary_cu.usable_sram_bytes)
         inf_link_c = DirectedLink(0, 1, 1, 1e9, 0.0)
         for p_plan, p_us, p_tm, p_tn, p_grow, p_gcol in prod_cands:
             p_can_fused_had = bool(has_fused_prod and (cols % 64) == 0 and (p_tn % 64) == 0 and (p_tm * p_tn * 2 + (p_tm + p_tn) * 4 <= sram_cap_c))
             for cand_wc, c_wce in dedup_cands:
+                stage_sub_plan, active_parts = placements.get(c_wce, (None, eff_parts))
                 c_is_comp = is_compressed_wire_codec(cand_wc)
                 c_leaf = _codec_leaf(c_wce)
                 c_is_float_unpacked = isinstance(c_leaf, CodecAtom) and c_leaf.kind in (AtomKind.BF16, AtomKind.FP32)
@@ -3703,8 +3687,13 @@ def _solve_collective_plans_into_ledger(
                         t_codec_us = max(0.0, t_codec_us - float(node.launch_alpha_us) - (2.0 * float(shard_el) * 2.0) / dram_bw_c)
                 ep_credit = ep_fusion_save_us if (not c_is_comp and cand_wc in ("bf16", "fp32")) else 0.0
                 cand_key = (max(0.0, float(cand_plan.est_us) + t_codec_us - ep_credit), c_kl)
-                if cand_key < (best_key[0] - 1e-9, best_key[1]): best_key, best_cexec, best_wc, best_fused, best_prod_plan = cand_key, cand_plan, cand_wc, c_fused, p_plan
+                if cand_key < (best_key[0] - 1e-9, best_key[1]):
+                    best_key, best_cexec, best_wc, best_fused, best_prod_plan = cand_key, cand_plan, cand_wc, c_fused, p_plan
+                    best_expr = c_wce
         assert best_cexec is not None
+        stage_sub_plan, active_parts = placements.get(best_expr, (None, eff_parts))
+        if stage_sub_plan is not None:
+            ledger = ledger.with_property("stage_participant_subset", op.op_id, stage_sub_plan, producer="fabric_flow_ir.solve_stage_participant_subset", consumer_scope=SCOPE_EXECUTION_BACKEND, allow_refine=True)
         if has_fused_prod and prod_op is not None and prod_idx is not None and best_prod_plan is not None and best_prod_plan != prod_op.plan:
             new_ptp = dc_replace(prod_op.tile_program, selected_plan=best_prod_plan) if prod_op.tile_program is not None else None
             prod_op = dc_replace(prod_op, tile_program=new_ptp, plan=best_prod_plan, lowering_isa=best_prod_plan.lowering_isa, est_us=float(best_prod_plan.est_us))
@@ -3714,9 +3703,15 @@ def _solve_collective_plans_into_ledger(
         xfer_meta[op.op_id] = (ck, len(cexec.stages), best_wc)
         ledger = ledger.with_property("collective_execution", op.op_id, cexec, producer="fabric_flow_ir.solve_collective_execution_plan", consumer_scope=SCOPE_EXECUTION_BACKEND, derived_from=(("crossing_transport", op.op_id),) if used_up_cplan else (), allow_refine=True)
         ledger = ledger.with_property("wire_codec", op.op_id, best_wc, producer="graph_lowering_dp._solve_collective_plans_into_ledger", consumer_scope=SCOPE_EXECUTION_BACKEND, derived_from=(("collective_execution", op.op_id),), allow_refine=True)
-        if prod_op is not None and prod_op.tile_program is not None and isinstance(pwc_ex := getattr(prod_op.tile_program, "weight_codec", None), BlockSplitSum) and len(eff_parts) >= 2:
+        pwc_ex = prod_op.tile_program.weight_codec if prod_op is not None and prod_op.tile_program else None
+        if (ck == "allreduce" and mk_str == "c0_sum" and len(active_parts) >= 2
+                and isinstance(pwc_ex, CodecExpr) and isinstance(pwc_ex.unwrap_transforms().core, BlockSplitSum)):
             from .fabric_flow_ir import solve_mixed_stratum_tp_plan
-            sp_plan = solve_mixed_stratum_tp_plan(pwc_ex, m=rows, n=cols, k=max(64, int(prod_op.tile_program.k)), fabric=eff_fab, participants=eff_parts, node_arches=peer_arches, dma_caps=eff_caps, max_wire_kl=max_wire_kl, elem_bytes=elem_b)
+            sp_plan = solve_mixed_stratum_tp_plan(
+                pwc_ex, m=rows, n=cols, k=int(prod_op.tile_program.k), fabric=eff_fab,
+                participants=active_parts, node_arches=peer_arches, dma_caps=eff_caps,
+                max_wire_kl=max_wire_kl, elem_bytes=elem_b, wire_expr=best_expr,
+            )
             ledger = ledger.with_property("mixed_stratum_tp_plan", op.op_id, sp_plan, producer="fabric_flow_ir.solve_mixed_stratum_tp_plan", consumer_scope=SCOPE_EXECUTION_BACKEND, derived_from=(("collective_execution", op.op_id),), allow_refine=True)
         if best_fused and prod_op is not None and cexec.stages and (len(cexec.stages) == 1 or (int(cexec.stages[0].tx_row_offset) == 0 and int(cexec.stages[0].shard_bytes) == in_b)):
             st0_ax = str(getattr(cexec.stages[0], "strip_axis", "row") or "row")
