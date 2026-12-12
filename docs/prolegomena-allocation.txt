@@ -444,3 +444,95 @@ Real-plane reduction
   Record the realized allocation and error against that same value.
   Calling the standalone encoder on every edge would add work and
   could change the numerical program after error accounting.
+
+Recovery record    2026-12-11
+
+  The graph now carries static allocation options. For each candidate
+  the graph DP accounts for the representation, tile, producer work,
+  fusion and consumer demand together. Shared conversions have a cost
+  once per reusable result. The selector takes a feasible witness from
+  the resulting frontier. The separate waterfilling query above remains
+  available on demand. It does not implement dynamic allocation for
+  graph edges.
+
+  On two Gemma projection branches with distinct activation buffers
+  (512 by 1536, output width 256), the sum of relative RMSE estimates
+  constrained the two modulus counts as follows in one local run.
+
+      cap         selected counts
+      0.008          3   3
+      0.006          4   3
+      0.0045         4   4
+
+  Sharing the input at 0.006 changed the choice to 4 and 4. The
+  objective includes the cost of producing a second encoding. These
+  observations use BF16 inputs and the calibration available at the
+  time. They do not establish an SNR bound for arbitrary descendants.
+
+  Remaining work includes pricing the collective geometry and scratch
+  allocation alternatives that can still replace a tile after selection,
+  and bringing inserted conversion kernels into the same optimization.
+
+Source casts and numerical range
+
+  The FX source records provenance. A numerical cast in that source
+  contributes no rounding step, storage constraint or output precision
+  requirement. Alias it to its operand before constructing candidates.
+  Recompute downstream numerical annotations without the cast. Physical
+  conversions required by a selected encoding belong to that witness.
+  A reinterpretation of bits requires separate semantics.
+
+  fx_lower._numerical_projection implements this for recognized cast
+  nodes. A BF16 input passing through double, ReLU, addition of 0.125,
+  half and float produced the same Metal answer as ReLU and addition
+  alone. A pure cast chain needed zero dispatches. Propagating operand
+  dtype through metadata is still an approximation for mixed operations
+  with their own result domains.
+
+  Record exponent support separately from precision and distortion.
+  If a comparison depends on a tiny nonzero value, a budget for small
+  average squared error cannot justify rounding that value to zero.
+  Once an input has underflowed, its original exponent is unavailable.
+  Accept parts before narrowing at the input boundary.
+
+  ScaledTiles stores FP32 significands and two 32-bit words per tile.
+  A tile spanning more than 252 binary exponents adds one signed
+  exponent per lane. Comparison orders signs, normalized exponents and
+  significands, reversing magnitude order for negatives. It never
+  aligns operands by constructing an integer as wide as the gap.
+  This supplies wide exponent range with ordinary significand precision.
+  The current implementation handles finite parts, multiplication and
+  comparison. Graph-wide selection and propagation through contractions,
+  reductions and other operations remain open.
+
+  On Metal, 262144 lanes with half the width-64 tiles spilling occupied
+  1605632 bytes per such operand at both ±300 and ±300000 offsets.
+  Synchronized comparison medians were 174 and 169 microseconds.
+  Both agreed with host ordering. This measures comparison alone.
+
+  A different bound applies to symmetric Ozaki quantization. With
+  normalized lane and peak significands m and p, digit limit L of b
+  bits and exponent gap g, the unsigned unrounded digit is
+
+      |m / p| L 2^(-g) < 2^(b+1-g).
+
+  For g at least b+2, rounding to nearest gives zero. Clamping the
+  shift at b+2 preserves that result. For b at most 23 and FP32
+  inputs the denominator then needs at most 49 bits. The argument
+  depends on the chosen quantizer. It gives no permission to discard
+  lanes before a comparison or to ignore an affine offset.
+
+  Five host packings of 24576 Gemma-derived values including zero and
+  extreme blocks, four moduli, 11 mantissa bits and block width 128
+  gave median times in milliseconds of 10.52 before and 1.29 after for
+  one channel, 9.45 before and 1.49 after for two. Reconstructions,
+  packed residues and scale metadata matched. Affine and wider digit
+  paths still have arbitrary-integer fallbacks.
+
+  Page 9 motivates a separate experiment. For a real function with a
+  suitable analytic continuation the imaginary coordinate of f(x+i h)
+  is h f'(x) + O(h^3). Losing that coordinate can destroy the derivative
+  while scarcely changing total signal energy. Measure derivative error
+  and cost as h shrinks, retaining phase support across every operation.
+  The diagram alone establishes neither the measured accuracy claim
+  nor which implementation, if any, achieved it.
