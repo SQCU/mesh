@@ -1752,46 +1752,49 @@ def _nax_product_work(
     ts: CodecTransducerSpec, product: TransducerProduct, node: NodeArch, m: int, n: int, exchange: bool,
     m_tiles: int, n_tiles: int, batch: int,
 ) -> _NaxProductWork:
+    a, w = ts.strata[product.a_stratum], ts.strata[product.w_stratum]
+    operand = HwOperand.BF16 if a.stratum_kind == "bf16" else HwOperand.I8
+    return _product_cost(operand, node.primary_cu.mma_for(operand).tile_k, a.k_len,
+                         a.scale_block_k or w.scale_block_k or a.k_len, product.radix_spec,
+                         a.ozaki_spec.moduli if a.ozaki_spec else (), bool(a.ozaki_spec),
+                         bool(w.gain_stream), 1 if product.a_stratum != product.w_stratum else _nax_scale_planes(a),
+                         _nax_scale_bytes(w, product.w_coarse), m, n, exchange, m_tiles, n_tiles, batch)
+
+
+@lru_cache(maxsize=8192)
+def _product_cost(operand, tile_k, k, block_k, radix, moduli, ozaki, gain, planes, scale_bytes,
+                  m, n, exchange, m_tiles, n_tiles, batch) -> _NaxProductWork:
     from .air_stratum_gemm import reconstruction_op_counts, stratum_radix_window
 
-    a, w = (ts.strata[i] for i in (product.a_stratum, product.w_stratum))
-    radix = product.radix_spec
-    ozaki = a.ozaki_spec
     rp, cp = (radix.row_pack, radix.col_pack) if radix else (1, 1)
-    operand = HwOperand.BF16 if a.stratum_kind == "bf16" else HwOperand.I8
-    mma = node.primary_cu.mma_for(operand)
-    k = a.k_len
-    block_k = a.scale_block_k or w.scale_block_k or k
     step = min(block_k, stratum_radix_window(radix)) if radix else block_k
     full_blocks, tail_block = divmod(k, block_k)
     steps_per_block, last_step = divmod(block_k, step)
     tail_steps, tail_step = divmod(tail_block, step)
     full_steps = full_blocks * steps_per_block + tail_steps
     windows = full_steps + full_blocks * bool(last_step) + bool(tail_step)
-    physical_k = mma.tile_k * (
-        full_steps * math.ceil(step / mma.tile_k)
-        + full_blocks * math.ceil(last_step / mma.tile_k)
-        + math.ceil(tail_step / mma.tile_k)
+    physical_k = tile_k * (
+        full_steps * math.ceil(step / tile_k)
+        + full_blocks * math.ceil(last_step / tile_k)
+        + math.ceil(tail_step / tile_k)
     )
-    moduli = ozaki.moduli if ozaki else ()
     passes = len(moduli) if moduli else 1
     data_bytes = 2 if operand is HwOperand.BF16 else 1
     a_bytes = math.ceil(m / rp) * k * passes * data_bytes
     w_bytes = math.ceil(n / cp) * k * passes * data_bytes
     if operand is HwOperand.BF16:
         cells = m * n * windows
-        fold_ops = cells * (bool(w.gain_stream) + bool(exchange or w.gain_stream))
+        fold_ops = cells * (bool(gain) + bool(exchange or gain))
         return _NaxProductWork(operand, exchange, rp, cp, physical_k, passes, windows,
                                2 * windows * exchange, 0, fold_ops, 8 * cells * exchange, a_bytes, w_bytes)
 
-    planes = 1 if product.a_stratum != product.w_stratum else _nax_scale_planes(a)
     scale_values = (full_blocks + bool(tail_block)) * planes
     a_bytes += m * scale_values * 4
-    w_bytes += n * scale_values * _nax_scale_bytes(w, product.w_coarse)
+    w_bytes += n * scale_values * scale_bytes
     int_fold, float_fold = reconstruction_op_counts(radix, moduli)
     packed_cells = math.ceil(m / rp) * math.ceil(n / cp) * windows
     cells = m * n * windows
-    float_ops = packed_cells * float_fold + cells * (2 * planes + 1 + (not ozaki) + bool(w.gain_stream))
+    float_ops = packed_cells * float_fold + cells * (2 * planes + 1 + (not ozaki) + bool(gain))
     groups = math.ceil((full_blocks + bool(tail_block)) / batch)
     barriers = groups + (2 * windows if exchange else groups)
     scratch_bytes = 4 * (scale_values * (m * n_tiles + n * m_tiles) + (2 * planes + 2 * exchange) * cells)

@@ -8,6 +8,7 @@ Executes pre-solved graphs through ONE ``MTLCommandBuffer`` per step with
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 import ctypes
@@ -628,6 +629,8 @@ class MetalDevice:
         self._mesh0_extent_res: tuple[Any, int] | None = None
         self._mesh0_extent_va_buf: MetalBuffer | None = None
         self._extra_queues: dict[int, int] = {}
+        self._pipeline_lock = threading.RLock()
+        self._pipeline_sets: OrderedDict[tuple, tuple[_MetalHandle, dict[str, MetalPipeline]]] = OrderedDict()
         self._icb_ctrl_pipes: dict[str, dict[str, MetalPipeline]] = {}
 
     @property
@@ -722,7 +725,23 @@ class MetalDevice:
     def compile_metallib_pipelines(self, metallib_bytes: bytes, kernel_names: Sequence[str], *, target_arch: str | None = None, ir_hash: str | None = None, toolchain_hash: str = "metal_air_v4") -> dict[str, MetalPipeline]:
         if not metallib_bytes:
             raise ValueError("Empty metallib_bytes")
-        blob = self._artifact_cache.get_or_build(ArtifactKey(target_arch or self.name or "apple_metal", ir_hash or sha256_hex(metallib_bytes), toolchain_hash, "metallib", ".metallib"), lambda: bytes(metallib_bytes))
+        digest = sha256_hex(metallib_bytes)
+        arch = target_arch or self.name or "apple_metal"
+        names = tuple(dict.fromkeys(kernel_names))
+        key = (arch, toolchain_hash, digest, names)
+        with self._pipeline_lock:
+            if key not in self._pipeline_sets:
+                artifact = ArtifactKey(arch, digest, toolchain_hash, "metallib", ".metallib")
+                blob = self._artifact_cache.get_or_build(artifact, lambda: bytes(metallib_bytes))
+                self._pipeline_sets[key] = self._compile_pipeline_set(blob, names)
+                if len(self._pipeline_sets) > 64:
+                    self._pipeline_sets.popitem(last=False)
+            self._pipeline_sets.move_to_end(key)
+            _, cached = self._pipeline_sets[key]
+            return {name: MetalPipeline(self._rt.retain(p.handle), name, p.max_threads_per_tg, p.simd_width)
+                    for name, p in cached.items()}
+
+    def _compile_pipeline_set(self, blob: bytes, kernel_names: tuple[str, ...]) -> tuple[_MetalHandle, dict[str, MetalPipeline]]:
         with self._rt.autorelease_pool():
             ddata, err = _req(self._rt.create_dispatch_data(blob), "dispatch_data_create failed"), ctypes.c_void_p(0)
             try:
@@ -730,6 +749,7 @@ class MetalDevice:
             finally:
                 self._rt._dd_release(ddata)
             _req(lib, f"newLibraryWithData:error: failed: {self._rt.nserror_to_str(int(err.value or 0))}")
+            library = _MetalHandle(lib)
             pipes: dict[str, MetalPipeline] = {}
             native_lib = _load_metal_graph_exec_lib()
             try:
@@ -754,9 +774,7 @@ class MetalDevice:
                 for p in pipes.values():
                     p.close()
                 raise
-            finally:
-                self._rt.release(lib)
-            return pipes
+            return library, pipes
 
     def icb_control_pipelines(self, cap: Any = None) -> dict[str, MetalPipeline]:
         key = cap.key if cap is not None else "metal4_icb_control"
@@ -792,6 +810,8 @@ class MetalDevice:
             for p in pm.values():
                 p.close()
         self._icb_ctrl_pipes.clear()
+        with self._pipeline_lock:
+            self._pipeline_sets.clear()
         for qh in self._extra_queues.values():
             if qh:
                 self._rt.release(qh)
