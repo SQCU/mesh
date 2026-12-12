@@ -1884,6 +1884,8 @@ def measure_nax_contraction_moments(
             torch.mps.empty_cache()
 
     def rel_mse(error_energy):
+        if not math.isfinite(error_energy):
+            raise ScaleRepresentabilityError("Nonfinite contraction error on calibration operands")
         error_energy = max(0.0, error_energy)
         return error_energy / signal_energy if signal_energy else (math.inf if error_energy else 0.0)
 
@@ -2063,6 +2065,8 @@ def measure_nax_contraction_moments(
         from itertools import accumulate
         rows = [[0] * (nb + 1)]
         for row in table.tolist():
+            if not all(map(math.isfinite, row)):
+                raise ScaleRepresentabilityError("Nonfinite contraction Gram on calibration operands")
             sums = accumulate(int(math.ldexp(v, 149)) for v in row)
             rows.append([0] + [x + y for x, y in zip(rows[-1][1:], sums)])
         return rows
@@ -2171,18 +2175,28 @@ def measure_nax_contraction_moments(
             else:
                 p = entry[2]
             return math.ldexp(p[j][s] - p[j][r] - p[i][s] + p[i][r], -149)
-        if key not in tables:
-            region = ((i*block, min(k, j*block)), (r*block, min(k, s*block)))
-            if key in planned:
-                region = tuple((min(a, c), max(b, d)) for (a, b), (c, d) in zip(region, planned[key]))
-            regions[key] = region
-            tables[key] = prefix(covariance(left, right, not identity, region))
-            release()
-        elif key in regions:
-            (a0, a1), (b0, b1) = regions[key]
-            if i*block < a0 or min(j*block, k) > a1 or r*block < b0 or min(s*block, k) > b1:
-                tables[key] = prefix(covariance(left, right, not identity))
-                del regions[key]
+        requested = ((i*block, min(k, j*block)), (r*block, min(k, s*block)))
+        existing = regions.get(key)
+        if key not in tables or (existing and any(
+            lo < start or hi > end for (lo, hi), (start, end) in zip(requested, existing)
+        )):
+            region = requested
+            for span in (existing, planned.get(key)):
+                if span:
+                    region = tuple((min(a, c), max(b, d)) for (a, b), (c, d) in zip(region, span))
+            try:
+                try:
+                    table = covariance(left, right, not identity, region)
+                except ScaleRepresentabilityError:
+                    # Intervening blocks of a shared rectangle may be
+                    # unrepresentable even when both requested spans fit.
+                    if region == requested:
+                        raise
+                    region = requested
+                    table = covariance(left, right, not identity, region)
+                tables[key] = prefix(table)
+                regions[key] = region
+            finally:
                 release()
         p = tables[left, right]
         return math.ldexp(p[j][s] - p[j][r] - p[i][s] + p[i][r], -149)

@@ -2350,6 +2350,20 @@ def synthesize_waterfilling_breakpoint_table(
     compositional polycodec solver ``solve_compositional_codec_dp`` for ``node_arch``
     (zero hardcoded or cherry-picked codec lists).
     """
+    args = (None if codec_pool is None else tuple(codec_pool), resolve_target_node(node_arch),
+            m, n, align_k, depth_L, temperature, resource_name, target_kl)
+    if tensor_moments is None and cost_fn is None and resource_fn is None:
+        return _static_breakpoints(*args)
+    return _build_breakpoints(*args, tensor_moments, cost_fn, resource_fn)
+
+
+@lru_cache(maxsize=128)
+def _static_breakpoints(*args):
+    return _build_breakpoints(*args, None, None, None)
+
+
+def _build_breakpoints(codec_pool, node_arch, m, n, align_k, depth_L, temperature, resource_name,
+                       target_kl, tensor_moments, cost_fn, resource_fn):
     node, ak = resolve_target_node(node_arch), max(1, int(align_k))
     eff_cost_fn = cost_fn or _default_codec_cost_vector
     if codec_pool is None:
@@ -3053,7 +3067,6 @@ def _solve_nax_contraction_frontier(
     # elimination does not apply to arbitrary pairs, where errors can cancel.
     ceiling = min((r for r, c in zip(resources, strata) if c in zero), default=math.inf)
     active = []
-    invalid = set()
     for i, c in enumerate(strata):
         if resources[i] > ceiling:
             continue
@@ -3062,7 +3075,7 @@ def _solve_nax_contraction_frontier(
                 blk_mse[c] = tm.contraction_blocks(c)
             active.append(i)
         except ScaleRepresentabilityError:
-            invalid.add(i)
+            continue
     distortion = tuple(zip(*(blk_mse[strata[i]] for i in active), strict=True))
     runs_set = {
         tuple((active[c], sum(1 for _ in run)) for c, run in groupby(assignment))
@@ -3076,7 +3089,6 @@ def _solve_nax_contraction_frontier(
         try:
             return math.sqrt(tm.measure_contraction_split(((start, length, strata[ci]),)))
         except ScaleRepresentabilityError:
-            invalid.add(ci)
             return math.inf
 
     scratch = {}
@@ -3157,14 +3169,15 @@ def _solve_nax_contraction_frontier(
         try:
             return tm.contraction_panel_norm(strata[i], start, length, True)
         except ScaleRepresentabilityError:
-            invalid.add(i)
-            return math.inf
+            return None
 
     # Orthogonal output restriction P is contractive. The same rows and
     # columns on both sides give ||H+L|| >= | ||PH|| - ||PL|| |.
     def candidate(hi, lo, width):
         if bounded and not fastest_split and tm.contraction_panel_norm:
-            return not infeasible(abs(projected(hi, 0, width) - projected(lo, width, k-width)))
+            h, l = projected(hi, 0, width), projected(lo, width, k-width)
+            if h is not None and l is not None:
+                return not infeasible(abs(h - l))
         return True
 
     def aligned_runs():
@@ -3174,7 +3187,7 @@ def _solve_nax_contraction_frontier(
         spans = {}
         for cut in range(1, nb):
             width = cut * block
-            legal = [i for i, alignment in enumerate(alignments) if width % alignment == 0 and i not in invalid]
+            legal = [i for i, alignment in enumerate(alignments) if width % alignment == 0]
             if len(legal) < 2:
                 continue
             heads = {i: minimum_work(i, width) for i in legal}
@@ -3182,11 +3195,14 @@ def _solve_nax_contraction_frontier(
             candidates = {}
             for hi, (ht, hb) in heads.items():
                 for lo, (lt, lb) in tails.items():
-                    if hi != lo and (hi, lo, width) not in seeded and not split_dominated(pair_bound(hi, lo, width, ht + lt), (hb + lb) / k, floor_kl):
-                        if candidate(hi, lo, width):
-                            candidates.setdefault(hi, set()).add(lo)
-                            spans[hi, 0] = max(spans.get((hi, 0), 0), width)
-                            spans[lo, 1] = max(spans.get((lo, 1), 0), k-width)
+                    if hi == lo or (hi, lo, width) in seeded:
+                        continue
+                    lower = pair_bound(hi, lo, width, ht + lt)
+                    if split_dominated(lower, (hb + lb) / k, floor_kl) or not candidate(hi, lo, width):
+                        continue
+                    candidates.setdefault(hi, set()).add(lo)
+                    spans[hi, 0] = max(spans.get((hi, 0), 0), width)
+                    spans[lo, 1] = max(spans.get((lo, 1), 0), k-width)
             pending.append((cut, width, candidates))
         for (i, tail), length in spans.items():
             norm(i, k-length if tail else 0, length)
@@ -3196,8 +3212,8 @@ def _solve_nax_contraction_frontier(
                 h = norm(hi, 0, width)
                 first = bisect_left(lows, (math.nextafter(h-max_rel_rmse, -math.inf),))
                 last = bisect_right(lows, (math.nextafter(h+max_rel_rmse, math.inf), len(strata)))
-                for _, lo in lows[first:last]:
-                    if lo in allowed and hi not in invalid and lo not in invalid:
+                for l, lo in lows[first:last]:
+                    if lo in allowed and math.isfinite(h) and math.isfinite(l):
                         yield ((hi, cut), (lo, nb - cut))
 
     splits = []
