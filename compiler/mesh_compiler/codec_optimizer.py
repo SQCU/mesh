@@ -1896,7 +1896,10 @@ def measure_nax_contraction_moments(
     import mmap
     from functools import lru_cache
 
-    backing = tempfile.TemporaryFile(buffering=0)
+    @cache
+    def backing():
+        return tempfile.TemporaryFile(buffering=0)
+
     offsets = {}
     cursor = 0
     window = workspace * 4
@@ -1904,15 +1907,15 @@ def measure_nax_contraction_moments(
 
     @lru_cache(maxsize=4)
     def pages(base, length):
-        return mmap.mmap(backing.fileno(), length, access=mmap.ACCESS_WRITE, offset=base)
+        return mmap.mmap(backing().fileno(), length, access=mmap.ACCESS_WRITE, offset=base)
 
     def region(pos, size):
         nonlocal capacity
         base = pos // window * window
         end = (pos + size + window - 1) // window * window
         if end > capacity:
-            backing.truncate(end)
-            capacity = end
+            capacity = max(end, cursor)
+            backing().truncate(capacity)
         return memoryview(pages(base, end-base))[pos-base:pos-base+size]
 
     def reserve(size):
@@ -1922,7 +1925,12 @@ def measure_nax_contraction_moments(
         return pos
 
     def write(pos, data):
-        region(pos, len(data))[:] = data
+        while data:
+            written = os.pwrite(backing().fileno(), data, pos)
+            if not written:
+                raise OSError("Short calibration panel write")
+            pos += written
+            data = data[written:]
 
     def fetch(key, shape, offset=0):
         # All consumers treat the panel as immutable. Tensor storage owns
@@ -2017,41 +2025,51 @@ def measure_nax_contraction_moments(
         return (delta, reconstructed) if activation else (centered, delta)
 
     sizes = len(a), len(w)
+    snapshots = {}
     for side, x in enumerate((a, w)):
         rows = max(1, workspace // (4*k))
         for layout in (PanelLayout.SOURCE,) if identity else (PanelLayout.SOURCE, PanelLayout.ORDERED):
+            if sum(sizes)*k <= workspace//2:
+                host = x.to(device="cpu", dtype=torch.float32, copy=True)
+                snapshots[layout, side] = host if layout == PanelLayout.SOURCE else host.index_select(1, perm.cpu())
+                continue
             base = reserve(len(x)*k*4)
             offsets[layout, side, 0] = base
             for start in range(0, len(x), rows):
                 raw = x[start:start+rows].float()
                 host = (raw if layout == PanelLayout.SOURCE else raw.index_select(1, perm)).contiguous().cpu()
-                region(base + start*k*4, host.numel()*4)[:] = memoryview(host.numpy()).cast("B")
+                write(base + start*k*4, memoryview(host.numpy()).cast("B"))
                 del raw, host
 
     def source(side, row, rows, sorted_k):
         end = min(sizes[side], row+rows)
         key = PanelLayout.ORDERED if sorted_k and not identity else PanelLayout.SOURCE
+        if snapshots:
+            return snapshots[key, side][row:end]
         return fetch((key, side, 0), (end-row, k), row*k)
 
-    # C_ij = <L_i.T L_j, R_i.T R_j>, 4 * edge² <= 4/5 * workspace.
+    # C_ij = <L_i.T L_j, R_i.T R_j>, 3 * edge² + 2 * rows * edge <= workspace.
+    rows = 512
     edge = math.isqrt(workspace // 5)
     device = "mps" if torch.backends.mps.is_available() else "cpu"
-    def covariance(left, right, sorted_k, region=None):
+    def covariance(left, right, sorted_k, region=None, requests=None):
         start = time.perf_counter()
         try:
-            return gram_table(left, right, sorted_k, region)
+            return gram_table(left, right, sorted_k, region, requests)
         finally:
             if left is not None and record_deferred_ms is not None:
                 record_deferred_ms((time.perf_counter() - start) * 1e3)
 
-    def gram_table(left, right, sorted_k, region):
+    def gram_table(left, right, sorted_k, region, requests):
         bounds = region or ((0, k), (0, k))
         same = left == right and bounds[0] == bounds[1]
-        table = torch.zeros((nb, nb), device=device)
+        result = torch.zeros((nb, nb+3), device=device)
+        table = result[:, :nb]
         def factors(activation, codec, span, row, rows):
             start, end = span
             count = math.ceil((end - start) / block)
             raw = source(int(not activation), row, rows, sorted_k)[:, start:end].contiguous()
+            raw = raw.to(device)
             parts = (raw,) if codec is None else operand_factors(raw, codec, activation)
             pad = count * block - (end - start)
             if pad:
@@ -2067,11 +2085,23 @@ def measure_nax_contraction_moments(
         di, dj = block * terms(left), block * terms(right)
         ni, nj = widths
         si, sj = max(1, edge // di), max(1, edge // dj)
-        rows = edge
+        resident = max(sizes) <= rows and sum(sizes)*(ni*di + (0 if same else nj*dj)) <= workspace
         full = same and bounds[0] == (0, k)
 
         def panels(side, codec, span, count, width, step):
             size = sizes[side]
+            batch = max(1, workspace // (16 * count * width))
+            if resident or (snapshots and size*count*width <= workspace):
+                if resident and size <= batch:
+                    slab = factors(side == 0, codec, span, 0, size)
+                else:
+                    slab = torch.empty((size, count, width), device=device if resident else "cpu")
+                    for row in range(0, size, batch):
+                        slab[row:row+batch].copy_(factors(side == 0, codec, span, row, batch))
+                head = step - span[0] // block % step
+                if head >= count:
+                    return (slab.flatten(1),)
+                return (slab[:, :head].flatten(1), *slab[:, head:].flatten(1).split(step*width, dim=1))
             key = side, codec, span, sorted_k
             full_key = side, codec, (0, k), sorted_k
             if full_key in offsets and span != (0, k):
@@ -2082,9 +2112,8 @@ def measure_nax_contraction_moments(
                              for col in range(first//step*step, last, step))
             if key not in offsets:
                 base = reserve(size * count * width * 4)
-                batch = max(1, workspace // (16 * count * width))
                 for row in range(0, size, batch):
-                    slab = factors(side == 0, codec, span, row, batch)
+                    slab = factors(side == 0, codec, span, row, batch).cpu()
                     for col in range(0, count, step):
                         tile = slab[:, col:col+step].contiguous()
                         pos = base + (size * col + row * tile.shape[1]) * width * 4
@@ -2097,19 +2126,30 @@ def measure_nax_contraction_moments(
 
         lhs = [panels(s, left, bounds[0], ni, di, si) for s in range(2)]
         rhs = lhs if same else [panels(s, right, bounds[1], nj, dj, sj) for s in range(2)]
-        masses = []
-        mi, mj = min(ni, si)*di, min(nj, sj)*dj
+        mi, mj = min(nb, si)*di, min(nb, sj)*dj
         buffers = torch.empty((2, mi*mj), device=device)
         height = min(rows, max(sizes))
-        stage = torch.empty((height*(mi+mj),), device=device)
+        stage = None if resident else torch.empty((height*(mi+mj),), device=device)
+        partial_gram = None if resident else torch.empty(mi*mj, device=device)
         i = 0
         for ii, panel_i in enumerate(lhs[0]):
             j = i if same else 0
             for jj in range(ii if same else 0, len(rhs[0])):
+                if requests:
+                    x0, y0 = bounds[0][0] + i*block, bounds[1][0] + j*block
+                    x1 = x0 + panel_i.size(1)//di*block
+                    y1 = y0 + rhs[0][jj].size(1)//dj*block
+                    if not any(a < x1 and b > x0 and c < y1 and d > y0
+                               for (a, b), (c, d) in requests):
+                        j += (y1-y0)//block
+                        continue
+
                 def gram(side):
                     u, v = lhs[side][ii], rhs[side][jj]
                     p, q = u.size(1), v.size(1)
                     acc = buffers[side, :p*q].view(p, q)
+                    if resident:
+                        return acc.addmm_(u.T, v, beta=0)
                     for row in range(0, len(u), rows):
                         nr = min(rows, len(u)-row)
                         x = stage[:nr*p].view(nr, p)
@@ -2118,42 +2158,73 @@ def measure_nax_contraction_moments(
                         if u is not v:
                             y = stage[nr*p:nr*(p+q)].view(nr, q)
                             y.copy_(v[row:row+nr], non_blocking=True)
-                        acc.addmm_(x.T, y, beta=int(row != 0))
+                        out = partial_gram[:p*q].view(p, q) if row else acc
+                        torch.mm(x.T, y, out=out)
+                        if row:
+                            acc.add_(out)
                     return acc
 
                 g, h = gram(0), gram(1)
                 if full and i == j:
                     ga, gw = g.diagonal().view(-1, di), h.diagonal().view(-1, di)
-                    masses.append(torch.stack(((ga.sqrt()*gw.sqrt()).sum(1), ga.amax(1), gw.amax(1)), 1))
+                    result[i:i+len(ga), nb:] = torch.stack(((ga.sqrt()*gw.sqrt()).sum(1), ga.amax(1), gw.amax(1)), 1)
                 g.mul_(h)
-                cell = g.view(g.shape[0]//di, di, g.shape[1]//dj, dj).sum(3).sum(1)
                 u, v = bounds[0][0]//block+i, bounds[1][0]//block+j
-                height, width = cell.shape
+                height, width = g.shape[0]//di, g.shape[1]//dj
+                padded_h, padded_w = min(si, nb-u+u%si), min(sj, nb-v+v%sj)
+                if (height, width) != (padded_h, padded_w):
+                    padded = buffers[1, :padded_h*di*padded_w*dj].view(padded_h*di, padded_w*dj)
+                    padded.zero_()
+                    padded[:height*di, :width*dj].copy_(g)
+                    g = padded
+                cell = g.view(padded_h, di, padded_w, dj).sum(3).sum(1)[:height, :width]
                 table[u:u+height, v:v+width] = cell
                 if same and i != j:
                     table[v:v+width, u:u+height] = cell.T
                 j += width
             i += panel_i.size(1)//di
-        if full:
-            envelopes[left, sorted_k] = di, torch.cat(masses).tolist()
-        host = table.cpu()
+        result = result.cpu()
+        if full and bool(result[:, nb:].isfinite().all()):
+            stats = result[:, nb:].tolist()
+            mass = [0]
+            for value, _, _ in stats:
+                mass.append(mass[-1] + int(math.ldexp(value, 149)))
+            envelopes[left, sorted_k] = di, mass, max(v[1] for v in stats), max(v[2] for v in stats)
+        host = result[:, :nb]
         if not bool(host.isfinite().all()):
             raise ScaleRepresentabilityError("Nonfinite contraction Gram on calibration operands")
         return host
 
+    table_bytes = 0
+
     def store_table(table, spans=None):
+        nonlocal table_bytes
         (a0, a1), (w0, w1) = spans or ((0, k), (0, k))
         i, r = a0//block, w0//block
         cells = table[i:math.ceil(a1/block), r:math.ceil(w1/block)].contiguous()
+        if spans is None:
+            prefix = [[0]*(nb+1)]
+            for row in cells.tolist():
+                line = [0]
+                acc = 0
+                for col, value in enumerate(row, 1):
+                    acc += int(math.ldexp(value, 149))
+                    line.append(prefix[-1][col] + acc)
+                prefix.append(line)
+            return prefix
         data = memoryview(cells.numpy()).cast("B")
-        pos = reserve(len(data))
-        write(pos, data)
+        if len(data) <= window - table_bytes:
+            table_bytes += len(data)
+            pos = bytes(data)
+        else:
+            pos = reserve(len(data))
+            write(pos, data)
         return pos, i, r, cells.shape
 
     @lru_cache(maxsize=nb*len(pool))
     def rectangle(entry, i, j, r, s):
         pos, row, col, (h, w) = entry
-        page = region(pos, h*w*4).cast("f")
+        page = (memoryview(pos) if isinstance(pos, bytes) else region(pos, h*w*4)).cast("f")
         return math.fsum(val for index in range(i-row, j-row)
                          for val in page[index*w+r-col:index*w+s-col])
 
@@ -2171,32 +2242,31 @@ def measure_nax_contraction_moments(
     def radius(key, lo, hi):
         if key not in envelopes:
             return math.inf
-        width, stats = envelopes[key]
-        depth = sum(n + math.ceil(n/edge) for n in sizes) + 2*width + 8
+        width, prefix, peak_a, peak_w = envelopes[key]
+        depth = sum(min(n, rows) + math.ceil(n/rows) for n in sizes) + 2*width + 8
         if depth >= 2**23:
             return math.inf
         gamma = up(depth / (2**24 - depth))
         keep = down(1 - gamma)
         eta = math.ldexp(1.0, -126)
         count = width * (hi-lo)
-        part = stats[lo:hi]
         # A flushed input costs at most eta times the other operand.
         # 2|x| <= 1+x² absorbs this loss into the relative term and
         # one absolute eta. Charge both inputs, product and addition.
         slack = up((4*depth*eta) / keep)
-        a2 = up(up(max(v[1] for v in part) + slack) / keep)
-        w2 = up(up(max(v[2] for v in part) + slack) / keep)
+        a2 = up(up(peak_a + slack) / keep)
+        w2 = up(up(peak_w + slack) / keep)
         # sqrt(x+s) <= sqrt(x)+sqrt(s), including zero diagonals.
         extra = up(up(math.sqrt(slack)) * up(up(math.sqrt(a2)) + up(math.sqrt(w2))))
-        mass = up(up(math.fsum(v[0] for v in part)) + up(count * up(extra + slack)))
+        mass = up(up(math.ldexp(prefix[hi] - prefix[lo], -149)) + up(count * up(extra + slack)))
         mass = up(mass / down(keep * keep))
         relative = up(gamma * up(mass * mass))
         absolute = up(slack * up(1 + up(a2 + w2)))
         return up(relative + up(count*count * up(absolute / down(keep * keep))))
 
-    def norm_interval(codec, start, length, mse):
+    def norm_interval(codec, start, length, mse, *, ordered=True):
         ds = radius((None, False), 0, nb)
-        de = radius((codec, not identity), start//block, math.ceil((start+length)/block))
+        de = radius((codec, ordered and not identity), start//block, math.ceil((start+length)/block))
         low_signal = down(signal_energy - ds)
         if not math.isfinite(de) or low_signal <= 0 or not math.isfinite(mse):
             return 0.0, math.inf
@@ -2242,7 +2312,7 @@ def measure_nax_contraction_moments(
                    and getattr(c, "scale_fmt", None) != ScaleFmt.PER_ROW_FP32
                    and (not isinstance(c, ca.MixedRadixPack) or c.scale_fmt == ScaleFmt.BLK64_FP32))
 
-    regions, planned, partial = {}, {}, {}
+    planned, partial, coverage = {}, {}, {}
 
     def plan_splits(splits):
         planned.clear()
@@ -2258,9 +2328,7 @@ def measure_nax_contraction_moments(
                     region = interval, (start, end)
                     if order[other] > order[st.codec]:
                         key, region = key[::-1], region[::-1]
-                    if key in planned:
-                        region = tuple((min(a, c), max(b, d)) for (a, b), (c, d) in zip(region, planned[key]))
-                    planned[key] = region
+                    planned.setdefault(key, set()).add(region)
                 previous.append((st.codec, (start, end)))
                 start = end
 
@@ -2268,7 +2336,10 @@ def measure_nax_contraction_moments(
         if order[left] > order[right]:
             left, right, i, j, r, s = right, left, r, s, i, j
         key = left, right
-        if left == right and key not in tables:
+        if left == right and key in tables:
+            prefix = tables[key]
+            return math.ldexp(prefix[j][s] - prefix[i][s] - prefix[j][r] + prefix[i][r], -149)
+        if left == right:
             lo, hi = min(i, r), max(j, s)
             side = left, lo == 0
             entry = partial.get(side)
@@ -2280,23 +2351,19 @@ def measure_nax_contraction_moments(
                 p = entry[2]
             return rectangle(p, i, j, r, s)
         requested = ((i*block, min(k, j*block)), (r*block, min(k, s*block)))
-        existing = regions.get(key)
-        if key not in tables or (existing and any(
-            lo < start or hi > end for (lo, hi), (start, end) in zip(requested, existing)
-        )):
-            region = requested
-            for span in (existing, planned.get(key)):
-                if span:
-                    region = tuple((min(a, c), max(b, d)) for (a, b), (c, d) in zip(region, span))
+        if key not in tables or requested not in coverage[key]:
+            requests = planned.get(key, set()) | {requested}
+            region = tuple((min(lo for lo, _ in spans), max(hi for _, hi in spans))
+                           for spans in zip(*requests))
             try:
-                table = covariance(left, right, not identity, region)
+                table = covariance(left, right, not identity, region, requests)
             except ScaleRepresentabilityError:
-                if region == requested:
+                if len(requests) == 1:
                     raise
-                region = requested
+                region, requests = requested, {requested}
                 table = covariance(left, right, not identity, region)
             tables[key] = store_table(table, region)
-            regions[key] = region
+            coverage[key] = requests
         p = tables[left, right]
         return rectangle(p, i, j, r, s)
 
@@ -2317,6 +2384,7 @@ def measure_nax_contraction_moments(
         contraction_source_bytes=activation.element_size(),
         coprocessor_mse=measurement_snapshot(coprocessor_mse),
         contraction_norm_interval=measurement_snapshot(norm_interval),
+        contraction_uniform_interval=measurement_snapshot(lambda c: norm_interval(c, 0, k, self_gram(c, False)[0], ordered=False)),
         contraction_strata=strata, contraction_blocks=measurement_snapshot(block_mse),
         measure_contraction_split=measurement_snapshot(measure_split),
         plan_contraction_splits=measurement_snapshot(plan_splits), deferred_contraction_mse=deferred,

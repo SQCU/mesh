@@ -909,6 +909,7 @@ class TensorMoments:
     contraction_source_bytes: int = 2
     contraction_strata: tuple[CodecExpr, ...] = ()
     coprocessor_mse: Callable | None = field(default=None, repr=False, compare=False)
+    contraction_uniform_interval: Callable | None = field(default=None, repr=False, compare=False)
     contraction_norm_interval: Callable | None = field(default=None, repr=False, compare=False)
     contraction_blocks: Callable[[CodecExpr], tuple[float, ...]] | None = field(default=None, repr=False, compare=False)
 
@@ -3120,7 +3121,7 @@ def _solve_nax_contraction_frontier(
         return tuple(sorted(frontier, key=objective))
 
     def score(codec: CodecExpr, *, time_us: float | None = None, time_floor: float = 0.0) -> bool:
-        if candidate_filter is not None and not candidate_filter(codec):
+        if candidate_filter is not None and not isinstance(codec, BlockSplitSum) and not candidate_filter(codec):
             return False
         moments = evaluate_operator_moments(codec, tensor_moments=tm, k_dim=k, output_codec=output_codec)
         mse = moments.rel_mse()
@@ -3145,18 +3146,44 @@ def _solve_nax_contraction_frontier(
     if rounding_mse > max_rel_rmse**2 or floor_kl > max_kl:
         return ()
 
+    def envelope(norm, direction):
+        def rounded(x):
+            return max(0.0, math.nextafter(x, direction))
+        squared = rounded(norm * norm)
+        if rounding_mse:
+            scale = rounded(1 + norm)
+            squared = rounded(squared + rounded(rounding_mse * rounded(scale * scale)))
+        return squared, rounded(calibrate_kl_from_mse(squared, temperature=temperature))
+
+    witnesses = []
+
+    def dominates(p, t, b, kl):
+        return (p[0] <= t and p[1] <= b and p[2] <= kl
+                and (p[0] < t or p[1] < b or p[2] < kl))
+
     def dominated(t, b, kl):
-        if cost_fn is not None:
-            return False
-        return any(p.time_us <= t and p.bpe <= b and p.kl <= kl
-                   and (p.time_us < t or p.bpe < b or p.kl < kl) for p in points)
+        return cost_fn is None and any(dominates(p, t, b, kl) for p in witnesses)
+
+    def certify(t, b, kl):
+        if not dominated(t, b, kl):
+            point = t, b, kl
+            witnesses[:] = [p for p in witnesses if not dominates(point, *p)]
+            witnesses.append(point)
 
     available = {c for c, _ in tm.measured_contraction_mse} | {c for c, _ in tm.deferred_contraction_mse}
     prices = [item for item in _nax_prices(node, m, n, k, output_bytes, tm.contraction_source_bytes) if item[2] in available]
     for t, b, c in prices:
         if not dominated(t, b, floor_kl):
             try:
-                score(c, time_us=t)
+                if score(c, time_us=t) and cost_fn is None:
+                    point = points[-1]
+                    upper = point.kl
+                    if tm.contraction_uniform_interval:
+                        _, hi = tm.contraction_uniform_interval(c)
+                        high_mse, upper = envelope(hi, math.inf)
+                        if high_mse > max_rel_rmse**2 or upper > max_kl:
+                            continue
+                    certify(point.time_us, point.bpe, upper)
             except ScaleRepresentabilityError:
                 continue
 
@@ -3203,6 +3230,11 @@ def _solve_nax_contraction_frontier(
         except ScaleRepresentabilityError:
             return None
 
+    from .hardware_model import air_capability_for_node
+
+    smallest = min(air_capability_for_node(node).nax_matrix_extents)
+    parallel = min(node.total_cus, math.ceil(m/smallest) * math.ceil(n/smallest))
+    cu = node.primary_cu
     scratch = {}
     sram_bw = _nax_sram_bytes_per_us(node)
 
@@ -3219,7 +3251,14 @@ def _solve_nax_contraction_frontier(
         # physical_cells >= M*N; T >= launch + sum(product MMA times).
         compute = sum(2 * (m*n // (p.row_pack*p.col_pack)) * p.physical_k * p.passes /
                       (node.mma_tflops(p.operand) * 1e6) for p in products)
-        return compute, length * effective_bpe(codec, k_dim=length)
+        alu = sum(p.int_ops for p in products) / (node.alu_int_tops * 1e6)
+        alu += sum(p.float_ops for p in products) / (node.alu_f32_tflops * 1e6)
+        serial = (any(st.residual_bits < 8 for st in ts.strata)
+                  or any(not cu.mma_for(p.operand).concurrent_with_alu for p in products))
+        work = (compute + alu if serial else max(compute, alu)) * node.total_cus / parallel
+        barriers = sum(2*p.windows for p in products if p.exchange)
+        work += barriers * cu.barrier_latency_cycles / (cu.clock_ghz * 1e3)
+        return math.nextafter(work, 0.0), length * effective_bpe(codec, k_dim=length, rows=n)
 
     # Nonidentity permutation requires a separate encoding launch, at
     # least one read per source element and the packed activation writes.
@@ -3273,27 +3312,43 @@ def _solve_nax_contraction_frontier(
         bounds = [norm(ci, start, length) for (ci, _), (start, length, _) in zip(runs, intervals)]
         if None in bounds:
             continue
-        lower_norm = max(0.0, max(lo - math.fsum(hi for j, (_, hi) in enumerate(bounds) if j != i)
-                                  for i, (lo, _) in enumerate(bounds)))
-        lower_mse = lower_norm**2 + rounding_mse * (1 + lower_norm)**2
-        lower_kl = calibrate_kl_from_mse(lower_mse, temperature=temperature)
+        # max_i(lo_i - sum_{j != i} hi_j) >= 2 max_i(lo_i) - sum_j hi_j
+        lower_norm = max(0.0, max(
+            math.nextafter(lo - math.nextafter(math.fsum(
+                hi for j, (_, hi) in enumerate(bounds) if j != i), math.inf), -math.inf)
+            for i, (lo, _) in enumerate(bounds)))
+        lower_mse, lower_kl = envelope(lower_norm, -math.inf)
         if lower_mse > max_rel_rmse**2 or lower_kl > max_kl:
             continue
         work, bits = zip(*(minimum_work(ci, st.width) for (ci, _), st in zip(runs, split)))
         lower_time = node.launch_alpha_us + sum(work)
-        rate = sum(bits) / k
+        if len(runs) == 2:
+            lower_time = pair_bound(runs[0][0], runs[1][0], split[0].width, sum(work))
+        rate = sum(bits) / k + (32.0 / n if permuted else 0.0)
         if dominated(lower_time, rate, lower_kl):
             continue
         codec = BlockSplitSum(tuple(split), tm.contraction_permutation, k)
-        if len(runs) == 2:
-            lower_time = pair_bound(runs[0][0], runs[1][0], split[0].width, sum(work))
-        splits.append((lower_time, rate, lower_kl, codec))
+        if candidate_filter is not None and not candidate_filter(codec):
+            continue
+        upper_norm = math.nextafter(math.fsum(hi for _, hi in bounds), math.inf)
+        upper_mse, upper_kl = envelope(upper_norm, math.inf)
+        elapsed = None
+        if (cost_fn is None and not op_chain and math.isfinite(upper_mse)
+                and upper_mse <= max_rel_rmse**2 and upper_kl <= max_kl
+                and not dominated(lower_time, rate, upper_kl)):
+            elapsed = cost(codec)
+            certify(elapsed, rate, upper_kl)
+        splits.append((lower_time, rate, lower_kl, codec, elapsed))
+
+    survivors = [s for s in splits if not dominated(s[4] if s[4] is not None else s[0], s[1], s[2])]
     if tm.plan_contraction_splits is not None:
-        tm.plan_contraction_splits(codec.strata for _, _, _, codec in splits)
-    for time_us, bpe, lower_kl, codec in sorted(splits, key=lambda split: split[:2]):
+        tm.plan_contraction_splits(s[3].strata for s in survivors)
+    for time_us, bpe, lower_kl, codec, elapsed in sorted(survivors, key=lambda split: split[:2]):
         if not dominated(time_us, bpe, lower_kl):
             try:
-                score(codec, time_floor=time_us)
+                if score(codec, time_floor=time_us, time_us=elapsed) and cost_fn is None:
+                    point = points[-1]
+                    certify(point.time_us, point.bpe, point.kl)
             except ScaleRepresentabilityError:
                 continue
     return finish()
