@@ -525,6 +525,7 @@ class ActivationAllocation:
     layout: tuple[int, int, int]
     conversion_us: float
     fused_us: float | None = None
+    replaces_input: bool = False
 
 
 @dataclass(frozen=True)
@@ -1631,6 +1632,20 @@ def _linear_port_codomain(spec: _NodeSpec, in_state: PhysicalEdgeRepr, node: Nod
     return cd if cd in ("i8", "bf16", "fp8", "fp4", "i4") else None
 
 
+def _staged_weight_gather(ts: CodecTransducerSpec, node: NodeArch) -> CodecTransducerSpec | None:
+    """Gather A once for a shared K permutation when B decodes in the MMA tile."""
+    if not ts.strata or not any(s.stratum_kind in ("pipe_i8", "pipe_bf16") for s in ts.strata):
+        return None
+    perms = ts.strata[0].permutations
+    if not perms or any(s.permutations != perms or s.scale_fmt is not None or s.radix_spec or s.ozaki_spec
+                        for s in ts.strata):
+        return None
+    if any(p.k_start or len(p.indices) != ts.k_dim for p in perms):
+        return None
+    dense = lower_codec_to_transducer(ATOM_WIRE_BF16, ts.k_dim, node)
+    return dc_replace(dense, strata=(dc_replace(dense.strata[0], permutations=perms),))
+
+
 def _price_tile_domain(
     spec: _NodeSpec, in_state: PhysicalEdgeRepr, out_state: PhysicalEdgeRepr, eff_dp_ep: tuple[str, ...],
     eid: str, node: NodeArch, plan_cache: dict[tuple[Any, ...], TileMonoidProgram],
@@ -1640,6 +1655,16 @@ def _price_tile_domain(
     ckey = (air_capability_fingerprint(node), spec.idx, spec.eff_weight_codec, in_state, out_state, eff_dp_ep, eid, req_cd)
     if (cached := plan_cache.get(ckey)) is None:
         built = _build_tile_program_for_node(spec, in_state, out_state, epilogue_ops=eff_dp_ep)
+        if (eid == "gpu" and in_state.is_bf16 and node.supports_isa(LoweringISA.APPLE_NAX)
+                and isinstance(built.op, ContractOp) and built.batch == 1 and not built.op.trans_a
+                and built.indirect_domain is None and isinstance(built.weight_codec, CodecExpr)
+                and isinstance(built.weight_codec.unwrap_transforms().core, BlockSplitSum)):
+            ts = lower_codec_to_transducer(built.weight_codec, built.k, node,
+                                           skip_fwht=bool(dict(built.metadata).get("skip_fwht")))
+            gather = _staged_weight_gather(ts, node)
+            if gather is not None:
+                built = dc_replace(built, metadata=(*built.metadata, ("activation_gather", gather)))
+                req_cd = "bf16"
         if eff_dp_ep and not dict(built.metadata).get("epilogue_op_kinds"):
             built = dc_replace(built, metadata=tuple((k, v) for k, v in built.metadata if k != "epilogue_op_kinds") + (("epilogue_op_kinds", eff_dp_ep),))
         if ceiling_us < math.inf:
@@ -1849,6 +1874,10 @@ def _evaluate_node_choices(
         w_ce = prog.weight_codec if isinstance(prog.weight_codec, CodecExpr) else spec.eff_weight_codec
         pairs = {}
         encoding = None
+        gather = dict(prog.metadata).get("activation_gather")
+        if gather is not None:
+            encoding = ActivationAllocation(gather, prog.m, _nax_activation_layout(prog),
+                _nax_activation_seam_us(gather, prog.m, in_state, node), replaces_input=True)
         for tile in prog.pareto_frontier:
             extra = delta_us
             activation = None
@@ -1863,6 +1892,8 @@ def _evaluate_node_choices(
                                                         _nax_activation_seam_us(ts, prog.m, in_state, node))
                     activation, extra = encoding, encoding.conversion_us
                     act_codec = w_ce
+                elif gather is not None:
+                    activation, extra = encoding, extra + encoding.conversion_us
                 if act_codec not in pairs:
                     pairs[act_codec] = evaluate_bilinear_pair(act_codec, w_ce, node_arch=node, m=spec.m, n=spec.n, k=spec.k)
                 pair = pairs[act_codec]
@@ -2584,7 +2615,7 @@ def solve_graph_lowering_plan(
             activation_codec = None
             if budget_active_u and isinstance(wc_cand, CodecExpr) and node.supports_isa(LoweringISA.APPLE_NAX):
                 ts = lower_codec_to_transducer(wc_cand, sp.k, node, skip_fwht=sp_w.w_is_had)
-                if ts.needs_stratum_encoder(sp_w.out_is_f32):
+                if ts.needs_stratum_encoder(sp_w.out_is_f32) and _staged_weight_gather(ts, node) is None:
                     activation_codec = wc_cand
             if budget_active_u and isinstance(wc_cand, CodecExpr):
                 wm_u = evaluate_operator_moments(wc_cand, channel_energies=ch_e_u, tensor_moments=tm_w_u)
@@ -5624,10 +5655,12 @@ def _compile_physical_graph(
             op_attrs_d.setdefault("walsh_row", w_row); op_attrs_d.setdefault("antithetic_basis", ant_b_op)
             if ch.activation is not None:
                 a_edge, weight_edge = rewired_in[:2]
-                op_attrs_d["act_sideband_edges"] = _emit_nax_activation_seam(a_edge, weight_edge, ch.activation)
+                bindings = _emit_nax_activation_seam(a_edge, weight_edge, ch.activation)
+                if not ch.activation.replaces_input:
+                    op_attrs_d["act_sideband_edges"] = bindings
                 op_est_us -= ch.activation.conversion_us
-                activation_edges = tuple(edge for _, edge in op_attrs_d["act_sideband_edges"])
-                if a_edge in prod_ir and not any(a_edge in prev.out_edges for prev in final_ops):
+                activation_edges = tuple(edge for _, edge in bindings)
+                if ch.activation.replaces_input or (a_edge in prod_ir and not any(a_edge in prev.out_edges for prev in final_ops)):
                     rewired_in[0], *activation_edges = activation_edges
                 rewired_in.extend(activation_edges)
             elif rewired_in:

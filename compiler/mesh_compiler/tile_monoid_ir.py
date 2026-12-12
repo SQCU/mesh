@@ -1985,7 +1985,8 @@ def _gen_apple_nax_cands(prog: TileMonoidProgram, node: NodeArch, tspec: CodecTr
         return
     cu = node.primary_cu
     max_sg_hw = max(1, cu.max_threads_per_tg // max(1, cu.warp_size))
-    if tspec.needs_stratum_encoder(prog.epilogue.out_type is not None and prog.epilogue.out_type.domain.strata[0].atom is TensorAtom.FP32):
+    if "activation_gather" not in dict(prog.metadata) and tspec.needs_stratum_encoder(
+            prog.epilogue.out_type is not None and prog.epilogue.out_type.domain.strata[0].atom is TensorAtom.FP32):
         if prog.batch != 1 or prog.indirect_domain is not None or not isinstance(prog.op, ContractOp):
             return
         if not all(st.stratum_kind in ("bf16", "direct_i8", "mr", "ozaki") and
