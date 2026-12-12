@@ -215,7 +215,7 @@ def _emit_apple_nax_contract(prog: TileMonoidProgram, plan: ParetoTilePlan, node
             K=int(prog.k), N=int(prog.n), BM=bm, BN=bn, M_exact=int(prog.m),
             nsg=nsg, simd_width=node.primary_cu.warp_size, transducer_spec=tspec, plan=plan, epilogue_spec=ep_spec,
             output_float=prog.epilogue.out_type.domain.strata[0].atom is TensorAtom.FP32,
-            sram_budget_bytes=sram_b, coherent_out=coh_out, coherent_out_volatile=coh_out_vol,
+            sram_budget_bytes=int(plan.sram_bytes), coherent_out=coh_out, coherent_out_volatile=coh_out_vol,
             split_k=splits, **lay_kw, **trav_kw,
         )
         extra_md = (("dyn_args", tuple(spec.dyn_args)),) + extra_md
@@ -440,9 +440,10 @@ def _emit_apple_simt(prog: TileMonoidProgram, plan: ParetoTilePlan, node: NodeAr
                 simd_width=node.primary_cu.warp_size, source_layout=metadata.get("nax_activation_source_layout"),
             )
         else:
+            coherent_in_va = source_dtype == "bfloat" and bool(metadata.get("coherent_in_va"))
             seam, ir = emit_activation_seam(
-                name, transducer, prog.m, simd_width=node.primary_cu.warp_size,
-                source_args=(("buf_r", source_dtype, "X"),),
+                name + ("_cohva" if coherent_in_va else ""), transducer, prog.m, simd_width=node.primary_cu.warp_size,
+                source_args=(("buf_r", source_dtype, "X"),), coherent_in_va=coherent_in_va,
                 source_layout=metadata.get("nax_activation_source_layout"),
             )
         seam = builder._register(seam, ir)

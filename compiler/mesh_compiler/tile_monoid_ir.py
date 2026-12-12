@@ -1337,10 +1337,10 @@ def _evaluate_candidate_plan(
     elif per_stratum:
         from .air_stratum_gemm import stratum_accumulator_layout, stratum_scale_workspace
         _, exchanges = stratum_accumulator_layout(transducer)
-        batches, words = stratum_scale_workspace(transducer, exchanges, bm, bn, cu.usable_sram_bytes)
+        _, words = stratum_scale_workspace(transducer, exchanges, bm, bn, None)
         sram_b = 4 * words
         products = _nax_products_work(transducer, node, prog.m, prog.n, math.ceil(prog.m / bm),
-                                      math.ceil(prog.n / bn), batches)
+                                      math.ceil(prog.n / bn))
         product_regs = max((
             work.passes * math.ceil(bm * bn / (threads * work.row_pack * work.col_pack))
             for work, product in zip(products, transducer.products)
@@ -1371,6 +1371,13 @@ def _evaluate_candidate_plan(
     active_tgs = max(1, min(cu.max_resident_tgs_per_cu, cu.usable_sram_bytes // max(1, sram_b), cu.reg_file_words // max(1, threads * math.ceil(est_regs / rg) * rg), cu.max_warps_per_cu // max(1, num_subgroups)))
     if max_occ_per_cu is not None:
         active_tgs = max(1, min(active_tgs, int(max_occ_per_cu)))
+    if per_stratum:
+        # Grow scale batches within the SRAM share left by register, warp,
+        # and minimum-workspace residency for this tile.
+        batches, words = stratum_scale_workspace(transducer, exchanges, bm, bn, cu.usable_sram_bytes // active_tgs)
+        sram_b = 4 * words
+        products = _nax_products_work(transducer, node, prog.m, prog.n, math.ceil(prog.m / bm),
+                                      math.ceil(prog.n / bn), batches)
     sp = int(split_override) if split_override is not None else _solve_monoid_split_factor(prog, node, bm, bn, bk)
     alu_tf = max(0.1, node.alu_f32_tflops)
     sfu_tf = max(0.1, sum(d.cus_per_die * d.cu.sfu_ops_per_cycle * d.clock_ghz * 1e-3 for d in node.dies))
