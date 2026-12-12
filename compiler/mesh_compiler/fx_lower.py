@@ -846,6 +846,10 @@ class FXProgram:
     root: fx.GraphModule | None
     weights: frozenset[str]
 
+    def decompose(self, rules: Mapping[Any, Callable[..., Any]]) -> FXProgram:
+        """Expand registered ATen calls on a new export while retaining this source."""
+        return capture_fx_program(self.source.run_decompositions(dict(rules)))
+
     def parameters(self) -> dict[str, torch.Tensor]:
         if isinstance(self.source, torch.export.ExportedProgram):
             state = {**self.source.state_dict, **self.source.constants}
@@ -906,9 +910,7 @@ def lift_fx_to_mesh_ir(
         values[fn.name] = IRValue(fn.name, shape or (), mg_dt, nbytes, buf_kind=_a.MG_BUF_TRANSIENT, domain=DataDomain.RESIDUAL_ACT, codec_expr=def_expr, codec_descriptor=def_desc, source_dtype=dt)
         ctx = _LiftCtx(mg_dt, dt, dev, shape, math.prod(shape) if shape else 0, reg, br, strided_views, values, nodes, root_gm)
         tname, matched = (target_name(fn.target) if fn.op == "call_function" else str(fn.target)), False
-        if mg_dt == SOURCE_DTYPE:
-            matched = False
-        elif fn.op == "call_function":
+        if fn.op == "call_function":
             if is_einsum_op(fn): matched = _lift_einsum(fn, ctx)
             elif (handler := _EXACT_LIFTERS.get(tname)) is not None: matched = handler(fn, ctx)
             else:
@@ -927,10 +929,11 @@ def lower_fx_to_mesh_ir(
     hardware: str | None = None, node_arch: NodeArch | None = None,
     min_snr_db: float = 28.0, opaque_op_kind: int = FX_OP_OPAQUE_USE,
 ) -> MeshIRGraph:
-    if node_arch is None and hardware is None:
-        raise ValueError("lower_fx_to_mesh_ir requires an explicit node_arch or hardware SKU operand")
     ir_graph, _ = lift_fx_to_mesh_ir(program_or_graph, opaque_op_kind=opaque_op_kind)
-    ir_graph.metadata["node_arch"] = node_arch if isinstance(node_arch, NodeArch) else get_node_arch(hardware)  # type: ignore[arg-type]
+    if node_arch is not None:
+        ir_graph.metadata["node_arch"] = node_arch
+    elif hardware is not None:
+        ir_graph.metadata["node_arch"] = get_node_arch(hardware)
     return run_numerics_ir_pipeline(ir_graph, tp_size=max(1, int(world_size)), tp_rank=int(rank), min_snr_db=min_snr_db)
 
 # 4. Concatenative MeshIRGraph -> TileMonoidProgram Annotation Pass

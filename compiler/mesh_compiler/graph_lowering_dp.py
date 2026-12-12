@@ -24,7 +24,7 @@ from .abi_schema import (
 from .algebra import (
     RED_SUM_F32, REGISTRY as ALGEBRA_REGISTRY, ContractOp, FrameCastOp, IndexMapOp,
     PointwiseOp, RowFoldOp, ScalarBinary, ScalarVar, ScanOp, Stream2COp, TileOp, TransferOp,
-    scalar_expr_op_counts, tile_op_is_rematerializable, tile_op_label,
+    scalar_expr_is_linear, scalar_expr_op_counts, tile_op_is_rematerializable, tile_op_label,
 )
 from .basis_gauge_types import (
     FWHT64_BASIS_TYPE, IDENTITY_BASIS_TYPE, UNIT_GAUGE_TYPE, AlgebraicFrame, BasisGaugeTypeError,
@@ -4965,6 +4965,7 @@ def _phase_graph(
             continue
         attrs = {k: v for k, v in nd.attrs.items() if k not in ("tile_program", "contract", "b_domain", "torch_dtype", "weight_dtype")}
         u = list(nd.u)
+        op = nd.op
         if isinstance(nd.op, ContractOp) and not nd.op.trans_a and nd.op.trans_b:
             weight = nd.inputs[1]
             assert weight is not None
@@ -4976,11 +4977,15 @@ def _phase_graph(
             if code is not None or weight not in constraints:
                 bindings[weight] = attrs["weight_codec"] = physical(code or OzakiCrtCode())
             u[2] *= channels
-        elif nd.kind == MG_OP_ELEMENTWISE and u[1] == MG_EW_ADD:
-            u[0] *= channels
+        elif isinstance(op, PointwiseOp) and scalar_expr_is_linear(op.expr):
+            out = nd.outputs[0]
+            assert out is not None
+            attrs["shape"] = values[out].shape
+            u[0] = math.prod(values[out].shape)
+            op = dc_replace(op, broadcast_mod=op.broadcast_mod * channels)
         else:
             raise NotImplementedError(f"Missing phase propagation rule for {nd.op}")
-        nodes.append(dc_replace(nd, mg_dtype=MG_DTYPE_BF16, attrs=attrs, u=u))
+        nodes.append(dc_replace(nd, mg_dtype=MG_DTYPE_BF16, attrs=attrs, u=u, op=op))
     return graph.derive(values=values, nodes=nodes, pass_name="phase_coordinates"), bindings
 
 

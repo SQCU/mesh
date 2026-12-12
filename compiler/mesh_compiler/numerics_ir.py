@@ -637,7 +637,7 @@ def run_numerics_ir_pipeline(
 __all__ = sorted({
     *[k for k in _abi.__all__ if k.startswith(("MG_OP_", "MG_BUF_", "MG_DTYPE_", "MG_WIRE_", "MG_EW_", "MG_DRAFT_MASK_"))],
     "ALG_C0_COMM", "ALG_C1_LIFTED", "ALG_C2_INTERVAL", "ALG_NONE", "COLLECTIVE_ALIASES",
-    "CodecDescriptor", "CodecExpr", "EW_SUB_TO_OP",
+    "CodecDescriptor", "CodecExpr", "EW_SUB_TO_OP", "SOURCE_DTYPE", "SourceCall",
     "CollectiveEffect", "DataDomain", "EffectSpec",
     "EquivalenceWitness", "IDENTITY_BASIS", "IRNode", "IRValue", "KVViewMode",
     "KVViewSpec", "KernelScope", "LoweringCertificate", "MemScope", "MeshIRGraph",
