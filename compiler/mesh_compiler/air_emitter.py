@@ -1791,12 +1791,28 @@ class AirModuleBuilder:
                                 f"  {hi} = fadd float %{fpfx}_hi, %{fpfx}_trm\n"
                             )
                         acc_fhi += f"  store float {hi}, float* %{fpfx}_hf, align 4\n"
+                        # Center the weighted residue in one constant-modulus
+                        # reduction when the solved dot bound fits a u32.
+                        half = mi // 2
+                        bound = eff_bk * half * half
+                        if mi % 2 and u_bias is not None and (bound + u_bias) * imi + half < 1 << 32:
+                            weighted_residue = (
+                                f"  %{fpfx}_up = add i32 %{fpfx}_cv, {u_bias}\n"
+                                f"  %{fpfx}_weighted = mul nuw i32 %{fpfx}_up, {imi}\n"
+                                f"  %{fpfx}_shift = add nuw i32 %{fpfx}_weighted, {half}\n"
+                                f"  %{fpfx}_mod = urem i32 %{fpfx}_shift, {mi}\n"
+                                f"  %{fpfx}_center = sub i32 %{fpfx}_mod, {half}\n"
+                                f"  %{fpfx}_rf = sitofp i32 %{fpfx}_center to float\n"
+                            )
+                        else:
+                            weighted_residue = (
+                                f"{bar_r}  %{fpfx}_mu = mul nuw i32 %{fpfx}_ps, {imi}\n  %{fpfx}_muf = uitofp i32 %{fpfx}_mu to float\n"
+                                f"  %{fpfx}_mq0 = fmul fast float %{fpfx}_muf, {inv_mf_hex}\n  %{fpfx}_mq = call float @air.fast_rint.f32(float %{fpfx}_mq0) #11\n"
+                                f"  %{fpfx}_rf = call fast float @air.fma.f32(float %{fpfx}_mq, float {neg_mf_hex}, float %{fpfx}_muf) #11\n"
+                            )
                         fold_body = (
                             f"{ct_lo.ptr(f'%{fpfx}_cp', '%c_raw', f'%{fpfx}_i')}\n  %{fpfx}_ci = bitcast i8* %{fpfx}_cp to i32*\n  %{fpfx}_cv = load i32, i32* %{fpfx}_ci, align 4\n"
-                            f"{bar_r}  %{fpfx}_mu = mul nuw i32 %{fpfx}_ps, {imi}\n  %{fpfx}_muf = uitofp i32 %{fpfx}_mu to float\n"
-                            f"  %{fpfx}_mq0 = fmul fast float %{fpfx}_muf, {inv_mf_hex}\n  %{fpfx}_mq = call float @air.fast_rint.f32(float %{fpfx}_mq0) #11\n"
-                            f"  %{fpfx}_rf = call fast float @air.fma.f32(float %{fpfx}_mq, float {neg_mf_hex}, float %{fpfx}_muf) #11\n"
-                            f"  %{fpfx}_trm = fmul fast float %{fpfx}_rf, {inv_mf_hex}\n{acc_fhi}"
+                            f"{weighted_residue}  %{fpfx}_trm = fmul fast float %{fpfx}_rf, {inv_mf_hex}\n{acc_fhi}"
                         )
                     elif c_p == 1:
                         bar_uj = (
