@@ -536,3 +536,57 @@ Source casts and numerical range
   and cost as h shrinks, retaining phase support across every operation.
   The diagram alone establishes neither the measured accuracy claim
   nor which implementation, if any, achieved it.
+
+Preserving block support through selection and execution    2026-12-11
+
+  A stratum has both a physical interval and an ordered set of source
+  columns. Two splits can print the same label and give different
+  results. The codec expression carries the permutation, basis and
+  scales. Display labels cannot serve as keys for candidate identity.
+
+  With per-block measurements, remove dominated alternatives on each
+  block's lower envelope. Whole-tensor dominance does not imply local
+  dominance. With equal block energies, take two codecs with measured
+  squared errors (0.01, 0.0001) and (0.0001, 0.01). Both average
+  0.00505. Pruning the more expensive codec before allocating the two
+  blocks loses the assignment whose average error is 0.0001.
+
+  The bilinear model uses sqrt(sum(E_i for i in support) / sum(E_i)).
+  The previous sum of square roots penalized a uniform 128-coordinate
+  support by 21.07 dB relative to omitting telemetry. Both cases now
+  give 29.76 dB for the same INT6 pair. For the two-block example the
+  two permutations give 30.93 and 10.55 dB under the pair model.
+  These are predicted quantities. Calibration is reused only on whole
+  blocks. Product errors are still combined conservatively across terms.
+
+  Local Metal execution used a Gemma projection M=512, N=256, K=1536
+  with BF16 operands. Of 69 waterfilling assignments from INT4, INT6
+  and BF16, one selected for inspection put 64 INT6 coordinates first,
+  starting at source column 960, and encoded 1472 in INT4. The compiler
+  gathers the activation once using the packed weight permutation.
+  The existing tile decoder feeds BF16 MMA. Explicitly gathering both
+  operands and executing the unpermuted codec gave the same 131072
+  output values. This comparison checks ordering, not error relative
+  to the original unquantized operation. It establishes no INT8 speedup.
+
+  The separate residual INT8 and BF16 split shared one activation
+  encoding across two identical consumers. Swapping K halves for one
+  consumer required two encodings. The changed consumer matched physical
+  reordering exactly. Shared input encoding does not demonstrate that
+  one contraction's residual accumulator survives a second contraction.
+
+  TP placement must carry whole interval expressions, including all
+  additive planes on that support. In a three-rank model, K=8192
+  partitioned as (2752,2752,2688) while M=128 partitioned as (43,43,42).
+  A K shard produces partial sums on the output rows. Its width must
+  never replace a collective row count. The model chose uniform TP.
+  Separate subgroup execution still needs producer-side K bindings,
+  a full merge and result distribution verified together on the fleet.
+  The graph compares participant subsets per wire candidate. The
+  mixed-stratum alternative is still computed after that choice.
+
+  Outstanding work includes exposing joint basis and radix choices to
+  the same block envelopes, measuring sub-byte integer MMA paths, and
+  retaining correction planes through compatible consumer operations.
+  Removing the four-hop pricing cutoff only affects transfer lookahead.
+  It does not prove the closure of a numerical representation.
