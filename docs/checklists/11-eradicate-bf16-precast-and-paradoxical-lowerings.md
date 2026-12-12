@@ -14,13 +14,13 @@
 
 ## Checklist Items (Committed `[ ]` A Priori)
 
-- [\] **B1 (Purge All BF16 Pre-Casts, Forged `E_bf16 ≡ 0` Privilege & Stray Gaussian + Close R2/R3/F1/F2 Review Catches — `gpt-6.3-astra`):**
+- [X] **B1 (Purge All BF16 Pre-Casts, Forged `E_bf16 ≡ 0` Privilege & Stray Gaussian + Close R2/R3/F1/F2 Review Catches — `gpt-6.3-astra`):**
   1. Remove `.to(torch.bfloat16)` pre-casts from `bin/mesh-pareto-certify.py:653,663,1511`, remove `torch.randn(...).to(torch.bfloat16)` from `bin/mesh_pareto_dist.py:101` (bounded deterministic non-Gaussian signal), and remove internal BF16 pre-casts in `codec_optimizer.py:608,650,1943` and `phase_execution.py:40–41`.
   2. Measure true signal-domain BF16 contraction distortion (`Q_bf16(A) Q_bf16(W)^T - A W^T`) via pure $K$-space Gram-trace (restoring K-space Gram-trace signal energy at `codec_optimizer.py:1951–1958` with zero output-space panel baseline materialization — closing R2 blocker!); delete name-based `_is_lossy_codec_expr` (`graph_lowering_dp.py:4890–4893`), remove unconditional BF16 exact-codec registration (`codec_optimizer.py:1877,1973–1974`), remove `>=12 bpe → BF16` activation forcing (`graph_lowering_dp.py:2352–2359`), and decouple `hi_strata` from `("bf16",)` (`codec_micro_ir.py:4199–4203`) so any high-precision stratum is first-class.
   3. Close remaining surgical `R3` / `F1` / `F2` review blockers: 64-bit `size_t` indexing in `csrc/dyadic.cpp`; restore `warm_compile_ms` + explicit deferred calibration + separate weight/act/output bpe reporting in `bin/mesh-pareto-certify.py`; preserve all 3 Pareto axes `(time, bpe, error)` with conservative FP32 rounding interval enclosures & host-accumulated bounded covariance in `codec_algebra.py` / `codec_optimizer.py`; include immutable AIR capability DB fingerprint in all memoization keys (`codec_micro_ir.py`, `codec_algebra.py`, `tile_monoid_ir.py`, `plan_residency.py`).
   4. Verify on uncorrupted non-BF16 signals: BF16 honestly measures `~51 dB` (failing `54 dB` budget!), zero `torch.randn`, zero `.double(` / `float64`, zero output-space baseline panels, and `auto54` never paradoxically selects `bf16` to satisfy a `54 dB` budget!
 
-  **Implementation and local evidence** — `d736830563a9437ba2de022e8e881ec0a370bf48`, pending independent review. The certification domain is now version 11 because the source distribution changed. Fixed anchors execute with the selected codec and report the measured budget verdict. Automatic selection uses the budget during solving.
+  **Implementation and local evidence** — `d736830563a9437ba2de022e8e881ec0a370bf48`. Independent Review #2 by Codex `gpt-6.3-astra` (session `01a269c0-51a6-7251-9a6a-ea783e1bd42f`, commit `454fe2ae1`, 2026-12-12) returned `AFFIRM_X` for B1 on removal of BF16 input pre-casts and the BF16 exactness assumption. The certification domain is now version 11 because the source distribution changed. Fixed anchors execute with the selected codec and report the measured budget verdict. Automatic selection uses the budget during solving.
 
   Ran inline `PYTHONPATH=compiler:bin ~/vllm/.venv/bin/python -Bu -` with `runpy.run_path("bin/mesh-pareto-certify.py")`, `_certify_single_program`, `m5_max`, two trials, seed offset 0, flat FP32 inputs, explicit BF16 output, M=64, N=128, K=4096 and `max_rel_rmse=0.001995`. Full dyadic verification covered all 8,192 output coordinates.
 
@@ -87,7 +87,7 @@
 
 ## P-CLOSE · 2026-12-12
 
-Implementation `f6998d31655a1971e5ee8841f0fdcf69adfeda9a` on `main`. B1 and B2 await independent review. The live performance and rate goals remain open.
+Implementation `f6998d31655a1971e5ee8841f0fdcf69adfeda9a` on `main`. B1 received the sign-off above. B2 awaits independent review. The live performance and rate goals remain open.
 
 Ran inline `PYTHONPATH=compiler:bin:/tmp ~/vllm/.venv/bin/python -Bu -` calling `_certify_single_program` on M5 Max with seed offset 0 and five trials. The linear program used FP32 sources, BF16 output and a 0.001995 relative RMSE budget. Heavy inputs put 95% of operand energy in 256 channels. Wall times are ordinary medians. Default BF16 transport exposed no GPU counters.
 
