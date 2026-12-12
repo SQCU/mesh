@@ -1557,7 +1557,8 @@ def evaluate_codec_expr(
 ) -> tuple[float, float, float, float]:
     node = resolve_target_node(node_arch)
     mom = moments if moments is not None else evaluate_operator_moments(expr, channel_energies=channel_energies, tensor_moments=tensor_moments, partner_bases=partner_bases)
-    kl_val, eff_bw = mom.rel_mse(depth_L=depth_L), max((bw_gbs if bw_gbs is not None else node.total_dram_bw_gbs) * node.mem_bw_efficiency, 1.0)
+    kl_val = calibrate_kl_from_mse(mom.rel_mse(depth_L=depth_L), temperature=temperature, depth_L=depth_L)
+    eff_bw = max((bw_gbs if bw_gbs is not None else node.total_dram_bw_gbs) * node.mem_bw_efficiency, 1.0)
     if link is not None:
         ps, bf16_b = codec_expr_structure(expr), float(m) * float(n) * 2.0
         tx_b = ps.header_bytes_fixed + float(m) * float(n) * (mom.bpe / 8.0)
@@ -2098,11 +2099,11 @@ def evaluate_bilinear_pair(
     tensor_moments_w: TensorMoments | None = None, depth_L: int = 3, temperature: float = 0.7,
 ) -> BilinearPairSpec:
     node = resolve_target_node(node_arch)
-    score = _bilinear_scorer(node, m, n, k, trunc_stage, channel_energies, tensor_moments_a, tensor_moments_w)
+    score = _bilinear_scorer(node, m, n, k, trunc_stage, channel_energies, tensor_moments_a, tensor_moments_w, depth_L, temperature)
     return score(a_expr, w_expr)
 
 
-def _bilinear_scorer(node, m, n, k, trunc_stage, channel_energies, tensor_moments_a, tensor_moments_w):
+def _bilinear_scorer(node, m, n, k, trunc_stage, channel_energies, tensor_moments_a, tensor_moments_w, depth_L, temperature):
     energies = tuple(channel_energies) if channel_energies is not None else ()
     total_energy = math.fsum(energies)
     prepared = {}
@@ -2182,7 +2183,10 @@ def _bilinear_scorer(node, m, n, k, trunc_stage, channel_energies, tensor_moment
                 best_op = c_op
             tot_us += time_us
         coupled_mse = math.fsum(error_norms) ** 2
-        return BilinearPairSpec(a_expr, w_expr, tuple(active_pairs), coupled_mse, round(10.0 * math.log10(1.0 / max(coupled_mse, 1e-30)), 2), coupled_mse, round(tot_us, 3), round(ba + bw, 3), best_op, basis_all_cancel)
+        kl = calibrate_kl_from_mse(coupled_mse, temperature=temperature, depth_L=depth_L)
+        return BilinearPairSpec(a_expr, w_expr, tuple(active_pairs), coupled_mse,
+                                round(-10 * math.log10(max(coupled_mse, 1e-30)), 2), kl,
+                                round(tot_us, 3), round(ba + bw, 3), best_op, basis_all_cancel)
 
     return score
 
@@ -2190,6 +2194,7 @@ def _bilinear_scorer(node, m, n, k, trunc_stage, channel_energies, tensor_moment
 @dataclass(frozen=True)
 class CodecFrontierPoint:
     expr: CodecExpr; bpe: float; snr_db: float; kl: float; time_us: float; lyapunov_shift: float; bulk_bpe: float
+    relative_mse: float | None = None
 
 
 def _default_codec_cost_vector(pt: CodecFrontierPoint) -> tuple[float, ...]:
@@ -2797,16 +2802,32 @@ def solve_compositional_codec_dp(
     if tensor_moments is not None and (tensor_moments.measured_contraction_mse or tensor_moments.deferred_contraction_mse):
         max_rel_rmse = math.inf if max_rel_rmse is None else max_rel_rmse
         arch = resolve_target_node(node if node is not None else node_or_link)
-        key = (air_capability_fingerprint(arch), arch, m, n, k, fastest_split, max_rel_rmse, max_kl, temperature, output_codec,
-               tensor_moments.measure_contraction_split, tensor_moments.unrepresentable_scale_codecs,
-               tensor_moments.output_codec_mse(output_codec) if output_codec is not None else 0.0)
-        frontiers = tensor_moments._contraction_frontiers
-        if key not in frontiers:
-            frontiers[key] = _solve_nax_contraction_frontier(
+        def solve():
+            return _solve_nax_contraction_frontier(
                 arch, tensor_moments, m=m, n=n, k=k, max_rel_rmse=max_rel_rmse,
-                max_kl=max_kl, temperature=temperature, output_codec=output_codec, fastest_split=fastest_split,
+                max_kl=max_kl, temperature=temperature, output_codec=output_codec,
+                fastest_split=fastest_split, cost_fn=cost_fn, candidate_filter=candidate_filter,
+                op_chain=op_chain, channel_energies=channel_energies,
             )
-        return frontiers[key]
+        # Arbitrary callbacks can capture mutable budgets. Do not reuse a
+        # frontier across different objectives or continuation programs.
+        if cost_fn is not None or candidate_filter is not None or op_chain:
+            return solve()
+        key = (air_capability_fingerprint(arch), arch, m, n, k, temperature, output_codec)
+        budgets = tensor_moments._contraction_frontiers.setdefault(key, {})
+        limits = (max_rel_rmse, max_kl, fastest_split)
+        if limits not in budgets:
+            # Both constraints are monotone in the same measured MSE.
+            # Tightening them cannot resurrect a dominated allocation.
+            for (rmse, kl, single), points in budgets.items():
+                if not single and rmse >= max_rel_rmse and kl >= max_kl:
+                    feasible = tuple(p for p in points if p.kl <= max_kl and
+                                     p.relative_mse <= max_rel_rmse**2)
+                    budgets[limits] = feasible[:1] if fastest_split else feasible
+                    break
+            else:
+                budgets[limits] = solve()
+        return budgets[limits]
     if require_measured and (tensor_moments is None or not tensor_moments.is_measured):
         raise NoFeasiblePlanError("solve_compositional_codec_dp requires measured TensorMoments (is_measured=True)")
     is_link = isinstance(node_or_link, DirectedLink)
@@ -2827,7 +2848,7 @@ def solve_compositional_codec_dp(
         bpe, snr, kl, tus = evaluate_codec_expr(ex, channel_energies=channel_energies, tensor_moments=tensor_moments, partner_bases=partner_bases, m=m, n=nt, k=kt, bw_gbs=bw_gbs, node_arch=arch, basis_hoisted=eff_bh, depth_L=depth_L, temperature=temperature, link=link_obj, moments=mom)
         if op_chain:
             tus = round(tus + price_chain_homomorphic_flow(ex, op_chain, node_arch=arch, num_elems=max(64, m * nt), link_gbs=link_gbs, channel_energies=channel_energies, total_width=kt).stay_encoded_us, 3)
-        return CodecFrontierPoint(ex, bpe, snr, kl, tus, mom.lyapunov_shift, round(bulk_bpe_of(ex), 3))
+        return CodecFrontierPoint(ex, bpe, snr, kl, tus, mom.lyapunov_shift, round(bulk_bpe_of(ex), 3), mom.rel_mse(depth_L=depth_L))
 
     scored: list[CodecFrontierPoint] = []
     stratum_scored: list[CodecFrontierPoint] = []
@@ -2835,16 +2856,13 @@ def solve_compositional_codec_dp(
     for ex in cands:
         if is_forbidden_dense_int8_codec(ex) or ex in seen_l:
             continue
-        if candidate_filter is not None and not candidate_filter(ex):
-            continue
         seen_l.add(ex)
         pt = _score_expr(ex)
-        scored.append(pt)
+        if candidate_filter is None or candidate_filter(ex):
+            scored.append(pt)
         stratum_scored.append(pt)
     for ex in stratum_atoms:
         if ex in seen_l:
-            continue
-        if candidate_filter is not None and not candidate_filter(ex):
             continue
         seen_l.add(ex)
         stratum_scored.append(_score_expr(ex))
@@ -2870,7 +2888,9 @@ def solve_compositional_codec_dp(
         elif require_measured:
             raise NoFeasiblePlanError(f"solve_compositional_codec_dp(require_measured=True) requires measured channel_energies of length {kt}")
 
-    pool = [p for p in scored if p.lyapunov_shift <= max_lyapunov_shift] or scored
+    feasible = [p for p in scored if p.kl <= max_kl and
+                (max_rel_rmse is None or p.relative_mse <= max_rel_rmse**2)]
+    pool = [p for p in feasible if p.lyapunov_shift <= max_lyapunov_shift] or feasible
     nd = pareto_nondominated(pool, eff_cost_fn)
     return tuple(sorted(nd, key=lambda p: tuple(float(v) for v in eff_cost_fn(p))))
 
@@ -2900,7 +2920,7 @@ def _solve_joint_bilinear_blocksplit(
     if not a_single or not w_single:
         return []
     pair_specs: list[tuple[CodecExpr, CodecExpr, float, float]] = []
-    score = _bilinear_scorer(node, m, n, ak, None, None, tensor_moments_a, tensor_moments_w)
+    score = _bilinear_scorer(node, m, n, ak, None, None, tensor_moments_a, tensor_moments_w, depth_L, temperature)
     for pa in a_single:
         for pw in w_single:
             bp = score(pa.expr, pw.expr)
@@ -2980,7 +3000,7 @@ def solve_operand_tuple_dp(
             tensor_moments_a=tensor_moments_a, tensor_moments_w=tensor_moments_w,
             m=m, n=n, k=k, align_k=64, depth_L=depth_L, temperature=temperature,
         )
-    score = _bilinear_scorer(node, m, n, k, trunc_stage, channel_energies, tensor_moments_a, tensor_moments_w)
+    score = _bilinear_scorer(node, m, n, k, trunc_stage, channel_energies, tensor_moments_a, tensor_moments_w, depth_L, temperature)
     raw: list[OperandTupleChoice] = []
     seen_p: set[tuple[CodecExpr, CodecExpr]] = set()
     for ae, we in chain(pairs, extra):
@@ -3052,6 +3072,10 @@ def _solve_nax_contraction_frontier(
     node: NodeArch, tm: TensorMoments, *, m: int, n: int, k: int,
     max_rel_rmse: float, max_kl: float, temperature: float, output_codec: CodecExpr | None,
     fastest_split: bool = False,
+    cost_fn: Callable[[CodecFrontierPoint], Sequence[float]] | None = None,
+    candidate_filter: Callable[[CodecExpr], bool] | None = None,
+    op_chain: Sequence[tuple[TileOp, str]] | None = None,
+    channel_energies: Sequence[float] | None = None,
 ) -> tuple[CodecFrontierPoint, ...]:
     from .codec_micro_ir import lower_codec_to_transducer
     from .tile_monoid_ir import _nax_product_work, _nax_sram_bytes_per_us, nax_codec_roofline_us
@@ -3063,14 +3087,29 @@ def _solve_nax_contraction_frontier(
 
     points: list[CodecFrontierPoint] = []
 
+    def finish():
+        objective = cost_fn or _default_codec_cost_vector
+        frontier = pareto_nondominated(points, objective, eps=0.0)
+        if fastest_split and frontier:
+            return (min(frontier, key=_default_codec_cost_vector),)
+        return tuple(sorted(frontier, key=objective))
+
     def score(codec: CodecExpr, *, time_us: float | None = None, time_floor: float = 0.0) -> bool:
+        if candidate_filter is not None and not candidate_filter(codec):
+            return False
         moments = evaluate_operator_moments(codec, tensor_moments=tm, k_dim=k, output_codec=output_codec)
         mse = moments.rel_mse()
         kl = calibrate_kl_from_mse(mse, temperature=temperature)
         rate = effective_bpe(codec, k_dim=k, rows=n)
         if mse <= max_rel_rmse ** 2 and kl <= max_kl and not dominated(time_floor, rate, kl):
+            elapsed = cost(codec) if time_us is None else time_us
+            if op_chain:
+                elapsed += price_chain_homomorphic_flow(
+                    codec, op_chain, node_arch=node, num_elems=max(64, m*n),
+                    channel_energies=channel_energies, total_width=k,
+                ).stay_encoded_us
             points.append(CodecFrontierPoint(codec, rate, moments.snr_db, kl,
-                                             cost(codec) if time_us is None else time_us, 0.0, bulk_bpe_of(codec)))
+                                             elapsed, 0.0, bulk_bpe_of(codec), mse))
             return True
         return False
 
@@ -3087,6 +3126,8 @@ def _solve_nax_contraction_frontier(
         return ()
 
     def dominated(t, b, kl):
+        if cost_fn is not None:
+            return False
         return any(p.time_us <= t and p.bpe <= b and p.kl <= kl
                    and (p.time_us < t or p.bpe < b or p.kl < kl) for p in points)
 
@@ -3103,7 +3144,7 @@ def _solve_nax_contraction_frontier(
     blk_mse = dict(tm.measured_contraction_block_mse)
     strata = tm.contraction_strata or tuple(codec for codec in pool if codec in blk_mse)
     if len(strata) < 2:
-        return tuple(pareto_nondominated(points, _default_codec_cost_vector, eps=0.0))
+        return finish()
     resources = tuple(nax_codec_roofline_us(codec, node=node, m=m, n=n, k=k,
                                           source_bytes_per_elem=tm.contraction_source_bytes, include_launch=False, include_output=False) / k for codec in strata)
     alignments = tuple(_contraction_block_alignment(codec, k, block) for codec in strata)
@@ -3235,10 +3276,7 @@ def _solve_nax_contraction_frontier(
                 score(codec, time_floor=time_us)
             except ScaleRepresentabilityError:
                 continue
-    frontier = pareto_nondominated(points, _default_codec_cost_vector, eps=0.0)
-    if fastest_split and frontier:
-        return (min(frontier, key=_default_codec_cost_vector),)
-    return tuple(frontier)
+    return finish()
 
 
 def synthesize_codec_frontier(
