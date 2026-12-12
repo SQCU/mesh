@@ -363,7 +363,9 @@ int mesh_coord_allgather(struct mesh_coord *c, const void *sendbuf, void *recvbu
 		got_ack[c->rank] = true;
 		int n_data = 1;
 		int n_ack = 1;
-		uint64_t next_retry = coord_now_ns() + 200000000ULL;
+		const uint64_t posted = coord_now_ns();
+		const uint64_t poll_until = posted + 100000ULL;
+		uint64_t next_retry = posted + 200000000ULL;
 
 		while (n_data < c->world_size || n_ack < c->world_size) {
 			for (int r = 0; r < c->world_size; r++) {
@@ -434,7 +436,7 @@ int mesh_coord_allgather(struct mesh_coord *c, const void *sendbuf, void *recvbu
 				}
 				next_retry = now + 200000000ULL;
 			}
-			usleep(20);
+			if (now >= poll_until) usleep(20);
 		}
 	}
 	return 0;
