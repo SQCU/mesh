@@ -925,6 +925,15 @@ def bilinear_i8_operand_components(
 
 
 @allow_compiler_frontend("codec_optimizer.bind_ozaki_operands")
+def _complex_coordinates(t: torch.Tensor, channels: int) -> list[torch.Tensor]:
+    """Embed i as X^(channels/2) in the quotient by X^channels + 1."""
+    real = t.real if t.is_complex() else t
+    coords = [real] + [torch.zeros_like(real)] * (channels - 1)
+    if t.is_complex():
+        coords[channels // 2] = t.imag
+    return coords
+
+
 def bind_ozaki_operands(
     a: torch.Tensor, w: torch.Tensor, expr: ca.OzakiCrtCode,
 ) -> tuple[torch.Tensor, torch.Tensor, ca.OzakiCrtCode]:
@@ -938,9 +947,7 @@ def bind_ozaki_operands(
         real = t.real if t.is_complex() else t
         if not complex_support:
             return real.contiguous()
-        zero = torch.zeros_like(real)
-        imag = t.imag if t.is_complex() else zero
-        return torch.stack([real, imag] + [zero] * (bound.active_phase_channels - 2), dim=-1).flatten(-2)
+        return torch.stack(_complex_coordinates(t, bound.active_phase_channels), dim=-1).flatten(-2)
 
     return coordinates(a), coordinates(w), bound
 
@@ -970,7 +977,7 @@ def pack_ozaki_iii_2d(
                 raise ValueError("Use bind_ozaki_operands before packing a nonreal weight in a scalar layout")
             coords = [wf.real]
         else:
-            coords = [wf.real, wf.imag] + [torch.zeros_like(wf.real)] * (cp - 2)
+            coords = _complex_coordinates(wf, cp)
     else:
         coords = list(torch.nn.functional.pad(wf, (0, -k % cp)).reshape(rows, -1, cp).unbind(-1))
     layout = expr.layout(k * cp if wf.is_complex() else k)
@@ -979,7 +986,7 @@ def pack_ozaki_iii_2d(
         emit_streams=emit_streams,
     )
     if wf.is_complex() and cp > 1:
-        w_hat = torch.complex(hat[:, 0], hat[:, 1])
+        w_hat = torch.complex(hat[:, 0], hat[:, cp // 2])
     else:
         w_hat = hat.transpose(1, 2).reshape(rows, -1)[:, :k]
     return w_hat.contiguous(), packed, scales
