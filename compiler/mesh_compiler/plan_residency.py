@@ -67,7 +67,7 @@ def _snapshot(graph, node, weights, options):
 def _fork(plan, source):
     table = plan.page_table_plan
     table = replace(table, program_buffer_offsets={k: dict(v) for k, v in table.program_buffer_offsets.items()},
-                    persistent_offsets=dict(table.persistent_offsets), slab_offsets=dict(table.slab_offsets))
+                    scratch_offsets=dict(table.scratch_offsets), persistent_offsets=dict(table.persistent_offsets), slab_offsets=dict(table.slab_offsets))
     dp = replace(plan.dp_plan, choices=dict(plan.dp_plan.choices))
     duals = plan.timing_duals_summary
     if duals is not None:

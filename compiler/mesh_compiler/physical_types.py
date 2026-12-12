@@ -58,7 +58,29 @@ class BufferOwnership(StrEnum):
 
 class BufferRole(StrEnum):
     STAGING = "staging"
-    INTERNAL = "internal"
+    USER_EDGE = "user_edge"
+    PARAM = "param"
+    PAGE_TABLE = "page_table"
+    SCRATCH = "scratch"
+    WEIGHT_PACKED = "weight_packed"
+    PUBLISH = "publish"
+    PEER_IPC = "peer_ipc"
+    PEER_TX = "peer_tx"
+    PEER_FLAG = "peer_flag"
+    PEER_RX = "peer_rx"
+    LOCAL_FLAG = "local_flag"
+    AUX_IN = "aux_in"
+    AUX_OUT = "aux_out"
+    AUX_PTX = "aux_ptx"
+    AUX_PRX = "aux_prx"
+    NIC_IN = "nic_in"
+    NIC_OUT = "nic_out"
+    NIC_RX_IN = "nic_rx_in"
+    NIC_RX_OUT = "nic_rx_out"
+    SELF_SHARD_IN = "self_shard_in"
+    SELF_SHARD_OUT = "self_shard_out"
+    MONOID_IN = "monoid_in"
+    MONOID_OUT = "monoid_out"
     TEMPORARY = "temporary"
     SLAB = "slab"
 
@@ -80,6 +102,7 @@ class BufferRef:
     symbol: str
     role: BufferRole
     space: MemorySpace = MemorySpace.DEVICE
+    stream: str | None = None
 
 
 class OperandSide(StrEnum):

@@ -703,6 +703,7 @@ class GraphMemoryLayout:
     writeback_pairs: tuple[tuple[str, str, int], ...]
     user_input_names: tuple[str, ...]
     output_layouts: tuple[OutputEdgeLayout, ...]
+    scratch_offsets: dict[str, int]
     scratch_spec_by_id: dict[str, Any]
     scratch_by_step: dict[int, dict[BufferPurpose, str]]
 
@@ -776,7 +777,12 @@ def prepare_graph_memory_layout(solved: Any, *, param_tensors: Mapping[str, torc
     for sp in getattr(solved, "scratch_specs", ()) or ():
         sc_by_id[str(sp.scratch_id)] = sp
         sc_by_step.setdefault(int(sp.op_step), {})[sp.purpose] = str(sp.scratch_id)
-    return GraphMemoryLayout(eff_pid, prog_off, pers_off, slab_off, total_bytes, ports, port_sizes, tuple(wb_pairs), user_inputs, tuple(out_layouts), sc_by_id, sc_by_step)
+    scratch_offsets = {ref.symbol: int(off) for ref, off in getattr(coop_pt, "scratch_offsets", {}).items() if ref.program == eff_pid}
+    if not scratch_offsets:
+        for sid in sc_by_id:
+            if sid in prog_off and (sid not in edges or sid in user_inputs or sid in param_tensors):
+                scratch_offsets[sid] = prog_off.pop(sid)
+    return GraphMemoryLayout(eff_pid, prog_off, pers_off, slab_off, total_bytes, ports, port_sizes, tuple(wb_pairs), user_inputs, tuple(out_layouts), scratch_offsets, sc_by_id, sc_by_step)
 
 class BaseSolvedGraphExecutor:
     """Shared validation and factory helpers for flat ``SolvedTileGraph`` executors."""

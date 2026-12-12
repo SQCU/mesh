@@ -1396,9 +1396,9 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
                 else:
                     raise KeyError(f"Transient edge {nm!r} missing from global page table (private arena fallback forbidden)")
         for sid, sp in layout.scratch_spec_by_id.items():
-            if backing is None or sid not in layout.prog_offsets:
+            if backing is None or sid not in layout.scratch_offsets:
                 raise KeyError(f"Workspace demand {sid!r} missing from global page table")
-            scratch_b[sid] = _BufBinding(backing, layout.prog_offsets[sid], int(sp.size_bytes))
+            scratch_b[sid] = _BufBinding(backing, layout.scratch_offsets[sid], int(sp.size_bytes))
 
         self.output_names = tuple(o.name for o in layout.output_layouts)
         self._output_specs = [_OutputSpec(o.name, edge_b[o.name], o.shape, o.dtype) for o in layout.output_layouts]
@@ -1461,7 +1461,7 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
                     op_d = builder(op, art, prog, pmap, ctx)
                     ind, _ = resolve_indirect_grid_binding(op, prog)
                     if ind is not None and op_d:
-                        if (ib := ctx.edge_bindings.get(ind.indirect_edge) or ctx.scratch_bindings.get(ind.indirect_edge)) is not None:
+                        if (ib := ctx.edge_bindings.get(ind.indirect_edge)) is not None:
                             ioff = int(ib.offset) + int(ind.offset_bytes)
                             if ioff < 0 or (ioff % 4) != 0 or ioff + _MTL_INDIRECT_ARGS_BYTES > ib.buf.nbytes:
                                 raise ValueError(f"Invalid indirect dispatch range for {op.op_id!r}")

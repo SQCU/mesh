@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from .node_annotations import ADPhase, NodeAnnotations, SplitStage
 
-from .physical_types import BufferRef, DomainSplitMode, MappingKind, MemoryModel
+from .physical_types import BufferOwnership, BufferRef, BufferRole, DomainSplitMode, MappingKind, MemoryModel
 
 from .operation_types import ActivationKind, IndexMapKind, PointwiseKind, ScalarBinaryOp
 
@@ -3390,7 +3390,7 @@ def expand_split_reductions_in_solved_graph(solved: SolvedTileGraph) -> SolvedTi
     for nm, ed in list(new_edges.items()):
         if nm not in in_set and nm not in out_set and nm not in w_set and nm not in pers_set and nm in main_offs:
             new_edges[nm] = dc_replace(ed, arena_offset_bytes=int(main_offs[nm]))
-    sc_off = {sp.scratch_id: int(main_offs[sp.scratch_id]) for sp in new_sc if sp.scratch_id in main_offs}
+    sc_off = pt_plan.scratch_for("main")
     sync_edges = derive_sync_edges_from_ops(new_ops, unified_memory_fabric=False)
     return dc_replace(
         solved,
@@ -3945,13 +3945,17 @@ def solve_dag_execution_schedule(
     # aliased transient/slab/scratch reuse enforces WAR/WAW/RAW memory barriers on concurrent encoders!
     edge_phys_range: dict[str | BufferRef, tuple[int, int]] = {}
     op_slabs: dict[str, list[BufferRef]] = {}
+    program_id = page_table_plan.program_ids[0] if page_table_plan and len(page_table_plan.program_ids) == 1 else "main"
+
+    def scratch_ref(symbol: str) -> BufferRef:
+        return BufferRef(BufferOwnership.PROGRAM, program_id, symbol, BufferRole.SCRATCH)
+
     if page_table_plan is not None:
         aux_bytes: dict[str | BufferRef, int] = {}
         for _sp in scratch_specs:
-            aux_bytes[str(_sp.scratch_id)] = max(1, int(getattr(_sp, "size_bytes", 0) or 0))
+            aux_bytes[scratch_ref(_sp.scratch_id)] = max(1, int(getattr(_sp, "size_bytes", 0) or 0))
         for _pp in persistent_ports:
             _psz = max(1, int(getattr(_pp, "size_bytes", 0) or 0))
-            aux_bytes[str(_pp.port_id)] = _psz
             aux_bytes.setdefault(str(_pp.in_edge), _psz)
             aux_bytes.setdefault(str(_pp.out_edge), _psz)
         slab_refs: dict[str, list[BufferRef]] = {}
@@ -3965,12 +3969,9 @@ def solve_dag_execution_schedule(
                 if slab.publish_wave <= oi <= slab.max_peer_retire_wave:
                     op_slabs.setdefault(op_s.op_id, []).extend(refs)
         pt_offs: dict[str | BufferRef, int] = {}
-        for _pid, pmap in (page_table_plan.program_buffer_offsets or {}).items():
-            for _nm, _off in pmap.items():
-                pt_offs[str(_nm)] = int(_off)
+        pt_offs.update(page_table_plan.program_buffer_offsets.get(program_id, {}))
+        pt_offs.update(page_table_plan.scratch_offsets)
         pers_offs = page_table_plan.persistent_offsets or {}
-        for _nm, _off in pers_offs.items():
-            pt_offs.setdefault(str(_nm), int(_off))
         # Also bind each persistent port's physical offset to its in_edge and out_edge names!
         for _pp in persistent_ports:
             if (p_off := pers_offs.get(str(_pp.port_id))) is not None:
@@ -4016,13 +4017,14 @@ def solve_dag_execution_schedule(
         sid, tx_lane_rr = _assign_op_stream_id(op, world_size, tx_lane_rr)
         extra_slabs = tuple(op_slabs.get(op.op_id, ()))
         if is_tx_op and not extra_slabs and isinstance((_sid_a := op.attrs.slab_id), str) and _sid_a:
-            extra_slabs = (_sid_a,)
+            extra_slabs = (BufferRef(BufferOwnership.WAVE, program_id, _sid_a, BufferRole.SLAB),)
+        scratch_refs = tuple(scratch_ref(symbol) for symbol in op.scratch_ids)
         if (ef := fusions.get(op.op_id)) is not None:
-            op_r = tuple(e for e in (*op.in_edges, ef.res_in_edge, ef.norm_gamma_edge, *op.scratch_ids, *extra_slabs) if e)
-            op_w = tuple(e for e in (ef.out_edge, ef.res_out_edge if ef.emit_res_out else None, *op.scratch_ids, *extra_slabs) if e)
+            op_r = tuple(e for e in (*op.in_edges, ef.res_in_edge, ef.norm_gamma_edge, *scratch_refs, *extra_slabs) if e)
+            op_w = tuple(e for e in (ef.out_edge, ef.res_out_edge if ef.emit_res_out else None, *scratch_refs, *extra_slabs) if e)
         else:
-            op_r = tuple(op.in_edges) + tuple(op.scratch_ids) + extra_slabs
-            op_w = tuple(op.out_edges) + tuple(op.scratch_ids) + extra_slabs
+            op_r = tuple(op.in_edges) + scratch_refs + extra_slabs
+            op_w = tuple(op.out_edges) + scratch_refs + extra_slabs
         waits: list[int] = []
         for ie in op_r:
             if (ps := edge_prod_stream.get(ie)) is not None and ps != sid and ps not in waits:
@@ -6094,7 +6096,7 @@ def _compile_physical_graph(
         dag_hb = build_happens_before_closure(len(final_ops), hb_exp) if len(lbs_exp) > 1 else None
         all_sc, all_lt, all_slabs, pt_plan = _pack_page_table_with_workspaces(strict_budget=False)
     main_offs, ckpt_set, final_edges = pt_plan.program_buffer_offsets.get("main", {}), {ref.symbol for ref in pt_plan.remat_checkpoints if ref.program == "main"}, {}
-    sc_off = {sp.scratch_id: int(main_offs[sp.scratch_id]) for sp in all_sc if sp.scratch_id in main_offs}
+    sc_off = pt_plan.scratch_for("main")
     for nm in ref_order:
         ii, io, iw = nm in in_set, nm in out_set, nm in w_set
         if ii or io or iw or nm in pers_set or nm in ckpt_set: off = -1
@@ -6192,7 +6194,7 @@ def _compile_physical_graph(
     if world_size > 1 and any(isinstance(_solved_op_tile_op(sop), TransferOp) for sop in final_ops):
         all_sc, all_lt, all_slabs, pt_plan = _pack_page_table_with_workspaces(strict_budget=(memory_budget_bytes is not None), cex_ledger=ledger)
         main_offs = pt_plan.program_buffer_offsets.get("main", {})
-        sc_off = {sp.scratch_id: int(main_offs[sp.scratch_id]) for sp in all_sc if sp.scratch_id in main_offs}
+        sc_off = pt_plan.scratch_for("main")
         for nm, ed in list(final_edges.items()):
             if nm in main_offs and ed.arena_offset_bytes >= 0:
                 final_edges[nm] = dc_replace(ed, arena_offset_bytes=int(main_offs[nm]))

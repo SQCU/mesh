@@ -6,7 +6,7 @@ from __future__ import annotations
 from .physical_types import BufferPurpose, BufferOwnership, BufferRef, BufferRole
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 
@@ -80,6 +80,7 @@ class BufferLifetime:
     is_checkpoint: bool = False
     remat_cost_us: float = 0.0
     use_steps: tuple[int, ...] = ()
+    role: BufferRole = BufferRole.TEMPORARY
 
     def __post_init__(self) -> None:
         if not self.buf_id or int(self.align_bytes) < 1 or int(self.last_use_step) < int(self.def_step):
@@ -218,6 +219,10 @@ class CooperativePageTablePlan:
     remat_checkpoints: tuple[BufferRef, ...]
     num_physical_slabs: int = 0
     slab_horizon_waves: int = 0
+    scratch_offsets: dict[BufferRef, int] = field(default_factory=dict)
+
+    def scratch_for(self, program_id: str) -> dict[str, int]:
+        return {ref.symbol: off for ref, off in self.scratch_offsets.items() if ref.program == program_id}
 
     @property
     def peak_activation_bytes(self) -> int:
@@ -416,7 +421,7 @@ def _verify_page_table_packing(
 
 
 def scratch_specs_to_lifetimes(specs: Sequence[OpScratchSpec]) -> tuple[BufferLifetime, ...]:
-    return tuple(BufferLifetime(s.scratch_id, s.size_bytes, s.op_step, s.op_step, s.align_bytes, pinned=True) for s in specs if s.size_bytes > 0)
+    return tuple(BufferLifetime(s.scratch_id, s.size_bytes, s.op_step, s.op_step, s.align_bytes, pinned=True, role=BufferRole.SCRATCH) for s in specs if s.size_bytes > 0)
 
 
 def pack_cooperative_page_table(
@@ -449,16 +454,17 @@ def pack_cooperative_page_table(
         cur = off + _align_up(p_sz[pid], p_al[pid]) if p_sz[pid] > 0 else cur
     p_bytes = _align_up(cur, page_sz)
     g_bufs: list[BufferLifetime] = []
-    b_orig: dict[BufferRef, tuple[str, str]] = {}
+    buffer_ids: set[BufferRef] = set()
     g_slabs: list[WaveSlabLifetime] = []
     s_by_id: dict[BufferRef, WaveSlabLifetime] = {}
     for prog in programs:
         ps = int(prog.phase_start)
         for b in prog.buffer_lifetimes:
-            gid = BufferRef(BufferOwnership.PROGRAM, prog.program_id, b.buf_id, BufferRole.TEMPORARY)
-            if gid in b_orig:
+            gid = (replace(b.buf_id, program=prog.program_id) if isinstance(b.buf_id, BufferRef) else
+                   BufferRef(BufferOwnership.PROGRAM, prog.program_id, b.buf_id, b.role))
+            if gid in buffer_ids:
                 raise ValueError(f"Duplicate buffer {gid!r}")
-            b_orig[gid] = (prog.program_id, b.buf_id)
+            buffer_ids.add(gid)
             shifted_uses = tuple(ps + int(u) for u in b.use_steps) if b.use_steps else ()
             g_bufs.append(replace(b, buf_id=gid, def_step=ps + int(b.def_step), last_use_step=ps + int(b.last_use_step), use_steps=shifted_uses))
         for s in prog.slab_lifetimes:
@@ -503,16 +509,19 @@ def pack_cooperative_page_table(
     if not ok:
         raise RuntimeError("CooperativePageTablePlan verification failed: " + "; ".join(viols))
     pb_offs: dict[str, dict[str, int]] = {p.program_id: {} for p in programs}
+    scratch_offsets: dict[BufferRef, int] = {}
     for gid, (off, _sz) in buf_assigns.items():
-        pid, orig = b_orig[gid]
-        pb_offs[pid][orig] = p_bytes + int(off)
+        if gid.role == BufferRole.SCRATCH:
+            scratch_offsets[gid] = p_bytes + int(off)
+        else:
+            pb_offs[gid.program][gid.symbol] = p_bytes + int(off)
     t_peak = _align_up(peak, page_sz) if peak > 0 else 0
     total_pt = p_bytes + t_peak
     if strict_budget and max_total_bytes is not None and total_pt > int(max_total_bytes):
         raise ValueError(f"CooperativePageTablePlan exceeded max_total_bytes ({total_pt} > {int(max_total_bytes)})")
     s_offs = {sid: p_bytes + int(off) for sid, (_pidx, off, _hor) in slab_assigns.items()}
     ratio = 1.0 if (unaliased == 0 and t_peak == 0) else float(unaliased) / float(max(1, t_peak))
-    return CooperativePageTablePlan(tuple(p.program_id for p in programs), page_sz, p_bytes, t_peak, total_pt, unaliased, ratio, p_offs, pb_offs, s_offs, tuple(remat), n_phys, hor)
+    return CooperativePageTablePlan(tuple(p.program_id for p in programs), page_sz, p_bytes, t_peak, total_pt, unaliased, ratio, p_offs, pb_offs, s_offs, tuple(remat), n_phys, hor, scratch_offsets)
 
 
 def pack_node_page_table(

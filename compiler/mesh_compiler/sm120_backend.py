@@ -547,7 +547,7 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                         raise UnsupportedMeshIROpError(f"Op {sop.op_id!r} ptr_binding {pnm!r} missing packed weight stream {key!r} (available={sorted(smap)})")
                     else:
                         soff, slen = smap[key]
-                        st_slot = ensure_slot(f"{w_edge}__stream__{key}", role=BufferRole.INTERNAL, alias_base=s_in[1], alias_off=soff)
+                        st_slot = ensure_slot(w_edge, role=BufferRole.WEIGHT_PACKED, stream=key, alias_base=s_in[1], alias_off=soff)
                         slot_bytes[st_slot] = max(4, slen)
                         in_sp_b.append((st_slot, pi))
                 elif role == BindingRole.EP_IN:
@@ -561,9 +561,9 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                         in_sp_b.append((s_in[eff_i], pi))
                 elif role in (BindingRole.PUB_GROUP_DONE, BindingRole.PUB_DOORBELL):
                     if alloc_staging_slot is not None:
-                        pub_slot = alloc_staging_slot(f"{sop.op_id}__{role}", 1024)
+                        pub_slot = alloc_staging_slot(f"{sop.op_id}__{role}", 1024, role=BufferRole.PUBLISH)
                     else:
-                        pub_slot = ensure_slot(f"{sop.op_id}__{role}", role=BufferRole.INTERNAL, nbytes=1024)
+                        pub_slot = ensure_slot(f"{sop.op_id}__{role}", role=BufferRole.PUBLISH, nbytes=1024)
                     out_sp_b.append((pub_slot, pi))
                 else:
                     raise UnsupportedMeshIROpError(f"Op {sop.op_id!r} unsupported ptr_binding role={role!r}")
@@ -579,7 +579,7 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                 is_out = (pnm in out_p) if out_p else (pnm in ("O", "Y", "partial", "out", "out_base", "out_carry_q", "out_carry_sc"))
                 if pnm in w_cands and w_cands[pnm] in smap:
                     soff, slen = smap[w_cands[pnm]]
-                    st_slot = ensure_slot(f"{w_edge}__stream__{w_cands[pnm]}", role=BufferRole.INTERNAL, alias_base=s_in[1], alias_off=soff)
+                    st_slot = ensure_slot(w_edge, role=BufferRole.WEIGHT_PACKED, stream=w_cands[pnm], alias_base=s_in[1], alias_off=soff)
                     slot_bytes[st_slot] = max(4, slen)
                     in_sp_l.append((st_slot, pi))
                     ic = max(ic, 2)
@@ -1069,8 +1069,8 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                 s_aux_in = -1
                 s_aux_out = aux_out_s
                 if st_aux_in_s >= 0:
-                    s_aux_in = st_aux_in_s if aux_src_bo == 0 else ensure_slot(f"{sop.op_id}__st{st_idx}_s{s_i}__aux_in", role=BufferRole.INTERNAL, alias_base=st_aux_in_s, alias_off=aux_src_bo, nbytes=s_aux_bytes)
-                    s_aux_out = aux_out_s if (aux_out_s < 0 or aux_dst_bo == 0) else ensure_slot(f"{sop.op_id}__st{st_idx}_s{s_i}__aux_out", role=BufferRole.INTERNAL, alias_base=aux_out_s, alias_off=aux_dst_bo, nbytes=s_aux_bytes)
+                    s_aux_in = st_aux_in_s if aux_src_bo == 0 else ensure_slot(f"{sop.op_id}__st{st_idx}_s{s_i}__aux_in", role=BufferRole.AUX_IN, alias_base=st_aux_in_s, alias_off=aux_src_bo, nbytes=s_aux_bytes)
+                    s_aux_out = aux_out_s if (aux_out_s < 0 or aux_dst_bo == 0) else ensure_slot(f"{sop.op_id}__st{st_idx}_s{s_i}__aux_out", role=BufferRole.AUX_OUT, alias_base=aux_out_s, alias_off=aux_dst_bo, nbytes=s_aux_bytes)
                 s_lane = ((lane - 1 + s_i) % SM120_GRAPH_MAX_AUX_STREAMS) + 1
                 last_lane = s_lane
                 prev_stage_mask |= 1 << (s_lane - 1)
@@ -1124,8 +1124,8 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                             tx_nic_u4 = _nic_u4_for_peer(tx_p)
                             tx_nic_vc, tx_nic_rail = _nic_hop_vc_rail(self.rank, tx_p, vc_eff, s_i)
                             nic_strip_bytes = max(4, tx_rows * s_cols * elem_b_sm)
-                            nic_in_s = pub_in_slot if tx_src_bo == 0 else ensure_slot(f"{sop.op_id}__nic_in_st{st_idx}_s{s_i}_p{tx_p}", role=BufferRole.INTERNAL, alias_base=pub_in_slot, alias_off=tx_src_bo, nbytes=nic_strip_bytes)
-                            nic_out_s = eff_blk_out_s if tx_dst_bo == 0 else ensure_slot(f"{sop.op_id}__nic_out_st{st_idx}_s{s_i}_p{tx_p}", role=BufferRole.INTERNAL, alias_base=eff_blk_out_s, alias_off=tx_dst_bo, nbytes=nic_strip_bytes)
+                            nic_in_s = pub_in_slot if tx_src_bo == 0 else ensure_slot(f"{sop.op_id}__nic_in_st{st_idx}_s{s_i}_p{tx_p}", role=BufferRole.NIC_IN, alias_base=pub_in_slot, alias_off=tx_src_bo, nbytes=nic_strip_bytes)
+                            nic_out_s = eff_blk_out_s if tx_dst_bo == 0 else ensure_slot(f"{sop.op_id}__nic_out_st{st_idx}_s{s_i}_p{tx_p}", role=BufferRole.NIC_OUT, alias_base=eff_blk_out_s, alias_off=tx_dst_bo, nbytes=nic_strip_bytes)
                             st_fold_out = [nic_out_s, s_aux_out] if s_aux_out >= 0 else [nic_out_s]
                             descs.append(_make_op_desc(int(Sm120GraphOpKind.NIC_PUBLISH), flags=pack_sm120_tile_fold_op_flags(wire_codec=cid, index_mode=SM120_TILE_IDX_CONTIG, monoid_op=int(resolve_tile_monoid_op(st_mid)), vc_id=tx_nic_vc, tile_flags=tflags_tx, stream_lane=s_lane, explicit_join=False), in_slots=[nic_in_s, pub_aux_slot, -1] if pub_aux_slot >= 0 else [nic_in_s, -1, -1], out_slots=st_fold_out, u=[tx_rows, wire_row_elems, aux_row_bytes, tx_nic_rail, tx_nic_u4, cid, s_lane]))
                         else:
@@ -1133,7 +1133,7 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                             ptx_p, pfg_p = tx_peer_slot_map[tx_p]
                             if pub_aux_slot >= 0:
                                 aptx_base = tx_aux_slot_map[tx_p]
-                                s_aux_ptx = aptx_base if aux_dst_bo == 0 else ensure_slot(f"{sop.op_id}__st{st_idx}_s{s_i}__aux_ptx_r{tx_p}", role=BufferRole.INTERNAL, alias_base=aptx_base, alias_off=aux_dst_bo, nbytes=s_aux_bytes)
+                                s_aux_ptx = aptx_base if aux_dst_bo == 0 else ensure_slot(f"{sop.op_id}__st{st_idx}_s{s_i}__aux_ptx_r{tx_p}", role=BufferRole.AUX_PTX, alias_base=aptx_base, alias_off=aux_dst_bo, nbytes=s_aux_bytes)
                                 pub_in_p = [pub_in_slot, -1, -1, tx_seq_slot, tx_done_slot, pub_aux_slot]
                                 pub_out_p = [tx_loc_out, ptx_p, pfg_p, s_aux_ptx]
                             else:
@@ -1151,8 +1151,8 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                             my_in_bo = (my_r0 if is_allgather_flat else (my_roff + my_r0)) * row_b_sm
                             my_out_bo = (my_roff + my_r0) * row_b_sm
                             my_nb = my_rows * row_b_sm
-                            my_in_s = st_in_s if my_in_bo == 0 else ensure_slot(f"{sop.op_id}__st{st_idx}_s{s_i}__self_shard_in", role=BufferRole.INTERNAL, alias_base=st_in_s, alias_off=my_in_bo, nbytes=my_nb)
-                            my_out_s = out_s if my_out_bo == 0 else ensure_slot(f"{sop.op_id}__st{st_idx}_s{s_i}__self_shard_out", role=BufferRole.INTERNAL, alias_base=out_s, alias_off=my_out_bo, nbytes=my_nb)
+                            my_in_s = st_in_s if my_in_bo == 0 else ensure_slot(f"{sop.op_id}__st{st_idx}_s{s_i}__self_shard_in", role=BufferRole.SELF_SHARD_IN, alias_base=st_in_s, alias_off=my_in_bo, nbytes=my_nb)
+                            my_out_s = out_s if my_out_bo == 0 else ensure_slot(f"{sop.op_id}__st{st_idx}_s{s_i}__self_shard_out", role=BufferRole.SELF_SHARD_OUT, alias_base=out_s, alias_off=my_out_bo, nbytes=my_nb)
                             descs.append(self._build_cu_func_op_desc(_make_copy_bytes_kernel_source(), grid=(max(1, (my_nb + 63) // 64), 1, 1), block=(64, 1, 1), args=[0, 0, int(my_nb)], in_slot_params=[(my_in_s, 0)], out_slot_params=[(my_out_s, 1)], stream_lane=s_lane))
                     if not is_stage_receiver and pub_aux_slot >= 0 and s_aux_out >= 0 and s_aux_out != pub_aux_slot and pub_aux_bytes > 0:
                         # Copy local auxiliary carrier into rank's own aux output (e.g. rank 0 inclusive prefix scan returns its own gain a)
@@ -1244,15 +1244,15 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                                 prx_p, lfg_p = rx_peer_slot_map[rx_p]
                                 rseq_p = rx_seq_slots[rx_p]
                                 descs.append(_make_op_desc(SM120_GRAPH_OP_TILE_AWAIT_FOLD, flags=pack_sm120_tile_fold_op_flags(wire_codec=cid, index_mode=SM120_TILE_IDX_CONTIG, monoid_op=int(TileMonoidOp.OVERWRITE), vc_id=vc_eff, tile_flags=tflags_rx, stream_lane=s_lane, explicit_join=False), in_slots=[-1, prx_p, -1, -1, -1, lfg_p, rseq_p], out_slots=[peer_unpacked_s], u=[rx_rows, wire_row_elems, rx_src_bo, 0, peer_bo, int(TileMonoidOp.OVERWRITE), s_lane]))
-                            fold_in_strip = cur_fold_in_s if rx_src_bo == 0 else ensure_slot(f"{sop.op_id}__monoid_in_st{st_idx}_s{s_i}_p{rx_p}", role=BufferRole.INTERNAL, alias_base=cur_fold_in_s, alias_off=rx_src_bo, nbytes=strip_nb)
-                            fold_out_strip = eff_blk_out_s if rx_dst_bo == 0 else ensure_slot(f"{sop.op_id}__monoid_out_st{st_idx}_s{s_i}_p{rx_p}", role=BufferRole.INTERNAL, alias_base=eff_blk_out_s, alias_off=rx_dst_bo, nbytes=strip_nb)
+                            fold_in_strip = cur_fold_in_s if rx_src_bo == 0 else ensure_slot(f"{sop.op_id}__monoid_in_st{st_idx}_s{s_i}_p{rx_p}", role=BufferRole.MONOID_IN, alias_base=cur_fold_in_s, alias_off=rx_src_bo, nbytes=strip_nb)
+                            fold_out_strip = eff_blk_out_s if rx_dst_bo == 0 else ensure_slot(f"{sop.op_id}__monoid_out_st{st_idx}_s{s_i}_p{rx_p}", role=BufferRole.MONOID_OUT, alias_base=eff_blk_out_s, alias_off=rx_dst_bo, nbytes=strip_nb)
                             descs.append(self._build_cu_func_op_desc(monoid_fold_ksrc, grid=(n_fold_items, 1, 1), args=[0, 0, 0, n_fold_items, 1 if local_is_left_rx else 0], in_slot_params=[(fold_in_strip, 0), (peer_unpacked_s, 1)], out_slot_params=[(fold_out_strip, 2)], stream_lane=s_lane))
                         elif rx_hop_nic:
                             rx_nic_u4 = _nic_u4_for_peer(rx_p)
                             rx_nic_vc, rx_nic_rail = _nic_hop_vc_rail(rx_p, self.rank, vc_eff, s_i)
                             nic_strip_bytes = max(4, rx_rows * s_cols * elem_b_sm)
-                            nic_in_s = cur_fold_in_s if rx_src_bo == 0 else ensure_slot(f"{sop.op_id}__nic_rx_in_st{st_idx}_s{s_i}_p{rx_p}", role=BufferRole.INTERNAL, alias_base=cur_fold_in_s, alias_off=rx_src_bo, nbytes=nic_strip_bytes)
-                            nic_out_s = eff_blk_out_s if rx_dst_bo == 0 else ensure_slot(f"{sop.op_id}__nic_rx_out_st{st_idx}_s{s_i}_p{rx_p}", role=BufferRole.INTERNAL, alias_base=eff_blk_out_s, alias_off=rx_dst_bo, nbytes=nic_strip_bytes)
+                            nic_in_s = cur_fold_in_s if rx_src_bo == 0 else ensure_slot(f"{sop.op_id}__nic_rx_in_st{st_idx}_s{s_i}_p{rx_p}", role=BufferRole.NIC_RX_IN, alias_base=cur_fold_in_s, alias_off=rx_src_bo, nbytes=nic_strip_bytes)
+                            nic_out_s = eff_blk_out_s if rx_dst_bo == 0 else ensure_slot(f"{sop.op_id}__nic_rx_out_st{st_idx}_s{s_i}_p{rx_p}", role=BufferRole.NIC_RX_OUT, alias_base=eff_blk_out_s, alias_off=rx_dst_bo, nbytes=nic_strip_bytes)
                             st_fold_out = [nic_out_s, s_aux_out] if s_aux_out >= 0 else [nic_out_s]
                             descs.append(_make_op_desc(int(Sm120GraphOpKind.NIC_AWAIT_FOLD), flags=pack_sm120_tile_fold_op_flags(wire_codec=cid, index_mode=SM120_TILE_IDX_CONTIG, monoid_op=int(resolve_tile_monoid_op(st_mid)), vc_id=rx_nic_vc, tile_flags=tflags_rx, stream_lane=s_lane, explicit_join=False), in_slots=[(-1 if (eff_relay_rx and rp_idx == 0) else nic_in_s), cur_fold_aux_in, -1] if cur_fold_aux_in >= 0 else [(-1 if (eff_relay_rx and rp_idx == 0) else nic_in_s), -1, -1], out_slots=st_fold_out, u=[rx_rows, wire_row_elems, aux_row_bytes, rx_nic_rail, rx_nic_u4, st_mid, s_lane]))
                         else:
@@ -1260,7 +1260,7 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                             rseq_p = rx_seq_slots[rx_p]
                             if cur_fold_aux_in >= 0:
                                 aprx_base = rx_aux_slot_map[rx_p]
-                                s_aux_prx = aprx_base if aux_peer_bo == 0 else ensure_slot(f"{sop.op_id}__st{st_idx}_s{s_i}__aux_prx_r{rx_p}", role=BufferRole.INTERNAL, alias_base=aprx_base, alias_off=aux_peer_bo, nbytes=s_aux_bytes)
+                                s_aux_prx = aprx_base if aux_peer_bo == 0 else ensure_slot(f"{sop.op_id}__st{st_idx}_s{s_i}__aux_prx_r{rx_p}", role=BufferRole.AUX_PRX, alias_base=aprx_base, alias_off=aux_peer_bo, nbytes=s_aux_bytes)
                                 fold_in_p = [-1 if (eff_relay_rx and rp_idx == 0) else cur_fold_in_s, prx_p, cur_fold_aux_in, s_aux_prx, -1, lfg_p, rseq_p]
                                 fold_out_p = [eff_blk_out_s, s_aux_out] if s_aux_out >= 0 else [eff_blk_out_s]
                             else:
@@ -1311,19 +1311,21 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
         edges = getattr(solved, "edges", None) or {}
         slot_names, slot_bytes, slot_ab, slot_ao, slot_of = list[str](), list[int](), list[int](), list[int](), dict[str, int]()
 
-        internal_slots: dict[BufferRef, int] = {}
+        slots_by_ref: dict[BufferRef, int] = {}
         self._edge_slots = slot_of
 
         def _ensure_slot(name: str, *, alias_base: int = -1, alias_off: int = 0, nbytes: int | None = None,
-                         role: BufferRole | None = None) -> int:
+                         role: BufferRole | None = None, stream: str | None = None) -> int:
             sid = len(slot_names)
             if role is None:
-                bound = slot_of.setdefault(name, sid)
-            else:
-                bound = internal_slots.setdefault(BufferRef(BufferOwnership.PROGRAM, self.program_id, name, role), sid)
+                role = BufferRole.PARAM if name in self.param_tensors else BufferRole.USER_EDGE
+            ref = BufferRef(BufferOwnership.PROGRAM, self.program_id, name, role, stream=stream)
+            bound = slots_by_ref.setdefault(ref, sid)
             if bound != sid:
                 return bound
-            slot_names.append(name)
+            if role in (BufferRole.USER_EDGE, BufferRole.PARAM):
+                slot_of.setdefault(name, sid)
+            slot_names.append(name if stream is None else f"{name}__stream__{stream}")
             slot_bytes.append(nbytes if nbytes is not None else resolve_edge_bytes(name, edges, self.param_tensors, min_bytes=4, prefer_param_bytes=True))
             slot_ab.append(alias_base)
             slot_ao.append(alias_off)
@@ -1331,10 +1333,10 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
 
         self.user_ph_names = list(layout.user_input_names)
         for nm in self.user_ph_names:
-            _ensure_slot(nm)
+            _ensure_slot(nm, role=BufferRole.USER_EDGE)
         for nm in (*(getattr(solved, "input_edges", ()) or ()), *self.param_tensors.keys()):
             if nm in self.param_tensors and nm not in slot_of:
-                self._io_param_slots.append((_ensure_slot(nm), nm))
+                self._io_param_slots.append((_ensure_slot(nm, role=BufferRole.PARAM), nm))
 
         pt_off = dict(layout.prog_offsets)
         has_transfers = any(extract_transfer_edge(sop) is not None for sop in (getattr(solved, "ops", ()) or ()))
@@ -1344,11 +1346,11 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
         )
         self._peer_ipc_io_slots: dict[int, int] = {}
         if layout.total_bytes > 0 or has_transfers or has_pub_db:
-            self._shared_pt_slot = _ensure_slot("__sm120_page_table__", role=BufferRole.INTERNAL, nbytes=align_up(max(64, int(layout.total_bytes))))
+            self._shared_pt_slot = _ensure_slot("__sm120_page_table__", role=BufferRole.PAGE_TABLE, nbytes=align_up(max(64, int(layout.total_bytes))))
             if has_transfers and self.world_size > 1:
                 for p_rank in range(self.world_size):
                     if p_rank != self.rank:
-                        self._peer_ipc_io_slots[p_rank] = _ensure_slot(f"__sm120_peer_ipc_r{p_rank}__", role=BufferRole.INTERNAL, nbytes=64)
+                        self._peer_ipc_io_slots[p_rank] = _ensure_slot(f"__sm120_peer_ipc_r{p_rank}__", role=BufferRole.PEER_IPC, nbytes=64)
             for port in layout.ports:
                 pid, off = str(port.port_id), layout.resolve_persistent_port_offset(port)
                 sz = max(int(getattr(port, "size_bytes", 0)), resolve_edge_bytes(port.in_edge, edges, self.param_tensors, min_bytes=4, prefer_param_bytes=True), resolve_edge_bytes(port.out_edge, edges, self.param_tensors, min_bytes=4, prefer_param_bytes=True))
@@ -1383,10 +1385,10 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
             slot_bytes[self._shared_pt_slot] = max(slot_bytes[self._shared_pt_slot], end_off)
             return cur_off
 
-        def _alloc_pt_staging_slot(name: str, nbytes: int, *, slab_op_id: str | None = None) -> int:
-            ref = BufferRef(BufferOwnership.PROGRAM, self.program_id, name, BufferRole.STAGING)
-            if ref in internal_slots:
-                return internal_slots[ref]
+        def _alloc_pt_staging_slot(name: str, nbytes: int, *, slab_op_id: str | None = None, role: BufferRole = BufferRole.STAGING) -> int:
+            ref = BufferRef(BufferOwnership.PROGRAM, self.program_id, name, role)
+            if ref in slots_by_ref:
+                return slots_by_ref[ref]
             sz = max(64, align_up(int(nbytes)))
             carved = _carve_from_op_slab(slab_op_id, sz)
             if carved is not None:
@@ -1394,7 +1396,7 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
             else:
                 off = align_up(slot_bytes[self._shared_pt_slot])
                 slot_bytes[self._shared_pt_slot] = off + sz
-            return _ensure_slot(name, role=BufferRole.STAGING, alias_base=self._shared_pt_slot, alias_off=off, nbytes=sz)
+            return _ensure_slot(name, role=role, alias_base=self._shared_pt_slot, alias_off=off, nbytes=sz)
 
         def _alloc_peer_ipc_slot(tag: str, nbytes: int, tx_peers_for_slot: Sequence[int], rx_peer: int, *, slab_op_id: str | None = None) -> tuple[dict[int, tuple[int, int]], int, int]:
             # Reserve symmetric (rx_off, flag_off) strictly inside the op's pre-colored
@@ -1417,11 +1419,11 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                 tx_base = self._peer_ipc_io_slots.get(tp_i, self._shared_pt_slot)
                 if tx_base in self._peer_ipc_io_slots.values():
                     slot_bytes[tx_base] = max(slot_bytes[tx_base], max(rx_off + sz, flag_off + flag_sz))
-                ptx = _ensure_slot(f"{tag}__peer_tx_r{tp_i}", role=BufferRole.INTERNAL, alias_base=tx_base, alias_off=rx_off, nbytes=sz)
-                pfg = _ensure_slot(f"{tag}__peer_flag_r{tp_i}", role=BufferRole.INTERNAL, alias_base=tx_base, alias_off=flag_off, nbytes=flag_sz)
+                ptx = _ensure_slot(f"{tag}__peer_tx_r{tp_i}", role=BufferRole.PEER_TX, alias_base=tx_base, alias_off=rx_off, nbytes=sz)
+                pfg = _ensure_slot(f"{tag}__peer_flag_r{tp_i}", role=BufferRole.PEER_FLAG, alias_base=tx_base, alias_off=flag_off, nbytes=flag_sz)
                 tx_map[tp_i] = (ptx, pfg)
-            prx = _ensure_slot(f"{tag}__peer_rx_r{int(rx_peer)}", role=BufferRole.INTERNAL, alias_base=self._shared_pt_slot, alias_off=rx_off, nbytes=sz)
-            lfg = _ensure_slot(f"{tag}__local_flag_r{int(rx_peer)}", role=BufferRole.INTERNAL, alias_base=self._shared_pt_slot, alias_off=flag_off, nbytes=flag_sz)
+            prx = _ensure_slot(f"{tag}__peer_rx_r{int(rx_peer)}", role=BufferRole.PEER_RX, alias_base=self._shared_pt_slot, alias_off=rx_off, nbytes=sz)
+            lfg = _ensure_slot(f"{tag}__local_flag_r{int(rx_peer)}", role=BufferRole.LOCAL_FLAG, alias_base=self._shared_pt_slot, alias_off=flag_off, nbytes=flag_sz)
             return tx_map, prx, lfg
 
         def _pt_alias(nm: str) -> tuple[int, int]:
@@ -1440,10 +1442,10 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                 _ensure_slot(ename, alias_base=ab, alias_off=ao)
         sc_slots: dict[str, int] = {}
         for sc_id, sp in layout.scratch_spec_by_id.items():
-            ab, ao = _pt_alias(sc_id)
-            if ab < 0:
+            ab, ao = self._shared_pt_slot, layout.scratch_offsets.get(sc_id)
+            if ab < 0 or ao is None:
                 raise KeyError(f"Workspace demand {sc_id!r} missing from global page table")
-            sc_slots[sc_id] = _ensure_slot(sc_id, role=BufferRole.INTERNAL, alias_base=ab, alias_off=ao, nbytes=max(16, int(getattr(sp, "aligned_size_bytes", getattr(sp, "size_bytes", 16)))))
+            sc_slots[sc_id] = _ensure_slot(sc_id, role=BufferRole.SCRATCH, alias_base=ab, alias_off=ao, nbytes=max(16, int(getattr(sp, "aligned_size_bytes", getattr(sp, "size_bytes", 16)))))
 
         def _resolve_scratch(sop_obj: Any, step_idx: int, purpose: BufferPurpose) -> int:
             if (sid := layout.resolve_scratch_id(sop_obj, purpose, step_idx=step_idx)) is not None and sid in sc_slots:
