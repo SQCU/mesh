@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstring>
 
 namespace {
 using Index = std::size_t;
@@ -50,18 +51,32 @@ struct Frontier {
 };
 }
 
-extern "C" void mesh_pareto(const double *costs, Index n, Index dims, double eps,
-                            Index *order, double *lower, unsigned char *keep) {
-    Frontier tree{costs, dims, eps, order, lower};
+extern "C" Index mesh_index(const double *costs, Index n, Index dims,
+                            Index *order, double *lower) {
+    Frontier tree{costs, dims, 0, order, lower};
     Index count = 0;
     for (Index i = 0; i < n; ++i) {
-        keep[i] = 1;
         const double *p = costs + i * dims;
         if (std::none_of(p, p + dims, [](double x) { return std::isnan(x); }))
             order[count++] = i;
     }
-    if (!count || !dims) return;
-    tree.build(0, count, 0);
-    for (Index i = 0; i < count; ++i)
-        keep[order[i]] = !tree.dominated(0, count, tree.row(i));
+    if (count) tree.build(0, count, 0);
+    return count;
+}
+
+extern "C" void mesh_query(const double *costs, Index count, Index dims, double eps,
+                           Index *order, double *lower, Index first, Index end,
+                           unsigned char *keep, Index bytes) {
+    Frontier tree{costs, dims, eps, order, lower};
+    std::memset(keep, 0, bytes);
+    for (Index i = first; i < end; ++i)
+        if (!tree.dominated(0, count, costs + i * dims))
+            keep[(i - first) / 8] |= 1u << ((i - first) % 8);
+}
+
+extern "C" Index mesh_select(const unsigned char *keep, Index n, Index *rows) {
+    Index count = 0;
+    for (Index i = 0; i < n; ++i)
+        if (keep[i / 8] & (1u << (i % 8))) rows[count++] = i;
+    return count;
 }
