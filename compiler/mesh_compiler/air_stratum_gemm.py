@@ -175,6 +175,25 @@ def stratum_accumulator_layout(ts: CodecTransducerSpec) -> tuple[str, tuple[bool
     return accumulator, tuple(owner != accumulator for owner in owners)
 
 
+def stratum_scale_workspace(ts, exchanges, bm, bn, sram_bytes):
+    batches = []
+    words = 0
+    for product, exchange in zip(ts.products, exchanges):
+        a, w = ts.strata[product.a_stratum], ts.strata[product.w_stratum]
+        exchange_words = bm * bn if exchange else 0
+        planes = (0 if a.stratum_kind == "bf16" else 3 if a.ozaki_spec and a.ozaki_spec.unsigned_intra_block
+                  else 2 if product.radix_spec and product.radix_spec.unsigned_intra_block
+                  and product.a_stratum == product.w_stratum else 1)
+        block = a.scale_block_k or w.scale_block_k or a.k_len
+        blocks = (a.k_len + block - 1) // block
+        scale_words = planes * (bm + bn)
+        available = (sram_bytes // 4 - exchange_words) if sram_bytes is not None else scale_words
+        batch = min(blocks, max(1, available // scale_words)) if scale_words else 1
+        batches.append(batch)
+        words = max(words, exchange_words + scale_words * batch)
+    return tuple(batches), words
+
+
 def emit_stratum_gemm(
     builder: AirModuleBuilder,
     name: str,
@@ -222,27 +241,13 @@ def emit_stratum_gemm(
             f"getelementptr inbounds ([{count} x float], [{count} x float] addrspace(3)* {sym}, i32 0, i32 0)"
         )
 
-    max_planes = max(
-        (
-            3
-            if st.ozaki_spec and st.ozaki_spec.unsigned_intra_block
-            else 2
-            if st.radix_spec and st.radix_spec.unsigned_intra_block
-            else 1
-            for st in ts.strata
-            if st.stratum_kind != "bf16"
-        ),
-        default=0,
-    )
     owner, exchanges = stratum_accumulator_layout(ts)
     acc_ct = _CtCfg(bm, bn, _BK_FULL, dc[owner], dc[owner], dc["f32" if owner == "bf16" else "i32"],
                     mode=int(owner == "bf16"))
-    needs_exchange = any(exchanges)
-    exchange_count = bm * bn if needs_exchange else 0
-    exchange = scratch("exchange", exchange_count) if needs_exchange else None
-    if sram_bytes is not None and 4 * (exchange_count + max_planes * (bm + bn)) > sram_bytes:
+    batches, words = stratum_scale_workspace(ts, exchanges, bm, bn, sram_bytes)
+    if sram_bytes is not None and 4 * words > sram_bytes:
         raise ValueError("Per-stratum accumulator and scales exceed solved threadgroup memory")
-    scales = {side: scratch(side, size * max_planes) for side, size in (("a", bm), ("w", bn)) if max_planes}
+    workspace = scratch("workspace", words) if words else None
     b.emit("  %tsz = call i64 @mesh_tensor_size() #11")
     for tag in ("A", "B"):
         b.emit(f"  %t{tag}_raw = alloca i8, i64 %tsz, align 8")
@@ -358,6 +363,12 @@ def emit_stratum_gemm(
         planes = (
             3 if oz and oz.unsigned_intra_block else 2 if rad and rad.unsigned_intra_block and not cross else 1
         )
+        batch = batches[pi]
+        exchange = workspace if not same_owner else None
+        if atom != "bf16":
+            scale_base = bm * bn if exchange else 0
+            scales = {side: b.ptr("float", 3, workspace, start)
+                      for side, start in (("a", scale_base), ("w", scale_base + planes * bm * batch))}
         for side, st, pack, coarse in (("a", ast, ra, product.a_coarse), ("w", wst, rw, product.w_coarse)):
             prefix = side + "_" + st.stream_prefix.removeprefix("w_")
             if coarse:
@@ -407,37 +418,55 @@ def emit_stratum_gemm(
                 origin, ext, tile, dim = axes[side]
 
                 def preload(i):
-                    row = b.value(f"add nuw i32 {origin}, {i}")
+                    if oz:
+                        local = b.value(f"urem i32 {i}, {ext}")
+                        lane_block = b.value(f"udiv i32 {i}, {ext}")
+                    else:
+                        local = b.value(f"udiv i32 {i}, {preload_count}")
+                        lane_block = b.value(f"urem i32 {i}, {preload_count}")
+                    row = b.value(f"add nuw i32 {origin}, {local}")
+                    read_block = b.value(f"add nuw i32 {bi}, {lane_block}")
                     for plane in range(planes):
                         if oz:
-                            off = b.value(f"add nuw i32 {bi}, {plane * blocks}")
+                            off = b.value(f"add nuw i32 {read_block}, {plane * blocks}")
                             idx = b.value(f"mul nuw i32 {off}, {dim}")
                             idx = b.value(f"add nuw i32 {idx}, {row}")
                         else:
                             idx = b.value(f"mul nuw i32 {row}, {blocks}")
-                            idx = b.value(f"add nuw i32 {idx}, {bi}")
+                            idx = b.value(f"add nuw i32 {idx}, {read_block}")
                             idx = b.value(f"add nuw i32 {idx}, {plane * blocks * dim}")
                         value = b.load(sty, 1, b.ptr(sty, 1, scale, idx))
                         if sty == "half":
                             value = b.value(f"fpext half {value} to float")
-                        pos = b.value(f"add nuw i32 {i}, {plane * tile}")
+                        slab = b.value(f"mul nuw i32 {lane_block}, {tile}")
+                        pos = b.value(f"add nuw i32 {slab}, {local}")
+                        pos = b.value(f"add nuw i32 {pos}, {plane * tile * batch}")
                         p = b.ptr("float", 3, scales[side], pos)
                         b.emit(f"  store float {value}, float addrspace(3)* {p}")
 
-                b.loop(f"{tag}_{side}_sc", "%tid", ext, wg, preload)
+                count = b.value(f"mul nuw i32 {ext}, {preload_count}")
+                b.loop(f"{tag}_{side}_sc", "%tid", count, wg, preload)
 
             if atom != "bf16":
-                if step < block:
-                    within = b.value(f"urem i32 {offset}, {block}")
+                group_span = batch * block
+                grouped = step < group_span
+                if grouped:
+                    within = b.value(f"urem i32 {offset}, {group_span}")
                     boundary = b.value(f"icmp eq i32 {within}, 0")
                     b.emit(f"  br i1 {boundary}, label %{tag}_sc_load, label %{tag}_sc_ready")
                     b.label(tag + "_sc_load")
+                preload_count = batch
+                if blocks % batch:
+                    left = b.value(f"sub nuw i32 {blocks}, {bi}")
+                    short = b.value(f"icmp ult i32 {left}, {batch}")
+                    preload_count = b.value(f"select i1 {short}, i32 {left}, i32 {batch}")
                 preload_side("a")
                 preload_side("w")
                 b.barrier()
-                if step < block:
+                if grouped:
                     b.jump(tag + "_sc_ready")
                     b.label(tag + "_sc_ready")
+                slab = b.value(f"urem i32 {bi}, {batch}")
 
             for mi, (craw, cbase) in enumerate(tiles):
                 for side, tag_ab in (("a", "A"), ("w", "B")):
@@ -478,7 +507,9 @@ def emit_stratum_gemm(
                 digits = _radix_digits(b, dot, rad) if rad else {}
 
                 def sc(side, coord, tile, plane):
-                    idx = b.value(f"add nuw i32 {coord}, {plane * tile}")
+                    plane_block = b.value(f"add nuw i32 {slab}, {plane * batch}")
+                    base = b.value(f"mul nuw i32 {plane_block}, {tile}")
+                    idx = b.value(f"add nuw i32 {coord}, {base}")
                     return b.load("float", 3, b.ptr("float", 3, scales[side], idx))
 
                 for u in range(ra):
@@ -544,8 +575,21 @@ def emit_stratum_gemm(
                     b.emit(f"  store float {total}, float* {ptr}, align 4")
 
                 visit_acc(tag + "_gather", gather)
-            if atom != "bf16" or not same_owner:
+            if not same_owner:
                 b.barrier()
+            elif atom != "bf16":
+                if grouped:
+                    end = b.value(f"add nuw i32 {offset}, {width}")
+                    within = b.value(f"urem i32 {end}, {group_span}")
+                    boundary = b.value(f"icmp eq i32 {within}, 0")
+                    last = b.value(f"icmp eq i32 {end}, {k}")
+                    sync = b.value(f"or i1 {boundary}, {last}")
+                    b.emit(f"  br i1 {sync}, label %{tag}_sc_release, label %{tag}_sc_done")
+                    b.label(tag + "_sc_release")
+                b.barrier()
+                if grouped:
+                    b.jump(tag + "_sc_done")
+                    b.label(tag + "_sc_done")
             return width
 
         if not native_accumulate:

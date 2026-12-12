@@ -1335,10 +1335,12 @@ def _evaluate_candidate_plan(
         swz_row = 64
     elif is_offload: sram_b, est_regs, swz_row = 0, 0, 64
     elif per_stratum:
-        planes = max((_nax_scale_planes(st) for st in transducer.strata), default=0)
-        products = _nax_products_work(transducer, node, prog.m, prog.n, math.ceil(prog.m / bm), math.ceil(prog.n / bn))
-        exchange_cells = bm * bn if any(work.exchange for work in products) else 0
-        sram_b = 4 * (exchange_cells + planes * (bm + bn))
+        from .air_stratum_gemm import stratum_accumulator_layout, stratum_scale_workspace
+        _, exchanges = stratum_accumulator_layout(transducer)
+        batches, words = stratum_scale_workspace(transducer, exchanges, bm, bn, cu.usable_sram_bytes)
+        sram_b = 4 * words
+        products = _nax_products_work(transducer, node, prog.m, prog.n, math.ceil(prog.m / bm),
+                                      math.ceil(prog.n / bn), batches)
         product_regs = max((
             work.passes * math.ceil(bm * bn / (threads * work.row_pack * work.col_pack))
             for work, product in zip(products, transducer.products)
@@ -1716,17 +1718,17 @@ class _NaxProductWork:
 
 
 def _nax_products_work(ts: CodecTransducerSpec, node: NodeArch, m: int, n: int,
-                       m_tiles: int = 1, n_tiles: int = 1) -> tuple[_NaxProductWork, ...]:
+                       m_tiles: int = 1, n_tiles: int = 1, batches: tuple[int, ...] = ()) -> tuple[_NaxProductWork, ...]:
     from .air_stratum_gemm import stratum_accumulator_layout
 
     _, exchanges = stratum_accumulator_layout(ts)
-    return tuple(_nax_product_work(ts, p, node, m, n, exchange, m_tiles, n_tiles)
-                 for p, exchange in zip(ts.products, exchanges))
+    return tuple(_nax_product_work(ts, p, node, m, n, exchange, m_tiles, n_tiles, batch)
+                 for p, exchange, batch in zip(ts.products, exchanges, batches or (1,) * len(ts.products)))
 
 
 def _nax_product_work(
     ts: CodecTransducerSpec, product: TransducerProduct, node: NodeArch, m: int, n: int, exchange: bool,
-    m_tiles: int, n_tiles: int,
+    m_tiles: int, n_tiles: int, batch: int,
 ) -> _NaxProductWork:
     from .air_stratum_gemm import reconstruction_op_counts, stratum_radix_window
 
@@ -1768,7 +1770,8 @@ def _nax_product_work(
     packed_cells = math.ceil(m / rp) * math.ceil(n / cp) * windows
     cells = m * n * windows
     float_ops = packed_cells * float_fold + cells * (2 * planes + 1 + (not ozaki) + bool(w.gain_stream))
-    barriers = full_blocks + bool(tail_block) + (1 + exchange) * windows
+    groups = math.ceil((full_blocks + bool(tail_block)) / batch)
+    barriers = groups + (2 * windows if exchange else groups)
     scratch_bytes = 4 * (scale_values * (m * n_tiles + n * m_tiles) + (2 * planes + 2 * exchange) * cells)
     return _NaxProductWork(operand, exchange, rp, cp, physical_k, passes, windows, barriers,
                            packed_cells * int_fold, float_ops, scratch_bytes, a_bytes, w_bytes)
