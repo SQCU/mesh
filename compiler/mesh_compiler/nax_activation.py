@@ -109,8 +109,15 @@ def activation_grid_columns(spec: CodecTransducerSpec, simd_width: int) -> int:
     return sum(_stage_groups(st, simd_width) for st in _encoding_stages(spec))
 
 
+def _lane_block_values(st: TransducerStratum, simd_width: int) -> int:
+    block = st.scale_block_k
+    if st.activation_radix_spec or not block or st.k_len % block or block % simd_width:
+        return 0
+    return block // simd_width
+
+
 def activation_encode_work(
-    spec: CodecTransducerSpec, rows: int
+    spec: CodecTransducerSpec, rows: int, simd_width: int
 ) -> tuple[int, int, int]:
     """Count logical source gathers, permutation loads and scalar arithmetic in the encoding passes.
 
@@ -150,7 +157,7 @@ def activation_encode_work(
             ntt = (2 * cp - 1) if cp > 1 else 0
             work = reduction + scale + to_int + residue_count * (barrett + ntt)
         elif st.residual_of is not None or st.radix_spec is None:
-            nreads = 2 * elements
+            nreads = elements if _lane_block_values(st, simd_width) else 2 * elements
             base = spec.strata[st.residual_of] if st.residual_of is not None else st
             half = bool(
                 base.scale_fmt and INT8_SCALE_LAYOUTS[base.scale_fmt][1] == "f16"
@@ -199,7 +206,7 @@ def emit_activation_seam(
 ) -> tuple[AirKernelSpec, str]:
     """Map independent scale reductions and copy spans to SIMD groups."""
     em = _AirFuncEmitter(name, strict_ieee=True)
-    ret = em.extract_group_and_guard(2, (("row_idx", rows), ("group_col", None)))
+    ret = em.extract_group_and_guard(2, (("group_col", None), ("row_idx", rows)))
     zero, one = _f32_llvm_hex(0), _f32_llvm_hex(1)
     lane0 = em.i32_cmp("eq", "%lane", 0)
     if eval_col is None:
@@ -355,6 +362,9 @@ def emit_activation_seam(
                     em.i32_cmp("ult", remaining, block), remaining, block
                 )
                 length_f = em.op("length", f"uitofp i32 {length} to float")
+                lane_columns = tuple(
+                    em.i32_add("%lane", i * simd_width) for i in range(_lane_block_values(st, simd_width))
+                )
                 digits = []
                 base_fields = []
 
@@ -365,10 +375,17 @@ def emit_activation_seam(
                     x = lambda i, r=safe_row: read(r, em.i32_add(start, i))
                     row_sum = zero
                     if is_residual or rs is None:
-                        (maximum,) = reduce(
-                            length,
-                            (("max", zero, lambda i: em.air_f32("fast_fabs", x(i))),),
-                        )
+                        if lane_columns:
+                            values = {i: x(i) for i in lane_columns}
+                            x = values.__getitem__
+                            peak = zero
+                            for value in values.values():
+                                peak = em.air_fmax(peak, em.air_f32("fast_fabs", value))
+                            maximum = _emit_wg_max_f32(em, peak, 1, "", "max")
+                        else:
+                            (maximum,) = reduce(
+                                length, (("max", zero, lambda i: em.air_f32("fast_fabs", x(i))),),
+                            )
                         scale = em.f32_div(maximum, _f32_llvm_hex(_INT8_QMAX))
                         if (
                             base_st.scale_fmt
@@ -525,7 +542,11 @@ def emit_activation_seam(
                     if coarse_rs:
                         store_groups(coarse_data[0], coarse_packed, coarse_pack)
 
-                em.emit_for_loop("%lane", length, simd_width, write)
+                if lane_columns:
+                    for i in lane_columns:
+                        write(i, ())
+                else:
+                    em.emit_for_loop("%lane", length, simd_width, write)
 
             encode_block(group, ())
 

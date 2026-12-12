@@ -1855,7 +1855,7 @@ def nax_activation_seam_cost_us(
     from .nax_activation import activation_encode_work, activation_streams, permutation_streams
 
     type_bytes = {"i8": 1, "half": 2, "bfloat": 2, "float": 4, "i32": 4}
-    reads, index_reads, scalar_ops = activation_encode_work(ts, rows)
+    reads, index_reads, scalar_ops = activation_encode_work(ts, rows, node.primary_cu.warp_size)
     packed_bytes = sum(math.prod(shape) * type_bytes[dtype]
                        for _, dtype, shape in activation_streams(ts, rows))
     index_bytes = sum(math.prod(shape) * type_bytes[dtype]

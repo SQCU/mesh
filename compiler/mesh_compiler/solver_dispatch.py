@@ -448,7 +448,7 @@ def _emit_apple_simt(prog: TileMonoidProgram, plan: ParetoTilePlan, node: NodeAr
         seam = builder._register(seam, ir)
         launch = KernelLaunchContract(
             seam.name, (seam.max_wg_size, 1, 1), 0,
-            launch_grid=(prog.m, activation_grid_columns(transducer, node.primary_cu.warp_size), 1), arg_schema=seam.dyn_args,
+            launch_grid=(activation_grid_columns(transducer, node.primary_cu.warp_size), prog.m, 1), arg_schema=seam.dyn_args,
         )
         return _air_artifact(LoweringISA.APPLE_SIMT, prog, plan, node,
                              compile_air_metallib(builder.build_ir(), cap), specs=(seam,), contracts=(launch,))

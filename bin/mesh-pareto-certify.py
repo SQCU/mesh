@@ -1596,7 +1596,7 @@ def _certify_single_program(
             outs_seq = list(out_val) if (len(compute_output_names) > 1 and isinstance(out_val, (tuple, list))) else [out_val]
             if len(outs_seq) != len(compute_output_names):
                 return -100.0, {}
-            per_nm = {nm: round(_compute_snr_db(yt, compute_ref_outputs[nm]), 3) for nm, yt in zip(compute_output_names, outs_seq)}
+            per_nm = {nm: _compute_snr_db(yt, compute_ref_outputs[nm]) for nm, yt in zip(compute_output_names, outs_seq)}
             return (min(per_nm.values()) if per_nm else -100.0), per_nm
 
         trial_gpu_us: list[float | None] = []
@@ -1796,6 +1796,7 @@ def _certify_single_program(
             "kernel_names": kernel_names[:8],
             "solved_codec_label": ", ".join(solved_codec_labels.values()),
             "solved_codec_labels": solved_codec_labels,
+            "snr_db_fp32": snr_db,
         }
         if spec.max_rel_rmse is not None:
             extra_payload["max_rel_rmse"] = spec.max_rel_rmse
