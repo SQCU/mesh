@@ -36,9 +36,51 @@
   - `c++ -std=c++17 -Wall -Wextra -Werror -fsyntax-only compiler/mesh_compiler/csrc/dyadic.cpp` passed. Inline dyadic contract, multiply and sigmoid executed through ctypes. All 58 five-rank reference specs built via `_build_ir` with FP32 source tensors and IR values. No large GPU certification was run.
   - The three requested `rg` scans over `compiler/`, `bin/` and the two certification scripts found zero matches. `~/vllm/.venv/bin/python -B bin/mesh-pareto-certify.py history` read the existing ledger (exit 0). `compare` read it and reported existing regression witnesses (exit 1). Neither command measured this revision or wrote a certificate.
 
-- [ ] **B2 (Multi-Word Integer Garner `P >= 2^32`, Sub-2-Product `>=54 dB` Block-Shared Mantissa / Bitplane-Residual Codec & Unblock ANE/SME2 — `gpt-6.3-astra`):**
+- [\] **B2 (Multi-Word Integer Garner `P >= 2^32`, Sub-2-Product `>=54 dB` Block-Shared Mantissa / Bitplane-Residual Codec & Unblock ANE/SME2 — `gpt-6.3-astra`):**
   1. Implement multi-word integer Garner in `air_emitter.py:1645,1797–1844` for $P \ge 2^{32}$ (closing R1 blocker!).
   2. Remove the categorical `graph_lowering_dp.py:2495–2497` NAX-only exclusion so ANE (`24.58 TOP/s` INT8 on M4 Pro) and SME2 participate in measured contraction selection with honest per-engine numerical calibration.
   3. Introduce and lower a sub-16-bpe, `< 2`-effective-INT8-pass `>= 54 dB` block-shared mantissa / bitplane-residual representation (e.g., 10-bit block-shared mantissa / packed 2-bit residual / fused multi-block `res_i8` contraction optimization in `air_stratum_gemm.py` & `nax_activation.py`) that strictly dominates BF16 (`R_c < 16 bpe`, `SNR_c >= 54 dB`, `D_c < D_BF16`, `T_c < T_BF16`) on BOTH heavy-tailed AND flat uncorrupted signals!
+  - Implementation `eb773cb33911f41f6d7ed4e1385e4221419e5d30`, local checks on M5 Max, independent review pending. The performance and precision requirements below remain open.
+  - Ran `~/vllm/.venv/bin/python -Bu -` with `PYTHONPATH=$PWD/compiler:$PWD/bin` and inline calls to `_certify_single_program` from `bin/mesh-pareto-certify.py`. Linear ProgramSpec b2, seed and offset 0, two trials, relative RMSE budget 0.001995. Flat and Heavy used M=64, N=128, K=4096. Heavy put 95% energy in 256 channels. Cube used M=N=K=256. All sources were FP32. The second set changed the output to FP32 and removed the output pin in memory. Each rate is in bits per element. Effective rate includes graph storage. A dash indicates unavailable GPU timing.
+
+  | Input | Codec | Output | Weight | Effective | SNR dB | Budget | Dispatches | GPU µs | Wall µs |
+  |---|---|---:|---:|---:|---:|---|---:|---:|---:|
+  | Flat | `bf16` | 16.0 | 16.0 | 19.969 | 51.04064529476127 | False | 1 | — | 50.833 |
+  | Heavy | `bf16` | 16.0 | 16.0 | 19.969 | 51.26780457040067 | False | 1 | — | 51.125 |
+  | Cube | `bf16` | 16.0 | 16.0 | 20.0 | 51.00364573014872 | False | 1 | — | 20.667 |
+  | Flat | `fp16_bk64` | 16.0 | 16.25 | 20.077 | 55.445984407253526 | True | 2 | 85.25 | 121.167 |
+  | Heavy | `fp16_bk64` | 16.0 | 16.25 | 20.077 | 55.561127057524686 | True | 2 | 85.0 | 116.834 |
+  | Cube | `fp16_bk64` | 16.0 | 16.25 | 20.047 | 55.43652859105702 | True | 2 | 17.417 | 66.166 |
+  | Flat | `res_i8_bk64__i4_bk64` | 16.0 | 12.5 | 15.342 | 55.319718613762674 | True | 2 | 293.042 | 322.5 |
+  | Heavy | `res_i8_bk64__i4_bk64` | 16.0 | 12.5 | 15.342 | 55.49503122970141 | True | 2 | 295.375 | 327.584 |
+  | Cube | `res_i8_bk64__i4_bk64` | 16.0 | 12.5 | 16.11 | 55.342684425261055 | True | 2 | 31.375 | 65.375 |
+  | Flat | `res_i8_bk64__i2_bk64` | 16.0 | 10.5 | 14.841 | 53.246225508912595 | False | 2 | 257.375 | 289.792 |
+  | Heavy | `res_i8_bk64__i2_bk64` | 16.0 | 10.5 | 14.841 | 53.57202787177826 | False | 2 | 255.0 | 287.709 |
+  | Cube | `res_i8_bk64__i2_bk64` | 16.0 | 10.5 | 16.117 | 53.2576534334426 | False | 2 | 31.417 | 65.458 |
+  | Flat | `bf16` | 32.0 | 16.0 | 20.093 | 52.96915346067581 | False | 2 | 50.167 | 91.75 |
+  | Heavy | `bf16` | 32.0 | 16.0 | 20.093 | 53.09730539926363 | False | 2 | 49.417 | 82.083 |
+  | Cube | `bf16` | 32.0 | 16.0 | 24.0 | 52.854297814620914 | False | 2 | 16.708 | 49.084 |
+  | Flat | `fp16_bk64` | 32.0 | 16.25 | 20.201 | 71.6352543777136 | True | 2 | 87.5 | 120.541 |
+  | Heavy | `fp16_bk64` | 32.0 | 16.25 | 20.201 | 71.8109282139961 | True | 2 | 87.458 | 120.291 |
+  | Cube | `fp16_bk64` | 32.0 | 16.25 | 24.031 | 71.65733560668652 | True | 2 | 19.625 | 53.125 |
+  | Flat | `res_i8_bk64__i4_bk64` | 32.0 | 12.5 | 15.452 | 68.77268667487573 | True | 2 | 291.875 | 323.958 |
+  | Heavy | `res_i8_bk64__i4_bk64` | 32.0 | 12.5 | 15.452 | 69.83372604025583 | True | 2 | 304.667 | 353.125 |
+  | Cube | `res_i8_bk64__i4_bk64` | 32.0 | 12.5 | 19.641 | 68.68916226728459 | True | 2 | 34.25 | 66.583 |
+  | Flat | `res_i8_bk64__i2_bk64` | 32.0 | 10.5 | 14.957 | 57.14880843236938 | True | 2 | 258.375 | 294.917 |
+  | Heavy | `res_i8_bk64__i2_bk64` | 32.0 | 10.5 | 14.957 | 57.70965053694713 | True | 2 | 257.958 | 290.5 |
+  | Cube | `res_i8_bk64__i2_bk64` | 32.0 | 10.5 | 19.854 | 57.151527941875564 | True | 2 | 32.917 | 65.0 |
+  | Flat | auto54 | 16 | 11.5 | 15.149 | 54.012955475016156 | True | 2 | 327.25 | 359.959 |
+  | Heavy | auto54 | 16 | 8.6484375 | 14.321 | 55.43576014828239 | True | 2 | 74 | 107.666 |
+  | Cube | auto54 | 16 | 13.4375 | 18.036 | 54.23142979385483 | True | 2 | 30.375 | 146.667 |
+
+  - Auto54 chose 1536 I4-residual + 2560 I2-residual channels on Flat, 256 I4-residual + 3840 INT8 block-128 on Heavy, and 128 FP16 block-128 + 128 I2-residual on Cube. The two dispatches encode activations and contract the combined strata. At 64×128×4096 the packed activation and weight streams occupied 532480 and 1064960 bytes for FP16 block-64, 409600 and 819200 for I4 residual, and 344064 and 688128 for I2 residual.
+  - Total calibration including deferred measurements took 903.9209070979268 ms on Flat, 836.1933630658314 ms on Heavy and 277.7543400297873 ms on Cube. These timings exclude solver work outside calibration. The repeated `[1, 0.50390625] * 32` INT8 block-64 witness with half scales gave relative squared error 9.476607054637043e-9. With seed 11 uniform inputs, `measure_nax_contraction_moments` and `evaluate_operator_moments` gave FP16 block-64 relative MSE 1.050705236859797e-9 on both CPU and MPS at 64×128×128. At 1024×1152×128 the K-space path gave 9.327526414778664e-10 and 9.327525660575552e-10 respectively.
+  - Used `DEVELOPER_DIR=/Applications/Xcode-26.4.1.app/Contents/Developer xcrun metal -std=metal4.0 -S -emit-llvm -x metal - -o -` on half × half MPP with float accumulation. Half descriptor 268435472, tensor code 1, float descriptor 268435488.
+  - Metal `ozaki3_sp1_m{5,6,9}_b12_bk128` at 64×64×128 used products 818560643031, 187450387254099 and 2002163397223036296069. Compared scaled outputs with `reconstruct_supercomplex_ozaki_iiic_torch` using `ozaki_integer_contraction`. FP32 relative L2 errors were 8.282308527896021e-8, 6.537882057955358e-8 and 7.405668611681904e-8. Maximum absolute errors were 3.5762786865234375e-7, 2.384185791015625e-7 and 2.384185791015625e-7. Each BF16 output matched 4093/4096 rounded reference cells. Raw integer intermediates were not read back.
+  - Inspected `solve_graph_lowering_plan` allocation options with `get_node_arch("m4_pro")`, 64×128×256, BF16 output, 0.01 relative RMSE budget. Measured BF16-buffer choices scored 51.023975922641995 dB at modeled NAX/ANE/SME2 costs 4.01/105.909/5.116 µs. INT8 row choices scored 44.94345445202869 dB at 5.8783/108.2823/7.4033 µs. Both fail 54 dB. The ANE FP16 entry takes BF16 storage. Coprocessor execution and engine-specific arithmetic remain unverified.
+  - `generate_certified_domain(available_cluster_ranks=5,n_rolling=0,n_fresh=0)` and `_build_ir` built 58/58 references with FP32 sources. Zero hits from `rg -n '\.double\(|float64' compiler/ bin/`, `rg -n 'randn|normal_|Normal\(|gauss' compiler/ bin/` and `rg -n '\.to\(torch\.bfloat16\)|\.bfloat16\(\)' bin/mesh-pareto-certify.py bin/mesh_pareto_dist.py`.
+  - [ ] Reach sub-500 ms cold calibration. Verify the full live memory and wired limits at large shapes. Temporary files store panels, products and prefix tables and grow with the search.
+  - [ ] Reach throughput dominance and fewer than two effective INT8 passes. Packed residuals still perform three integer products. Flat and Heavy beat BF16 in rate and SNR but took longer. I2 misses 54 dB with BF16 output, and Cube auto54 exceeds 16 effective bpe.
+  - [ ] Verify compute-bound performance. At M=64, fixed unsorted FP16 block-64 + INT8 block-64 splits of 3584/512 Flat and 1024/3072 Heavy yielded 15.25 and 10.25 weight bpe. FP32 outputs scored 54.21307576282791 and 48.545826293698376 dB at 88.333 and 165.75 GPU µs. BF16 outputs scored 51.843966193374946 and 47.851069387159384 dB at 87.167 and 85.667 GPU µs. M5 Ultra harmonic compute ceilings of 111.8481 and 167.77216 TF/s exclude packing and scale work. No M=2048 run or fleet certification.
 - [ ] **B3 (Live 5-Node TB5 Certification & Independent `gpt-6.3-astra` Sign-Off — closes Checklists 09, 10, 11):**
   Push `B1+B2`, fast-forward all 5 TB5 hosts cleanly via git, mint clean `74/74 OK` (`git_dirty=False`) TB5 certificates on `studio-1` + `m4-mini` confirming BF16 honestly scores `~51 dB` on true uncorrupted signals while `auto54` beats BF16 on rate, distortion (`>= 54 dB`), AND throughput (with zero `.double(`, zero `torch.randn`, zero watchdog panics, single-digit `PERSISTENT_ICB` collective overhead), and complete independent `gpt-6.3-astra` review signing `[X]` across Checklists 09 (`R1`–`R5`), 10 (`F1`–`F3`), and 11 (`B1`–`B3`).
