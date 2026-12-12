@@ -1896,19 +1896,29 @@ def measure_nax_contraction_moments(
         base_codec = codec.base if isinstance(codec, ca.ResidualCode) else codec
         if (isinstance(base_codec, ca.CodecAtom) and base_codec.kind == AtomKind.INT8
                 and base_codec.scale_fmt == ScaleFmt.BLK64_FP16):
-            key = sorted_k, activation, row, x.shape[0]
+            key = sorted_k, activation
             width = ca.INT8_SCALE_LAYOUTS[base_codec.scale_fmt][0]
-            if key not in bases:
+            if key not in bases or row + len(x) > bases[key][2]:
                 fmt = _activation_scale_format(base_codec.scale_fmt) if activation else base_codec.scale_fmt
                 base, packed = _quantize_atom_2d(x, AtomId.INT8_SYM, scale_fmt=fmt)
                 scale = packed["scale"].float()
-                if x.shape[1] == k:
-                    bases[key] = packed["data"].to("cpu"), scale.to("cpu")
+                if sorted_k == (not identity) and x.shape[1] == k:
+                    if key not in bases:
+                        size = len(a) if activation else len(w)
+                        bases[key] = (torch.empty((size, k), dtype=torch.int8),
+                                      torch.empty((size, scale.shape[1])), 0)
+                    digits, scales, filled = bases[key]
+                    if row == filled:
+                        stop = row + len(x)
+                        digits[row:stop].copy_(packed["data"])
+                        scales[row:stop].copy_(scale)
+                        bases[key] = digits, scales, stop
             else:
-                digits, scale = bases[key]
+                digits, scale, _ = bases[key]
                 end = start + x.shape[1]
-                scale = scale[:, start//width:math.ceil(end/width)].contiguous().to(device)
-                base = digits[:, start:end].contiguous().to(device).float()
+                rows = slice(row, row + len(x))
+                scale = scale[rows, start//width:math.ceil(end/width)].contiguous().to(device)
+                base = digits[rows, start:end].contiguous().to(device).float()
                 base.mul_(scale.repeat_interleave(width, -1)[:, :x.shape[1]])
             if codec == base_codec:
                 return (x - base, base) if activation else (x, x - base)
@@ -1980,14 +1990,15 @@ def measure_nax_contraction_moments(
         row_width = sum(count * block * width(c) for c, _, _, count in active)
         widest = max(count * block * width(c) for c, _, _, count in active)
         tile = max(1, min((1 << 21) // widest, math.isqrt((1 << 21) // nb)))
-        tile = max(1, 1 << (tile.bit_length()-1))
+        tile = 1 << (tile.bit_length()-1)
         batch = max(1, (1 << 25) // (tile * row_width))
         inputs = sorted_operands if sorted_k else (a, w)
-
+        col_tile = max(tile, min((1 << 21) // widest, (1 << 21) // (tile * nb)))
+        col_tile = 1 << (col_tile.bit_length()-1)
 
         def factors(x, start_row, activation):
             def terms(codec, start, end, count):
-                raw = x[start_row:start_row+tile]
+                raw = x[start_row:start_row + (tile if activation else col_tile)]
                 raw = raw.index_select(1, perm[start:end].to(x.device)) if sorted_k and x.device.type != "cpu" else raw[:, start:end]
                 raw = raw.contiguous().to(device=device, dtype=torch.float32)
                 if isinstance(codec, ca.OrthoWrap):
@@ -2012,7 +2023,7 @@ def measure_nax_contraction_moments(
             return _gram_covariance(flatten(0), flatten(-1), nb, nb).to("cpu")
         for first in range(0, len(a), tile*batch):
             rows = [factors(inputs[0], i, True) for i in range(first, min(len(a), first+tile*batch), tile)]
-            for j in range(0, len(w), tile):
+            for j in range(0, len(w), col_tile):
                 cols = factors(inputs[1], j, False)
                 for row in rows:
                     l = torch.bmm(row[0], cols[0].mT).flatten(1)
@@ -2037,17 +2048,33 @@ def measure_nax_contraction_moments(
 
     signal_energy = max(0.0, signal_gram())
     release()
-    measured, measured_blocks, unrepresentable = [], [], []
+    measured, measured_blocks, unrepresentable, deferred = [], [], [], []
     tables = {}
-    for codec in pool:
+
+    @cache
+    @allow_compiler_frontend("codec_optimizer.measure_nax_contraction_moments")
+    def flat_mse(codec):
         try:
             table = covariance(codec, codec, False)
-            measured.append((codec, rel_mse(math.fsum(table.flatten().tolist()))))
-        except ScaleRepresentabilityError:
-            unrepresentable.append(codec.label())
-            continue
+            return rel_mse(math.fsum(table.flatten().tolist()))
         finally:
             release()
+
+    for codec in pool:
+        if bf16_operands and not identity and isinstance(codec, (ca.OzakiCrtCode, ca.ResidualCode)):
+            if isinstance(codec, ca.ResidualCode) and codec.base.label() in unrepresentable:
+                unrepresentable.append(codec.label())
+                continue
+            deferred.append((codec, lambda c=codec: flat_mse(c)))
+        else:
+            try:
+                table = covariance(codec, codec, False)
+                measured.append((codec, rel_mse(math.fsum(table.flatten().tolist()))))
+            except ScaleRepresentabilityError:
+                unrepresentable.append(codec.label())
+                continue
+            finally:
+                release()
         if isinstance(codec, ca.OrthoWrap) or (
             isinstance(codec, ca.MixedRadixPack) and codec.scale_fmt != ScaleFmt.BLK64_FP32
         ):
@@ -2062,7 +2089,6 @@ def measure_nax_contraction_moments(
         tables[codec, codec] = prefix(table)
         measured_blocks.append((codec, tuple(map(rel_mse, table.diag().tolist()))))
 
-    bases = {key: value for key, value in bases.items() if key[0] == (not identity)}
     regions, planned = {}, {}
 
     def plan_splits(splits):
@@ -2123,7 +2149,7 @@ def measure_nax_contraction_moments(
         contraction_permutation=tuple(perm.tolist()), signal_energy=signal_energy,
         measured_contraction_mse=tuple(measured), measured_contraction_block_mse=tuple(measured_blocks),
         unrepresentable_scale_codecs=tuple(unrepresentable), measure_contraction_split=measure_split,
-        plan_contraction_splits=plan_splits,
+        plan_contraction_splits=plan_splits, deferred_contraction_mse=tuple(deferred),
     )
 
 

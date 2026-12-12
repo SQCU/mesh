@@ -852,7 +852,12 @@ class TensorMoments:
         default=None, repr=False, compare=False,
     )
 
-    plan_contraction_splits: Callable | None = field(default=None, repr=False, compare=False)
+    plan_contraction_splits: Callable[[Iterable[tuple[BlockStratum, ...]]], None] | None = field(
+        default=None, repr=False, compare=False,
+    )
+    deferred_contraction_mse: tuple[tuple[CodecExpr, Callable[[], float]], ...] = field(
+        default=(), repr=False, compare=False,
+    )
 
     def output_codec_mse(self, codec: CodecExpr) -> float:
         atom = unwrap_codec_transforms(codec).core
@@ -876,7 +881,7 @@ class TensorMoments:
                 and (length % alignment == 0 or start + length == width)
                 for start, length, sub in intervals
             )
-        return codec in dict(self.measured_contraction_mse)
+        return codec in dict(self.measured_contraction_mse) or codec in dict(self.deferred_contraction_mse)
 
     @property
     def has_block_mse(self) -> bool:
@@ -1325,7 +1330,8 @@ def evaluate_operator_moments(expr: CodecExpr, *, channel_energies: Sequence[flo
                     for err in measured[codec][start // tm.block_size : math.ceil((start + length) / tm.block_size)]
                 ) ** 2
         else:
-            mse = dict(tm.measured_contraction_mse)[expr]
+            measured = dict(tm.measured_contraction_mse)
+            mse = measured[expr] if expr in measured else dict(tm.deferred_contraction_mse)[expr]()
         if output_codec is not None and tm.signal_energy > 0:
             mse += tm.output_codec_mse(output_codec) * (1 + math.sqrt(mse)) ** 2
         return OperatorMoments(effective_bpe(expr, k_dim=k_dim), 0.0, mse, 0.0, 0.0,
@@ -2978,7 +2984,13 @@ def _solve_nax_contraction_frontier(
             return True
         return False
 
+    deferred = dict(tm.deferred_contraction_mse)
     for codec in pool:
+        if codec in deferred:
+            # E_bf16 = 0, E_codec >= 0; output rounding is monotone in E.
+            rate = effective_bpe(codec, k_dim=k)
+            if rate > effective_bpe(ATOM_WIRE_BF16, k_dim=k) and cost(codec) >= cost(ATOM_WIRE_BF16):
+                continue
         if tm.covers_contraction(codec):
             score(codec)
 
