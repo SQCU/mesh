@@ -728,7 +728,7 @@ class MetalDevice:
         digest = sha256_hex(metallib_bytes)
         arch = target_arch or self.name or "apple_metal"
         names = tuple(dict.fromkeys(kernel_names))
-        key = (arch, toolchain_hash, digest, names)
+        key = (self.device_handle, digest, True, 0)
         with self._pipeline_lock:
             if key not in self._pipeline_sets:
                 artifact = ArtifactKey(arch, digest, toolchain_hash, "metallib", ".metallib")
@@ -737,9 +737,12 @@ class MetalDevice:
                 if len(self._pipeline_sets) > 64:
                     self._pipeline_sets.popitem(last=False)
             self._pipeline_sets.move_to_end(key)
-            _, cached = self._pipeline_sets[key]
+            library, cached = self._pipeline_sets[key]
+            missing = tuple(name for name in names if name not in cached)
+            if missing:
+                cached.update(self._compile_functions(library.handle, missing))
             return {name: MetalPipeline(self._rt.retain(p.handle), name, p.max_threads_per_tg, p.simd_width)
-                    for name, p in cached.items()}
+                    for name in names for p in (cached[name],)}
 
     def _compile_pipeline_set(self, blob: bytes, kernel_names: tuple[str, ...]) -> tuple[_MetalHandle, dict[str, MetalPipeline]]:
         with self._rt.autorelease_pool():
@@ -750,6 +753,10 @@ class MetalDevice:
                 self._rt._dd_release(ddata)
             _req(lib, f"newLibraryWithData:error: failed: {self._rt.nserror_to_str(int(err.value or 0))}")
             library = _MetalHandle(lib)
+            return library, self._compile_functions(lib, kernel_names)
+
+    def _compile_functions(self, lib: int, kernel_names: tuple[str, ...]) -> dict[str, MetalPipeline]:
+        with self._rt.autorelease_pool():
             pipes: dict[str, MetalPipeline] = {}
             native_lib = _load_metal_graph_exec_lib()
             try:
@@ -774,7 +781,7 @@ class MetalDevice:
                 for p in pipes.values():
                     p.close()
                 raise
-            return library, pipes
+            return pipes
 
     def icb_control_pipelines(self, cap: Any = None) -> dict[str, MetalPipeline]:
         key = cap.key if cap is not None else "metal4_icb_control"

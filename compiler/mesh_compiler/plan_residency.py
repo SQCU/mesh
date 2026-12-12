@@ -4,10 +4,20 @@ from __future__ import annotations
 from dataclasses import fields, is_dataclass, replace
 from enum import Enum
 from functools import cache
+from itertools import count
 import marshal
 from types import MappingProxyType
 
 from .solver_ledger import SolverLedger
+
+
+_measurement_ids = count()
+
+
+def measurement_snapshot(fn):
+    """Assign an immutable calibration closure a process-local identity."""
+    fn._mesh_measurement_id = next(_measurement_ids)
+    return fn
 
 
 class _DynamicOperand(Exception):
@@ -24,6 +34,8 @@ def _record(value):
     if value is None or t in (bool, int, float, complex, str, bytes):
         return value
     tag = (t.__module__, t.__qualname__)
+    if callable(value) and hasattr(value, "_mesh_measurement_id"):
+        return tag, value._mesh_measurement_id
     if isinstance(value, Enum):
         return (tag, value.name, _record(value.value))
     if t in (tuple, list, set, frozenset):

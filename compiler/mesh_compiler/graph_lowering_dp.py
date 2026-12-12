@@ -2172,7 +2172,7 @@ def _nax_contraction_moments(sp: _NodeSpec, graph: MeshIRGraph, node: NodeArch) 
         return None
     by_op = graph.metadata.get("contraction_moments")
     moments = by_op.get(sp.node_id) if isinstance(by_op, Mapping) else None
-    if isinstance(moments, TensorMoments) and moments.measured_contraction_mse:
+    if isinstance(moments, TensorMoments) and (moments.measured_contraction_mse or moments.deferred_contraction_mse):
         return moments
     return None
 

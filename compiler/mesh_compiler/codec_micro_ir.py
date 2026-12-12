@@ -4030,6 +4030,7 @@ def lift_domain_to_codec_expr(domain: Any) -> CodecExpr | None:
     return BlockSplitSum(tuple(strata), k_total=tot_k)
 
 
+@lru_cache(maxsize=4096)
 def lower_codec_to_transducer(
     codec: CodecExpr,
     k_dim: int = 0,

@@ -1728,6 +1728,7 @@ class _NaxProductWork:
     weight_bytes: int
 
 
+@lru_cache(maxsize=4096)
 def _nax_products_work(ts: CodecTransducerSpec, node: NodeArch, m: int, n: int,
                        m_tiles: int = 1, n_tiles: int = 1, batches: tuple[int, ...] = ()) -> tuple[_NaxProductWork, ...]:
     from .air_stratum_gemm import residual_product_basis, stratum_accumulator_layout
@@ -1748,14 +1749,16 @@ def _nax_products_work(ts: CodecTransducerSpec, node: NodeArch, m: int, n: int,
     return results
 
 
+@lru_cache(maxsize=4096)
 def _nax_product_work(
     ts: CodecTransducerSpec, product: TransducerProduct, node: NodeArch, m: int, n: int, exchange: bool,
-    m_tiles: int, n_tiles: int, batch: int,
+    m_tiles: int, n_tiles: int, batch: int, length: int | None = None,
 ) -> _NaxProductWork:
     a, w = ts.strata[product.a_stratum], ts.strata[product.w_stratum]
     operand = HwOperand.BF16 if a.stratum_kind == "bf16" else HwOperand.I8
-    return _product_cost(operand, node.primary_cu.mma_for(operand).tile_k, a.k_len,
-                         a.scale_block_k or w.scale_block_k or a.k_len, product.radix_spec,
+    k = a.k_len if length is None else length
+    return _product_cost(operand, node.primary_cu.mma_for(operand).tile_k, k,
+                         a.scale_block_k or w.scale_block_k or k, product.radix_spec,
                          a.ozaki_spec.moduli if a.ozaki_spec else (), bool(a.ozaki_spec),
                          bool(w.gain_stream), 1 if product.a_stratum != product.w_stratum else _nax_scale_planes(a),
                          _nax_scale_bytes(w, product.w_coarse), m, n, exchange, m_tiles, n_tiles, batch)
@@ -1829,6 +1832,7 @@ def _nax_matrix_geometry(
     return bms, bns, groups
 
 
+@lru_cache(maxsize=4096)
 def nax_codec_roofline_us(
     codec: CodecExpr, *, node: NodeArch, m: int, n: int, k: int,
     source_bytes_per_elem: float = 2.0, output_bytes_per_elem: float = 2.0,
@@ -2174,6 +2178,24 @@ def pass_select_pareto_tile_plans(
     engine_id: str | None = None, exec_codomain: str | None = None,
 ) -> TileMonoidProgram:
     """Single hardware-polytope tile & target solver driven by ``node.supported_isas`` + ``prog.fold``."""
+    args = prog, node, max_frontier, engine_id, exec_codomain
+    if measure_fn is None:
+        try:
+            hash(args)
+        except TypeError:
+            pass
+        else:
+            frontier = _cached_tile_frontier(*args)
+            return replace(prog, pareto_frontier=frontier, selected_plan=frontier[0] if frontier else None)
+    return _select_tile_plans(*args, measure_fn)
+
+
+@lru_cache(maxsize=512)
+def _cached_tile_frontier(*args):
+    return _select_tile_plans(*args, None).pareto_frontier
+
+
+def _select_tile_plans(prog, node, max_frontier, engine_id, exec_codomain, measure_fn):
     reject_dense_int8_materialization(prog)
     meta = dict(prog.metadata)
     ac, skip_fwht = _effective_contraction_codec(prog, prog.is_two_contract_stream), bool(meta.get("skip_fwht", False))
