@@ -644,6 +644,11 @@ class OzakiLayout:
                 + 32 * ozaki_scale_stride(self.affine) * (self.width // self.block))
 
 
+@cache
+def _ozaki_default_moduli(phase_bits: int, count: int) -> tuple[int, ...]:
+    return select_ozaki_moduli(mantissa_bits=0, phase_bits=phase_bits, num_moduli=count)
+
+
 @dataclass(frozen=True)
 class OzakiCrtCode(_MicroIRMixin):
     """Grassmann phase-block-scaled Ozaki-III / Ozaki-IIIC CRT codec over R_p = Z[X]/(X^{2^{p-1}} + 1)."""
@@ -717,7 +722,8 @@ class OzakiCrtCode(_MicroIRMixin):
         u_tag = "u" if self.unsigned_intra_block else "s"
         geometry = f"_bk{self.block_size}" if self.block_size else "_row"
         support = "_complex" if self.is_complex else ""
-        return f"ozaki3{c_tag}_{u_tag}p{self.phase_bits}_m{len(self.moduli)}_b{self.mantissa_bits}{geometry}{support}{'^T' if self.is_adjoint else ''}"
+        residues = "" if self.moduli == _ozaki_default_moduli(self.phase_bits, len(self.moduli)) else "_mods" + "x".join(map(str, self.moduli))
+        return f"ozaki3{c_tag}_{u_tag}p{self.phase_bits}_m{len(self.moduli)}_b{self.mantissa_bits}{geometry}{support}{residues}{'^T' if self.is_adjoint else ''}"
 
 
 CodecExpr = (
@@ -1731,17 +1737,10 @@ def parse_codec_expr(name: str, bits_per_elem: float = -1.0, basis: str = "") ->
     use_had = bkey in ("fwht64", "had64", "fwht") or ("had" in key) or ("slut" in key) or ("stream_lut" in key)
     use_rot = bkey in ("rht64", "rot", "rotation")
     if key in _DIRECT_I8_NAMES: core: CodecExpr = replace(ATOM_INT8, scale_fmt=_DIRECT_I8_NAMES[key])
-    elif "bf16" in key or "bfloat16" in key: core = ATOM_WIRE_BF16; use_had = False
-    elif "fp32" in key or "f32" in key or "float32" in key: core = ATOM_FP32; use_had = False
-    elif "nvfp4" in key or "fp4" in key: core = ATOM_FP4_E2M1
-    elif "fp8" in key or "mxfp8" in key: core = ATOM_FP8_E4M3
-    elif "slut" in key or "stream_lut" in key:
-        bits = 4 if "4b" in key else (3 if "3b" in key else 2)
-        st_n = 2 if "x2" in key else (3 if "x3" in key else 1)
-        core = StreamLutCode(bits_per_index=bits, stages=st_n, codebook_codomain="int8", dyadic_default=True, scale_fmt=ScaleFmt.BLK64_FP16)
-    elif "lut4" in key: core = ATOM_LUT4_16
-    elif "rvq" in key: core = ATOM_RVQ_27B
     elif key.startswith("ozaki3"):
+        adjoint = key.endswith("^t")
+        key = key.removesuffix("^t")
+        explicit_moduli: tuple[int, ...] = ()
         is_c = key.startswith("ozaki3c")
         p_bits = 2 if is_c else 1
         m_cnt = 0
@@ -1750,6 +1749,8 @@ def parse_codec_expr(name: str, bits_per_elem: float = -1.0, basis: str = "") ->
         for tok in key.split("_")[1:]:
             if tok.startswith(("p", "up", "sp")) and tok[-1].isdigit():
                 p_bits = int(tok[-1])
+            elif tok.startswith("mods"):
+                explicit_moduli = tuple(map(int, tok[4:].split("x")))
             elif tok.startswith("m") and tok[1:].isdigit():
                 m_cnt = int(tok[1:])
             elif tok.startswith("bk") and tok[2:].isdigit():
@@ -1766,9 +1767,24 @@ def parse_codec_expr(name: str, bits_per_elem: float = -1.0, basis: str = "") ->
                 b_man = 8
         if m_cnt <= 0 and b_man <= 14:
             m_cnt = 4
-        mods = select_ozaki_moduli(mantissa_bits=b_man, k_dim=max(64, bk_sz) if bk_sz > 0 else 4096, phase_bits=p_bits, hw_max_mod=255, num_moduli=m_cnt)
-        core = OzakiCrtCode(moduli=mods, phase_bits=p_bits, mantissa_bits=b_man, unsigned_intra_block=("sp" not in key), block_size=bk_sz, is_complex=("complex" in key))
+        mods = explicit_moduli
+        if not mods:
+            mods = _ozaki_default_moduli(p_bits, m_cnt) if m_cnt else select_ozaki_moduli(
+                mantissa_bits=b_man, k_dim=bk_sz or 4096, phase_bits=p_bits)
+        core = OzakiCrtCode(
+            moduli=mods, phase_bits=p_bits, mantissa_bits=b_man, unsigned_intra_block=("sp" not in key),
+            block_size=bk_sz, is_complex=("complex" in key), is_adjoint=adjoint)
         use_had = False
+    elif "bf16" in key or "bfloat16" in key: core = ATOM_WIRE_BF16; use_had = False
+    elif "fp32" in key or "f32" in key or "float32" in key: core = ATOM_FP32; use_had = False
+    elif "nvfp4" in key or "fp4" in key: core = ATOM_FP4_E2M1
+    elif "fp8" in key or "mxfp8" in key: core = ATOM_FP8_E4M3
+    elif "slut" in key or "stream_lut" in key:
+        bits = 4 if "4b" in key else (3 if "3b" in key else 2)
+        st_n = 2 if "x2" in key else (3 if "x3" in key else 1)
+        core = StreamLutCode(bits_per_index=bits, stages=st_n, codebook_codomain="int8", dyadic_default=True, scale_fmt=ScaleFmt.BLK64_FP16)
+    elif "lut4" in key: core = ATOM_LUT4_16
+    elif "rvq" in key: core = ATOM_RVQ_27B
     elif (
         (mr_key := (key.split("_", 1)[1] if key.startswith(("had64_", "fwht64_", "had_")) else key)).startswith(("mr", "umr"))
         and "_" in mr_key and "x" in mr_key.split("_", 1)[0]
@@ -3077,7 +3093,7 @@ __all__ = [
     "EffectSpec", "EquivalenceWitness", "FP16_EQUIV_KL", "HomomorphismClass", "IDENTITY_BASIS", "KVCacheCodec", "KVViewMode", "KVViewSpec",
     "KernelScope", "LogRangeCode", "LoweringCertificate", "LutKind", "MemScope", "MixedRadixPack", "NoFeasiblePlanError",
     "NumericalProvenance", "NumericsContract", "OperandTupleChoice", "OperatorMoments", "OrthoBasis", "OrthoKind",
-    "OrthoWrap", "OzakiCrtCode", "RAD_FWHT64_BASIS", "RadixSpec", "RecurrentCarryCodec", "ResidualCode",
+    "OrthoWrap", "OzakiCrtCode", "OzakiLayout", "RAD_FWHT64_BASIS", "RadixSpec", "RecurrentCarryCodec", "ResidualCode",
     "RoundingMode", "ScaleFmt", "ShardSpec", "SparseDtype", "SparseOutlierSplit", "StreamLutCode",
     "SubspaceSplitSum", "TensorMoments", "UnwrappedCodecExpr",
     "WaterfillingBreakpoint", "WaterfillingBreakpointTable", "WorkloadContract", "adjoint_codec_expr", "antithetic_fwht64_basis",
