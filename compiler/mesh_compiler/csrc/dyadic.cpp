@@ -1,3 +1,4 @@
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 
@@ -12,26 +13,26 @@ static bool store(Wide x, I &out) {
 }
 
 // k * max|a| * max|b| < 2^127
-extern "C" int contract(const I *a, const I *b, I *out, int m, int n, int k) {
+extern "C" int contract(const I *a, const I *b, I *out, std::size_t m, std::size_t n, std::size_t k) {
     I lost = 0;
-    for (int i = 0; i < m; ++i)
-        for (int j = 0; j < n; ++j) {
+    for (std::size_t i = 0; i < m; ++i)
+        for (std::size_t j = 0; j < n; ++j) {
             Wide s = 0;
-            for (int t = 0; t < k; ++t) s += Wide(a[i*k+t]) * b[j*k+t];
+            for (std::size_t t = 0; t < k; ++t) s += Wide(a[i*k+t]) * b[j*k+t];
             lost |= I(s & (unit-1));
             if (!store(s >> 50, out[i*n+j])) return 1;
         }
     return lost ? 2 : 0;
 }
 
-extern "C" int multiply(const I *a, const I *b, I *out, int n) {
-    for (int i = 0; i < n; ++i)
+extern "C" int multiply(const I *a, const I *b, I *out, std::size_t n) {
+    for (std::size_t i = 0; i < n; ++i)
         if (!store((Wide(a[i])*b[i]) >> 50, out[i])) return 1;
     return 0;
 }
 
-extern "C" int sigmoid(const I *a, I *out, int n) {
-    for (int i = 0; i < n; ++i) {
+extern "C" int sigmoid(const I *a, I *out, std::size_t n) {
+    for (std::size_t i = 0; i < n; ++i) {
         I x = a[i] < 0 ? -a[i] : a[i];
         I e = 0;
         if (x < 40*unit) {

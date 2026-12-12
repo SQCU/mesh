@@ -63,7 +63,7 @@ from mesh_pareto_stats import (  # noqa: E402
     pareto_frontier_indices,
 )
 
-DOMAIN_SPEC_VERSION = 10
+DOMAIN_SPEC_VERSION = 11
 DEFAULT_ROLLING_SEED = 0x20261208
 DEFAULT_LEDGER_REL = Path("etc/pareto-certificates/ledger.jsonl")
 REMOTE_STAGE_REL = "mesh-pareto-stage"
@@ -545,7 +545,7 @@ def _build_ir(
     params: dict[str, Any] = {}
     output_names: list[str] = ["y"]
     build_meta: dict[str, Any] = {}
-    pin_edges: list[str] = ["x", "y"]
+    pin_edges: list[str] = ["y"]
     total_flops = 0.0
     weight_bytes = 0.0
 
@@ -595,7 +595,6 @@ def _build_ir(
         _add_val(g_nm, (k,))
         _add_val(y_nm, (m, k))
         params[g_nm] = g_t
-        pin_edges.append(g_nm)
         nodes.append(
             nir.IRNode(
                 kind=nir.MG_OP_RMS_NORM,
@@ -649,18 +648,18 @@ def _build_ir(
             order = torch.randperm(spec.d_in, generator=gen)
             channel_scale[order[:high]] = math.sqrt(fraction * low / ((1.0 - fraction) * high))
 
-        def _scaled_bf16(t: Any) -> Any:
-            return (t if channel_scale is None else t * channel_scale).to(torch.bfloat16)
+        def _scaled_signal(t: Any) -> Any:
+            return t if channel_scale is None else t * channel_scale
 
         def _mk_x(m: int, k: int) -> Any:
-            return _scaled_bf16((torch.rand((m, k), generator=gen, dtype=torch.float32) * 2.0 - 1.0) * 0.8660254)
+            return _scaled_signal((torch.rand((m, k), generator=gen, dtype=torch.float32) * 2.0 - 1.0) * 0.8660254)
 
         def _mk_w(n: int, k: int) -> Any:
             scale = math.sqrt(3.0 / float(max(1, k)))
-            return _scaled_bf16((torch.rand((n, k), generator=gen, dtype=torch.float32) * 2.0 - 1.0) * scale)
+            return _scaled_signal((torch.rand((n, k), generator=gen, dtype=torch.float32) * 2.0 - 1.0) * scale)
 
         def _mk_gamma(k: int) -> Any:
-            return (torch.ones((k,), dtype=torch.float32) + 0.08660254 * (torch.rand((k,), generator=gen, dtype=torch.float32) * 2.0 - 1.0)).to(torch.bfloat16)
+            return (torch.ones((k,), dtype=torch.float32) + 0.08660254 * (torch.rand((k,), generator=gen, dtype=torch.float32) * 2.0 - 1.0))
 
         M, D_in, D_out, D_hid = spec.m, spec.d_in, spec.d_out, spec.d_hidden
 
@@ -886,7 +885,7 @@ def _build_ir(
                     nodes.append(nd)
                 output_names = [gx_nm, gw_nm]
                 # Keep coded dW natively in its RAD_FWHT64 weight frame (zero inverse-FWHT64 seam; verified independently against RAD_FWHT64(dW))
-                pin_edges = ["x", gx_nm] if use_had else ["x", gx_nm, gw_nm]
+                pin_edges = [gx_nm] if use_had else [gx_nm, gw_nm]
                 total_flops += 6.0 * float(M) * float(D_out) * float(D_in)
                 weight_bytes += float(D_out) * float(D_in) * (_codec_bpe(c0) / 8.0)
                 build_meta["remat_checkpoint_count"] = int(ad_res.remat_node_count)
@@ -931,7 +930,7 @@ def _build_ir(
                     nd.inputs = ["y_fwd" if i == cot_nm else i for i in nd.inputs]
                     nodes.append(nd)
                 output_names = [gx_nm, gwg_nm, gwu_nm]
-                pin_edges = ["x", gx_nm] if use_had else ["x", gx_nm, gwg_nm, gwu_nm]
+                pin_edges = [gx_nm] if use_had else [gx_nm, gwg_nm, gwu_nm]
                 total_flops += 12.0 * float(M) * float(D_out) * float(D_in)
                 weight_bytes += float(D_out) * float(D_in) * ((_codec_bpe(cg) + _codec_bpe(cu)) / 8.0)
                 build_meta["remat_checkpoint_count"] = int(ad_res.remat_node_count)
@@ -941,6 +940,8 @@ def _build_ir(
         else:
             raise ValueError(f"Unsupported topology {spec.topology!r}")
 
+    for name in ("x", *params):
+        values[name] = replace(values[name], mg_dtype=abi.MG_DTYPE_F32, nbytes=4 * math.prod(values[name].shape))
     ir_graph = nir.MeshIRGraph(nodes=nodes, values=values)
     return ir_graph, wcodecs, params, x, output_names, pin_edges, total_flops, weight_bytes, build_meta
 
@@ -1486,11 +1487,14 @@ def _certify_single_program(
         from mesh_compiler.basis_gauge_types import ErrorBudget
 
         has_auto_codec = any(str(c).strip().lower() == "auto" for c in spec.codecs)
-        error_budget = ErrorBudget(max_rel_rmse=spec.max_rel_rmse) if spec.max_rel_rmse is not None else (
-            ErrorBudget(max_total_kl=0.05, max_rel_rmse=0.05) if has_auto_codec else None
-        )
+        # Fixed anchors must execute even when their measured error misses the target.
+        error_budget = None
+        if has_auto_codec:
+            error_budget = (ErrorBudget(max_rel_rmse=spec.max_rel_rmse) if spec.max_rel_rmse is not None
+                            else ErrorBudget(max_total_kl=0.05, max_rel_rmse=0.05))
+        deferred_ms = []
         t_compile_0 = time.perf_counter()
-        if spec.max_rel_rmse is not None and node.supports_isa(LoweringISA.APPLE_NAX):
+        if has_auto_codec and spec.max_rel_rmse is not None and node.supports_isa(LoweringISA.APPLE_NAX):
             from mesh_compiler.algebra import ContractOp
             from mesh_compiler.codec_optimizer import measure_nax_contraction_moments
 
@@ -1508,13 +1512,13 @@ def _certify_single_program(
                             refined_edges = execute_dyadic(ir_graph, operands)
                         for edge in (a_edge, w_edge):
                             if edge not in operands:
-                                operands[edge] = refined_edges[edge].q.to(torch.bfloat16) / U
+                                operands[edge] = refined_edges[edge].q.float() / U
                     a, w = operands[a_edge], operands[w_edge]
                     if contraction.op.trans_a:
                         a = a.T.contiguous()
                     if not contraction.op.trans_b:
                         w = w.T.contiguous()
-                    moments_by_node[contraction.attrs["node_id"]] = measure_nax_contraction_moments(a, w, node)
+                    moments_by_node[contraction.attrs["node_id"]] = measure_nax_contraction_moments(a, w, node, record_deferred_ms=deferred_ms.append)
             ir_graph = ir_graph.derive(metadata={**ir_graph.metadata, "contraction_moments": moments_by_node})
 
             calibration_ms = (time.perf_counter() - t_compile_0) * 1e3
@@ -1535,6 +1539,7 @@ def _certify_single_program(
         solve_start = time.perf_counter()
         solved = solve(ir_graph)
         solve_ms = (time.perf_counter() - solve_start) * 1e3
+        total_calibration_ms = calibration_ms + math.fsum(deferred_ms)
         solved_codec_labels = {
             choice.node_id: choice.weight_codec.label()
             for choice in solved.dp_plan.choices.values() if choice.weight_codec is not None
@@ -1582,13 +1587,13 @@ def _certify_single_program(
             from mesh_compiler.fabric_flow_ir import ExecutionTransport
             from mesh_compiler.metal_solved_exec import CompiledMetalSolvedGraph
 
-            def build_metal_graph(*, sample_icb_counters: bool, packed_weights: Any = None) -> Any:
+            def build_metal_graph(plan=compute_solved, *, sample_icb_counters: bool, packed_weights: Any = None) -> Any:
                 counter_env = "MESH_METAL_ICB_GPU_COUNTERS"
                 prior_counter_env = os.environ.get(counter_env)
                 os.environ[counter_env] = "1" if sample_icb_counters else "0"
                 try:
                     return CompiledMetalSolvedGraph(
-                        compute_solved,
+                        plan,
                         node_arch=node,
                         param_tensors=compute_params,
                         packed_weights=packed_weights,
@@ -1641,6 +1646,10 @@ def _certify_single_program(
                     ordinary_snr_db = sample_ordinary_metal_wall(exe)
             finally:
                 exe.close()
+            warm_start = time.perf_counter()
+            warm = build_metal_graph(solve(ir_graph), sample_icb_counters=True, packed_weights=exe.packed_weights)
+            warm_compile_ms = (time.perf_counter() - warm_start) * 1e3
+            warm.close()
             if sampled_icb:
                 ordinary = build_metal_graph(sample_icb_counters=False, packed_weights=exe.packed_weights)
                 try:
@@ -1722,17 +1731,22 @@ def _certify_single_program(
                 ordinary_snr_db = worst_snr(evaluate(output))
             finally:
                 exe_sm.close()
+            warm_start = time.perf_counter()
+            warm, _ = build_cuda(solve(ir_graph))
+            warm_compile_ms = (time.perf_counter() - warm_start) * 1e3
+            warm.close()
 
         eff_flops = local_flops
         eff_wbytes = local_wbytes
         total_w_elems = max(1.0, sum(float(t.numel()) for t in compute_params.values()))
-        eff_bytes = eff_wbytes + float(spec.m * (spec.d_in + spec.d_out) * 2)
+        eff_bytes = eff_wbytes + sum(edge.nbytes for edge in compute_solved.edges.values() if edge.is_input or edge.is_output)
         eff_peak_bw_gbs = peak_dram_bw_gbs
         eff_peak_bf16_tf = peak_bf16_tf
         snr_db = worst_snr(scores)
         per_out_snr_db = {k: v["snr_db"] for k, v in scores.items()}
         distortion_mse = max(v["distortion_mse"] for v in scores.values())
         bound = max(v["certified_rel_rmse_bound"] for v in scores.values())
+        output_bytes = output_elems = 0.0
         solved_edge_bytes = 0.0
         solved_edge_elems = 0.0
         split_partial_edges: set[str] = set()
@@ -1750,6 +1764,9 @@ def _certify_single_program(
             if ne > 0 and nb > 0:
                 solved_edge_elems += ne
                 solved_edge_bytes += nb
+                if edge.is_output:
+                    output_bytes += nb
+                    output_elems += ne
         effective_bpe = 8.0 * (eff_wbytes + solved_edge_bytes) / max(1.0, total_w_elems + solved_edge_elems)
 
         observed_gpu_us = [g for g in trial_gpu_us if g is not None]
@@ -1820,11 +1837,18 @@ def _certify_single_program(
             "pareto_timing_source": "gpu" if have_complete_gpu_timing else "wall_clock",
             "active_transport": active_transport,
             "compile_ms": compile_ms,
-            "calibration_ms": calibration_ms,
+            "warm_compile_ms": warm_compile_ms,
+            "calibration_ms": total_calibration_ms,
+            "calibration_setup_ms": calibration_ms,
+            "deferred_calibration_ms": total_calibration_ms - calibration_ms,
+            "total_calibration_ms": total_calibration_ms,
+            "weight_bpe": 8 * eff_wbytes / total_w_elems,
+            "activation_bpe": 8 * (solved_edge_bytes - output_bytes) / max(1, solved_edge_elems - output_elems),
+            "output_bpe": 8 * output_bytes / max(1, output_elems),
             "cold_synthesis_ms": compile_ms,
             "first_compile_ms": compile_ms,
             "solve_ms": solve_ms,
-            "compile_samples": 1,
+            "compile_samples": 2,
             "effective_bpe": round(effective_bpe, 3),
             "total_flops": eff_flops,
             "total_bytes": round(eff_bytes, 1),

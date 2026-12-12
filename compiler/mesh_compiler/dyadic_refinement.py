@@ -24,7 +24,12 @@ def _kernels():
         src = Path(__file__).parent / "csrc/dyadic.cpp"
         subprocess.run([os.getenv("CXX", "c++"), "-std=c++17", "-O3", "-shared", "-fPIC",
                         str(src), "-o", str(lib)], check=True)
-        return ctypes.CDLL(str(lib))
+        kernels = ctypes.CDLL(str(lib))
+        for name, pointers, sizes in (("contract", 3, 3), ("multiply", 3, 1), ("sigmoid", 2, 1)):
+            fn = getattr(kernels, name)
+            fn.argtypes = [ctypes.c_void_p] * pointers + [ctypes.c_size_t] * sizes
+            fn.restype = ctypes.c_int
+        return kernels
 
 
 def _run(name, shape, *args, dims=()):
@@ -49,8 +54,13 @@ def _check(n):
 
 
 def digits(t, bits=50):
+    if t.dtype == torch.float32:
+        scaled = t.detach().cpu() * (1 << bits)
+        if not torch.all(scaled.abs() < 2**63):
+            raise OverflowError("wire exponent")
+        return scaled.round().to(torch.int64)
     if t.dtype != torch.bfloat16:
-        raise TypeError(f"expected BF16 wire, got {t.dtype}")
+        raise TypeError(f"expected FP32 or BF16 wire, got {t.dtype}")
     raw = t.detach().cpu().contiguous().view(torch.int16).to(torch.int64)
     exp = (raw >> 7) & 255
     if torch.any(exp == 255):
@@ -213,7 +223,7 @@ def refine(solved, x, params, names, native_had=False):
 
 def execute_dyadic(graph, tensors):
     from . import algebra as alg
-    values = {k: Ball(digits(v)) for k, v in tensors.items()}
+    values = {k: Ball(digits(v), int(v.dtype == torch.float32)) for k, v in tensors.items()}
     for node in graph.nodes:
         op = node.op
         args = [values[k] for k in node.inputs if k is not None]
@@ -242,6 +252,6 @@ def execute_dyadic(graph, tensors):
 
 def compare(t, witness):
     target, rows, cols = witness
-    score = measure(digits(t.detach().cpu()[rows][:, cols]), target.q, target.r)
+    score = measure(digits(t.detach().cpu()[rows][:, cols]), target.q, target.r + int(t.dtype == torch.float32))
     return dict(score, scope="full" if isinstance(rows, slice) else "sampled_cartesian",
                 output_elements=t.numel())

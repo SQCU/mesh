@@ -37,6 +37,7 @@ from .fabric_flow_ir import (
     verify_disjoint_aliases, verify_linear_collective_tokens, verify_linear_tokens,
 )
 from .hardware_model import (
+    air_cache,
     ComputeUnitArch, HwOperand, InterDieSyncContract, M5_MAX_NODE, M5_ULTRA_NODE, MmaUnitSpec,
     NODE_REGISTRY, NodeArch, RTX_5090_NODE, air_capability_for_node, get_node_arch, isa_engine_id, solve_inter_die_overlap,
 )
@@ -1790,7 +1791,7 @@ class _NaxProductWork:
     weight_bytes: int
 
 
-@lru_cache(maxsize=4096)
+@air_cache(4096, 1)
 def _nax_products_work(ts: CodecTransducerSpec, node: NodeArch, m: int, n: int,
                        m_tiles: int = 1, n_tiles: int = 1, batches: tuple[int, ...] = ()) -> tuple[_NaxProductWork, ...]:
     from .air_stratum_gemm import residual_product_basis, stratum_accumulator_layout
@@ -1811,7 +1812,7 @@ def _nax_products_work(ts: CodecTransducerSpec, node: NodeArch, m: int, n: int,
     return results
 
 
-@lru_cache(maxsize=4096)
+@air_cache(4096, 2)
 def _nax_product_work(
     ts: CodecTransducerSpec, product: TransducerProduct, node: NodeArch, m: int, n: int, exchange: bool,
     m_tiles: int, n_tiles: int, batch: int, length: int | None = None,
@@ -1894,7 +1895,7 @@ def _nax_matrix_geometry(
     return bms, bns, groups
 
 
-@lru_cache(maxsize=4096)
+@air_cache(4096, 1)
 def nax_codec_roofline_us(
     codec: CodecExpr, *, node: NodeArch, m: int, n: int, k: int,
     source_bytes_per_elem: float = 2.0, output_bytes_per_elem: float = 2.0,
@@ -1934,7 +1935,7 @@ def nax_codec_roofline_us(
     compute = max(mma_us, alu_us) if all(cu.mma_for(w.operand).concurrent_with_alu for w in products) else mma_us + alu_us
     contraction_us = max(compute, (aw + ww + out_bytes) / dram_bytes_per_us,
                          sum(w.scratch_bytes for w in products) / _nax_sram_bytes_per_us(node))
-    needs_seam = ts.requires_per_stratum_nax or ts.ozaki_spec is not None or ts.radix_spec is not None
+    needs_seam = ts.needs_stratum_encoder(output_bytes_per_elem == 4) or ts.ozaki_spec is not None or ts.radix_spec is not None
     if not needs_seam or not include_activation_encoding:
         return launch + contraction_us
     return launch + contraction_us + nax_activation_seam_cost_us(
@@ -1984,7 +1985,7 @@ def _gen_apple_nax_cands(prog: TileMonoidProgram, node: NodeArch, tspec: CodecTr
         return
     cu = node.primary_cu
     max_sg_hw = max(1, cu.max_threads_per_tg // max(1, cu.warp_size))
-    if tspec.requires_per_stratum_nax:
+    if tspec.needs_stratum_encoder(prog.epilogue.out_type is not None and prog.epilogue.out_type.domain.strata[0].atom is TensorAtom.FP32):
         if prog.batch != 1 or prog.indirect_domain is not None or not isinstance(prog.op, ContractOp):
             return
         if not all(st.stratum_kind in ("bf16", "direct_i8", "mr", "ozaki") and
@@ -2262,7 +2263,7 @@ def pass_price_tile_plans(
     return _price_tile_candidates(*args, measure_fn)
 
 
-@lru_cache(maxsize=512)
+@air_cache(512, 1)
 def _cached_tile_frontier(*args):
     return _price_tile_candidates(*args, None).pareto_frontier
 

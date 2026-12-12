@@ -37,8 +37,8 @@ def _has_imaginary(t: torch.Tensor) -> bool:
 def _encode(t: torch.Tensor, channels: int) -> torch.Tensor:
     real = t.real if t.is_complex() else t
     if channels == 1:
-        return real.to(torch.bfloat16).contiguous()
-    coords = torch.zeros((*t.shape, channels), dtype=torch.bfloat16, device=t.device)
+        return real.float().contiguous()
+    coords = torch.zeros((*t.shape, channels), dtype=torch.float32, device=t.device)
     coords[..., 0].copy_(real)
     if t.is_complex():
         coords[..., channels // 2].copy_(t.imag)

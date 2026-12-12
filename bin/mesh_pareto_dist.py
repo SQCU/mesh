@@ -98,7 +98,7 @@ def _det_bf16(seed: int, rows: int, cols: int) -> Any:
     import torch
 
     g = torch.Generator(device="cpu").manual_seed(int(seed))
-    return (torch.randn((int(rows), int(cols)), generator=g, dtype=torch.float32) * 0.25).to(torch.bfloat16).contiguous()
+    return torch.empty((int(rows), int(cols)), dtype=torch.bfloat16).uniform_(-0.5, 0.5, generator=g)
 
 
 def _parse_int_csv(spec: str) -> tuple[int, ...]:

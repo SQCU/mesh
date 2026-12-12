@@ -209,7 +209,7 @@ def _emit_apple_nax_contract(prog: TileMonoidProgram, plan: ParetoTilePlan, node
         trav_kw["quotient_m_extents"] = tuple(int(e) for e in meta_d["quotient_m_extents"])
     if meta_d.get("quotient_n_extents"):
         trav_kw["quotient_n_extents"] = tuple(int(e) for e in meta_d["quotient_n_extents"])
-    if tspec.requires_per_stratum_nax:
+    if plan.exec_mode == "per_stratum_nax":
         spec = mb.emit_nax_composed_gemm(
             f"air_nax_strata_{prog.name}_{bm}x{bn}_sg{nsg}{sk_sfx}{sfx}",
             K=int(prog.k), N=int(prog.n), BM=bm, BN=bn, M_exact=int(prog.m),

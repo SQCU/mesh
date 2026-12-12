@@ -9,6 +9,7 @@ import marshal
 import sys
 from types import MappingProxyType
 
+from .hardware_model import air_capability_fingerprint
 from .solver_ledger import SolverLedger
 
 
@@ -56,7 +57,7 @@ def _record(value):
 
 def _snapshot(graph, node, weights, options):
     try:
-        data = (graph.nodes, graph.values, graph.metadata, graph.preds, graph._non_collective_preds,
+        data = (air_capability_fingerprint(node), graph.nodes, graph.values, graph.metadata, graph.preds, graph._non_collective_preds,
                 graph.solver_ledger, graph.pass_log, graph.source_program is not None, node, weights, options)
         return marshal.dumps(_record(data), 2)
     except (_DynamicOperand, RecursionError):

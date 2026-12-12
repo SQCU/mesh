@@ -10,7 +10,7 @@ from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, fields, replace
 from enum import Enum
-from functools import lru_cache
+from functools import lru_cache, wraps
 from pathlib import Path
 from typing import Any
 
@@ -524,6 +524,38 @@ def query_host_wired_headroom_bytes(resident_weight_bytes: int, *, mesh0_arena_b
 
 def load_capabilities_db(path: Path | None = None) -> dict[str, Any]:
     with open(path or DEFAULT_CAPABILITIES_PATH, "r", encoding="utf-8") as f: return json.load(f)
+
+@lru_cache(maxsize=32)
+def _air_semantics(raw: bytes, sku: str, cores: int) -> bytes:
+    db = json.loads(raw)
+    # The resolver uses the first matching record within a silicon family.
+    records = tuple(db.get("capabilities", {}))
+    semantic = json.dumps((sku, cores, records, db), sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(semantic.encode()).digest()
+
+
+def air_capability_fingerprint(node: NodeArch | None) -> bytes:
+    if not str(getattr(node, "backend", "")).lower().startswith(("as", "metal", "apple")):
+        return b""
+    return _air_semantics(Path(DEFAULT_CAPABILITIES_PATH).read_bytes(), node.sku_id, node.total_cus)
+
+
+def air_cache(maxsize, node_index):
+    """Key node-dependent caches by DB semantics as well as immutable call arguments."""
+    def decorate(fn):
+        @lru_cache(maxsize=maxsize)
+        def cached(fingerprint, *args, **kwargs):
+            return fn(*args, **kwargs)
+
+        @wraps(fn)
+        def call(*args, **kwargs):
+            node = args[node_index] if len(args) > node_index else kwargs.get("node")
+            return cached(air_capability_fingerprint(node), *args, **kwargs)
+        call.cache_clear = cached.cache_clear
+        call.cache_info = cached.cache_info
+        return call
+    return decorate
+
 
 def _build_air_capability(key: str, rec: dict[str, Any], *, gpu_cores: int | None = None, sme_units: int | None = None, ane_cores: int | None = None, nax_geometry: Mapping[str, Sequence[int]] | None = None) -> AirCapability:
     geometry = nax_geometry or {}
@@ -1129,7 +1161,7 @@ __all__ = [
     "EngineHandoffSpec", "EngineSpec", "ExecutionContract", "FLEET_TRANSPORT_PROFILES", "FabricLinkEnvelope", "HwOperand", "InterDieSyncContract",
     "LocalKernelCost", "M4_PRO_NODE", "M5_MAX_NODE", "M5_ULTRA_NODE", "M6_NODE", "MmaUnitSpec", "NODE_REGISTRY",
     "NodeArch", "RTX_5090_NODE", "SyncPrimitiveSpec", "TGPlacementLaw", "TRANSPORT_DIRECT_RING", "TilingFeasibility", "TransportProfile",
-    "air_capability_for_node", "air_toolchain_hash", "allocate_heterogeneous_blocks_minmax", "calibrate_node_arch_from_points",
+    "air_capability_fingerprint", "air_capability_for_node", "air_toolchain_hash", "allocate_heterogeneous_blocks_minmax", "calibrate_node_arch_from_points",
     "derive_active_die_bw", "derive_codec_bw", "derive_cut_comm_cost", "derive_gemv_mma_crossover_m", "derive_heterogeneous_shares",
     "derive_local_linear_cost", "derive_split_k", "derive_tiling_and_occupancy", "estimate_wire_transfer_us",
     "extract_fabric_link_envelope", "extract_link_summary_from_cluster",

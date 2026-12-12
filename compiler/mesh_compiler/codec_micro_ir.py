@@ -16,6 +16,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from typing import Any, Literal
 
+from .hardware_model import air_cache, air_capability_fingerprint
 from .abi_schema import (
     ATOM_SPEC_BY_NAME, FP4_E2M1_MAG as _E2M1_MAG, FP4_E2M1_MID as _E2M1_MID,
     FP4_E2M1_PACKED_2X_U32 as _FP4_PACKED_2X_U32,
@@ -3829,6 +3830,13 @@ class CodecTransducerSpec:
             and all(s.stratum_kind in ("bf16", "direct_i8", "mr", "ozaki") for s in self.strata)
         )
 
+    def needs_stratum_encoder(self, output_float: bool) -> bool:
+        return self.requires_per_stratum_nax or (output_float and all(
+            st.stratum_kind in ("bf16", "direct_i8", "mr", "ozaki") and
+            (st.ozaki_spec is None or st.ozaki_spec.active_phase_channels == 1)
+            for st in self.strata
+        ))
+
     @property
     def requires_per_stratum_nax(self) -> bool:
         return (
@@ -3837,7 +3845,7 @@ class CodecTransducerSpec:
             or (bool(self.ozaki_strata) and self.ozaki_spec is None)
             or (bool(self.mr_strata) and self.radix_spec is None)
             or (not self.direct_hw_i8 and any(s.stratum_kind == "direct_i8" for s in self.strata))
-            or (bool(self.hi_strata) and (self.k_hi == 0 or len(self.hi_strata) > 1) and "i8" in self.legal_codomains)
+            or (bool(self.hi_strata) and all(s.stratum_kind in ("bf16", "direct_i8", "mr", "ozaki") for s in self.strata))
         )
 
 
@@ -4030,7 +4038,7 @@ def lift_domain_to_codec_expr(domain: Any) -> CodecExpr | None:
     return BlockSplitSum(tuple(strata), k_total=tot_k)
 
 
-@lru_cache(maxsize=4096)
+@air_cache(4096, 2)
 def lower_codec_to_transducer(
     codec: CodecExpr,
     k_dim: int = 0,
@@ -4053,11 +4061,11 @@ def lower_codec_to_transducer(
     hw_i4_ok = _has_hw_i4(node)
     supports_i8_micro = True if node is None else (hasattr(node, "supports_isa") and bool(node.supports_isa("apple_nax")))
     supports_fp8_micro = bool(node is not None and not supports_i8_micro and hasattr(node, "supports_mma") and node.supports_mma(_HwOp.FP8))
-    return _transducer(codec, k_dim, skip_fwht, hw_i4_ok, supports_i8_micro, supports_fp8_micro)
+    return _transducer(air_capability_fingerprint(node), codec, k_dim, skip_fwht, hw_i4_ok, supports_i8_micro, supports_fp8_micro)
 
 
 @lru_cache(maxsize=2048)
-def _transducer(codec, k_dim, skip_fwht, hw_i4_ok, supports_i8_micro, supports_fp8_micro):
+def _transducer(fingerprint, codec, k_dim, skip_fwht, hw_i4_ok, supports_i8_micro, supports_fp8_micro):
     from .codec_algebra import (
         IDENTITY_BASIS, BlockSplitSum, BlockStratum, DiagonalGauge,
         MixedRadixPack, OrthoKind, OrthoWrap, RecurrentCarryCodec, ResidualCode, SparseOutlierSplit,
@@ -4196,11 +4204,15 @@ def _transducer(codec, k_dim, skip_fwht, hw_i4_ok, supports_i8_micro, supports_f
     if int(k_dim) > 0 and sum_k_total > int(k_dim):
         macs_op *= float(k_dim) / float(sum_k_total)
 
-    hi_strata = tuple(s for s in strata_list if s.legal_codomains == ("bf16",))
-    lo_strata = tuple(s for s in strata_list if s.legal_codomains != ("bf16",))
-    hi_contiguous_prefix = all(s in hi_strata for s in strata_list[: len(hi_strata)])
-    k_hi_cand = sum(s.k_len for s in hi_strata) if hi_contiguous_prefix else 0
-    i8_ok = bool(lo_strata) and all("i8" in s.legal_codomains for s in lo_strata)
+    # The leading K interval owns all of its stages, including residuals.
+    split = unw_top.core if isinstance(unw_top.core, BlockSplitSum) else None
+    starts = sorted({s.k_start for s in strata_list})
+    k_hi_cand = starts[1] if split and len(starts) > 1 else 0
+    hi_strata = tuple(s for s in strata_list if s.k_start < k_hi_cand)
+    lo_strata = tuple(s for s in strata_list if s.k_start >= k_hi_cand)
+    i8_ok = any("i8" in s.legal_codomains for s in strata_list) and all(
+        "i8" in s.legal_codomains or s.is_pure_bf16 for s in strata_list
+    )
     fp4_ok = all("fp4" in s.legal_codomains or s.sparse_nvfp4 is not None for s in strata_list)
     fp8_ok = all("fp8" in s.legal_codomains for s in strata_list)
     mr_strata = tuple(s for s in lo_strata if s.radix_spec is not None)
@@ -4263,7 +4275,6 @@ def _transducer(codec, k_dim, skip_fwht, hw_i4_ok, supports_i8_micro, supports_f
         for p in enumerate_bilinear_products(terms, terms, a_residuals=residuals,
                                             w_residuals=residuals, matched_stages=True)
     )
-    split = unw_top.core if isinstance(unw_top.core, BlockSplitSum) else None
     return CodecTransducerSpec(
         codec=codec, k_dim=int(k_dim), strata=tuple(strata_list),
         legal_codomains=tuple(dict.fromkeys(legal_cds)),
