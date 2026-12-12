@@ -1334,62 +1334,49 @@ def _probe_live_pool_fabric(pool: str, targets: Sequence[PoolTarget], repo_root:
     }
 
 
-_METAL_MSG_F64: Any = None
-
-
-def _get_metal_msg_f64() -> Any:
-    global _METAL_MSG_F64
-    if _METAL_MSG_F64 is None:
-        from mesh_compiler.metal_solved_exec import load_apple_framework
-
-        objc = load_apple_framework("libobjc.A.dylib")
-        addr = int(ctypes.cast(objc.objc_msgSend, ctypes.c_void_p).value or 0)
-        _METAL_MSG_F64 = ctypes.CFUNCTYPE(ctypes.c_double, ctypes.c_void_p, ctypes.c_void_p)(addr)
-    return _METAL_MSG_F64
-
-
-def _metal_run_timed_gpu_and_wall(exe: Any, x: Any) -> tuple[Any, float, float]:
-    """Execute one Metal step and return (output, gpu_us, wall_us) via MTLCommandBuffer.GPUStartTime/EndTime."""
+def _metal_run_timed_gpu_and_wall(exe: Any, x: Any) -> tuple[Any, float | None, float, str]:
+    """Measure the full call and report a GPU span only from device timestamps."""
     from mesh_compiler.fabric_flow_ir import ExecutionTransport
     from mesh_compiler.metal_solved_exec import _ObjCRuntime
 
-    active_tr = getattr(exe, "active_transport", None)
-    k_names = tuple(str(k).lower() for k in getattr(exe, "kernel_names", ()))
-    has_non_gpu_engine = any(("apple_ane" in k or "apple_sme2" in k) for k in k_names)
-    if has_non_gpu_engine or active_tr in (ExecutionTransport.PERSISTENT_MEGAKERNEL, ExecutionTransport.PERSISTENT_ICB):
+    transport = exe.active_transport
+    k_names = tuple(str(k).lower() for k in exe.kernel_names)
+    has_coprocessor = any("apple_ane" in k or "apple_sme2" in k for k in k_names)
+    if has_coprocessor or transport is ExecutionTransport.PERSISTENT_MEGAKERNEL:
         t0 = time.perf_counter()
         out = exe.run(x)
         wall_us = (time.perf_counter() - t0) * 1e6
-        return out, wall_us, wall_us
+        return out, None, wall_us, "unavailable"
+
+    if transport is ExecutionTransport.PERSISTENT_ICB:
+        t0 = time.perf_counter()
+        out = exe.run(x)
+        wall_us = (time.perf_counter() - t0) * 1e6
+        timing = exe.slot_timing((exe._step_gen - 1) % exe._gen_slots)
+        source = str(timing["timing_source"])
+        gpu_us = float(timing["gpu_us"])
+        if source == "gpu_counters" and math.isfinite(gpu_us) and gpu_us > 0.0:
+            return out, gpu_us, wall_us, source
+        return out, None, wall_us, source
 
     rt = _ObjCRuntime.get()
-    msg_f64 = _get_metal_msg_f64()
+    msg_f64 = rt.msg_double
+    gpu_start, gpu_end = rt.sel(b"GPUStartTime"), rt.sel(b"GPUEndTime")
     t0 = time.perf_counter()
-    if hasattr(exe, "submit_step") and hasattr(exe, "wait_step"):
-        pending = exe.submit_step(x)
-        cmds = [pending.cmd, *getattr(pending, "extra_cmds", ())]
-        handles = [int(getattr(c, "_cmd_buf", 0) or 0) for c in cmds]
-        handles = [h for h in handles if h != 0]
+    pending = exe.submit_step(x)
+    cmds = (pending.cmd, *pending.extra_cmds)
+    handles = [rt.retain(c._cmd_buf) for c in cmds]
+    try:
+        out = exe.wait_step(pending)
+        wall_us = (time.perf_counter() - t0) * 1e6
+        spans = [(msg_f64(h, gpu_start), msg_f64(h, gpu_end)) for h in handles if h]
+    finally:
         for h in handles:
-            rt.v(h, b"retain")
-        try:
-            out = exe.wait_step(pending)
-            wall_us = (time.perf_counter() - t0) * 1e6
-            starts = [float(msg_f64(h, rt.sel(b"GPUStartTime"))) for h in handles]
-            ends = [float(msg_f64(h, rt.sel(b"GPUEndTime"))) for h in handles]
-        finally:
-            for h in handles:
-                rt.release(h)
-        valid_s = [s for s in starts if s > 0.0]
-        valid_e = [e for e in ends if e > 0.0]
-        if valid_s and valid_e and max(valid_e) > min(valid_s):
-            gpu_us = (max(valid_e) - min(valid_s)) * 1e6
-        else:
-            gpu_us = wall_us
-        return out, gpu_us, wall_us
-    out = exe.run(x)
-    wall_us = (time.perf_counter() - t0) * 1e6
-    return out, wall_us, wall_us
+            rt.release(h)
+    if len(spans) == len(handles) and all(math.isfinite(e) and e > s > 0 for s, e in spans):
+        gpu_us = (max(e for _, e in spans) - min(s for s, _ in spans)) * 1e6
+        return out, gpu_us, wall_us, "command_buffer"
+    return out, None, wall_us, "unavailable"
 
 
 def _peak_bf16_tflops(node: Any) -> float:
@@ -1612,8 +1599,10 @@ def _certify_single_program(
             per_nm = {nm: round(_compute_snr_db(yt, compute_ref_outputs[nm]), 3) for nm, yt in zip(compute_output_names, outs_seq)}
             return (min(per_nm.values()) if per_nm else -100.0), per_nm
 
-        trial_gpu_us: list[float] = []
+        trial_gpu_us: list[float | None] = []
         trial_wall_us: list[float] = []
+        timing_sources: list[str] = []
+        active_transport: str | None = None
         dispatch_count = 0
         transient_bytes = 0
         kernel_names: list[str] = []
@@ -1622,16 +1611,25 @@ def _certify_single_program(
         compile_ms = 0.0
 
         if not is_sm120:
-            # Real Metal 4 execution via CompiledMetalSolvedGraph (GPUStartTime -> GPUEndTime + wall)
             from mesh_compiler.metal_solved_exec import CompiledMetalSolvedGraph
 
-            exe = CompiledMetalSolvedGraph(
-                compute_solved,
-                node_arch=node,
-                param_tensors=compute_params,
-                input_names=["x"],
-                output_names=compute_output_names,
-            )
+            counter_env = "MESH_METAL_ICB_GPU_COUNTERS"
+            prior_counter_env = os.environ.get(counter_env)
+            os.environ[counter_env] = "1"
+            try:
+                exe = CompiledMetalSolvedGraph(
+                    compute_solved,
+                    node_arch=node,
+                    param_tensors=compute_params,
+                    input_names=["x"],
+                    output_names=compute_output_names,
+                )
+            finally:
+                if prior_counter_env is None:
+                    del os.environ[counter_env]
+                else:
+                    os.environ[counter_env] = prior_counter_env
+            active_transport = exe.active_transport.value
             compile_ms = (time.perf_counter() - t_compile_0) * 1e3
             try:
                 if exe.packed_weights is not None:
@@ -1649,9 +1647,10 @@ def _certify_single_program(
                     w_iters += 1
                 snr_db, per_out_snr_db = _eval_outputs_snr(y_out)
                 for _ in range(n_trials):
-                    _, g_us, w_us = _metal_run_timed_gpu_and_wall(exe, compute_x)
+                    _, g_us, w_us, source = _metal_run_timed_gpu_and_wall(exe, compute_x)
                     trial_gpu_us.append(g_us)
                     trial_wall_us.append(w_us)
+                    timing_sources.append(source)
             finally:
                 exe.close()
         else:
@@ -1703,6 +1702,7 @@ def _certify_single_program(
                     torch.cuda.synchronize(dev)
                     trial_wall_us.append((time.perf_counter() - t0) * 1e6 / n_rep)
                     trial_gpu_us.append(ev_start.elapsed_time(ev_end) * 1e3 / n_rep)
+                    timing_sources.append("cuda_event")
             finally:
                 exe_sm.close()
 
@@ -1732,8 +1732,11 @@ def _certify_single_program(
                 solved_edge_bytes += nb
         effective_bpe = 8.0 * (eff_wbytes + solved_edge_bytes) / max(1.0, total_w_elems + solved_edge_elems)
 
+        observed_gpu_us = [g for g in trial_gpu_us if g is not None]
+        have_complete_gpu_timing = len(observed_gpu_us) == len(trial_wall_us)
+        score_us = observed_gpu_us if have_complete_gpu_timing else trial_wall_us
         samples: list[list[float]] = []
-        for g_us, w_us in zip(trial_gpu_us, trial_wall_us):
+        for g_us, w_us in zip(score_us, trial_wall_us):
             t_s = max(g_us * 1e-6, 1e-12)
             gpu_lat_per_item_us = g_us / float(max(1, spec.m))
             host_ovh_us = max(0.0, w_us - g_us)
@@ -1758,9 +1761,10 @@ def _certify_single_program(
             ])
 
         moments = KVectorMoments.from_samples(samples, DEFAULT_AXES)
-        sorted_gpu = sorted(trial_gpu_us)
+        sorted_score = sorted(score_us)
         sorted_wall = sorted(trial_wall_us)
-        med_gpu_us = sorted_gpu[len(sorted_gpu) // 2]
+        med_score_us = sorted_score[len(sorted_score) // 2]
+        med_gpu_us = med_score_us if have_complete_gpu_timing else None
         med_wall_us = sorted_wall[len(sorted_wall) // 2]
         split_k_max = 1
         for sop in (getattr(compute_solved, "ops", None) or ()):
@@ -1772,11 +1776,14 @@ def _certify_single_program(
         eg_sum = eg_rep.to_summary_dict() if (eg_rep is not None and hasattr(eg_rep, "to_summary_dict")) else {}
         peak_live_bytes = int(getattr(compute_solved, "transient_peak_bytes", transient_bytes) or transient_bytes)
         extra_payload: dict[str, Any] = {
-            "median_gpu_us": round(med_gpu_us, 3),
+            "median_gpu_us": round(med_gpu_us, 3) if med_gpu_us is not None else None,
             "median_wall_us": round(med_wall_us, 3),
-            "median_gpu_tflops": round(eff_flops / (med_gpu_us * 1e6), 3),
+            "median_gpu_tflops": round(eff_flops / (med_gpu_us * 1e6), 3) if med_gpu_us is not None else None,
             "median_wall_tflops": round(eff_flops / (med_wall_us * 1e6), 3),
-            "median_us": round(med_gpu_us, 3),
+            "median_us": round(med_score_us, 3),
+            "timing_source": timing_sources,
+            "pareto_timing_source": "gpu" if have_complete_gpu_timing else "wall_clock",
+            "active_transport": active_transport,
             "compile_ms": round(compile_ms, 2),
             "effective_bpe": round(effective_bpe, 3),
             "total_flops": eff_flops,
@@ -2066,10 +2073,12 @@ def cmd_certify(args: argparse.Namespace) -> int:
                 bwu = -entry.moments.mean[DEFAULT_AXES.index("neg_bw_util")]
                 host_ovh = entry.moments.mean[DEFAULT_AXES.index("host_overhead_us")]
                 roof_pct = -entry.moments.mean[DEFAULT_AXES.index("neg_pct_bf16_roof")] * 100.0
+                gpu_us = entry.extra.get("median_gpu_us")
+                timing = f"gpu={gpu_us:.1f}us host={host_ovh:.1f}us" if gpu_us is not None else "gpu=unavailable"
                 print(
                     f"  [{args.host_id}/{args.pool}] {spec.program_id:22s} status={entry.status:5s} "
                     f"W={entry.realized_world_size}/{entry.requested_world_size} disp={entry.dispatch_count} "
-                    f"gpu={entry.extra.get('median_gpu_us', 0):.1f}us host={host_ovh:.1f}us "
+                    f"{timing} wall={entry.extra.get('median_wall_us', 0):.1f}us "
                     f"tf={tf:.2f} ({roof_pct:.0f}%BF16) bwu={bwu:.3f} snr={entry.realized_snr_db:.1f}dB"
                     + (f" err={entry.error}" if entry.error else ""),
                     file=sys.stderr,
