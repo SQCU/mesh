@@ -2088,7 +2088,7 @@ def measure_nax_contraction_moments(
     strata = tuple(c for c in pool if not isinstance(c, ca.OrthoWrap)
                    and (not isinstance(c, ca.MixedRadixPack) or c.scale_fmt == ScaleFmt.BLK64_FP32))
 
-    regions, planned = {}, {}
+    regions, planned, partial = {}, {}, {}
 
     def plan_splits(splits):
         planned.clear()
@@ -2116,8 +2116,20 @@ def measure_nax_contraction_moments(
         if order[left] > order[right]:
             left, right, i, j, r, s = right, left, r, s, i, j
         key = left, right
-        if left == right:
-            block_mse(left)
+        if left == right and key not in tables:
+            lo, hi = min(i, r), max(j, s)
+            side = left, lo == 0
+            entry = partial.get(side)
+            if entry is None or entry[0] > lo or entry[1] < hi:
+                span = lo*block, min(k, hi*block)
+                try:
+                    p = prefix(covariance(left, right, not identity, (span, span)))
+                finally:
+                    release()
+                partial[side] = lo, hi, p
+            else:
+                p = entry[2]
+            return math.ldexp(p[j][s] - p[j][r] - p[i][s] + p[i][r], -149)
         if key not in tables:
             region = ((i*block, min(k, j*block)), (r*block, min(k, s*block)))
             if key in planned:

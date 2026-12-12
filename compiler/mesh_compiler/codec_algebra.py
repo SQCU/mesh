@@ -2977,7 +2977,7 @@ def _solve_nax_contraction_frontier(
 ) -> tuple[CodecFrontierPoint, ...]:
     from bisect import bisect_left, bisect_right
     from .codec_micro_ir import lower_codec_to_transducer
-    from .tile_monoid_ir import _nax_product_work, nax_codec_roofline_us
+    from .tile_monoid_ir import _nax_product_work, _nax_sram_bytes_per_us, nax_codec_roofline_us
 
     pool = native_nax_codec_pool(node, k)
     output_bytes = effective_bpe(output_codec or ATOM_FP32) / 8
@@ -3065,13 +3065,19 @@ def _solve_nax_contraction_frontier(
             invalid.add(ci)
             return math.inf
 
+    scratch = {}
+    sram_bw = _nax_sram_bytes_per_us(node)
+
     @cache
     def minimum_work(ci, length):
         codec = strata[ci]
         ts = lower_codec_to_transducer(codec, k, node)
-        # Restrict each native product to the cut width. Exchange and batch
-        # affect scratch and barriers only, never the mandatory MMA work.
-        products = (_nax_product_work(ts, product, node, m, n, False, 1, 1, 1, length) for product in ts.products)
+        # Packed products have no native accumulator owner. They always
+        # exchange, regardless of which owner wins the joint fold.
+        products = tuple(_nax_product_work(
+            ts, p, node, m, n, bool(p.radix_spec and (p.radix_spec.row_pack, p.radix_spec.col_pack) != (1, 1)),
+            1, 1, 1, length) for p in ts.products)
+        scratch[ci, length] = sum(p.scratch_bytes for p in products)
         # physical_cells >= M*N; T >= launch + sum(product MMA times).
         compute = sum(2 * (m*n // (p.row_pack*p.col_pack)) * p.physical_k * p.passes /
                       (node.mma_tflops(p.operand) * 1e6) for p in products)
@@ -3089,7 +3095,8 @@ def _solve_nax_contraction_frontier(
                    * length * (2 if st.stratum_kind == "bf16" else 1) for st in ts.strata)
 
     def pair_bound(hi, lo, width, compute):
-        time = node.launch_alpha_us + compute
+        traffic = scratch[hi, width] + scratch[lo, k-width]
+        time = node.launch_alpha_us + max(compute, traffic / sram_bw)
         if permuted:
             packed = packed_minimum(hi, width) + packed_minimum(lo, k-width)
             time += node.launch_alpha_us + (2*m*k + packed) / bandwidth
@@ -3149,6 +3156,8 @@ def _solve_nax_contraction_frontier(
     def aligned_runs():
         yield from (runs for runs in sorted(runs_set) if len(runs) > 2)
         nb = math.ceil(k / block)
+        pending = []
+        spans = {}
         for cut in range(1, nb):
             width = cut * block
             legal = [i for i, alignment in enumerate(alignments) if width % alignment == 0 and i not in invalid]
@@ -3162,6 +3171,12 @@ def _solve_nax_contraction_frontier(
                     if hi != lo and (hi, lo, width) not in seeded and not split_dominated(pair_bound(hi, lo, width, ht + lt), (hb + lb) / k, floor_kl):
                         if candidate(hi, lo, width):
                             candidates.setdefault(hi, set()).add(lo)
+                            spans[hi, 0] = max(spans.get((hi, 0), 0), width)
+                            spans[lo, 1] = max(spans.get((lo, 1), 0), k-width)
+            pending.append((cut, width, candidates))
+        for (i, tail), length in spans.items():
+            norm(i, k-length if tail else 0, length)
+        for cut, width, candidates in pending:
             lows = sorted((norm(i, width, k-width), i) for i in set().union(*candidates.values()))
             for hi, allowed in candidates.items():
                 h = norm(hi, 0, width)
