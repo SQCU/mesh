@@ -1,0 +1,270 @@
+Prolegomena to Any Future Interpretability
+Page 9    Phase, sign and the allocation of bits within a vector
+
+First reconstruction    2026-12-11
+
+The question is how much of a vector's apparent dynamic range must
+actually pass through the inner product. A common offset can pass around
+it. Reciprocal changes of coordinates can move range between operands.
+A component small in norm may carry the entire answer. The useful unit
+of design is the pair of encoded blocks together with the operation
+that consumes them.
+
+This is a reconstruction from code and algebra. The manuscript does
+not specify a unique phase representation. Source observations refer
+to the working tree during concurrent checklist 09 edits. In particular
+the new integer packer and Garner reconstruction supersede the Torch
+implementation described in prolegomena-page-9-sources.txt. Its final
+proposal for reference-dtype comparisons is superseded by checklist 09.
+No such comparison is used here.
+
+
+1    What the earlier work bought
+
+The C4 entry in design/MEMORANDUM-2026-12-09-METHODOLOGY-REGRESSION-AND-COLLAPSE.md
+asks for local sign handling, offset reconciliation, variable modulus
+counts, and one active channel for real data. The following are distinct
+operations. Source names below refer to compiler/mesh_compiler/.
+
+  MixedRadixPack    codec_optimizer.py, _quantize_block_mr and
+  _quantize_carry_free_mr_2d
+
+    The affine weight path takes a midpoint for a one-sided block
+    and a mean for a mixed-sign block. It quantizes the centered
+    values symmetrically. A separate bias plane travels with scales.
+    The carry-free scheme packs several dot products into distinct
+    digit positions of a machine product. This can buy throughput.
+    I found phase_bits carried through RadixSpec and displayed in
+    labels, but no corresponding MR block orientation or inverse.
+
+  Real Ozaki    ozaki_cyclotomic.py, pack_ozaki_blocks
+                tile_air_lowering.py and sm120_jit_codegen.py
+
+    The affine route uses the mean even on one-sided blocks. For
+    centered reconstructions u and v and offsets a and b, the exact
+    dot product of the reconstructed blocks is
+
+      u·v + b Σu + a Σv + B ab.
+
+    Weight metadata carry scale, b and Σv. Activation metadata carry
+    scale, Σx and a. The correction b Σx + a Σv uses the original
+    activation sum. Its difference from the formula above is
+    b (Σx − B a − Σu). With a the input mean this is −b Σu.
+    This preserves the original activation DC contribution against
+    the weight offset. Specify that invariant before judging drift
+    against a separately decoded dot. See sm120_tc_jit.py,
+    bias_hoisted, and the AIR Ozaki epilogue in air_emitter.py.
+
+  Cyclotomic Ozaki    codec_optimizer.py, pack_ozaki_iii_2d
+                      codec_micro_ir.py, Ozaki encode and decode
+
+    p selects a ring with c = 2^(p−1) coordinates. At p=2 the
+    two evaluations at ±ζ with ζ² = −1 modulo each prime implement
+    complex multiplication. These roots are fixed by the modulus.
+    They contain no information about the orientation of this block.
+    Multi-coordinate blocks share one peak and disable affine planes.
+    The native complex branch returns hat[:,0] as w_hat even though
+    both coordinates enter residues. That proxy alone cannot price
+    imaginary error. Interleaved real inputs return all coordinates.
+
+    Trace the distinction through codec_algebra.py, parse_codec_expr,
+    OzakiCrtCode.active_phase_channels and label. The string
+    ozaki3c_p2_m4 sets p=2. Explicit “complex” selects active complex
+    channels in the parser. label() omits is_complex and block_size.
+    For equal p, unsigned flag, count and mantissa, different physical
+    plans can therefore print alike. A label is insufficient evidence
+    of the executed program.
+
+
+2    Where the rate and distortion models separate
+
+Use B for the number of ring elements per block, c for coordinates
+per element, m for number of byte residues, and L for the number
+of stored 32-bit metadata planes. For full blocks the packed cost is
+
+    8 m c B + 32 L bits per block
+    8 m + 32 L/(c B) bits per real coordinate.
+
+Count padding, alignment, maps and any new phase descriptor separately.
+The current compact stratum counter uses L=3 for affine real and L=1
+otherwise. OzakiCrtCode.effective_rate_bpe instead multiplies by the
+active channel count, adds phase_bits/B for positive B, and charges
+metadata according to unsigned_intra_block alone. At B=64, p=2,
+m=4, complex enabled and unsigned flag set, this gives 65.53125.
+Actual packed data occupy 516 bytes for 64 complex elements, or 64.5
+bits per complex element and 32.25 per real coordinate. Changing the
+denominator alone cannot reconcile them. No separate phase payload
+appeared in the packer. Distinguish this weight accounting from total
+traffic and the fleet's effective_bpe metric.
+
+RadixSpec.max_proven_k_window uses factor one for unsigned candidates
+unless centered=True. Enumeration calls it with the default. Dispatch
+calls proven_k_window(), whose default is centered=True. For qA=qW=1
+and two places 1 and 64, the respective separation limits are 63 and
+31 products, assuming sufficient accumulator width. The packed weight
+fits signed i8 (1+64=65). A centered low digit of +32 and one of −32
+differ by a full place. A common sign on the input does not establish
+unsigned digits after centering. Price the executed window, including
+extractions and partial reductions. This discrepancy alone does not
+prove an incorrect dispatched result.
+
+For CRT product P and equal digit limits, a sufficient range condition is
+
+    2 B c Q² < P.
+
+At B=64 with real moduli 251 and 243 the safe integer peak is 21.
+_enumerate_single_stratum_polycodecs requests enough bits to reach it.
+native_nax_codec_pool takes floor(log₂(Q+1)), selecting 15 for that
+same block if B=64. The latter derives B from hardware extents. These
+are conditional calculations for equal B, not a claim that every node
+selects 64. Both pools enumerate real 2, 3 and 4 modulus choices at a
+prescribed block size. Neither loop jointly searches phase, offset,
+scale and block partition.
+
+
+3    Two observations from the working integer packer
+
+Local CPU, Torch 2.14.0. These are measurements of representation,
+without kernel timings. The examples admit integer derivations.
+
+  A    Fixed rate, opposite winners
+
+    pack_ozaki_blocks, affine=True, B=64, c=1, moduli (251,243).
+    Repeat [a,−a,1,−1] sixteen times. Request 4 or 5 mantissa bits.
+    Both streams occupy 128 residue bytes plus 12 metadata bytes.
+
+                          mean squared coordinate error
+           a              Q=15                  Q=21
+           5              0                     1/882
+           7              1/450                 0
+
+    The packer's returned reconstructions gave 0.00113379 and
+    0.00222222 for the nonzero entries. The exact fractions follow
+    from rounding Q/a and restoring with a/Q. The mean is zero.
+
+    A third choice is scale 1 for both vectors. It represents every
+    entry exactly with maximum digit 7. Even the smaller capacity
+    suffices. This is a constructive reason to optimize the scale
+    independently of the peak bound. The current peak-normalized
+    packer does not choose that scale here. An offline choice can
+    use the existing scale slot. Online search still costs time.
+    A smooth error proxy proportional to 1/Q² misses this reversal.
+
+  B    Fixed rate, target-dependent loss
+
+    pack_supercomplex_ozaki_iiic_torch and ozaki_integer_contraction,
+    B=64, p=2, 14 requested bits, moduli (241,233,229,197).
+    Square a row against its transpose. Each input occupies 516 bytes.
+    The actual Q is 3145. For every element equal to 1+i·2⁻¹⁴
+    the packed imaginary digit is zero. The integer result is
+    (633025600,0). For 1+i it is (0,1266051200).
+
+    These are two different inputs. Their relationship supplies an
+    exact change of representation for the imaginary output alone.
+    For (a+i h b)(d+i h e), Im/h = ae+bd, independent of h.
+    Thus evaluating the imaginary coefficient with normalized b,e
+    gives the desired 128 after ideal rescaling in this example.
+    The real coefficient must be ad−h²be, not ad−be. The second
+    result cannot be substituted for the full complex product.
+    For a chain, carry the multiplication law through every operator.
+
+
+4    Research theses recoverable from the gaps
+
+  I    Spend bits on deviations from a shared block description.
+
+    A common sign flip preserves a symmetric quantizer's peak. The
+    saving comes from shrinking the occupied interval or changing
+    the digit alphabet. For [0,M], midpoint centering halves the
+    peak. With a single M among B−1 zeros, mean centering leaves
+    M(1−1/B). Midpoint, mean, zero, and a fitted offset therefore
+    have distinct costs and distortion. A truly unsigned alphabet
+    needs its own extraction proof. Count sums, offsets and their
+    precision before claiming a one-bit saving.
+
+  II   Choose coordinates jointly across the contracted axis.
+
+    For a bilinear product AWᵀ, (AD)(WD⁻¹)ᵀ = AWᵀ for any invertible
+    diagonal D. At k with nonzero peaks αₖ and βₖ across the two
+    operands, |Dₖ|=√(βₖ/αₖ) equalizes them. Recompute each block peak
+    after transforming. A single scalar per block cancels under
+    ideal peak normalization. Variation within the block is crucial.
+    For conjugate transpose use the reciprocal conjugate on W.
+    A known power-of-two gauge can be folded into adjacent operations
+    where their algebra permits. A data-dependent gauge needs an
+    explicit transport and synchronization cost.
+
+    Example A=[H,1], W=[1,H], H=2¹⁴, Q=3145. Independent block peaks
+    erase both small entries and give zero instead of 2H. Taking
+    D=diag(1/128,128) gives two constant rows [128,128], both exact
+    on their ideal peak grids. This recovers the dot without adding
+    a residue slice. It says nothing about the cost of finding D.
+
+  III  Treat phase as a choice of orientation with an explicit inverse.
+
+    Multiplying an entire complex block by ±1 or ±i only permutes
+    and signs the coordinates. Under the current symmetric common
+    peak this buys no resolution. A finer rotation can minimize
+    maxₖ max(|Re zₖ|,|Im zₖ|). At fixed maximum modulus R this peak
+    lies between R/√2 and R. Even the best such rotation improves
+    grid spacing by at most √2. It cannot solve arbitrary component
+    imbalance. A shared orientation can nevertheless make one
+    component predictable enough to encode its residual separately.
+    Charge the angle or codebook index, the inverse and any extra
+    projections. A distinct angle at each k cannot generally be
+    undone by one rotation after summation.
+
+  IV   Allocate integer range to the terms the output actually uses.
+
+    For different operand limits begin with 2 B c QA QW < P.
+    For p=2, per-coordinate digit bounds give tighter candidates
+    B(Ar Wr + Ai Wi) and B(Ar Wi + Ai Wr) for the real and imaginary
+    magnitudes, respectively. Each must fit the centered interval.
+    Also prove the machine accumulator and reduction bounds.
+    Independent scales change how terms combine. Ordinary two-root
+    multiplication merges products before rescaling. Recovering
+    differently weighted terms may require extra products, a changed
+    ring, or a constraint on scale ratios. The normalized derivative
+    in observation B is one particularly useful constrained case.
+
+  V    Optimize the observable over a family of budgets.
+
+    For decoded errors E,F the product perturbation is
+    EWᵀ + AFᵀ + EFᵀ. A derivative readout weights the imaginary error
+    by 1/h. Rank candidates after the relevant contraction, including
+    the chosen DC correction. Coordinate error alone cannot do this.
+    Across blocks the squared output error includes cross terms.
+    Retain them or establish when an additive approximation holds.
+
+
+5    Order of recovery
+
+  [ ] Give each plan an unambiguous physical description including
+      active channels, logical width, actual B, digit domains, offset
+      semantics, scale planes, moduli, extraction window and readout.
+      Reconcile predicted bytes with the packed buffers and dispatch.
+
+  [ ] First search fixed-layout scale and offset choices. Include
+      fitting to occupied levels and unequal operand limits. Preserve
+      candidates at each rate, including those using less than Q.
+      Distinguish static weight planning from online activation work.
+
+  [ ] Extend the existing stratum and basis choices with reciprocal
+      gauges, block partitions, and phase choices whose inverse is
+      representable. Carry the algebra into both kernel lowerings.
+      Track outlier indices, tails and block boundaries explicitly.
+
+  [ ] Autobisect within each number system by refining digit capacity,
+      modulus count or block partition one axis at a time. Keep the
+      same mathematical inputs and readout. Record adjacent changes,
+      analytic invariants and reversals. Agreement after refinement
+      alone cannot detect a coordinate erased at every resolution.
+
+  [ ] Compare complete programs across rate and distortion budgets.
+      Separate stored bits, bytes moved, offline preparation, online
+      packing, GPU execution and elapsed time. Preserve nondominated
+      choices by shape, workload distribution and device. Include
+      mixed-sign, one-sided, sparse, phase-coherent and anisotropic
+      blocks, correlated operands and derivative-bearing coordinates.
+      A claim of optimality requires bounds on omitted choices.
+      No hardware frontier or universal speedup is claimed here.
