@@ -1316,6 +1316,17 @@ def _leaf_moments(expr: CodecExpr, *, tensor_moments: TensorMoments | None = Non
         return (hf * bh + (1.0 - hf) * bc * sc, hf * eh + (1.0 - hf) * ec, min(0.05, hf * rh + (1.0 - hf) * rc * 0.5), hf * lh + (1.0 - hf) * lc * sc)
     raise TypeError(f"Unsupported CodecExpr: {type(expr)}")
 
+def _complete_blocks(cols: Sequence[int], size: int) -> tuple[int, ...]:
+    """Only reuse calibration on intact, ordered blocks of the source operand."""
+    if size <= 0 or len(cols) % size:
+        return ()
+    starts = cols[::size]
+    if any(c % size or tuple(cols[i:i + size]) != tuple(range(c, c + size))
+           for i, c in zip(range(0, len(cols), size), starts)):
+        return ()
+    return tuple(c // size for c in starts)
+
+
 def evaluate_operator_moments(expr: CodecExpr, *, channel_energies: Sequence[float] | None = None, tensor_moments: TensorMoments | None = None, partner_bases: Sequence[OrthoBasis] | None = None, k_dim: int | None = None, output_codec: CodecExpr | None = None) -> OperatorMoments:
     core = unwrap_codec_transforms(expr).core
     tm = tensor_moments
@@ -1357,21 +1368,17 @@ def evaluate_operator_moments(expr: CodecExpr, *, channel_energies: Sequence[flo
             b2 = eps = rho = lyap = 0.0
             for start, length, codec in intervals:
                 cols = perm[start : start + length] if perm else tuple(range(start, start + length))
-                complete_blocks = bool(bs) and length % bs == 0 and all(
-                    cols[i] % bs == 0 and cols[i : i + bs] == tuple(range(cols[i], cols[i] + bs))
-                    for i in range(0, length, bs)
-                )
-                block_ids = tuple(cols[i] // bs for i in range(0, length, bs)) if complete_blocks else ()
+                block_ids = _complete_blocks(cols, bs) if block_energy else ()
                 local_energies = tuple(energies[i] for i in cols) if energies else ()
                 if energies:
                     frac = sum(local_energies) / energy_total if energy_total else 0.0
                 elif block_energy:
-                    if not complete_blocks:
+                    if not block_ids:
                         raise ValueError("Channel energies are required when the intervals split calibrated blocks")
                     frac = sum(block_energy[i] for i in block_ids)
                 else:
                     frac = length / width
-                local_tm = tm.slice_for_blocks(block_ids) if tm is not None and block_energy and complete_blocks else (None if block_energy else tm)
+                local_tm = tm.slice_for_blocks(block_ids) if tm is not None and block_energy and block_ids else (None if block_energy else tm)
                 if isinstance(unwrap_codec_transforms(codec).core, BlockSplitSum):
                     sub = evaluate_operator_moments(codec, channel_energies=local_energies, tensor_moments=local_tm, partner_bases=partner_bases, k_dim=length)
                     sb, se, sr, sl = sub.bias_rms, sub.variance_eps, sub.cross_layer_rho, sub.lyapunov_shift
@@ -2091,6 +2098,18 @@ def _bilinear_scorer(node, m, n, k, trunc_stage, channel_energies, tensor_moment
             prepared[key] = terms, index, effective_bpe(expr)
         return prepared[key]
 
+    def calibrated_blocks(moments, overlap):
+        if moments is None or not moments.has_block_mse or moments.block_size * len(moments.block_energy_fracs) != k:
+            return None
+        return _complete_blocks(overlap, moments.block_size)
+
+    @cache
+    def local_moments(weight, blocks):
+        moments = tensor_moments_w if weight else tensor_moments_a
+        if blocks is None:
+            return moments
+        return moments.slice_for_blocks(blocks) if blocks else None
+
     @cache
     def intersections(a, w, matched):
         ta, tw = layouts[a], layouts[w]
@@ -2100,15 +2119,16 @@ def _bilinear_scorer(node, m, n, k, trunc_stage, channel_energies, tensor_moment
         for product in products:
             overlap = product.k_support
             if total_energy:
-                norm = math.fsum(math.sqrt(energies[c] / total_energy) for c in overlap)
+                norm = math.sqrt(math.fsum(energies[c] for c in overlap) / total_energy)
             else:
                 norm = math.sqrt(len(overlap) / k) if not energies else 0.0
-            rows.append((product.a_idx, product.w_idx, len(overlap), norm))
+            rows.append((product.a_idx, product.w_idx, len(overlap), norm,
+                         calibrated_blocks(tensor_moments_a, overlap), calibrated_blocks(tensor_moments_w, overlap)))
         return tuple(rows)
 
     @cache
-    def epsilon(expr, width, weight, bases=None):
-        moments = tensor_moments_w if weight else tensor_moments_a
+    def epsilon(expr, width, weight, blocks, bases=None):
+        moments = local_moments(weight, blocks)
         return math.sqrt(evaluate_operator_moments(expr, tensor_moments=moments, partner_bases=bases, k_dim=width).rel_mse())
 
     @cache
@@ -2121,7 +2141,7 @@ def _bilinear_scorer(node, m, n, k, trunc_stage, channel_energies, tensor_moment
         tw, iw, bw = prepare(w_expr)
         products = intersections(ia, iw, a_expr == w_expr)
         active_pairs, error_norms, tot_us, basis_all_cancel, best_op = [], [], 0.0, True, HwOperand.BF16
-        for i, j, width, support_norm in products:
+        for i, j, width, support_norm, a_blocks, w_blocks in products:
             at, wt = ta.terms[i], tw.terms[j]
             if trunc_stage is not None and at.stage_idx + wt.stage_idx > int(trunc_stage):
                 error_norms.append(support_norm)
@@ -2129,8 +2149,8 @@ def _bilinear_scorer(node, m, n, k, trunc_stage, channel_energies, tensor_moment
             active_pairs.append((i, j))
             a_ex = OrthoWrap(at.ortho_bases[0], at.codec) if at.is_hadamard else at.codec
             w_ex = OrthoWrap(wt.ortho_bases[0], wt.codec) if wt.is_hadamard else wt.codec
-            eps_a = epsilon(a_ex, at.width, False)
-            eps_w = epsilon(w_ex, wt.width, True, at.ortho_bases or None)
+            eps_a = epsilon(a_ex, at.width, False, a_blocks)
+            eps_w = epsilon(w_ex, wt.width, True, w_blocks, at.ortho_bases or None)
             error_norms.append(support_norm * (eps_a + eps_w + eps_a * eps_w))
             b_cancel = (at.ortho_bases == wt.ortho_bases) or (not at.is_hadamard and not wt.is_hadamard)
             basis_all_cancel = basis_all_cancel and b_cancel
@@ -2419,6 +2439,11 @@ def _waterfilling_assignments(
         yield tuple(choices)
 
 
+def _has_calibrated_partition(tm: TensorMoments | None, width: int, block: int) -> bool:
+    return bool(tm is not None and tm.has_block_mse and tm.block_size == block
+                and len(tm.block_energy_fracs) * block == width)
+
+
 def solve_blocksplit_waterfilling(
     channel_energies: Sequence[float], codec_pool: Sequence[CodecExpr], *, k_total: int, target_kl: float = 0.01,
     node_arch: str | NodeArch = M5_ULTRA_NODE, m: int = 8, n: int = 4096, align_k: int = 64,
@@ -2442,7 +2467,10 @@ def solve_blocksplit_waterfilling(
     for c in codec_pool:
         bpe, snr, kl_c, tus = evaluate_codec_expr(c, tensor_moments=tensor_moments, m=m, n=n, k=ak, node_arch=node, basis_hoisted=True, depth_L=depth_L, temperature=temperature, write_output=False)
         pts.append(CodecFrontierPoint(c, bpe, snr, kl_c, max(1e-6, tus - node.launch_alpha_us), 0.0, round(bulk_bpe_of(c), 3)))
-    pareto_pool = pareto_nondominated(pts, eff_cost_fn)
+    # A codec dominated on average can win on any calibrated block.
+    # The lower envelope in _waterfilling_assignments prunes per block.
+    use_blk_literal = _has_calibrated_partition(tensor_moments, kt, ak)
+    pareto_pool = pts if use_blk_literal else pareto_nondominated(pts, eff_cost_fn)
     if len(pareto_pool) < 2: return ()
     if resource_fns is not None:
         r_fns: tuple[Callable[[CodecFrontierPoint], float], ...] = tuple(resource_fns)
@@ -2450,12 +2478,6 @@ def solve_blocksplit_waterfilling(
         dim = len(eff_cost_fn(pareto_pool[0]))
         r_fns = tuple((lambda idx: (lambda p: float(eff_cost_fn(p)[idx])))(j) for j in range(max(1, dim - 1)))
     out_splits: list[BlockSplitSum] = []
-    use_blk_literal = bool(
-        tensor_moments is not None
-        and tensor_moments.has_block_mse
-        and int(tensor_moments.block_size) == ak
-        and len(tensor_moments.block_energy_fracs) == nb
-    )
     if use_blk_literal:
         assert tensor_moments is not None
         blk_ef = [float(e) for e in tensor_moments.block_energy_fracs]
@@ -2467,7 +2489,7 @@ def solve_blocksplit_waterfilling(
                 evaluate_operator_moments(p.expr, tensor_moments=tm_b).rel_mse(depth_L=depth_L)
                 for p in pareto_pool
             ])
-        seen_blk_sig: set[tuple[tuple[tuple[int, ...], str], ...]] = set()
+        seen_blk_sig: set[tuple[tuple[tuple[int, ...], CodecExpr], ...]] = set()
         for r_fn in r_fns:
             r_vals = [float(r_fn(p)) for p in pareto_pool]
             for assignment in _waterfilling_assignments(r_vals, ([ef * d for d in row] for ef, row in zip(blk_ef, d_blk, strict=True))):
@@ -2480,7 +2502,7 @@ def solve_blocksplit_waterfilling(
                 ordered_groups = sorted(by_ci.items(), key=lambda kv: (-pareto_pool[kv[0]].bpe, pareto_pool[kv[0]].kl))
                 # Within each stratum, sort blocks by descending energy share
                 norm_groups = [(ci_g, tuple(sorted(blks, key=lambda bb: -blk_ef[bb]))) for ci_g, blks in ordered_groups]
-                bsig = tuple((blks, pareto_pool[ci_g].expr.label()) for ci_g, blks in norm_groups)
+                bsig = tuple((blks, pareto_pool[ci_g].expr) for ci_g, blks in norm_groups)
                 if bsig in seen_blk_sig:
                     continue
                 seen_blk_sig.add(bsig)
@@ -2489,7 +2511,7 @@ def solve_blocksplit_waterfilling(
     ranked_desc = sorted(range(kt), key=lambda i: float(channel_energies[i]), reverse=True)
     blk_e = [sum(float(channel_energies[ranked_desc[b * ak + j]]) for j in range(ak)) for b in range(nb)]
     tot_e = max(sum(blk_e), 1e-18); blk_ef = [e / tot_e for e in blk_e]
-    seen_sig: set[tuple[tuple[int, str], ...]] = set(); perm_hi = tuple(ranked_desc)
+    seen_sig: set[tuple[tuple[int, CodecExpr], ...]] = set(); perm_hi = tuple(ranked_desc)
     for r_fn in r_fns:
         r_vals = [float(r_fn(p)) for p in pareto_pool]
         d_vals = [float(eff_cost_fn(p)[-1]) for p in pareto_pool]
@@ -2498,7 +2520,7 @@ def solve_blocksplit_waterfilling(
             for ci in assignment:
                 if runs and runs[-1][0] == ci: runs[-1] = (ci, runs[-1][1] + ak)
                 else: runs.append((ci, ak))
-            if len(runs) < 2 or (sig := tuple((w_r, pareto_pool[ci_r].expr.label()) for ci_r, w_r in runs)) in seen_sig: continue
+            if len(runs) < 2 or (sig := tuple((w_r, pareto_pool[ci_r].expr) for ci_r, w_r in runs)) in seen_sig: continue
             seen_sig.add(sig)
             names = _stratum_names(len(runs))
             out_splits.append(BlockSplitSum(tuple(BlockStratum(names[ri], w_r, pareto_pool[ci_r].expr) for ri, (ci_r, w_r) in enumerate(runs)), perm_hi, kt))
@@ -2510,7 +2532,7 @@ def solve_blocksplit_waterfilling(
             hi_ex, lo_ex = pareto_pool[hi_ci].expr, pareto_pool[lo_ci].expr
             for n_hi_b in range(1, nb):
                 w_hi, w_lo = n_hi_b * ak, (nb - n_hi_b) * ak
-                sig = ((w_hi, hi_ex.label()), (w_lo, lo_ex.label()))
+                sig = ((w_hi, hi_ex), (w_lo, lo_ex))
                 if sig in seen_sig:
                     continue
                 seen_sig.add(sig)
@@ -2530,7 +2552,7 @@ def is_forbidden_dense_int8_codec(expr: CodecExpr) -> bool:
         active = [s for s in core.strata if int(s.width) > 0]
         if not active:
             return False
-        if len(active) == 1 or len({s.codec.label() for s in active}) == 1:
+        if len(active) == 1 or len({s.codec for s in active}) == 1:
             return is_forbidden_dense_int8_codec(active[0].codec)
         return False
     if isinstance(core, SparseOutlierSplit):
@@ -2786,39 +2808,41 @@ def solve_compositional_codec_dp(
 
     scored: list[CodecFrontierPoint] = []
     stratum_scored: list[CodecFrontierPoint] = []
-    seen_l: set[str] = set()
+    seen_l: set[CodecExpr] = set()
     for ex in cands:
-        if is_forbidden_dense_int8_codec(ex) or (lbl := ex.label()) in seen_l:
+        if is_forbidden_dense_int8_codec(ex) or ex in seen_l:
             continue
         if candidate_filter is not None and not candidate_filter(ex):
             continue
-        seen_l.add(lbl)
+        seen_l.add(ex)
         pt = _score_expr(ex)
         scored.append(pt)
         stratum_scored.append(pt)
     for ex in stratum_atoms:
-        if (lbl := ex.label()) in seen_l:
+        if ex in seen_l:
             continue
         if candidate_filter is not None and not candidate_filter(ex):
             continue
-        seen_l.add(lbl)
+        seen_l.add(ex)
         stratum_scored.append(_score_expr(ex))
 
     # Stage B: K-axis BlockSplitSum waterfilling directly over K-local Stage-A Pareto frontier (zero hardcoded wf_pool!)
     if not is_link and kt >= 128 and (kt % 64) == 0:
         eff_ce: Sequence[float] | None = channel_energies if (channel_energies is not None and len(channel_energies) == kt) else (None if require_measured else [1.0] * kt)
         if eff_ce is not None:
-            stage_a_nd = pareto_nondominated([p for p in stratum_scored if _is_k_local_stratum_codec(p.expr)], eff_cost_fn)
-            wf_pool = [p.expr for p in stage_a_nd]
+            local = [p for p in stratum_scored if _is_k_local_stratum_codec(p.expr)]
+            if not _has_calibrated_partition(tensor_moments, kt, 64):
+                local = pareto_nondominated(local, eff_cost_fn)
+            wf_pool = [p.expr for p in local]
             for bs_ex in solve_blocksplit_waterfilling(
                 list(eff_ce), wf_pool, k_total=kt, node_arch=arch, m=m, n=nt, align_k=64,
                 depth_L=depth_L, temperature=temperature, tensor_moments=tensor_moments, cost_fn=cost_fn,
             ):
-                if is_forbidden_dense_int8_codec(bs_ex) or (lbl := bs_ex.label()) in seen_l:
+                if is_forbidden_dense_int8_codec(bs_ex) or bs_ex in seen_l:
                     continue
                 if candidate_filter is not None and not candidate_filter(bs_ex):
                     continue
-                seen_l.add(lbl)
+                seen_l.add(bs_ex)
                 scored.append(_score_expr(bs_ex))
         elif require_measured:
             raise NoFeasiblePlanError(f"solve_compositional_codec_dp(require_measured=True) requires measured channel_energies of length {kt}")
@@ -2881,7 +2905,7 @@ def _solve_joint_bilinear_blocksplit(
             row_d.append(cmse)
         d_blk.append(row_d)
     out: list[tuple[BlockSplitSum, BlockSplitSum]] = []
-    seen_sig: set[tuple[tuple[tuple[int, ...], str, str], ...]] = set()
+    seen_sig: set[tuple[tuple[tuple[int, ...], CodecExpr, CodecExpr], ...]] = set()
     for r_vals in ([ps[2] for ps in pair_specs], [ps[3] for ps in pair_specs]):  # time_us and total_bpe basis functionals
         for assignment in _waterfilling_assignments(r_vals, ([ef * d for d in row] for ef, row in zip(blk_ef, d_blk, strict=True))):
             by_pi: dict[int, list[int]] = {}
@@ -2891,7 +2915,7 @@ def _solve_joint_bilinear_blocksplit(
                 continue
             ordered = sorted(by_pi.items(), key=lambda kv: (-pair_specs[kv[0]][3], -pair_specs[kv[0]][2]))
             norm_g = [(pi_g, tuple(sorted(blks, key=lambda bb: -blk_ef[bb]))) for pi_g, blks in ordered]
-            sig = tuple((blks, pair_specs[pi_g][0].label(), pair_specs[pi_g][1].label()) for pi_g, blks in norm_g)
+            sig = tuple((blks, pair_specs[pi_g][0], pair_specs[pi_g][1]) for pi_g, blks in norm_g)
             if sig in seen_sig:
                 continue
             seen_sig.add(sig)
@@ -2912,8 +2936,11 @@ def solve_operand_tuple_dp(
     fa = solve_compositional_codec_dp(node, channel_energies=channel_energies, tensor_moments=tensor_moments_a, m=m, n=k, k=k, depth_L=depth_L, temperature=temperature, require_measured=require_measured)
     fw = fa if n == k and tensor_moments_a is tensor_moments_w else solve_compositional_codec_dp(node, channel_energies=channel_energies, tensor_moments=tensor_moments_w, m=m, n=n, k=k, depth_L=depth_L, temperature=temperature, require_measured=require_measured)
     def layout(expr):
-        if isinstance(expr, BlockSplitSum):
-            return expr.perm_indices, tuple(s.width for s in expr.strata)
+        core = expr.unwrap_transforms().core
+        if isinstance(core, BlockSplitSum):
+            intervals = resolve_k_axis_block_split_strata(core, k)
+            widths = tuple(w for _, w, _ in intervals) if intervals else tuple(s.width for s in core.strata if s.width)
+            return core.perm_indices, widths
         return None
 
     weights = [(pw.expr, layout(pw.expr)) for pw in fw]
@@ -2931,11 +2958,10 @@ def solve_operand_tuple_dp(
             m=m, n=n, k=k, align_k=64, depth_L=depth_L, temperature=temperature,
         )
     score = _bilinear_scorer(node, m, n, k, trunc_stage, channel_energies, tensor_moments_a, tensor_moments_w)
-    labels = {id(e): e.label() for e in chain((p.expr for p in fa), (p.expr for p in fw), *extra)}
     raw: list[OperandTupleChoice] = []
-    seen_p: set[tuple[str, str]] = set()
+    seen_p: set[tuple[CodecExpr, CodecExpr]] = set()
     for ae, we in chain(pairs, extra):
-        pk = (labels[id(ae)], labels[id(we)])
+        pk = (ae, we)
         if pk in seen_p:
             continue
         seen_p.add(pk)

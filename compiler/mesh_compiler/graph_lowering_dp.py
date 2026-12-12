@@ -759,7 +759,7 @@ def _describe_seam_change(src: PhysicalEdgeRepr, dst: PhysicalEdgeRepr, *, fused
     parts = [p for p in (
         ("enter_fwht64" if (src.is_identity_basis and dst.is_fwht64) else ("exit_fwht64" if (src.is_fwht64 and dst.is_identity_basis) else "basis_cast")) if src.basis != dst.basis else "",
         "gauge_scale" if src.gauge != dst.gauge else "",
-        f"{src.exec_codomain}_to_{dst.exec_codomain}" if (src.exec_codomain != dst.exec_codomain or src.codec_label != dst.codec_label) else "",
+        f"{src.exec_codomain}_to_{dst.exec_codomain}" if (src.exec_codomain != dst.exec_codomain or src.codec != dst.codec or src.index_dtype != dst.index_dtype) else "",
         f"q{dst.q_max}" if src.q_max != dst.q_max else "",
         ("add_row_scale" if dst.has_row_scale else "drop_row_scale") if src.has_row_scale != dst.has_row_scale else "",
         f"radix_{dst.radix_pack[0]}x{dst.radix_pack[1]}" if src.radix_pack != dst.radix_pack else "",
@@ -787,8 +787,8 @@ def estimate_seam_transition_us(
     def _alu(n_b: float, bw_gbs: float) -> float:
         return 0.0 if bw_gbs <= 0.0 else (n_b / (bw_gbs * 1e3))
     if src_state.is_multi_stratum or dst_state.is_multi_stratum:
-        s_map = {(t.name, t.width, t.ortho_bases, t.codec.label()): t for t in src_state.strata_terms.terms}
-        d_map = {(t.name, t.width, t.ortho_bases, t.codec.label()): t for t in dst_state.strata_terms.terms}
+        s_map = {t: t for t in src_state.strata_terms.terms}
+        d_map = {t: t for t in dst_state.strata_terms.terms}
         changed_frac = 0.0
         for tk, st_t in s_map.items():
             if tk not in d_map:
@@ -2321,31 +2321,16 @@ def _weight_codec_candidates_for_node(
     ]
     feas.sort(key=lambda pt: (float(pt.time_us), float(pt.bpe), -float(pt.snr_db)))
     base_lossless: CodecExpr = ATOM_FP32 if sp.w_is_f32 else ATOM_WIRE_BF16
-    out_c: list[CodecExpr] = []
-    act_c: list[CodecExpr] = []
-    seen_lbl: set[str] = set()
-    seen_act: set[str] = set()
-    if net_seed_codec is not None:
-        seen_lbl.add(net_seed_codec.label())
-        out_c.append(net_seed_codec)
+    weights = {} if net_seed_codec is None else {net_seed_codec: None}
+    activations = {}
     for pc in pair_choices:
         if float(pc.coupled_snr_db) >= min_snr_op - 1e-9:
-            wlbl = pc.weight_codec.label()
-            if wlbl not in seen_lbl:
-                seen_lbl.add(wlbl)
-                out_c.append(pc.weight_codec)
-            albl = pc.act_codec.label()
-            if albl not in seen_act and not is_forbidden_dense_int8_codec(pc.act_codec):
-                seen_act.add(albl)
-                act_c.append(pc.act_codec)
-    for pt in feas:
-        lbl = pt.expr.label()
-        if lbl not in seen_lbl:
-            seen_lbl.add(lbl)
-            out_c.append(pt.expr)
-    if base_lossless.label() not in seen_lbl:
-        out_c.append(base_lossless)
-    return (tuple(out_c) if out_c else (sp.eff_weight_codec,)), tuple(act_c)
+            weights[pc.weight_codec] = None
+            if not is_forbidden_dense_int8_codec(pc.act_codec):
+                activations[pc.act_codec] = None
+    weights.update(dict.fromkeys(pt.expr for pt in feas))
+    weights[base_lossless] = None
+    return tuple(weights), tuple(activations)
 
 
 def _select_allocation(dp_state, backptrs, topo, ir_graph, domains):
@@ -2499,9 +2484,9 @@ def solve_graph_lowering_plan(
             if (ov := next((ir_graph.values[o] for o in nd.outputs if o is not None and o in ir_graph.values and (out_set is None or o in out_set) and int(ir_graph.values[o].mg_dtype) not in (3, 4)), None)) is not None:
                 ext_out_map[i] = (pinned_edge_states[ov.name] if (pinned_edge_states and ov.name in pinned_edge_states) else _infer_external_value_state(ov), _value_elems(ov) or specs[i].out_elems)
     node_opts: dict[int, list[tuple[OpNodeLoweringChoice, float]]] = {}
-    def _downstream_chain(u_idx: int, max_hops: int = 4) -> tuple[tuple[TileOp, str], ...]:
+    def _downstream_chain(u_idx: int) -> tuple[tuple[TileOp, str], ...]:
         ch_list: list[tuple[TileOp, str]] = []; cur_i = u_idx
-        for _ in range(max_hops):
+        while True:
             outs_i = out_by_src.get(cur_i)
             if not outs_i or len(outs_i) != 1: break
             nxt = outs_i[0].dst_idx; nsp = specs[nxt]
@@ -2509,7 +2494,7 @@ def solve_graph_lowering_plan(
         return tuple(ch_list)
     for u in reversed(topo):
         sp, nd, p_in, p_out = specs[u], ir_graph.nodes[u], None, None
-        u_chain = _downstream_chain(u)
+        u_chain = _downstream_chain(u) if isinstance(sp.op, TransferOp) else ()
         if pinned_edge_states:
             p_in_vals = [pinned_edge_states[nm] for nm in nd.inputs if nm is not None and nm in pinned_edge_states and not _is_weight_value(ir_graph.values.get(nm))]
             p_in = p_in_vals[0] if p_in_vals else None
