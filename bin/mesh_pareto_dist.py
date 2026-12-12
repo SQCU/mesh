@@ -1762,11 +1762,18 @@ def run_live_metal_tp_suite(
          **{key: entry.extra[key] for key in ("median_gpu_us", "median_wall_us", "median_host_overhead_us", "snr_db")}}
         for candidate, entry in measured
     ]
-    best_by_width = {}
-    for candidate, entry in sorted(measured, key=lambda pair: (pair[1].status != "OK", pair[0].cost_vector_us)):
-        best_by_width.setdefault(entry.requested_world_size, entry)
-    return [replace(entry, extra={**entry.extra, "candidate_comparisons": comparisons})
-            for _, entry in sorted(best_by_width.items())]
+    entries = []
+    for width in sorted({entry.requested_world_size for _, entry in measured}):
+        group = sorted(((c, e) for c, e in measured if len(c.participants) == width),
+                       key=lambda pair: (pair[1].status != "OK", pair[0].cost_vector_us))
+        selected, entry = group[0]
+        full = next((c for c, e in group if len(c.compute_ranks) == width), None)
+        def record(candidate):
+            return next((r for r in comparisons if candidate and r["participants"] == candidate.participants
+                         and r["rank_shard_counts"] == candidate.rank_shard_counts), None)
+        entries.append(replace(entry, extra={**entry.extra, "candidate_comparisons": comparisons,
+                                             "selected_placement": record(selected), "full_compute_placement": record(full)}))
+    return entries
 
 
 def _run_ssh_metal_collective(

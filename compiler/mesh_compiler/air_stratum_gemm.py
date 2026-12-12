@@ -403,7 +403,7 @@ def emit_stratum_gemm(
                 if atom != "bf16":
                     scale_ty = (
                         "half"
-                        if st.scale_fmt is not None and INT8_SCALE_LAYOUTS[st.scale_fmt][1] == "f16" and not coarse
+                        if side == "w" and st.scale_fmt is not None and INT8_SCALE_LAYOUTS[st.scale_fmt][1] == "f16" and not coarse
                         else "float"
                     )
                     scale = stream(prefix + ("scale" if st.scale_block_k and not oz else "rscale"), scale_ty)
@@ -581,7 +581,8 @@ def emit_stratum_gemm(
                                 sa, sw = sc(term_keys[0][0], lr, bm, plane), sc(term_keys[0][1], lc, bn, plane)
                                 pair = b.value(f"fmul float {sa}, {sw}")
                                 if plane and rad:
-                                    first = b.value(f"icmp eq i32 {offset}, 0")
+                                    within_block = b.value(f"urem i32 {offset}, {block}")
+                                    first = b.value(f"icmp eq i32 {within_block}, 0")
                                     pair = b.value(f"select i1 {first}, float {pair}, float 0.0")
                                 op = "fadd" if plane else "fmul"
                                 val = b.value(f"{op} float {val}, {pair}")

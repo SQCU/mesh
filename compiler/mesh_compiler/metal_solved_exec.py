@@ -914,21 +914,7 @@ class _DispatchContext:
                         raise ValueError(f"Op {op.op_id!r} arg 'K_MASK' missing skip_mask_edge binding")
                 b = self.edge_binding(km_e)
             elif ak == "buf_r" and anm.startswith("w_blockmajor_") and w_edge_b is not None:
-                block_s, k_s, rows_s, canonical = anm.removeprefix("w_blockmajor_").split("_", 3)
-                block, k, rows = int(block_s), int(k_s), int(rows_s)
-                cache_key = (w_edge, anm)
-                if cache_key not in self._block_major_weights:
-                    offset, nbytes = w_smap[canonical]
-                    if nbytes < rows * k:
-                        raise ValueError(f"Packed weight {w_edge}/{canonical} has {nbytes} bytes for {rows}x{k}")
-                    buf = self.device.alloc_buffer(max(16, rows * k))
-                    self.owned_extra_bufs.append(buf)
-                    with allow_frontend("Metal immutable NAX operand layout"):
-                        src = w_edge_b.buf.as_tensor((rows, k), torch.uint8, w_edge_b.offset + offset)
-                        dst = buf.as_tensor((rows * k,), torch.uint8)
-                        _copy_block_major_bytes(src, dst, block)
-                    self._block_major_weights[cache_key] = _BufBinding(buf, 0, rows * k)
-                b, in_c = self._block_major_weights[cache_key], max(in_c, 2)
+                b, in_c = self._block_major_weights[w_edge, anm], max(in_c, 2)
             elif ak == "buf_r" and w_edge_b is not None and (wk := next((k for k in (w_lookup[anm] if anm in w_lookup else ((anm[2:],) if anm.startswith("w_") else ())) if k in w_smap), None)) is not None:
                 soff, slen = w_smap[wk]
                 b, in_c = _BufBinding(w_edge_b.buf, w_edge_b.offset + soff, max(16, slen)), max(in_c, 2)
@@ -1236,12 +1222,43 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
                 self._persistent_port_bindings[p.port_id] = _BufBinding(backing, layout.resolve_persistent_port_offset(p), psz)
             if p.in_edge in edges or p.out_edge in edges:
                 edge_b[p.in_edge if p.in_edge in edges else p.out_edge] = self._persistent_port_bindings[p.port_id]
+        consumers = {}
+        for op, (_, artifact) in zip(solved.ops, self.solver_artifacts):
+            weight, _ = resolve_weight_stream_map(op, self.packed_weights)
+            args = {name for contract in artifact.launch_contracts
+                    for kind, _, name in contract.arg_schema if kind == "buf_r"}
+            for edge in set(op.in_edges) | ({weight} if weight else set()):
+                if edge in self.param_tensors:
+                    consumers.setdefault(edge, []).append(args if edge == weight else set())
+        transformed = {}
+        self.resident_weight_bytes = 0
+        self.extra_weight_layout_bytes = 0
         for nm in (*solved.weight_edges, *self.param_tensors.keys()):
             if nm not in edge_b and nm in self.param_tensors and nm in edges:
                 sz = resolve_edge_bytes(nm, edges, self.param_tensors, packed_weights=self.packed_weights, min_bytes=16)
                 wb = self._alloc_owned(sz)
                 wb.copy_from_tensor(self.param_tensors[nm])
                 edge_b[nm] = _BufBinding(wb, 0, sz)
+                self.resident_weight_bytes += wb.nbytes
+                users = consumers.get(nm, [])
+                names = sorted({arg for args in users for arg in args if arg.startswith("w_blockmajor_")})
+                for name in names:
+                    block, k, rows, stream = name.removeprefix("w_blockmajor_").split("_", 3)
+                    block, k, rows = int(block), int(k), int(rows)
+                    offsets = {key: (offset, size) for key, offset, size in self.packed_weights.entries[nm].stream_offsets}
+                    offset, size = offsets[stream]
+                    if size != rows * k:
+                        raise ValueError(f"Block-major layout {name} requires {rows*k} bytes, got {size}")
+                    shared = all(name in args and "w_" + stream not in args for args in users)
+                    dst = wb if shared else self._alloc_owned(max(16, size))
+                    dest_off = offset if shared else 0
+                    if not shared:
+                        self.extra_weight_layout_bytes += dst.nbytes
+                        self.resident_weight_bytes += dst.nbytes
+                    with allow_frontend("Metal immutable NAX operand layout"):
+                        src = self.param_tensors[nm].view(torch.uint8).reshape(-1)[offset:offset+size]
+                        _copy_block_major_bytes(src.view(rows, k), dst.as_tensor((size,), torch.uint8, dest_off), block)
+                    transformed[nm, name] = _BufBinding(dst, dest_off, size)
         self.user_input_names = layout.user_input_names
         for nm in self.user_input_names:
             if nm not in edge_b:
@@ -1286,6 +1303,7 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
 
         verify_solved_sync_edges(solved.sync_edges, [op.op_id for op in solved.ops])
         ctx = _DispatchContext(solved, self.device, edge_b, scratch_b, self._owned_bufs, self._cleanup_fns, packed_weights=self.packed_weights)
+        ctx._block_major_weights = transformed
         dispatches, xfers = list[_MetalKernelDispatch](), list[TileTransferEdge]()
         op_pos, op_span, op_xfer = dict[str, tuple[int, SolvedTileOp]](), dict[str, tuple[int, int]](), dict[str, bool]()
         with open_execution_receipt(solved, "CompiledMetalSolvedGraph", world_size=self.world_size, acknowledge_single_rank=True) as receipt:

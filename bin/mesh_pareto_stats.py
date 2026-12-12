@@ -131,6 +131,13 @@ class KVectorMoments:
             n_trials=n,
         )
 
+    @property
+    def available_axes(self) -> tuple[str, ...]:
+        return tuple(axis for axis, value in zip(self.axes, self.mean) if math.isfinite(value))
+
+    def covers(self, axes: Sequence[str]) -> bool:
+        return set(axes).issubset(self.available_axes)
+
     def diag_std(self) -> tuple[float, ...]:
         return tuple(math.sqrt(max(0.0, self.cov[i][i])) for i in range(len(self.mean)))
 
@@ -148,8 +155,9 @@ class KVectorMoments:
     def to_dict(self) -> dict[str, Any]:
         return {
             "axes": list(self.axes),
-            "mean": [round(x, 8) for x in self.mean],
-            "cov": [[float(f"{v:.8g}") if v != 0.0 else 0.0 for v in row] for row in self.cov],
+            "available_axes": list(self.available_axes),
+            "mean": [round(x, 8) if math.isfinite(x) else None for x in self.mean],
+            "cov": [[float(f"{v:.8g}") if math.isfinite(v) else None for v in row] for row in self.cov],
             "n_trials": self.n_trials,
         }
 
@@ -157,8 +165,8 @@ class KVectorMoments:
     def from_dict(cls, d: Mapping[str, Any]) -> KVectorMoments:
         return cls(
             axes=tuple(str(a) for a in d["axes"]),
-            mean=tuple(float(x) for x in d["mean"]),
-            cov=tuple(tuple(float(v) for v in row) for row in d["cov"]),
+            mean=tuple(float(x) if x is not None else math.nan for x in d["mean"]),
+            cov=tuple(tuple(float(v) if v is not None else math.nan for v in row) for row in d["cov"]),
             n_trials=int(d["n_trials"]),
         )
 
@@ -246,6 +254,8 @@ def compare_moment_vectors(
     """
     if new_m.axes != old_m.axes:
         raise ValueError(f"Axis mismatch: {new_m.axes} != {old_m.axes}")
+    common = [a for a in new_m.available_axes if a in old_m.available_axes]
+    new_m, old_m = new_m.project(common), old_m.project(common)
     k = len(new_m.axes)
     z_crit = math.sqrt(float(max(1, k)) / max(1e-12, float(alpha)))
     r_new = max(1, new_m.n_trials)
@@ -396,6 +406,11 @@ class ProgramCertEntry:
 
     @classmethod
     def from_dict(cls, d: Mapping[str, Any]) -> ProgramCertEntry:
+        raw = d["moments"]
+        if (d.get("extra") or {}).get("pareto_timing_source") == "wall_clock":
+            valid = [a not in ("gpu_lat_per_item_us", "host_overhead_us") for a in raw["axes"]]
+            raw = {**raw, "mean": [v if ok else None for v, ok in zip(raw["mean"], valid)],
+                   "cov": [[v if a and b else None for v, b in zip(row, valid)] for row, a in zip(raw["cov"], valid)]}
         return cls(
             program_id=str(d["program_id"]),
             is_reference=bool(d["is_reference"]),
@@ -412,7 +427,7 @@ class ProgramCertEntry:
             dispatch_count=int(d["dispatch_count"]),
             transient_bytes=int(d["transient_bytes"]),
             realized_snr_db=float(d["realized_snr_db"]),
-            moments=KVectorMoments.from_dict(d["moments"]),
+            moments=KVectorMoments.from_dict(raw),
             status=str(d.get("status", "OK")),
             error=str(d.get("error", "")),
             extra=dict(d.get("extra") or {}),
@@ -584,6 +599,7 @@ def compare_certificates(
                 "verdict": ed.verdict,
                 "regressed_axes": list(ed.regressed_axes),
                 "improved_axes": list(ed.improved_axes),
+                "compared_axes": [a for a in en.moments.available_axes if a in eo.moments.available_axes],
                 "delta_mean": [round(x, 6) for x in ed.delta_mean],
                 "z_scores": [round(x, 3) for x in ed.z_scores],
                 "dispatch_delta": disp_delta,
@@ -602,16 +618,16 @@ def compare_certificates(
     ok_new = [e for e in new_comp.values() if e.status == "OK"]
     ok_old = [e for e in old_comp.values() if e.status == "OK"]
     for pname, paxes in TRADEOFF_PROJECTIONS.items():
-        pts_n = [e.moments.project(paxes).mean for e in ok_new]
-        pts_o = [e.moments.project(paxes).mean for e in ok_old]
+        pts_n = [e.moments.project(paxes).mean for e in ok_new if e.moments.covers(paxes)]
+        pts_o = [e.moments.project(paxes).mean for e in ok_old if e.moments.covers(paxes)]
         fn = [pts_n[i] for i in pareto_frontier_indices(pts_n)]
         fo = [pts_o[i] for i in pareto_frontier_indices(pts_o)]
         hv_n, hv_o, hv_gain, hv_loss = normalized_hypervolume_diff(fn, fo)
         eps_add = additive_epsilon_indicator(fn, fo)
 
         # Risk-averse tail-bound (mean + 1.96*std) Pareto frontier HV
-        rpts_n = [e.moments.project(paxes).upper_risk_bound(1.96) for e in ok_new]
-        rpts_o = [e.moments.project(paxes).upper_risk_bound(1.96) for e in ok_old]
+        rpts_n = [e.moments.project(paxes).upper_risk_bound(1.96) for e in ok_new if e.moments.covers(paxes)]
+        rpts_o = [e.moments.project(paxes).upper_risk_bound(1.96) for e in ok_old if e.moments.covers(paxes)]
         rfn = [rpts_n[i] for i in pareto_frontier_indices(rpts_n)]
         rfo = [rpts_o[i] for i in pareto_frontier_indices(rpts_o)]
         rhv_n, rhv_o, rhv_gain, rhv_loss = normalized_hypervolume_diff(rfn, rfo)
@@ -631,8 +647,8 @@ def compare_certificates(
         }
 
     # Realistic-SNR (>= 20 dB) projection so low-SNR ternary peaks cannot mask realistic-SNR regressions
-    ok_n_snr = [e for e in ok_new if e.realized_snr_db >= REALISTIC_SNR_MIN_DB]
-    ok_o_snr = [e for e in ok_old if e.realized_snr_db >= REALISTIC_SNR_MIN_DB]
+    ok_n_snr = [e for e in ok_new if e.realized_snr_db >= REALISTIC_SNR_MIN_DB and e.moments.covers(REALISTIC_SNR_AXES)]
+    ok_o_snr = [e for e in ok_old if e.realized_snr_db >= REALISTIC_SNR_MIN_DB and e.moments.covers(REALISTIC_SNR_AXES)]
     pts_ns = [e.moments.project(REALISTIC_SNR_AXES).mean for e in ok_n_snr]
     pts_os = [e.moments.project(REALISTIC_SNR_AXES).mean for e in ok_o_snr]
     fns = [pts_ns[i] for i in pareto_frontier_indices(pts_ns)]

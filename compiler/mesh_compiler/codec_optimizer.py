@@ -855,14 +855,18 @@ def _quantize_carry_free_mr_2d(w_mr: torch.Tensor, qmax: int, *, unsigned_intra_
 
 
 def _quantize_block_mr(
-    values: torch.Tensor, limit: int, block: int,
+    values: torch.Tensor, limit: int, block: int, *, affine: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     rows, k = values.shape
-    padded = torch.nn.functional.pad(values, (0, (-k) % block)).reshape(-1, block)
-    digits, scale, _ = _quantize_carry_free_mr_2d(padded, limit)
-    reconstructed = digits.float() * scale.unsqueeze(-1)
-    return (digits.reshape(rows, -1)[:, :k], scale.reshape(rows, -1),
-            reconstructed.reshape(rows, -1)[:, :k])
+    parts = []
+    for group in (values[:, :k // block * block], values[:, k // block * block:]):
+        if group.numel():
+            width = min(group.shape[-1], block)
+            digits, scale, bias = _quantize_carry_free_mr_2d(group.reshape(-1, width), limit, unsigned_intra_block=affine)
+            rec = digits.float() * scale[:, None] + bias[:, None]
+            parts.append(tuple(t.reshape(rows, -1) for t in (digits, scale, bias, rec)))
+    digits, scales, biases, reconstructed = (torch.cat(items, dim=1) for items in zip(*parts))
+    return digits, torch.stack((scales, biases)) if affine else scales, reconstructed
 
 
 def _pack_mr_digits(q: torch.Tensor, col_pack: int, base_w: int) -> torch.Tensor:
@@ -875,8 +879,14 @@ def _pack_mr_digits(q: torch.Tensor, col_pack: int, base_w: int) -> torch.Tensor
     return packed.clamp(-128, 127).to(torch.int8).contiguous()
 
 
+def _activation_scale_format(fmt):
+    if fmt in (ScaleFmt.BLK64_FP16, ScaleFmt.BLK128_FP16):
+        return ScaleFmt.BLK64_FP32 if fmt == ScaleFmt.BLK64_FP16 else ScaleFmt.BLK128_FP32
+    return fmt
+
+
 def bilinear_i8_operand_components(
-    values: torch.Tensor, expr: ca.ResidualCode, *, streams: dict[str, torch.Tensor] | None = None,
+    values: torch.Tensor, expr: ca.ResidualCode, *, streams: dict[str, torch.Tensor] | None = None, activation: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Reconstruct the base, coarse base, and residual used in the three bilinear products."""
     values = values.float()
@@ -884,7 +894,8 @@ def bilinear_i8_operand_components(
     block, _, _ = ca.INT8_SCALE_LAYOUTS[expr.base.scale_fmt]
     scale_key = "scale" if block else "rscale"
     qmax = ca.ATOM_SPECS[AtomId.INT8_SYM].quant_max_level
-    base, packed = _quantize_atom_2d(values, AtomId.INT8_SYM, scale_fmt=expr.base.scale_fmt)
+    fmt = _activation_scale_format(expr.base.scale_fmt) if activation else expr.base.scale_fmt
+    base, packed = _quantize_atom_2d(values, AtomId.INT8_SYM, scale_fmt=fmt)
     base_scale = packed[scale_key].float()
 
     def quantize(x, scale, limit):
@@ -1402,7 +1413,7 @@ def _pack_streams_recursive(wf: torch.Tensor, expr: CodecExpr, pfx: str, out: di
             return rec[:n].reshape(n, k)
         if expr.scale_fmt == ScaleFmt.BLK64_FP32:
             block = ca.INT8_SCALE_LAYOUTS[expr.scale_fmt][0]
-            digits, scales, reconstructed = _quantize_block_mr(wf, expr.q_w_max, block)
+            digits, scales, reconstructed = _quantize_block_mr(wf, expr.q_w_max, block, affine=expr.unsigned_intra_block)
             out[f"{pfx}data"] = _pack_mr_digits(digits, cp, expr.base_w)
             out[f"{pfx}scale"] = scales.contiguous()
             return reconstructed
@@ -1906,7 +1917,7 @@ def measure_nax_contraction_moments(
 
     def error_factors(a_in, w_in, codec):
         if isinstance(codec, ca.ResidualCode):
-            a0, ac, ra = bilinear_i8_operand_components(a_in, codec)
+            a0, ac, ra = bilinear_i8_operand_components(a_in, codec, activation=True)
             w0, wc, rw = bilinear_i8_operand_components(w_in, codec)
             a0, ac, ra, w0, wc, rw = (x.double() for x in (a0, ac, ra, w0, wc, rw))
             da, dw = a_in.double() - a0, w_in.double() - w0
@@ -1914,22 +1925,22 @@ def measure_nax_contraction_moments(
         else:
             if isinstance(codec, ca.OzakiCrtCode):
                 aq, wq = (pack_ozaki_iii_2d(x, codec)[0] for x in (a_in, w_in))
-            elif isinstance(codec, ca.MixedRadixPack) and codec.scale_fmt == ScaleFmt.BLK64_FP32:
-                block_k = ca.INT8_SCALE_LAYOUTS[codec.scale_fmt][0]
-                aq, wq = (_quantize_block_mr(x, q, block_k)[2] for x, q in (
-                    (a_in, codec.q_a_max), (w_in, codec.q_w_max),
-                ))
             elif isinstance(codec, ca.MixedRadixPack):
-                aq, wq = (_quant_sim_2d(x, f"mr_q{q}") for x, q in (
-                    (a_in, codec.q_a_max), (w_in, codec.q_w_max),
-                ))
+                block_k = ca.INT8_SCALE_LAYOUTS[codec.scale_fmt][0] or a_in.shape[-1]
+                _, _, aq = _quantize_block_mr(a_in, codec.q_a_max, block_k)
+                _, scales, wq = _quantize_block_mr(w_in, codec.q_w_max, block_k, affine=codec.unsigned_intra_block)
+                if codec.unsigned_intra_block:
+                    # The affine contribution uses the original activation block sum.
+                    bias = scales[1].repeat_interleave(block_k, dim=-1)[:, :wq.shape[-1]]
+                    return ((a_in.double() - aq.double(), w_in.double() - bias.double()),
+                            (aq.double(), w_in.double() - wq.double()))
             elif isinstance(codec, ca.OrthoWrap):
                 a_in, w_in = (fwht64_antithetic_torch(x, depth_idx=0, inverse=False) for x in (a_in, w_in))
                 aq = a_in.bfloat16().float()
                 wq = _quantize_atom_2d(w_in, ca._ATOM_KIND_TO_ID[codec.inner.kind], emit_streams=False)[0]
             else:
-                aq, wq = (_quantize_atom_2d(x, ca._ATOM_KIND_TO_ID[codec.kind], scale_fmt=codec.scale_fmt,
-                                            emit_streams=False)[0] for x in (a_in, w_in))
+                aq, wq = (_quantize_atom_2d(x, ca._ATOM_KIND_TO_ID[codec.kind], scale_fmt=fmt, emit_streams=False)[0]
+                          for x, fmt in ((a_in, _activation_scale_format(codec.scale_fmt)), (w_in, codec.scale_fmt)))
             a_in, w_in, aq, wq = (x.double() for x in (a_in, w_in, aq, wq))
             terms = ((a_in - aq, w_in), (aq, w_in - wq))
         return terms

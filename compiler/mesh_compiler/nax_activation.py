@@ -8,7 +8,6 @@ from math import lcm
 
 from .abi_schema import ATOM_SPECS, AtomId
 from .air_emitter import AirKernelSpec
-from .codec_algebra import INT8_SCALE_LAYOUTS
 from .codec_micro_ir import CodecTransducerSpec, TransducerStratum
 from .tile_air_lowering import (
     TensorAtom,
@@ -67,22 +66,13 @@ def _streams(st: TransducerStratum, rows: int) -> StreamLayouts:
     radix = st.activation_radix_spec
     pack = radix.row_pack if radix else 1
     block = st.scale_block_k
-    dtype = (
-        "half"
-        if st.scale_fmt and INT8_SCALE_LAYOUTS[st.scale_fmt][1] == "f16"
-        else "float"
-    )
     affine = (
         st.radix_spec and st.radix_spec.unsigned_intra_block and st.residual_of is None
     )
-    shape = (
-        (rows, (k + block - 1) // block)
-        if block
-        else ((2, rows) if affine else (rows,))
-    )
+    shape = ((2,) if affine else ()) + (rows,) + (((k + block - 1) // block,) if block else ())
     return (
         (prefix + "data", "i8", ((rows + pack - 1) // pack, k)),
-        (prefix + ("scale" if block else "rscale"), dtype, shape),
+        (prefix + ("scale" if block else "rscale"), "float", shape),
     )
 
 
@@ -140,8 +130,7 @@ def activation_encode_work(
     """Count logical source gathers, permutation loads and scalar arithmetic in the encoding passes.
 
     Arithmetic counts one reciprocal/divide, round, clamp or conversion per scalar
-    instruction. Row reductions count their binary combines. Subexpressions shared
-    by the numerator and denominator of a least-squares update are counted once.
+    instruction. Row reductions count their binary combines.
     """
     reads = perm_reads = ops = 0
     for st in _encoding_stages(spec):
@@ -176,13 +165,7 @@ def activation_encode_work(
             work = reduction + scale + to_int + residue_count * (barrett + ntt)
         elif st.residual_of is not None or st.radix_spec is None:
             nreads = elements if _lane_block_values(st, simd_width) else 2 * elements
-            base = spec.strata[st.residual_of] if st.residual_of is not None else st
-            half = bool(
-                base.scale_fmt and INT8_SCALE_LAYOUTS[base.scale_fmt][1] == "f16"
-            )
-            work = elements * 2 + blocks * (
-                1 + 2 * half
-            )  # abs, max and represented scale
+            work = elements * 2 + blocks
             if st.residual_of is None:
                 work += elements * (quant + 1)
             else:
@@ -192,14 +175,9 @@ def activation_encode_work(
                     work += blocks * 2 + elements * (quant + 2 * digit_pack)
         else:
             rs = st.radix_spec
-            ternary = rs.q_a_max == 1
-            updates = 1 if ternary else 2
             affine = int(rs.unsigned_intra_block)
-            nreads = elements * (2 + updates + affine)
-            work = elements * (2 + affine) + blocks * (2 if ternary else 4)
-            # Each fit computes q, x*q, q*q and reduces the two sums.
-            work += updates * (elements * (quant + 4) + blocks * 3)
-            work += elements * (quant + digit_pack)
+            nreads = elements * (2 + affine)
+            work = elements * (2 + affine + quant + digit_pack) + blocks
         reads += nreads
         perm_reads += nreads * len(st.permutations)
         ops += work
@@ -397,7 +375,6 @@ def emit_activation_seam(
                         return em.i64_add(em.i64_add(off, within), em.zext32(i))
                     return em.linear_offset_i64([(row, k), (start, 1), (i, 1)])
 
-                length_f = em.op("length", f"uitofp i32 {length} to float")
                 lane_columns = tuple(
                     em.i32_add("%lane", i * simd_width) for i in range(_lane_block_values(st, simd_width))
                 )
@@ -410,107 +387,50 @@ def emit_activation_seam(
                     safe_row = em.i32_sel(valid, row, 0)
                     x = lambda i, r=safe_row: read(r, em.i32_add(start, i))
                     row_sum = zero
-                    if is_residual or rs is None:
-                        if lane_columns:
-                            values = {i: x(i) for i in lane_columns}
-                            x = values.__getitem__
-                            peak = zero
-                            for value in values.values():
-                                peak = em.air_fmax(peak, em.air_f32("fast_fabs", value))
-                            maximum = _emit_wg_max_f32(em, peak, 1, "", "max")
-                        else:
-                            (maximum,) = reduce(
-                                length, (("max", zero, lambda i: em.air_f32("fast_fabs", x(i))),),
-                            )
-                        scale = em.f32_div(maximum, _f32_llvm_hex(_INT8_QMAX))
-                        if (
-                            base_st.scale_fmt
-                            and INT8_SCALE_LAYOUTS[base_st.scale_fmt][1] == "f16"
-                        ):
-                            half = em.op("halfscale", f"fptrunc float {scale} to half")
-                            scale = em.op("scale", f"fpext half {half} to float")
-                        if is_residual:
-                            base_scale = scale
-                            coarse_scale = (
-                                em.f32_div(
-                                    em.f32_mul(scale, _f32_llvm_hex(_INT8_QMAX)),
-                                    _f32_llvm_hex(coarse_rs.q_a_max),
-                                )
-                                if coarse_rs
-                                else None
-                            )
-                            base_fields.append((base_scale, coarse_scale, row))
-                            scale = em.f32_div(scale, _f32_llvm_hex(2 * limit + 1))
-                        threshold = scale
+                    if lane_columns:
+                        values = {i: x(i) for i in lane_columns}
+                        x = values.__getitem__
+                        peak = zero
+                        for value in values.values():
+                            peak = em.air_fmax(peak, em.air_f32("fast_fabs", value))
+                        maximum = _emit_wg_max_f32(em, peak, 1, "", "max")
                     else:
-                        if rs.unsigned_intra_block:
-                            (row_sum,) = reduce(length, (("sum", zero, x),))
-                        floor = _f32_llvm_hex(1e-7)
-                        if limit == 1:
-                            (norm,) = reduce(
-                                length,
-                                (
-                                    (
-                                        "sum",
-                                        zero,
-                                        lambda i: em.air_f32("fast_fabs", x(i)),
-                                    ),
-                                ),
+                        (maximum,) = reduce(
+                            length, (("max", zero, lambda i: em.air_f32("fast_fabs", x(i))),),
+                        )
+                    scale = em.f32_div(maximum, _f32_llvm_hex(_INT8_QMAX if is_residual else limit))
+                    if is_residual:
+                        base_scale = scale
+                        coarse_scale = (
+                            em.f32_div(
+                                em.f32_mul(scale, _f32_llvm_hex(_INT8_QMAX)),
+                                _f32_llvm_hex(coarse_rs.q_a_max),
                             )
-                            scale = em.air_fmax(em.f32_div(norm, length_f), floor)
-                        else:
-                            (norm,) = reduce(
-                                length,
-                                (("sum", zero, lambda i: em.f32_mul(x(i), x(i))),),
-                            )
-                            rms = em.air_f32("fast_sqrt", em.f32_div(norm, length_f))
-                            scale = em.air_fmax(
-                                em.f32_mul(rms, _f32_llvm_hex(2.5 / limit)), floor
-                            )
-
-                        def fit_scale(threshold):
-                            q = lambda i: quant(x(i), threshold, limit)
-                            num, den = reduce(
-                                length,
-                                (
-                                    ("sum", zero, lambda i: em.f32_mul(x(i), q(i))),
-                                    ("sum", zero, lambda i: em.f32_mul(q(i), q(i))),
-                                ),
-                            )
-                            return em.air_fmax(
-                                em.f32_div(num, em.air_fmax(den, one)), floor
-                            )
-
-                        for _ in range(1 if limit == 1 else 2):
-                            threshold = scale
-                            scale = fit_scale(threshold)
-                        if limit != 1:
-                            threshold = scale
+                            if coarse_rs
+                            else None
+                        )
+                        base_fields.append((base_scale, coarse_scale, row))
+                        scale = em.f32_div(scale, _f32_llvm_hex(2 * limit + 1))
+                    threshold = scale
+                    if rs and rs.unsigned_intra_block and not is_residual:
+                        (row_sum,) = reduce(length, (("sum", zero, x),))
                     scale_idx = em.linear_offset_i64([(row, blocks), (b, 1)])
 
                     def write_scale():
-                        v = (
-                            em.op("h", f"fptrunc float {scale} to half")
-                            if scale_ty == "half"
-                            else scale
-                        )
-                        store(scale_name, scale_ty, scale_idx, v)
+                        store(scale_name, scale_ty, scale_idx, scale)
                         if rs and rs.unsigned_intra_block and st.residual_of is None:
                             store(
                                 scale_name,
                                 "float",
-                                em.i64_add_const(scale_idx, rows),
+                                em.i64_add_const(scale_idx, rows * blocks),
                                 row_sum,
                             )
                         if is_residual:
-                            stored_base = (
-                                half if base_scale_stream[1] == "half" else base_scale
-                            )
                             store(
                                 base_scale_stream[0],
                                 base_scale_stream[1],
                                 scale_idx,
-                                stored_base,
+                                base_scale,
                             )
                             if coarse_rs:
                                 store(coarse_scale_stream[0], "float", scale_idx, coarse_scale)

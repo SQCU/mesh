@@ -1581,15 +1581,21 @@ def _certify_single_program(
                     moments_by_node[contraction.attrs["node_id"]] = measure_nax_contraction_moments(a, w, node, reference=y)
             ir_graph = ir_graph.derive(metadata={**ir_graph.metadata, "contraction_moments": moments_by_node})
 
-        solved = compile_to_solved_tile_graph(
-            ir_graph,
-            node,
-            input_names=["x"],
-            output_names=output_names,
-            pinned_edge_states=pinned,
-            weight_codecs=wcodecs or None,
-            error_budget=error_budget,
-        )
+        calibration_ms = (time.perf_counter() - t_compile_0) * 1e3
+        t_compile_0 = time.perf_counter()
+
+        def solve(graph):
+            return compile_to_solved_tile_graph(
+                graph,
+                node,
+                input_names=["x"],
+                output_names=output_names,
+                pinned_edge_states=pinned,
+                weight_codecs=wcodecs or None,
+                error_budget=error_budget,
+            )
+
+        solved = solve(ir_graph)
         solved_codec_labels = {
             choice.node_id: choice.weight_codec.label()
             for choice in solved.dp_plan.choices.values() if choice.weight_codec is not None
@@ -1624,6 +1630,7 @@ def _certify_single_program(
         kernel_names: list[str] = []
         snr_db = 0.0
         per_out_snr_db: dict[str, float] = {}
+        compile_trials_ms = []
         compile_ms = 0.0
 
         if not is_sm120:
@@ -1667,13 +1674,17 @@ def _certify_single_program(
                 return ordinary_snr
 
             exe = build_metal_graph(sample_icb_counters=True)
+            cold_compile_ms = (time.perf_counter() - t_compile_0) * 1e3
+            for _ in range(n_trials):
+                exe.close()
+                start = time.perf_counter()
+                compute_solved = solve(ir_graph)
+                exe = build_metal_graph(sample_icb_counters=True)
+                compile_trials_ms.append((time.perf_counter() - start) * 1e3)
             active_transport = exe.active_transport.value
-            compile_ms = (time.perf_counter() - t_compile_0) * 1e3
+            compile_ms = sorted(compile_trials_ms)[len(compile_trials_ms) // 2]
             try:
-                if exe.packed_weights is not None:
-                    unpacked_bytes = sum(t.numel() * t.element_size() for name, t in compute_params.items()
-                                         if name not in exe.packed_weights.entries)
-                    local_wbytes = float(exe.packed_weights.packed_bytes + unpacked_bytes)
+                local_wbytes = exe.resident_weight_bytes
                 dispatch_count = int(exe.dispatch_count)
                 transient_bytes = int(getattr(exe, "arena_bytes", getattr(exe, "_arena_bytes", 0)) or 0)
                 kernel_names = [str(k) for k in getattr(exe, "kernel_names", ())]
@@ -1796,8 +1807,8 @@ def _certify_single_program(
         samples: list[list[float]] = []
         for g_us, w_us in zip(score_us, trial_wall_us):
             t_s = max(g_us * 1e-6, 1e-12)
-            gpu_lat_per_item_us = g_us / float(max(1, spec.m))
-            host_ovh_us = max(0.0, w_us - g_us)
+            gpu_lat_per_item_us = g_us / float(max(1, spec.m)) if have_complete_gpu_timing else math.nan
+            host_ovh_us = max(0.0, w_us - g_us) if have_complete_gpu_timing else math.nan
             throughput_tf = (eff_flops / t_s) * 1e-12
             achieved_bw_gbs = (eff_bytes / t_s) * 1e-9
             bw_util = achieved_bw_gbs / max(eff_peak_bw_gbs, 1e-6)
@@ -1814,7 +1825,7 @@ def _certify_single_program(
                 0.0,
                 effective_bpe,
                 float(dispatch_count),
-                compile_ms,
+                compile_trials_ms[len(samples)] if compile_trials_ms else compile_ms,
                 distortion_mse,
             ])
 
@@ -1839,6 +1850,11 @@ def _certify_single_program(
         eg_sum = eg_rep.to_summary_dict() if (eg_rep is not None and hasattr(eg_rep, "to_summary_dict")) else {}
         peak_live_bytes = int(getattr(compute_solved, "transient_peak_bytes", transient_bytes) or transient_bytes)
         extra_payload: dict[str, Any] = {
+            "available_axes": list(moments.available_axes),
+            "gpu_lat_per_item_us": med_gpu_us / spec.m if med_gpu_us is not None else None,
+            "host_overhead_us": sorted(s[1] for s in samples)[len(samples)//2] if have_complete_gpu_timing else None,
+            "resident_weight_bytes": int(local_wbytes),
+            "extra_weight_layout_bytes": exe.extra_weight_layout_bytes if not is_sm120 else None,
             "median_gpu_us": round(med_gpu_us, 3) if med_gpu_us is not None else None,
             "median_wall_us": round(med_wall_us, 3),
             "median_gpu_tflops": round(eff_flops / (med_gpu_us * 1e6), 3) if med_gpu_us is not None else None,
@@ -1853,6 +1869,9 @@ def _certify_single_program(
             "pareto_timing_source": "gpu" if have_complete_gpu_timing else "wall_clock",
             "active_transport": active_transport,
             "compile_ms": round(compile_ms, 2),
+            "input_calibration_ms": calibration_ms,
+            "warm_compile_trials_ms": compile_trials_ms,
+            "first_compile_ms": cold_compile_ms if not is_sm120 else compile_ms,
             "effective_bpe": round(effective_bpe, 3),
             "total_flops": eff_flops,
             "total_bytes": round(eff_bytes, 1),
@@ -1940,6 +1959,14 @@ def _git_metadata(repo_root: Path, git_rev: str) -> tuple[str, str, bool]:
     return sha, parent, dirty
 
 
+def _entry_frontier(entries):
+    groups = {}
+    for i, entry in enumerate(entries):
+        groups.setdefault(entry.moments.available_axes, []).append(i)
+    return sorted(indices[j] for axes, indices in groups.items()
+                  for j in pareto_frontier_indices([entries[i].moments.project(axes).mean for i in indices]))
+
+
 def _summarize_certificate(
     entries: Sequence[ProgramCertEntry], available_ranks: int, *,
     live_fabric_summary: Mapping[str, Any] | None = None,
@@ -1960,15 +1987,15 @@ def _summarize_certificate(
     peak_bw_util = max((-e.moments.mean[idx_bwu] for e in ok), default=0.0)
     bws = sorted(-e.moments.mean[idx_bwu] for e in ok)
     med_bw_util = bws[len(bws) // 2] if bws else 0.0
-    hosts = sorted(e.moments.mean[idx_host] for e in ok)
-    med_host_us = hosts[len(hosts) // 2] if hosts else 0.0
+    hosts = sorted(e.moments.mean[idx_host] for e in ok if math.isfinite(e.moments.mean[idx_host]))
+    med_host_us = hosts[len(hosts) // 2] if hosts else None
     proj_hvs: dict[str, float] = {}
     for pname, paxes in TRADEOFF_PROJECTIONS.items():
-        pts = [e.moments.project(paxes).mean for e in ok]
+        pts = [e.moments.project(paxes).mean for e in ok if e.moments.covers(paxes)]
         front = [pts[i] for i in pareto_frontier_indices(pts)]
         hv, _, _, _ = normalized_hypervolume_diff(front, front, n_samples=4096)
         proj_hvs[pname] = round(hv, 5)
-    pts_s20 = [e.moments.project(REALISTIC_SNR_AXES).mean for e in ok_snr20]
+    pts_s20 = [e.moments.project(REALISTIC_SNR_AXES).mean for e in ok_snr20 if e.moments.covers(REALISTIC_SNR_AXES)]
     front_s20 = [pts_s20[i] for i in pareto_frontier_indices(pts_s20)]
     hv_s20, _, _, _ = normalized_hypervolume_diff(front_s20, front_s20, n_samples=4096)
     proj_hvs["realistic_snr_ge_20db"] = round(hv_s20, 5)
@@ -1995,7 +2022,7 @@ def _summarize_certificate(
         "peak_pct_bf16_roof": round(peak_pct_bf16 * 100.0, 2),
         "peak_bw_util": round(peak_bw_util, 4),
         "median_bw_util": round(med_bw_util, 4),
-        "median_host_overhead_us": round(med_host_us, 2),
+        "median_host_overhead_us": round(med_host_us, 2) if med_host_us is not None else None,
         "projection_hv_self": proj_hvs,
     }
 
@@ -2156,7 +2183,7 @@ def cmd_certify(args: argparse.Namespace) -> int:
         _stop_cuda_worker()
 
     ok_entries = [e for e in entries if e.status == "OK"]
-    hull_idx = pareto_frontier_indices([e.moments.mean for e in ok_entries])
+    hull_idx = _entry_frontier(ok_entries)
     hull_ids = tuple(ok_entries[i].program_id for i in hull_idx)
     summary = _summarize_certificate(entries, args.cluster_ranks)
     if isinstance(live_fabric_data, dict):
@@ -2545,7 +2572,7 @@ def cmd_fleet(args: argparse.Namespace) -> int:
                         f"  [OK]   {cert.pool:5s} {cert.host_id:15s} sku={cert.node_sku:13s} "
                         f"ok={s['ok_programs']}/{s['total_programs']} TP={s['max_realized_world_size']}/{s['available_cluster_ranks']} "
                         f"peak={s['peak_tflops']:.2f}TF(>=20dB:{s.get('peak_tflops_snr20', 0):.1f}TF,{s['peak_pct_bf16_roof']:.0f}%BF16) "
-                        f"medBWu={s['median_bw_util']:.3f} host={s['median_host_overhead_us']:.0f}us hull={len(cert.hull_program_ids)} dom={cert.domain_spec_hash[:12]}"
+                        f"medBWu={s['median_bw_util']:.3f} host={s['median_host_overhead_us']}us hull={len(cert.hull_program_ids)} dom={cert.domain_spec_hash[:12]}"
                     )
         # Mandatory live multi-node / multi-GPU Point-3 distributed suite (packed_tree_allreduce + s_r=0 switch relay + ragged v-collectives)
         from mesh_pareto_dist import run_live_distributed_suite, run_live_metal_tp_suite
@@ -2609,7 +2636,7 @@ def cmd_fleet(args: argparse.Namespace) -> int:
             for host_cert in pool_certs if tp_entries else (anchor,):
                 entries = tuple(tp_by_id.get(e.program_id, e) for e in host_cert.entries) + tuple(other_dist_entries)
                 ok = [e for e in entries if e.status == "OK"]
-                frontier = pareto_frontier_indices([e.moments.mean for e in ok]) if ok else ()
+                frontier = _entry_frontier(ok) if ok else ()
                 certs[certs.index(host_cert)] = replace(
                     host_cert, entries=entries, hull_program_ids=tuple(ok[i].program_id for i in frontier),
                     summary=_summarize_certificate(
@@ -2729,7 +2756,7 @@ def cmd_ood_sweep(args: argparse.Namespace) -> int:
             all_entries.extend(sc.entries)
         all_entries.sort(key=lambda e: e.program_id)
         ok_entries = [e for e in all_entries if e.status == "OK"]
-        hull_ids = tuple(ok_entries[i].program_id for i in pareto_frontier_indices([e.moments.mean for e in ok_entries]))
+        hull_ids = tuple(ok_entries[i].program_id for i in _entry_frontier(ok_entries))
         agg_summary = _summarize_certificate(all_entries, shard_certs[0].available_cluster_ranks)
         agg_summary["shard_hosts"] = [sc.host_id for sc in shard_certs]
         agg_host = f"{shard_certs[0].host_id}..{shard_certs[-1].host_id}({len(shard_certs)}x)"
@@ -2853,7 +2880,7 @@ def cmd_history(args: argparse.Namespace) -> int:
             f"{c.timestamp_utc:20s} {c.git_sha[:8] + ('*' if c.git_dirty else ' '):9s} "
             f"{c.pool:7s} {c.host_id:22s} {c.node_sku:13s} {ok_s:7s} {tp_s:5s} "
             f"{float(s.get('peak_tflops', 0.0)):8.2f} {s20_tf:8.2f} {float(s.get('peak_pct_bf16_roof', 0.0)):5.1f}% "
-            f"{float(s.get('median_bw_util', 0.0)):7.3f} {float(s.get('median_host_overhead_us', 0.0)):7.1f} "
+            f"{float(s.get('median_bw_util', 0.0)):7.3f} {float(s['median_host_overhead_us']) if s.get('median_host_overhead_us') is not None else math.nan:7.1f} "
             f"{float(hv):7.4f} {c.domain_spec_hash[:12]:12s}"
         )
     return 0

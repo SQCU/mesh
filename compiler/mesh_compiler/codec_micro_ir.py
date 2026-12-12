@@ -461,7 +461,7 @@ class _LowerBuilder:
             rb = f"{pfx}{'scale' if scale_k else 'rscale'}"
             rv, dv, sv = self.next_ssa("mr_bits"), self.next_ssa("mr_deq"), self.next_ssa("mr_sc")
             self.add_input(BufferSpec(dn, "i8", "payload", 64, row_pack_stride=cp))
-            self.add_input(BufferSpec(rb, "f32", "scale" if scale_k else "row_scale", 4))
+            self.add_input(BufferSpec(rb, "f32", "scale" if scale_k else "row_scale", 4 * (1 + int(expr.unsigned_intra_block and not residual_block_k))))
             scale = ScaleApplyOp(sv, dv, rb, "f32", scale_k) if scale_k else ScaleApplyOp(sv, dv, None, "none", 64, rb, "row_f32")
             self.ops.extend([
                 LoadBitsOp(rv, dn, 8, "byte", 64, signed=True, stratum=pfx.rstrip("_")),
@@ -619,7 +619,7 @@ class _LowerBuilder:
             scale_k = residual_block_k or (INT8_SCALE_LAYOUTS[expr.scale_fmt][0] if expr.scale_fmt == ScaleFmt.BLK64_FP32 else 0)
             rsb = f"{pfx}{'scale' if scale_k else 'rscale'}"
             self.add_output(BufferSpec(ob, "i8", "output", 64, read_only=False))
-            self.add_output(BufferSpec(rsb, "f32", "scale" if scale_k else "row_scale", 4, read_only=False))
+            self.add_output(BufferSpec(rsb, "f32", "scale" if scale_k else "row_scale", 4 * (1 + int(expr.unsigned_intra_block and not residual_block_k)), read_only=False))
             self.ops.append(RadixPackOp(ro, src, ob, rsb, int(expr.row_pack), int(expr.col_pack), int(expr.base_a), int(expr.base_w), int(expr.q_a_max), int(expr.q_w_max), int(expr.k_window), scale_fmt="f32", hw_w_bits=8, base_scale_buf=base_scale_buf, scale_block_k=scale_k))
             return ro
         if isinstance(expr, OrthoWrap):
