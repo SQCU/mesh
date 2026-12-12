@@ -17,7 +17,7 @@ import math
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-CERT_SCHEMA_VERSION = 2
+CERT_SCHEMA_VERSION = 3
 
 DEFAULT_AXES: tuple[str, ...] = (
     "gpu_lat_per_item_us",  # minimize: true GPU silicon latency / M (us/item)
@@ -31,7 +31,7 @@ DEFAULT_AXES: tuple[str, ...] = (
     "effective_bpe",        # minimize: realized average weight+act storage bits/elem
     "dispatch_count",       # minimize: exact GPU kernel dispatches (catches disguised interior seams)
     "compile_ms",           # minimize: compile + lower + JIT/metallib build time (ms)
-    "distortion_mse",       # minimize: 10^(-snr_db / 10) (0 for exact FP32)
+    "distortion_mse",       # minimize: 10^(-snr_db / 10) (0 for exact agreement)
 )
 
 TRADEOFF_PROJECTIONS: dict[str, tuple[str, ...]] = {
@@ -106,7 +106,8 @@ class KVectorMoments:
         for s in samples:
             if len(s) != k:
                 raise ValueError(f"Sample dim {len(s)} != axes dim {k}")
-        mu = [sum(float(s[j]) for s in samples) / float(n) for j in range(k)]
+        mu = [float(samples[0][j]) if all(s[j] == samples[0][j] for s in samples)
+              else math.fsum(float(s[j]) for s in samples) / n for j in range(k)]
         if n == 1:
             cov = [[0.0 if math.isfinite(a) and math.isfinite(b) else math.nan for b in mu] for a in mu]
         else:
@@ -156,8 +157,8 @@ class KVectorMoments:
         return {
             "axes": list(self.axes),
             "available_axes": list(self.available_axes),
-            "mean": [round(x, 8) if math.isfinite(x) else None for x in self.mean],
-            "cov": [[float(f"{v:.8g}") if math.isfinite(v) else None for v in row] for row in self.cov],
+            "mean": [x if math.isfinite(x) else None for x in self.mean],
+            "cov": [[v if math.isfinite(v) else None for v in row] for row in self.cov],
             "n_trials": self.n_trials,
         }
 
@@ -378,11 +379,21 @@ class ProgramCertEntry:
     hw_utilization_frac: float
     dispatch_count: int
     transient_bytes: int
-    realized_snr_db: float
+    realized_snr_db: float | None
     moments: KVectorMoments
     status: str = "OK"
     error: str = ""
     extra: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def snr_value(self) -> float:
+        if self.realized_snr_db is None:
+            return math.inf if self.extra.get("distortion_mse") == 0 else -math.inf
+        return self.realized_snr_db
+
+    @property
+    def budget_satisfied(self) -> bool | None:
+        return self.extra.get("budget_satisfied")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -397,7 +408,11 @@ class ProgramCertEntry:
             "hw_utilization_frac": round(self.hw_utilization_frac, 4),
             "dispatch_count": self.dispatch_count,
             "transient_bytes": self.transient_bytes,
-            "realized_snr_db": round(self.realized_snr_db, 4),
+            "realized_snr_db": self.realized_snr_db,
+            "distortion_mse": self.extra.get("distortion_mse"),
+            "budget_satisfied": self.budget_satisfied,
+            "certified_rel_rmse_bound": self.extra.get("certified_rel_rmse_bound"),
+            "requested_max_rel_rmse": self.extra.get("requested_max_rel_rmse"),
             "moments": self.moments.to_dict(),
             "status": self.status,
             "error": self.error,
@@ -426,11 +441,13 @@ class ProgramCertEntry:
             hw_utilization_frac=float(d["hw_utilization_frac"]),
             dispatch_count=int(d["dispatch_count"]),
             transient_bytes=int(d["transient_bytes"]),
-            realized_snr_db=float(d["realized_snr_db"]),
+            realized_snr_db=None if d["realized_snr_db"] is None else float(d["realized_snr_db"]),
             moments=KVectorMoments.from_dict(raw),
             status=str(d.get("status", "OK")),
             error=str(d.get("error", "")),
-            extra=dict(d.get("extra") or {}),
+            extra={**(d.get("extra") or {}), **{key: d[key] for key in (
+                "budget_satisfied", "certified_rel_rmse_bound", "requested_max_rel_rmse", "distortion_mse"
+            ) if key in d}},
         )
 
 
@@ -476,7 +493,7 @@ class ParetoCertificate:
             "hull_program_ids": list(self.hull_program_ids),
             "summary": self.summary,
         }
-        return json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        return json.dumps(payload, allow_nan=False, sort_keys=True, separators=(",", ":"))
 
     @classmethod
     def from_json_line(cls, line: str) -> ParetoCertificate:
@@ -532,6 +549,7 @@ class CertificateDiffReport:
     failed_program_ids: tuple[str, ...]
     newly_failed_program_ids: tuple[str, ...]
     fixed_program_ids: tuple[str, ...]
+    budget_misses: tuple[str, ...]
     underutilized_tp_ids: tuple[str, ...]
     fiber_verdicts: dict[str, int]
     regressed_witnesses: tuple[dict[str, Any], ...]
@@ -564,6 +582,7 @@ def compare_certificates(
     failed = tuple(sorted(e.program_id for e in cert_new.entries if e.status != "OK"))
     newly_failed = tuple(sorted(failed_new_set - failed_old_set))
     fixed_ids = tuple(sorted(failed_old_set - failed_new_set))
+    budget_misses = tuple(sorted(e.program_id for e in cert_new.entries if e.budget_satisfied is False))
     underutil = tuple(
         sorted(
             e.program_id
@@ -587,7 +606,9 @@ def compare_certificates(
     reg_wits: list[dict[str, Any]] = []
     imp_wits: list[dict[str, Any]] = []
     def same_compile_protocol(en, eo):
-        return bool(en.extra.get("warm_compile_trials_ms")) == bool(eo.extra.get("warm_compile_trials_ms"))
+        def warm(e):
+            return e.extra.get("warm_compile_ms") is not None or bool(e.extra.get("warm_compile_trials_ms"))
+        return warm(en) == warm(eo)
 
     for pid in sorted(set(old_comp) & set(new_comp)):
         en, eo = new_comp[pid], old_comp[pid]
@@ -621,8 +642,8 @@ def compare_certificates(
             })
 
     proj_metrics: dict[str, dict[str, float]] = {}
-    ok_new = [e for e in new_comp.values() if e.status == "OK"]
-    ok_old = [e for e in old_comp.values() if e.status == "OK"]
+    ok_new = [e for e in new_comp.values() if e.status == "OK" and e.budget_satisfied is not False]
+    ok_old = [e for e in old_comp.values() if e.status == "OK" and e.budget_satisfied is not False]
     compile_protocol_changed = any(not same_compile_protocol(en, old_comp[pid]) for pid, en in new_comp.items()
                                    if pid in old_comp and en.status == old_comp[pid].status == "OK")
     for pname, paxes in TRADEOFF_PROJECTIONS.items():
@@ -657,8 +678,8 @@ def compare_certificates(
         }
 
     # Realistic-SNR (>= 20 dB) projection so low-SNR ternary peaks cannot mask realistic-SNR regressions
-    ok_n_snr = [e for e in ok_new if e.realized_snr_db >= REALISTIC_SNR_MIN_DB and e.moments.covers(REALISTIC_SNR_AXES)]
-    ok_o_snr = [e for e in ok_old if e.realized_snr_db >= REALISTIC_SNR_MIN_DB and e.moments.covers(REALISTIC_SNR_AXES)]
+    ok_n_snr = [e for e in ok_new if e.snr_value >= REALISTIC_SNR_MIN_DB and e.moments.covers(REALISTIC_SNR_AXES)]
+    ok_o_snr = [e for e in ok_old if e.snr_value >= REALISTIC_SNR_MIN_DB and e.moments.covers(REALISTIC_SNR_AXES)]
     pts_ns = [e.moments.project(REALISTIC_SNR_AXES).mean for e in ok_n_snr]
     pts_os = [e.moments.project(REALISTIC_SNR_AXES).mean for e in ok_o_snr]
     fns = [pts_ns[i] for i in pareto_frontier_indices(pts_ns)]
@@ -687,7 +708,7 @@ def compare_certificates(
     is_self_diff = (cert_new.git_sha == cert_old.git_sha) and (cert_new.timestamp_utc == cert_old.timestamp_utc)
     if not domain_match:
         overall = "DOMAIN_MISMATCH"
-    elif missing or newly_failed or not ok_new or (is_self_diff and failed):
+    elif budget_misses or missing or newly_failed or not ok_new or (is_self_diff and failed):
         overall = "INCOMPLETE"
     elif (
         reg_wits
@@ -712,6 +733,7 @@ def compare_certificates(
         failed_program_ids=failed,
         newly_failed_program_ids=newly_failed,
         fixed_program_ids=fixed_ids,
+        budget_misses=budget_misses,
         underutilized_tp_ids=underutil,
         fiber_verdicts=counts,
         regressed_witnesses=tuple(reg_wits),

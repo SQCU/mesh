@@ -63,7 +63,7 @@ from mesh_pareto_stats import (  # noqa: E402
     pareto_frontier_indices,
 )
 
-DOMAIN_SPEC_VERSION = 9
+DOMAIN_SPEC_VERSION = 10
 DEFAULT_ROLLING_SEED = 0x20261208
 DEFAULT_LEDGER_REL = Path("etc/pareto-certificates/ledger.jsonl")
 REMOTE_STAGE_REL = "mesh-pareto-stage"
@@ -380,6 +380,16 @@ def generate_certified_domain(
                 max_rel_rmse=0.001995 if codec == "auto" else None,
             ))
 
+    cohorts = {}
+    for index, spec in enumerate(ref_specs):
+        if spec.topology == "tp_linear":
+            continue
+        key = (spec.topology, spec.m, spec.d_in, spec.d_out, spec.d_hidden, spec.depth,
+               spec.outlier_channels, spec.outlier_energy_fraction)
+        offset = cohorts.setdefault(key, spec.input_seed_offset if spec.input_seed_offset is not None
+                                    else _program_seed_offset(index))
+        ref_specs[index] = replace(spec, input_seed_offset=offset)
+
     rolling_specs = sample_random_dag_specs("rand", rolling_seed, n_rolling)
     fresh_specs = sample_random_dag_specs("fresh", fresh_seed, n_fresh) if (fresh_seed and n_fresh > 0) else []
 
@@ -515,26 +525,13 @@ def _ew_code_for_act(act: str) -> int:
     }[act.lower()]
 
 
-def _apply_act_f32(t: Any, act: str) -> Any:
-    import torch.nn.functional as F
-
-    k = act.lower()
-    if k == "silu":
-        return F.silu(t)
-    if k == "gelu":
-        return F.gelu(t, approximate="tanh")
-    if k == "relu":
-        return F.relu(t)
-    raise ValueError(f"Unknown activation {act!r}")
-
-
-def _build_ir_and_reference(
+def _build_ir(
     spec: ProgramSpec,
     *,
     seed_offset: int,
     tp_shard: tuple[int, int] | None = None,
-) -> tuple[Any, dict[str, Any], dict[str, Any], Any, dict[str, Any], list[str], list[str], float, float, dict[str, Any]]:
-    """Construct (MeshIRGraph, weight_codecs, param_tensors_cpu, x_cpu, ref_outputs, output_names, pin_bf16_edges, total_flops, weight_bytes, build_meta)."""
+) -> tuple[Any, dict[str, Any], dict[str, Any], Any, list[str], list[str], float, float, dict[str, Any]]:
+    """Construct (MeshIRGraph, weight_codecs, param_tensors_cpu, x_cpu, output_names, pin_bf16_edges, total_flops, weight_bytes, build_meta)."""
     import torch
     import mesh_compiler.abi_schema as abi
     import mesh_compiler.algebra as alg
@@ -547,7 +544,6 @@ def _build_ir_and_reference(
     wcodecs: dict[str, Any] = {}
     params: dict[str, Any] = {}
     output_names: list[str] = ["y"]
-    ref_outputs: dict[str, Any] = {}
     build_meta: dict[str, Any] = {}
     pin_edges: list[str] = ["x", "y"]
     total_flops = 0.0
@@ -671,12 +667,12 @@ def _build_ir_and_reference(
         if spec.topology in ("linear", "tp_linear"):
             x = _mk_x(M, D_in)
             w0 = _mk_w(D_out, D_in)
-            ref = x.float() @ w0.float().T
             if channel_scale is not None:
                 mask = order[:spec.outlier_channels]
                 build_meta["activation_outlier_energy_fraction"] = float(x[:, mask].float().square().sum() / x.float().square().sum())
                 build_meta["weight_outlier_energy_fraction"] = float(w0[:, mask].float().square().sum() / w0.float().square().sum())
             if tp_shard is not None:
+                build_meta["global_operands"] = (x, w0)
                 start_k, local_k = tp_shard
                 x = x[:, start_k : start_k + local_k].contiguous()
                 w0 = w0[:, start_k : start_k + local_k].contiguous()
@@ -688,7 +684,6 @@ def _build_ir_and_reference(
             x = _mk_x(M, D_in)
             _add_val("x", (M, D_in))
             cur_nm = "x"
-            cur_ref = x.float()
             cur_k = D_in
             for i in range(spec.depth):
                 is_last = i == spec.depth - 1
@@ -698,10 +693,8 @@ def _build_ir_and_reference(
                 _add_lin(f"lin{i}", cur_nm, f"w{i}", out_nm, M, n_i, cur_k, spec.codecs[i % len(spec.codecs)], w_i)
                 if not is_last and spec.pin_interior_bf16:
                     pin_edges.append(out_nm)
-                cur_ref = cur_ref @ w_i.float().T
                 cur_nm = out_nm
                 cur_k = n_i
-            ref = cur_ref
 
         elif spec.topology == "rms_linear":
             x = _mk_x(M, D_in)
@@ -712,9 +705,6 @@ def _build_ir_and_reference(
             if spec.pin_interior_bf16:
                 pin_edges.append("xn")
             _add_lin("lin0", "xn", "w0", "y", M, D_out, D_in, spec.codecs[0], w0)
-            xf = x.float()
-            xn_r = xf * torch.rsqrt((xf * xf).mean(dim=-1, keepdim=True) + 1e-6) * g0.float()
-            ref = xn_r @ w0.float().T
 
         elif spec.topology in ("swiglu_mlp", "gated_branch"):
             x = _mk_x(M, D_in)
@@ -729,10 +719,6 @@ def _build_ir_and_reference(
             _add_lin("down_proj", "hm", "wd", "y", M, D_out, D_hid, spec.codecs[2 % len(spec.codecs)], wd)
             if spec.pin_interior_bf16:
                 pin_edges.extend(("hg", "hu", "ha", "hm"))
-            xf = x.float()
-            hg_r = xf @ wg.float().T
-            hu_r = xf @ wu.float().T
-            ref = (_apply_act_f32(hg_r, spec.activation) * hu_r) @ wd.float().T
 
         elif spec.topology == "res_diamond":
             x = _mk_x(M, D_in)
@@ -745,8 +731,6 @@ def _build_ir_and_reference(
             _add_ew("add0", nir.MG_EW_ADD, ["x", "h1"], "y", (M, D_in))
             if spec.pin_interior_bf16:
                 pin_edges.extend(("h0", "ha", "h1"))
-            xf = x.float()
-            ref = xf + (_apply_act_f32(xf @ w0.float().T, spec.activation) @ w1.float().T)
 
         elif spec.topology == "norm_lin_chain":
             x = _mk_x(M, D_in)
@@ -760,9 +744,6 @@ def _build_ir_and_reference(
             _add_lin("lin1", "ha", "w1", "y", M, D_out, D_hid, spec.codecs[1 % len(spec.codecs)], w1)
             if spec.pin_interior_bf16:
                 pin_edges.extend(("xn", "h0", "ha"))
-            xf = x.float()
-            xn_r = xf * torch.rsqrt((xf * xf).mean(dim=-1, keepdim=True) + 1e-6) * g0.float()
-            ref = _apply_act_f32(xn_r @ w0.float().T, spec.activation) @ w1.float().T
 
         elif spec.topology == "slice_linear":
             k_sub = D_hid
@@ -782,7 +763,6 @@ def _build_ir_and_reference(
                 )
             )
             _add_lin("lin0", "xs", "w0", "y", M, D_out, k_sub, spec.codecs[0], w0)
-            ref = x[:, 64 : 64 + k_sub].float() @ w0.float().T
 
         elif spec.topology == "transpose_linear":
             x = _mk_x(D_in, M)
@@ -801,7 +781,6 @@ def _build_ir_and_reference(
                 )
             )
             _add_lin("lin0", "xt", "w0", "y", M, D_out, D_in, spec.codecs[0], w0)
-            ref = x.transpose(0, 1).contiguous().float() @ w0.float().T
 
         elif spec.topology == "shared_w_dual":
             x = _mk_x(M, D_in)
@@ -838,7 +817,6 @@ def _build_ir_and_reference(
             _add_ew("add0", nir.MG_EW_ADD, ["y_id", "y_had"], "y", (M, D_out))
             total_flops += 4.0 * float(M) * float(D_out) * float(D_in)
             weight_bytes += float(D_out) * float(D_in) * ((_codec_bpe(c_id) + _codec_bpe(c_had)) / 8.0)
-            ref = 2.0 * (x.float() @ w0.float().T)
 
         elif spec.topology == "egraph_ortho_bypass":
             x = _mk_x(M, D_in)
@@ -871,23 +849,9 @@ def _build_ir_and_reference(
                 )
             )
             _add_lin("lin1", "h2", "w1", "y", M, D_out, D_hid, spec.codecs[1 % len(spec.codecs)], w1)
-            ref = (x.float() @ w0.float().T) @ w1.float().T
 
         elif spec.topology in ("ad_linear_bwd", "ad_gate_up_bwd"):
-            from mesh_compiler.codec_algebra import RAD_FWHT64_BASIS
             from mesh_compiler.tile_graph_ad import differentiate_mesh_ir_graph
-
-            def _apply_rad_fwht64(t_in: Any) -> Any:
-                mask = int(RAD_FWHT64_BASIS.rad_sign_mask)
-                signs = torch.tensor([-1.0 if ((mask >> i) & 1) else 1.0 for i in range(64)], dtype=torch.float32)
-                x0 = t_in.reshape(-1, 64).float() * signs
-                h = 1
-                while h < 64:
-                    x0 = x0.reshape(-1, 64 // (2 * h), 2, h)
-                    a_h, b_h = x0[:, :, 0, :], x0[:, :, 1, :]
-                    x0 = torch.stack([a_h + b_h, a_h - b_h], dim=2).reshape(-1, 64)
-                    h *= 2
-                return (x0 * (64.0 ** -0.5)).reshape(t_in.shape)
 
             x = _mk_x(M, D_in)
             if spec.topology == "ad_linear_bwd":
@@ -925,14 +889,9 @@ def _build_ir_and_reference(
                 pin_edges = ["x", gx_nm] if use_had else ["x", gx_nm, gw_nm]
                 total_flops += 6.0 * float(M) * float(D_out) * float(D_in)
                 weight_bytes += float(D_out) * float(D_in) * (_codec_bpe(c0) / 8.0)
-                xf, wf = x.float(), w0.float()
-                yf = xf @ wf.T
-                dw_ref = yf.T @ xf
-                ref_outputs = {gx_nm: (yf @ wf), gw_nm: (_apply_rad_fwht64(dw_ref) if use_had else dw_ref)}
                 build_meta["remat_checkpoint_count"] = int(ad_res.remat_node_count)
                 build_meta["ad_grad_names"] = [gx_nm, gw_nm]
                 build_meta["ad_dw_native_hadamard"] = bool(use_had)
-                ref = ref_outputs[gx_nm]
             else:
                 wg = _mk_w(D_out, D_in)
                 wu = _mk_w(D_out, D_in)
@@ -975,29 +934,15 @@ def _build_ir_and_reference(
                 pin_edges = ["x", gx_nm] if use_had else ["x", gx_nm, gwg_nm, gwu_nm]
                 total_flops += 12.0 * float(M) * float(D_out) * float(D_in)
                 weight_bytes += float(D_out) * float(D_in) * ((_codec_bpe(cg) + _codec_bpe(cu)) / 8.0)
-                xf_t = x.float().detach().requires_grad_(True)
-                wg_t = wg.float().detach().requires_grad_(True)
-                wu_t = wu.float().detach().requires_grad_(True)
-                yf_t = _apply_act_f32(xf_t @ wg_t.T, spec.activation) * (xf_t @ wu_t.T)
-                (0.5 * (yf_t * yf_t).sum()).backward()
-                assert xf_t.grad is not None and wg_t.grad is not None and wu_t.grad is not None
-                ref_outputs = {
-                    gx_nm: xf_t.grad.detach(),
-                    gwg_nm: (_apply_rad_fwht64(wg_t.grad.detach()) if use_had else wg_t.grad.detach()),
-                    gwu_nm: (_apply_rad_fwht64(wu_t.grad.detach()) if use_had else wu_t.grad.detach()),
-                }
                 build_meta["remat_checkpoint_count"] = int(ad_res.remat_node_count)
                 build_meta["ad_grad_names"] = [gx_nm, gwg_nm, gwu_nm]
                 build_meta["ad_dw_native_hadamard"] = bool(use_had)
-                ref = ref_outputs[gx_nm]
 
         else:
             raise ValueError(f"Unsupported topology {spec.topology!r}")
 
-    if not ref_outputs:
-        ref_outputs = {"y": ref}
     ir_graph = nir.MeshIRGraph(nodes=nodes, values=values)
-    return ir_graph, wcodecs, params, x, ref_outputs, output_names, pin_edges, total_flops, weight_bytes, build_meta
+    return ir_graph, wcodecs, params, x, output_names, pin_edges, total_flops, weight_bytes, build_meta
 
 
 def _build_metal_tp_shard(
@@ -1007,7 +952,7 @@ def _build_metal_tp_shard(
     from mesh_compiler.codec_algebra import ATOM_WIRE_BF16
     from mesh_compiler.graph_lowering_dp import PhysicalEdgeRepr, compile_to_solved_tile_graph
 
-    ir, codecs, params, x, refs, outputs, pins, *_ = _build_ir_and_reference(
+    ir, codecs, params, x, outputs, pins, _, _, meta = _build_ir(
         spec, seed_offset=13, tp_shard=(start_k, local_k),
     )
     bf16 = PhysicalEdgeRepr(basis=IdentityBasis(), gauge=UnitGauge(), codec=ATOM_WIRE_BF16)
@@ -1015,7 +960,7 @@ def _build_metal_tp_shard(
         ir, node, input_names=["x"], output_names=outputs,
         pinned_edge_states=dict.fromkeys(pins, bf16), weight_codecs=codecs,
     )
-    return solved, params, x, refs["y"]
+    return solved, params, x, meta["global_operands"]
 
 
 def _unavailable_tp_entry(spec: ProgramSpec, available_ranks: int, reason: str) -> ProgramCertEntry:
@@ -1023,9 +968,9 @@ def _unavailable_tp_entry(spec: ProgramSpec, available_ranks: int, reason: str) 
     return ProgramCertEntry(
         spec.program_id, spec.is_reference, spec.topology,
         (spec.m, spec.d_in, spec.d_out, spec.d_hidden), spec.codecs,
-        spec.world_size, available_ranks, 0, 0.0, 0, 0, -100.0,
+        spec.world_size, available_ranks, 0, 0.0, 0, 0, None,
         KVectorMoments(DEFAULT_AXES, zero, (zero,) * len(zero), 0),
-        status="UNAVAILABLE", error=reason,
+        status="ERROR", error=reason,
         extra={"live_multi_gpu_ranks": 0, "live_dist_executed": False},
     )
 
@@ -1389,21 +1334,6 @@ def _peak_bf16_tflops(node: Any) -> float:
     return max(1.0, float(getattr(node, "alu_f32_tflops", 16.0)) * 2.0)
 
 
-def _compute_snr_db(y_cpu: Any, ref_f32: Any) -> float:
-    import torch
-    from mesh_compiler.eager_guard import allow_compiler_frontend
-
-    with allow_compiler_frontend("mesh_pareto_snr"):
-        yf = y_cpu.detach().cpu().float().reshape_as(ref_f32)
-        if bool(torch.isnan(yf).any()) or bool(torch.isinf(yf).any()):
-            return -60.0
-        mse = float(((yf - ref_f32) ** 2).mean().item())
-        sig = float((ref_f32 ** 2).mean().item())
-        if mse <= 1e-18:
-            return 60.0
-        return max(-60.0, min(60.0, 10.0 * math.log10(max(sig, 1e-12) / mse)))
-
-
 def _launch_sm120_direct_cufuncs(
     exe: Any,
     x_dev: Any,
@@ -1533,7 +1463,6 @@ def _certify_single_program(
     from mesh_compiler.basis_gauge_types import IdentityBasis, UnitGauge
     from mesh_compiler.eager_guard import allow_compiler_frontend
     from mesh_compiler.tile_monoid_ir import LoweringISA
-    from mesh_compiler.abi_schema import MG_DTYPE_BF16
 
     EdgeStateCls = getattr(_dp, "PhysicalEdgeRepr", None) or getattr(_dp, "EdgeReprState")
     compile_to_solved_tile_graph = _dp.compile_to_solved_tile_graph
@@ -1548,7 +1477,7 @@ def _certify_single_program(
 
     solved_codec_labels: dict[str, str] = {}
     try:
-        ir_graph, wcodecs, params_cpu, x_cpu, ref_outputs, output_names, pin_edges, local_flops, local_wbytes, build_meta = _build_ir_and_reference(
+        ir_graph, wcodecs, params_cpu, x_cpu, output_names, pin_edges, local_flops, local_wbytes, build_meta = _build_ir(
             spec, seed_offset=13 if spec.topology == "tp_linear" else seed_offset
         )
         state_bf16 = EdgeStateCls(basis=IdentityBasis(), gauge=UnitGauge(), codec=ca.ATOM_WIRE_BF16)
@@ -1567,22 +1496,30 @@ def _certify_single_program(
 
             operands = {"x": x_cpu, **params_cpu}
             moments_by_node = {}
+            refined_edges = None
             with allow_compiler_frontend("mesh_pareto_measure_contraction"):
                 for contraction in ir_graph.nodes:
                     if not isinstance(contraction.op, ContractOp):
                         continue
                     a_edge, w_edge = contraction.inputs[:2]
-                    out_edge, = contraction.outputs
+                    if a_edge not in operands or w_edge not in operands:
+                        from mesh_compiler.dyadic_refinement import execute_dyadic, U
+                        if refined_edges is None:
+                            refined_edges = execute_dyadic(ir_graph, operands)
+                        for edge in (a_edge, w_edge):
+                            if edge not in operands:
+                                operands[edge] = refined_edges[edge].q.to(torch.bfloat16) / U
                     a, w = operands[a_edge], operands[w_edge]
-                    y = ref_outputs.get(out_edge)
-                    if y is None:
-                        y = a.float() @ w.float().T
-                    operands[out_edge] = y.bfloat16() if ir_graph.values[out_edge].mg_dtype == MG_DTYPE_BF16 else y
+                    if contraction.op.trans_a:
+                        a = a.T.contiguous()
+                    if not contraction.op.trans_b:
+                        w = w.T.contiguous()
                     moments_by_node[contraction.attrs["node_id"]] = measure_nax_contraction_moments(a, w, node)
             ir_graph = ir_graph.derive(metadata={**ir_graph.metadata, "contraction_moments": moments_by_node})
 
-        calibration_ms = (time.perf_counter() - t_compile_0) * 1e3
-        t_compile_0 = time.perf_counter()
+            calibration_ms = (time.perf_counter() - t_compile_0) * 1e3
+        else:
+            calibration_ms = 0.0
 
         def solve(graph):
             return compile_to_solved_tile_graph(
@@ -1610,14 +1547,25 @@ def _certify_single_program(
             if synth_wb > 0.0:
                 local_wbytes = synth_wb
 
-        compute_solved, compute_params, compute_x, compute_ref_outputs, compute_output_names = solved, params_cpu, x_cpu, ref_outputs, output_names
+        compute_solved, compute_params, compute_x, compute_output_names = solved, params_cpu, x_cpu, output_names
+        witness = None
+        refinement_ms = 0.0
 
-        def _eval_outputs_snr(out_val: Any) -> tuple[float, dict[str, float]]:
-            outs_seq = list(out_val) if (len(compute_output_names) > 1 and isinstance(out_val, (tuple, list))) else [out_val]
-            if len(outs_seq) != len(compute_output_names):
-                return -100.0, {}
-            per_nm = {nm: _compute_snr_db(yt, compute_ref_outputs[nm]) for nm, yt in zip(compute_output_names, outs_seq)}
-            return (min(per_nm.values()) if per_nm else -100.0), per_nm
+        def evaluate(out_val):
+            nonlocal witness, refinement_ms
+            start_refine = time.perf_counter()
+            from mesh_compiler.dyadic_refinement import compare, refine
+            outputs = out_val if isinstance(out_val, (tuple, list)) else [out_val]
+            with allow_compiler_frontend("mesh_pareto_refine"):
+                if witness is None:
+                    witness = refine(compute_solved, compute_x, compute_params, output_names,
+                                     build_meta.get("ad_dw_native_hadamard", False))
+                result = {nm: compare(t, witness[nm]) for nm, t in zip(output_names, outputs, strict=True)}
+                refinement_ms += (time.perf_counter() - start_refine) * 1e3
+                return result
+
+        def worst_snr(scores):
+            return max(scores.values(), key=lambda s: s["distortion_mse"])["snr_db"]
 
         trial_gpu_us: list[float | None] = []
         trial_wall_us: list[float] = []
@@ -1628,8 +1576,6 @@ def _certify_single_program(
         dispatch_count = 0
         transient_bytes = 0
         kernel_names: list[str] = []
-        snr_db = 0.0
-        per_out_snr_db: dict[str, float] = {}
         compile_trials_ms = []
         compile_ms = 0.0
 
@@ -1665,13 +1611,13 @@ def _certify_single_program(
                     w_iters += 1
                 return out
 
-            def sample_ordinary_metal_wall(graph: Any) -> float:
-                ordinary_snr, _ = _eval_outputs_snr(warm_metal_graph(graph))
+            def sample_ordinary_metal_wall(graph: Any) -> float | None:
+                warm_metal_graph(graph)
                 for _ in range(n_trials):
                     t0 = time.perf_counter()
-                    graph.run(compute_x)
+                    output = graph.run(compute_x)
                     ordinary_wall_us.append((time.perf_counter() - t0) * 1e6)
-                return ordinary_snr
+                return worst_snr(evaluate(output))
 
             exe = build_metal_graph(sample_icb_counters=True)
             cold_compile_ms = (time.perf_counter() - t_compile_0) * 1e3
@@ -1688,16 +1634,17 @@ def _certify_single_program(
                 dispatch_count = int(exe.dispatch_count)
                 transient_bytes = int(getattr(exe, "arena_bytes", getattr(exe, "_arena_bytes", 0)) or 0)
                 kernel_names = [str(k) for k in getattr(exe, "kernel_names", ())]
-                snr_db, per_out_snr_db = _eval_outputs_snr(warm_metal_graph(exe))
+                warm_metal_graph(exe)
                 sampled_icb = (
                     exe.active_transport is ExecutionTransport.PERSISTENT_ICB
                     and exe._native_lib.mesh_metal_graph_uses_gpu_counters(exe._native_graph)
                 )
                 for _ in range(n_trials):
-                    _, g_us, w_us, source = _metal_run_timed_gpu_and_wall(exe, compute_x)
+                    output, g_us, w_us, source = _metal_run_timed_gpu_and_wall(exe, compute_x)
                     trial_gpu_us.append(g_us)
                     trial_wall_us.append(w_us)
                     timing_sources.append(source)
+                scores = evaluate(output)
                 if exe.active_transport is ExecutionTransport.DIRECT_CB or "command_buffer" in timing_sources:
                     ordinary_snr_db = sample_ordinary_metal_wall(exe)
             finally:
@@ -1719,32 +1666,46 @@ def _certify_single_program(
             with allow_compiler_frontend("mesh_pareto_sm120_inputs"):
                 x_d = compute_x.to(device=dev).contiguous()
                 p_d = {k: v.to(device=dev).contiguous() for k, v in compute_params.items()}
-            exe_sm = CompiledSM120MeshGraph(
-                compute_solved, node=node, sample_inputs=[x_d], param_tensors=p_d,
-                input_names=["x"], output_names=compute_output_names,
-            )
-            try:
+
+            def build_cuda(plan):
+                exe_sm = CompiledSM120MeshGraph(
+                    plan, node=node, sample_inputs=[x_d], param_tensors=p_d,
+                    input_names=["x"], output_names=compute_output_names,
+                )
                 try:
-                    exe_sm(x_d)
-                    torch.cuda.synchronize(dev)
-                    stream = torch.cuda.current_stream(dev).cuda_stream
-                    run = lambda n: exe_sm.replay_captured(stream, n_reps=n)
+                    try:
+                        exe_sm(x_d)
+                        torch.cuda.synchronize(dev)
+                        stream = torch.cuda.current_stream(dev).cuda_stream
+                        run = lambda n: exe_sm.replay_captured(stream, n_reps=n)
+                    except Exception:
+                        direct, keepalive = _launch_sm120_direct_cufuncs(exe_sm, x_d, dev)
+
+                        def run(n: int, _buffers=keepalive) -> Any:
+                            for _ in range(n):
+                                output = direct(torch.cuda.current_stream(dev).cuda_stream)
+                            return output
+
+                    return exe_sm, run
                 except Exception:
-                    direct, keepalive = _launch_sm120_direct_cufuncs(exe_sm, x_d, dev)
+                    exe_sm.close()
+                    raise
 
-                    def run(n: int) -> Any:
-                        for _ in range(n):
-                            output = direct(torch.cuda.current_stream(dev).cuda_stream)
-                        return output
-
-                compile_ms = (time.perf_counter() - t_compile_0) * 1e3
+            cold, _cold_run = build_cuda(compute_solved)
+            cold_compile_ms = (time.perf_counter() - t_compile_0) * 1e3
+            cold.close()
+            del cold, _cold_run
+            start = time.perf_counter()
+            compute_solved = solve(ir_graph)
+            exe_sm, run = build_cuda(compute_solved)
+            compile_ms = (time.perf_counter() - start) * 1e3
+            try:
                 dispatch_count = len(getattr(exe_sm, "_cu_func_entries", ()) or getattr(exe_sm, "op_descs", ()))
                 transient_bytes = max(0, sum(getattr(exe_sm, "slot_bytes", ())) - sum(t.numel() * t.element_size() for t in compute_params.values()))
                 kernel_names = [str(getattr(cf, "kernel_name", "")) for cf in getattr(exe_sm, "_cu_func_entries", ())]
                 for _ in range(10):
                     output = run(1)
                 torch.cuda.synchronize(dev)
-                snr_db, per_out_snr_db = _eval_outputs_snr(output)
 
                 ev_start = torch.cuda.Event(enable_timing=True)
                 ev_end = torch.cuda.Event(enable_timing=True)
@@ -1756,22 +1717,23 @@ def _certify_single_program(
                 for _ in range(n_trials):
                     t0 = time.perf_counter()
                     ev_start.record()
-                    run(n_rep)
+                    output = run(n_rep)
                     ev_end.record()
                     torch.cuda.synchronize(dev)
                     trial_wall_us.append((time.perf_counter() - t0) * 1e6 / n_rep)
                     trial_gpu_us.append(ev_start.elapsed_time(ev_end) * 1e3 / n_rep)
                     timing_sources.append("cuda_event")
+                scores = evaluate(output)
 
                 for _ in range(10):
                     output = run(1)
                 torch.cuda.synchronize(dev)
-                ordinary_snr_db, _ = _eval_outputs_snr(output)
                 for _ in range(n_trials):
                     t0 = time.perf_counter()
-                    run(n_rep)
+                    output = run(n_rep)
                     torch.cuda.synchronize(dev)
                     ordinary_wall_us.append((time.perf_counter() - t0) * 1e6 / n_rep)
+                ordinary_snr_db = worst_snr(evaluate(output))
             finally:
                 exe_sm.close()
 
@@ -1781,7 +1743,10 @@ def _certify_single_program(
         eff_bytes = eff_wbytes + float(spec.m * (spec.d_in + spec.d_out) * 2)
         eff_peak_bw_gbs = peak_dram_bw_gbs
         eff_peak_bf16_tf = peak_bf16_tf
-        distortion_mse = 10.0 ** (-snr_db / 10.0)
+        snr_db = worst_snr(scores)
+        per_out_snr_db = {k: v["snr_db"] for k, v in scores.items()}
+        distortion_mse = max(v["distortion_mse"] for v in scores.values())
+        bound = max(v["certified_rel_rmse_bound"] for v in scores.values())
         solved_edge_bytes = 0.0
         solved_edge_elems = 0.0
         split_partial_edges: set[str] = set()
@@ -1868,10 +1833,12 @@ def _certify_single_program(
             "timing_source": timing_sources,
             "pareto_timing_source": "gpu" if have_complete_gpu_timing else "wall_clock",
             "active_transport": active_transport,
-            "compile_ms": round(compile_ms, 2),
-            "input_calibration_ms": calibration_ms,
+            "compile_ms": compile_ms,
+            "calibration_ms": calibration_ms,
+            "cold_synthesis_ms": cold_compile_ms,
+            "warm_compile_ms": compile_ms,
             "warm_compile_trials_ms": compile_trials_ms,
-            "first_compile_ms": cold_compile_ms if not is_sm120 else compile_ms,
+            "first_compile_ms": cold_compile_ms,
             "effective_bpe": round(effective_bpe, 3),
             "total_flops": eff_flops,
             "total_bytes": round(eff_bytes, 1),
@@ -1883,7 +1850,13 @@ def _certify_single_program(
             "kernel_names": kernel_names[:8],
             "solved_codec_label": ", ".join(solved_codec_labels.values()),
             "solved_codec_labels": solved_codec_labels,
-            "snr_db_fp32": snr_db,
+            "snr_db": snr_db, "distortion_mse": distortion_mse,
+            "verification_mode": "same_representation_autobisection",
+            "refinement_ms": refinement_ms,
+            "refinement": scores, "refinement_codec": "dyadic_q50_i128",
+            "requested_max_rel_rmse": spec.max_rel_rmse,
+            "certified_rel_rmse_bound": bound,
+            "budget_satisfied": None if spec.max_rel_rmse is None else bound <= spec.max_rel_rmse,
         }
         if spec.max_rel_rmse is not None:
             extra_payload["max_rel_rmse"] = spec.max_rel_rmse
@@ -1892,7 +1865,7 @@ def _certify_single_program(
             extra_payload["weight_outlier_energy_fraction"] = build_meta["weight_outlier_energy_fraction"]
         if len(per_out_snr_db) > 1 or spec.topology in ("ad_linear_bwd", "ad_gate_up_bwd"):
             extra_payload["per_grad_snr_db"] = per_out_snr_db
-            extra_payload["min_grad_snr_db"] = round(snr_db, 3)
+            extra_payload["min_grad_snr_db"] = snr_db
             extra_payload["bwd_transient_bytes"] = int(transient_bytes)
             extra_payload["remat_checkpoint_count"] = int(build_meta.get("remat_checkpoint_count", 0))
         if eg_sum:
@@ -1936,11 +1909,11 @@ def _certify_single_program(
             hw_utilization_frac=0.0,
             dispatch_count=0,
             transient_bytes=0,
-            realized_snr_db=-60.0,
+            realized_snr_db=None,
             moments=zero_m,
             status="ERROR",
             error=f"{type(exc).__name__}: {exc}",
-            extra={"solved_codec_label": ", ".join(solved_codec_labels.values()), "solved_codec_labels": solved_codec_labels},
+            extra={"requested_max_rel_rmse": spec.max_rel_rmse, "solved_codec_label": ", ".join(solved_codec_labels.values()), "solved_codec_labels": solved_codec_labels},
         )
 
 
@@ -1962,7 +1935,8 @@ def _git_metadata(repo_root: Path, git_rev: str) -> tuple[str, str, bool]:
 def _entry_frontier(entries):
     groups = {}
     for i, entry in enumerate(entries):
-        groups.setdefault(entry.moments.available_axes, []).append(i)
+        if entry.budget_satisfied is not False:
+            groups.setdefault(entry.moments.available_axes, []).append(i)
     return sorted(indices[j] for axes, indices in groups.items()
                   for j in pareto_frontier_indices([entries[i].moments.project(axes).mean for i in indices]))
 
@@ -1981,7 +1955,7 @@ def _summarize_certificate(
     idx_bwu = DEFAULT_AXES.index("neg_bw_util")
     idx_roof = DEFAULT_AXES.index("neg_pct_bf16_roof")
     peak_tf = max((-e.moments.mean[idx_tf] for e in ok), default=0.0)
-    ok_snr20 = [e for e in ok if e.realized_snr_db >= REALISTIC_SNR_MIN_DB]
+    ok_snr20 = [e for e in ok if e.budget_satisfied is not False and e.snr_value >= REALISTIC_SNR_MIN_DB]
     peak_tf_snr20 = max((-e.moments.mean[idx_tf] for e in ok_snr20), default=0.0)
     peak_pct_bf16 = max((-e.moments.mean[idx_roof] for e in ok), default=0.0)
     peak_bw_util = max((-e.moments.mean[idx_bwu] for e in ok), default=0.0)
@@ -1991,7 +1965,7 @@ def _summarize_certificate(
     med_host_us = hosts[len(hosts) // 2] if hosts else None
     proj_hvs: dict[str, float] = {}
     for pname, paxes in TRADEOFF_PROJECTIONS.items():
-        pts = [e.moments.project(paxes).mean for e in ok if e.moments.covers(paxes)]
+        pts = [e.moments.project(paxes).mean for e in ok if e.budget_satisfied is not False and e.moments.covers(paxes)]
         front = [pts[i] for i in pareto_frontier_indices(pts)]
         hv, _, _, _ = normalized_hypervolume_diff(front, front, n_samples=4096)
         proj_hvs[pname] = round(hv, 5)
@@ -2007,6 +1981,7 @@ def _summarize_certificate(
         **{key: value for key, value in (live_fabric_summary or {}).items() if key.startswith("live_fabric_")},
         "total_programs": len(entries),
         "ok_programs": len(ok),
+        "budget_misses": [e.program_id for e in ok if e.budget_satisfied is False],
         "error_programs": len(entries) - len(ok),
         "ref_ok": len(ref_ok),
         "rand_ok": len(rand_ok),
@@ -2152,7 +2127,7 @@ def cmd_certify(args: argparse.Namespace) -> int:
                     entry = ProgramCertEntry(
                         spec.program_id, spec.is_reference, spec.topology,
                         (spec.m, spec.d_in, spec.d_out, spec.d_hidden), spec.codecs,
-                        int(spec.world_size), args.cluster_ranks, 0, 0.0, 0, 0, -60.0,
+                        int(spec.world_size), args.cluster_ranks, 0, 0.0, 0, 0, None,
                         zero_m, status="ERROR", error="CUDA worker crashed", extra={},
                     )
                     poisoned = True
@@ -2175,7 +2150,8 @@ def cmd_certify(args: argparse.Namespace) -> int:
                     f"  [{args.host_id}/{args.pool}] {spec.program_id:22s} status={entry.status:5s} "
                     f"W={entry.realized_world_size}/{entry.requested_world_size} disp={entry.dispatch_count} "
                     f"{timing} wall={entry.extra.get('median_wall_us', 0):.1f}us "
-                    f"tf={tf:.2f} ({roof_pct:.0f}%BF16) bwu={bwu:.3f} snr={entry.realized_snr_db:.1f}dB"
+                    f"tf={tf:.2f} ({roof_pct:.0f}%BF16) bwu={bwu:.3f} snr={entry.snr_value:.1f}dB"
+                    + (f" budget_satisfied={entry.budget_satisfied}" if entry.budget_satisfied is not None else "")
                     + (f" err={entry.error}" if entry.error else ""),
                     file=sys.stderr,
                 )
@@ -2451,7 +2427,7 @@ def cmd_dist_worker(args: argparse.Namespace) -> int:
             shard_rows=sh_rows,
             trials=args.trials,
         )
-    print(json.dumps(res, sort_keys=True), flush=True)
+    print(json.dumps(res, sort_keys=True, allow_nan=False), flush=True)
     return 0 if res.get("ok") else 1
 
 
@@ -2622,7 +2598,7 @@ def cmd_fleet(args: argparse.Namespace) -> int:
                 print(
                     f"  [{tag}] {p:5s} {de.program_id:30s} W={de.realized_world_size}/{de.requested_world_size} "
                     f"gpu={de.extra.get('median_gpu_us') or 0:.1f}us bw={de.extra.get('effective_bw_gbs', 0):.2f}GB/s "
-                    f"snr={de.realized_snr_db:.1f}dB relay={de.extra.get('relay_verified')} vcoll={de.extra.get('vcoll_verified')}"
+                    f"snr={de.snr_value:.1f}dB relay={de.extra.get('relay_verified')} vcoll={de.extra.get('vcoll_verified')}"
                     + (f" err={de.error}" if de.error else "")
                 )
                 if de.status != "OK":
@@ -2843,6 +2819,8 @@ def cmd_compare(args: argparse.Namespace) -> int:
             f"HV_full(g={fh['hv_gained']:.4f},l={fh['hv_lost']:.4f},rl={fh['hv_risk_lost']:.4f},eps={fh['eps_add']:+.3f}) "
             f"s20_l={s20['hv_lost']:.4f} rd_l={rd['hv_lost']:.4f} tp_l={tp['hv_lost']:.4f} seam_l={sm['hv_lost']:.4f}"
         )
+        if rep.budget_misses:
+            print(f"    missed error budgets {list(rep.budget_misses)}")
         if rep.missing_program_ids:
             print(f"    missing_programs:      {list(rep.missing_program_ids)}")
         if rep.newly_failed_program_ids:

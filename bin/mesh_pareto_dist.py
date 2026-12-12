@@ -7,7 +7,7 @@ Enforces Point 3 permanently inside the ridgeline suite:
      add immediately collapses SNR on all computing ranks and fails the gate loudly).
   2. Irregular ragged v-collectives (AllGatherV & ReduceScatterV) with strictly non-uniform,
      non-divisible rank_shard_rows (e.g. (59,59,59,59,20) on 5-node TB5; (47,81) on 2-rank M6/SM120),
-     verified bit-accurately against FP32 ground truth on every rank over real hardware transport.
+     verified against exact integer wire algebra on every rank over real hardware transport.
 """
 from __future__ import annotations
 
@@ -35,28 +35,63 @@ if str(_BIN_DIR) not in sys.path:
 from mesh_pareto_stats import DEFAULT_AXES, KVectorMoments, ProgramCertEntry  # noqa: E402
 
 _POISON_VAL = 9999.0
-_MIN_BF16_SNR_DB = 25.0
-_MIN_METAL_RDMA_BF16_SNR_DB = 50.0
-_MIN_FP8_TP_SNR_DB = 25.0
 # Metal owners close in __del__; keep them alive when a worker returns with GPU work outstanding.
 _undrained_metal_resources: list[tuple[Any, ...]] = []
 
 
-def _snr_db_f32(y_cpu: Any, ref_f32: Any) -> float:
+def _collective_score(out, mode, rank, shards, relays, rows, cols, relay_seed):
     import torch
+    from mesh_compiler.dyadic_refinement import digits, measure
 
-    yt = y_cpu.detach().to(device="cpu", dtype=torch.float32).reshape(-1)
-    rt = ref_f32.detach().to(device="cpu", dtype=torch.float32).reshape(-1)
-    if yt.numel() != rt.numel() or not torch.isfinite(yt).all():
-        return -100.0
-    sig = float(torch.dot(rt, rt).item())
-    diff = yt - rt
-    err = float(torch.dot(diff, diff).item())
-    if err <= 1e-18:
-        return 80.0
-    if sig <= 1e-18:
-        return -100.0
-    return max(-100.0, min(80.0, 10.0 * math.log10(sig / err)))
+    if mode == "vcoll_allgatherv":
+        offset = 0
+        for r, size in enumerate(shards):
+            part = _det_bf16(2000 + r, size, cols)
+            if not torch.equal(out[offset:offset+size].view(torch.int16), part.view(torch.int16)):
+                raise ArithmeticError(f"gather bit mismatch in rank {r}")
+            offset += size
+        if offset != out.shape[0]:
+            raise ValueError("gather length mismatch")
+        return dict(snr_db=None, distortion_mse=0.0, certified_rel_rmse_bound=0.0,
+                    coordinates=out.numel(), exact_gather=True)
+
+    relay = mode == "packed_tree_relay"
+    start = 0 if relay else sum(shards[:rank])
+    count = rows if relay else shards[rank]
+    expected = torch.zeros((count, cols), dtype=torch.int64)
+    magnitude = torch.zeros_like(expected)
+    contributors = 0
+    for r in range(len(shards)):
+        if relay and r in relays:
+            continue
+        src = _det_bf16((relay_seed if relay else 3000) + r, rows, cols)
+        q = digits(src[start:start+count], 42)
+        if int(q.abs().max()) >= (1 << 62) // len(shards):
+            raise OverflowError("reduction lattice")
+        expected += q
+        magnitude += q.abs()
+        contributors += 1
+    actual = digits(out, 42)
+    score = measure(actual, expected)
+    # |fl(sum x) - sum x| <= d*u/(1-d*u) * sum |x|, d <= p-1.
+    depth = contributors - 1
+    denominator = int(2 / torch.finfo(out.dtype).eps) - depth
+    if denominator <= 0 or int(magnitude.max()) * depth >= 1 << 63:
+        raise ArithmeticError("invalid reduction envelope")
+    limit = torch.div(magnitude * depth, denominator, rounding_mode="floor")
+    valid = bool(torch.all((actual - expected).abs() <= limit))
+    return dict(score, reduction_verified=valid, poison_pill_clean=valid if relay else None)
+
+
+def _rank_accounting(ranks, budget=None):
+    measured = [r for r in ranks if r.get("distortion_mse") is not None]
+    worst = max(measured, key=lambda r: r["distortion_mse"], default={})
+    bound = max((r["certified_rel_rmse_bound"] for r in measured), default=None)
+    return dict(snr_db=worst.get("snr_db"), distortion_mse=worst.get("distortion_mse"),
+                certified_rel_rmse_bound=bound, requested_max_rel_rmse=budget,
+                budget_satisfied=None if budget is None else bound is not None and bound <= budget,
+                cold_synthesis_ms=max((r["compile_ms"] for r in ranks if "compile_ms" in r), default=None),
+                calibration_ms=0.0, warm_compile_ms=None)
 
 
 def _det_bf16(seed: int, rows: int, cols: int) -> Any:
@@ -79,7 +114,7 @@ def _compile_metal_tp_shard(dev: Any, node: Any, gen_slots: int, shard: tuple[An
             # Its dispatches become the prefix of the collective's native graph.
             pass
 
-    solved, params, x, ref = shard
+    solved, params, x, operands = shard
     bindings = MetalShardBindings(solved, node_arch=node, param_tensors=params, device=dev, gen_slots=gen_slots)
     try:
         input_binding = bindings._edge_bindings["x"]
@@ -93,7 +128,7 @@ def _compile_metal_tp_shard(dev: Any, node: Any, gen_slots: int, shard: tuple[An
                 dispatch.pipeline, dispatch.grid, dispatch.threadgroup,
                 (dispatch.buffer_bindings,) * gen_slots, dispatch.needs_barrier_before,
             ))
-        return bindings, stages, output, ref
+        return bindings, stages, output, (solved, *operands)
     except BaseException:
         bindings.close()
         raise
@@ -223,9 +258,8 @@ def run_metal_dist_worker(
                 in_buf = dev.alloc_buffer(in_b_n)
                 with allow_compiler_frontend():
                     in_buf.copy_from_tensor(torch.full((rows, cols), _POISON_VAL, dtype=torch.bfloat16))
-                ref_f32 = None
             else:
-                gemm, stage_exec_ops, output, ref_f32 = _compile_metal_tp_shard(
+                gemm, stage_exec_ops, output, global_operands = _compile_metal_tp_shard(
                     dev, node, session.gen_slots, build_shard(node, sum(cexec.rank_shard_counts[:my_r]), k_r),
                 )
                 in_buf, in_off = output.buf, output.offset
@@ -257,21 +291,10 @@ def run_metal_dist_worker(
                         x_local = torch.full((eff_rows, int(cols)), _POISON_VAL, dtype=torch.bfloat16).contiguous()
                     else:
                         x_local = _det_bf16(1000 + my_r, eff_rows, int(cols))
-                    ref_f32 = sum(
-                        (_det_bf16(1000 + r, eff_rows, int(cols)).float() for r in range(ws) if r not in relays),
-                        torch.zeros((eff_rows, int(cols)), dtype=torch.float32),
-                    )
                 elif mode == "vcoll_allgatherv":
                     x_local = _det_bf16(2000 + my_r, sh_rows[my_r], int(cols)) if sh_rows[my_r] > 0 else torch.zeros((1, int(cols)), dtype=torch.bfloat16)
-                    ref_f32 = torch.cat([_det_bf16(2000 + r, sh_rows[r], int(cols)).float() for r in range(ws) if sh_rows[r] > 0], dim=0)
                 else:
                     x_local = _det_bf16(3000 + my_r, eff_rows, int(cols))
-                    r_off = sum(sh_rows[:my_r])
-                    r_cnt = sh_rows[my_r]
-                    ref_f32 = sum(
-                        (_det_bf16(3000 + r, eff_rows, int(cols))[r_off : r_off + r_cnt].float() for r in range(ws)),
-                        torch.zeros((r_cnt, int(cols)), dtype=torch.float32),
-                    )
             in_buf.copy_from_tensor(x_local)
         out_buf.copy_from_bytes(bytes(out_b_n))
 
@@ -358,11 +381,9 @@ def run_metal_dist_worker(
                     barrier_before=bool(stage_exec_ops),
                 ))
 
-        compile_ms = (time.perf_counter() - t_compile) * 1e3
         session.finalize()
         executor = NativeMetalCollectiveExecutor(dev, session, tuple(stage_exec_ops), requested_transport="persistent_icb")
-        if tp:
-            compile_ms = (time.perf_counter() - t_compile) * 1e3
+        compile_ms = (time.perf_counter() - t_compile) * 1e3
         if executor.active_transport != "persistent_icb":
             raise RuntimeError(f"{mode} measurement requires persistent_icb, got {executor.active_transport}")
         session.barrier()
@@ -374,7 +395,15 @@ def run_metal_dist_worker(
                 out_t = out_buf.as_tensor((sh_rows[my_r], int(cols)), torch.bfloat16).clone()
             else:
                 out_t = out_buf.as_tensor((eff_rows, int(cols)), torch.bfloat16).clone()
-            snr_db = _snr_db_f32(out_t, ref_f32) if not is_relay else 80.0
+            if is_relay:
+                score = {}
+            elif tp:
+                from mesh_compiler.dyadic_refinement import compare, refine
+                plan, global_x, global_w = global_operands
+                witness = refine(plan, global_x, {"w0": global_w}, ["y"])
+                score = compare(out_t, witness["y"])
+            else:
+                score = _collective_score(out_t, mode, my_r, sh_rows or (rows,)*ws, relays, eff_rows, cols, 1000)
 
         await_modes = [str(cr.await_mode) for cr in crossings]
         relay_rx_bytes = sum(
@@ -386,8 +415,7 @@ def run_metal_dist_worker(
             any(cr.has_tx for cr in crossings) if tp else
             any(m == "reduce_rx_only" or bool(cr.relay_bufs) for m, cr in zip(await_modes, crossings))
         ))
-        min_snr_db = _MIN_FP8_TP_SNR_DB if tp else _MIN_METAL_RDMA_BF16_SNR_DB
-        ok = relay_active if is_relay else snr_db >= min_snr_db
+        ok = relay_active if is_relay else score.get("reduction_verified", True)
         result = {
             "ok": bool(ok),
             "mode": mode,
@@ -410,14 +438,14 @@ def run_metal_dist_worker(
                                   + rows * (k_r + cols) * elem_b) if gemm is not None else 0,
             } if tp else {}),
             "est_comm_us": float(cexec.est_us),
-            "compile_ms": round(compile_ms, 2),
-            "snr_db": round(float(snr_db), 3),
+            "compile_ms": compile_ms,
+            **score,
             **{key: [sample[key] for sample in timings] for key in (
                 "gpu_us", "wall_us", "host_overhead_us", "prepare_us", "kick_to_gpu_us", "timing_source",
             )},
             "active_transport": executor.active_transport,
             "total_wire_bytes": int(eff_rows * row_b),
-            "error": "" if ok else f"rank {my_r} failed gate (is_relay={is_relay}, relay_active={relay_active}, snr_db={snr_db:.2f}, min_snr_db={min_snr_db}, await_modes={await_modes})",
+            "error": "" if ok else "relay inactive or reduction outside rounding envelope",
         }
     except Exception as exc:
         result["error"] = f"{type(exc).__name__}: {exc}"
@@ -538,7 +566,6 @@ def _sm120_ipc_rank_proc(rank: int, mode: str, rows: int, cols: int, shard_rows:
                 peer_off_b = r0 * row_b if rank == 0 else 0
                 x_in = _det_bf16(2000 + rank, my_r_cnt, int(cols)).to(dev)
                 out_buf = torch.zeros((tot_r, int(cols)), dtype=torch.bfloat16, device=dev)
-                ref_f32 = torch.cat([_det_bf16(2000, r0, int(cols)).float(), _det_bf16(2001, r1, int(cols)).float()], dim=0)
             elif mode == "vcoll_reducescatterv":
                 my_r_cnt = r0 if rank == 0 else r1
                 peer_r_cnt = r1 if rank == 0 else r0
@@ -546,12 +573,9 @@ def _sm120_ipc_rank_proc(rank: int, mode: str, rows: int, cols: int, shard_rows:
                 peer_off_b = r0 * row_b if rank == 0 else 0
                 x_in = _det_bf16(3000 + rank, tot_r, int(cols)).to(dev)
                 out_buf = torch.zeros((my_r_cnt, int(cols)), dtype=torch.bfloat16, device=dev)
-                r_start = 0 if rank == 0 else r0
-                ref_f32 = _det_bf16(3000, tot_r, int(cols))[r_start : r_start + my_r_cnt].float() + _det_bf16(3001, tot_r, int(cols))[r_start : r_start + my_r_cnt].float()
             else:
                 x_in = (torch.full((tot_r, int(cols)), _POISON_VAL, dtype=torch.bfloat16, device=dev) if rank == 1 else _det_bf16(4000, tot_r, int(cols)).to(dev))
                 out_buf = torch.zeros((tot_r, int(cols)), dtype=torch.bfloat16, device=dev)
-                ref_f32 = _det_bf16(4000, tot_r, int(cols)).float()
 
         st_ptr = ctypes.c_void_p(int(torch.cuda.current_stream(dev).cuda_stream))
         ev_s = torch.cuda.Event(enable_timing=True)
@@ -695,10 +719,10 @@ def _sm120_ipc_rank_proc(rank: int, mode: str, rows: int, cols: int, shard_rows:
             g_us.append(gu)
             w_us.append(wu)
         with allow_compiler_frontend():
-            snr = _snr_db_f32(out_buf.cpu(), ref_f32)
+            score = _collective_score(out_buf.cpu(), mode, rank, shard_rows, (1,), tot_r, cols, 4000)
         close_h(peer_slab_p)
         cfree(local_slab_p)
-        ok = snr >= _MIN_BF16_SNR_DB
+        ok = score.get("reduction_verified", True)
         q_res.put({
             "ok": bool(ok),
             "mode": mode,
@@ -708,11 +732,11 @@ def _sm120_ipc_rank_proc(rank: int, mode: str, rows: int, cols: int, shard_rows:
             "relay_active": bool(mode == "packed_tree_relay" and rank == 1 and ok),
             "relay_rx_bytes": int(tot_r * row_b) if (mode == "packed_tree_relay" and rank == 1) else 0,
             "local_compute_rows": 0 if (mode == "packed_tree_relay" and rank == 1) else (r0 if rank == 0 else r1),
-            "snr_db": round(float(snr), 3),
+            **score,
             "gpu_us": [round(x, 3) for x in g_us],
             "wall_us": [round(x, 3) for x in w_us],
             "total_wire_bytes": int(tot_r * row_b),
-            "error": "" if ok else f"GPU {rank} SNR={snr:.2f}dB < {_MIN_BF16_SNR_DB}",
+            "error": "" if ok else "relay inactive or reduction outside rounding envelope",
         })
     except Exception as exc:
         q_res.put({"ok": False, "mode": mode, "rank": rank, "world_size": 2, "error": f"{type(exc).__name__}: {exc}"})
@@ -908,17 +932,11 @@ def _sm120_4gpu_rank_proc(
                 x_in = _det_bf16(2000 + rank, my_rc, int(cols)).to(dev)
                 out_buf = torch.zeros((tot_r, int(cols)), dtype=torch.bfloat16, device=dev)
                 tmp_buf = torch.zeros((tot_r, int(cols)), dtype=torch.bfloat16, device=dev)
-                ref_f32 = torch.cat([_det_bf16(2000 + r, shard_rows[r], int(cols)).float() for r in range(4)], dim=0)
             elif mode == "vcoll_reducescatterv":
                 x_in = _det_bf16(3000 + rank, tot_r, int(cols)).to(dev)
                 out_buf = torch.zeros((my_rc, int(cols)), dtype=torch.bfloat16, device=dev)
                 my_host_rows = h0_rows if host_idx == 0 else h1_rows
                 tmp_buf = torch.zeros((my_host_rows, int(cols)), dtype=torch.bfloat16, device=dev)
-                rs_off = offs[rank]
-                ref_f32 = sum(
-                    (_det_bf16(3000 + r, tot_r, int(cols))[rs_off : rs_off + my_rc].float() for r in range(4)),
-                    torch.zeros((my_rc, int(cols)), dtype=torch.float32),
-                )
             else:
                 x_in = (
                     torch.full((tot_r, int(cols)), _POISON_VAL, dtype=torch.bfloat16, device=dev)
@@ -927,10 +945,6 @@ def _sm120_4gpu_rank_proc(
                 )
                 tmp_buf = torch.zeros((tot_r, int(cols)), dtype=torch.bfloat16, device=dev)
                 out_buf = torch.zeros((tot_r, int(cols)), dtype=torch.bfloat16, device=dev)
-                ref_f32 = sum(
-                    (_det_bf16(4000 + r, tot_r, int(cols)).float() for r in range(4) if r not in relay_ranks),
-                    torch.zeros((tot_r, int(cols)), dtype=torch.float32),
-                )
 
         st_ptr = ctypes.c_void_p(int(torch.cuda.current_stream(dev).cuda_stream))
         ev_s = torch.cuda.Event(enable_timing=True)
@@ -1041,12 +1055,12 @@ def _sm120_4gpu_rank_proc(
             g_us.append(gu)
             w_us.append(wu)
         with allow_compiler_frontend():
-            snr = _snr_db_f32(out_buf.cpu(), ref_f32)
+            score = _collective_score(out_buf.cpu(), mode, rank, shard_rows, relay_ranks, tot_r, cols, 4000)
         if nic_h.value:
             nic_destroy(nic_h)
         close_h(peer_slab_p)
         cfree(local_slab_p)
-        ok = snr >= _MIN_BF16_SNR_DB
+        ok = score.get("reduction_verified", True)
         q_res.put({
             "ok": bool(ok),
             "mode": mode,
@@ -1056,11 +1070,11 @@ def _sm120_4gpu_rank_proc(
             "relay_active": bool(mode == "packed_tree_relay" and is_relay and ok),
             "relay_rx_bytes": int(tot_r * row_b) if (mode == "packed_tree_relay" and is_relay) else 0,
             "local_compute_rows": 0 if (mode == "packed_tree_relay" and is_relay) else int(my_rc if mode != "packed_tree_relay" else tot_r),
-            "snr_db": round(float(snr), 3),
+            **score,
             "gpu_us": [round(x, 3) for x in g_us],
             "wall_us": [round(x, 3) for x in w_us],
             "total_wire_bytes": int(tot_r * row_b),
-            "error": "" if ok else f"GPU rank={rank} SNR={snr:.2f}dB < {_MIN_BF16_SNR_DB}",
+            "error": "" if ok else "relay inactive or reduction outside rounding envelope",
         })
     except Exception as exc:
         q_res.put({"ok": False, "mode": mode, "rank": rank, "world_size": 4, "error": f"{type(exc).__name__}: {exc}"})
@@ -1255,22 +1269,13 @@ def run_metal_tcp_dist_worker(
                     if is_relay
                     else _det_bf16(1000 + my_r, tot_r, int(cols))
                 )
-                ref_f32 = sum(
-                    (_det_bf16(1000 + r, tot_r, int(cols)).float() for r in range(ws) if r not in relays),
-                    torch.zeros((tot_r, int(cols)), dtype=torch.float32),
-                )
                 out_t = torch.zeros((tot_r, int(cols)), dtype=torch.bfloat16)
             elif mode == "vcoll_allgatherv":
                 x_local = _det_bf16(2000 + my_r, sh_rows[my_r], int(cols))
-                ref_f32 = torch.cat([_det_bf16(2000 + r, sh_rows[r], int(cols)).float() for r in range(ws)], dim=0)
                 out_t = torch.zeros((tot_r, int(cols)), dtype=torch.bfloat16)
             else:
                 x_local = _det_bf16(3000 + my_r, tot_r, int(cols))
-                r_off, r_cnt = offs[my_r], sh_rows[my_r]
-                ref_f32 = sum(
-                    (_det_bf16(3000 + r, tot_r, int(cols))[r_off : r_off + r_cnt].float() for r in range(ws)),
-                    torch.zeros((r_cnt, int(cols)), dtype=torch.float32),
-                )
+                r_cnt = sh_rows[my_r]
                 out_t = torch.zeros((r_cnt, int(cols)), dtype=torch.bfloat16)
 
         def _tensor_to_bytes(t: Any) -> bytes:
@@ -1369,8 +1374,8 @@ def run_metal_tcp_dist_worker(
             g_us.append(gu)
             w_us.append(wu)
         with allow_compiler_frontend():
-            snr = _snr_db_f32(out_t, ref_f32)
-        ok = snr >= _MIN_BF16_SNR_DB
+            score = _collective_score(out_t, mode, my_r, sh_rows or (rows,)*ws, relays, tot_r, cols, 1000)
+        ok = score.get("reduction_verified", True)
         return {
             "ok": bool(ok),
             "mode": mode,
@@ -1380,11 +1385,11 @@ def run_metal_tcp_dist_worker(
             "relay_active": bool(mode == "packed_tree_relay" and is_relay and ok),
             "relay_rx_bytes": int(tot_r * row_b) if (mode == "packed_tree_relay" and is_relay) else 0,
             "local_compute_rows": 0 if (mode == "packed_tree_relay" and is_relay) else int(sh_rows[my_r] if my_r < len(sh_rows) else tot_r),
-            "snr_db": round(float(snr), 3),
+            **score,
             "gpu_us": [round(x, 3) for x in g_us],
             "wall_us": [round(x, 3) for x in w_us],
             "total_wire_bytes": int(tot_r * row_b),
-            "error": "" if ok else f"M6 rank={my_r} SNR={snr:.2f}dB < {_MIN_BF16_SNR_DB}",
+            "error": "" if ok else "relay inactive or reduction outside rounding envelope",
         }
     except Exception as exc:
         return {"ok": False, "mode": mode, "rank": my_r, "world_size": ws, "error": f"{type(exc).__name__}: {exc}"}
@@ -1501,8 +1506,11 @@ def _entry_from_dist_results(
     ok = (not error_override) and len(ranks) == world_size and all(bool(r.get("ok")) for r in ranks)
     comp_ranks = [r for r in ranks if not r.get("is_relay")]
     relay_rs = [r for r in ranks if r.get("is_relay")]
-    snrs = [float(r.get("snr_db", -100.0)) for r in comp_ranks]
-    min_snr = min(snrs, default=-100.0) if all(map(math.isfinite, snrs)) else -100.0
+    accounting = _rank_accounting(ranks, 0.0 if mode == "vcoll_allgatherv" else None)
+    dist_mse = accounting["distortion_mse"]
+    if not comp_ranks or any(r.get("distortion_mse") is None for r in comp_ranks):
+        ok = False
+        error_override = error_override or next((r.get("error") for r in ranks if r.get("error")), "missing collective measurement")
     relay_verified = bool(relay_rs) and all(bool(r.get("relay_active")) and int(r.get("relay_rx_bytes", 0)) > 0 and int(r.get("local_compute_rows", -1)) == 0 for r in relay_rs)
     if mode == "packed_tree_relay" and relay_ranks and not relay_verified:
         ok = False
@@ -1513,10 +1521,6 @@ def _entry_from_dist_results(
                 ok = False
                 error_override = f"rank {r.get('rank')} requires persistent_icb, got {r.get('active_transport')}"
                 break
-    min_snr_db = _MIN_METAL_RDMA_BF16_SNR_DB if require_persistent_icb else _MIN_BF16_SNR_DB
-    if ok and min_snr < min_snr_db:
-        ok = False
-        error_override = error_override or f"min computing rank SNR {min_snr:.2f} dB < {min_snr_db} dB"
 
     n_trials = min((len(r.get("gpu_us") or ()) for r in ranks), default=0) if ok else 0
     if ok and (not n_trials or any(
@@ -1527,7 +1531,7 @@ def _entry_from_dist_results(
         error_override = "Missing, non-finite, or mismatched rank trial timings"
     wire_bytes = int(rows) * int(cols) * 2
     samples: list[list[float]] = []
-    compile_ms = max((float(r.get("compile_ms", 0.0)) for r in ranks), default=0.0)
+    compile_ms = accounting["cold_synthesis_ms"] if accounting["cold_synthesis_ms"] is not None else math.nan
     num_stages = max((int(r.get("num_stages", 1)) for r in ranks), default=1)
     eff_bw_vals: list[float] = []
     host_overhead_us: list[float] = []
@@ -1538,7 +1542,6 @@ def _entry_from_dist_results(
         wall_max_t = [max(float(r["wall_us"][i]) for r in ranks) for i in range(n_trials)]
         med_gpu_us = sorted(gpu_max_t)[n_trials // 2]
         med_wall_us = sorted(wall_max_t)[n_trials // 2]
-        dist_mse = 10.0 ** (-min_snr / 10.0)
         for gu, wu in zip(gpu_max_t, wall_max_t):
             bw_gbs = (float(wire_bytes) / max(1e-3, gu)) / 1e3
             eff_bw_vals.append(bw_gbs)
@@ -1577,16 +1580,17 @@ def _entry_from_dist_results(
         error=err_msg,
         dispatch_count=num_stages,
         transient_bytes=wire_bytes,
-        realized_snr_db=round(min_snr, 3),
+        realized_snr_db=accounting["snr_db"],
         moments=moments,
         extra={
             "live_dist_executed": True,
             "mode": mode,
             "shard_rows": list(shard_rows),
             "relay_ranks": list(relay_ranks),
-            "relay_verified": bool(relay_verified),
+            "relay_verified": bool(relay_verified and ok),
             "vcoll_verified": ok and mode in ("vcoll_allgatherv", "vcoll_reducescatterv") and len(set(shard_rows)) > 1,
-            "poison_pill_clean": bool(ok and (not relay_ranks or min_snr >= min_snr_db)),
+            **accounting, "verification_mode": "exact_collective_algebra",
+            "poison_pill_clean": bool(ok and all(r.get("poison_pill_clean") for r in comp_ranks)) if relay_ranks else None,
             "median_gpu_us": round(med_gpu_us, 3),
             "median_wall_us": round(med_wall_us, 3),
             "effective_bw_gbs": round(sorted(eff_bw_vals)[len(eff_bw_vals) // 2], 3) if eff_bw_vals else 0.0,
@@ -1598,7 +1602,7 @@ def _entry_from_dist_results(
                     "is_relay": r.get("is_relay"),
                     "relay_active": r.get("relay_active"),
                     "relay_rx_bytes": r.get("relay_rx_bytes"),
-                    "snr_db": r.get("snr_db"),
+                    "snr_db": r.get("snr_db"), "distortion_mse": r.get("distortion_mse"),
                     "await_modes": r.get("await_modes"),
                     "stage_roles": r.get("stage_roles"),
                     **{key: r[key] for key in (
@@ -1630,9 +1634,10 @@ def _entry_from_tp_results(
            )
            for key in timing_keys for r in ranks):
         problems.append("Missing, non-finite, or mismatched rank trial timings")
-    min_snr = min((float(r.get("snr_db", -100.0)) for r in ranks if r.get("K_r", 0) > 0), default=-100.0)
-    if not math.isfinite(min_snr) or min_snr < _MIN_FP8_TP_SNR_DB:
-        problems.append(f"Worst contributor SNR {min_snr:.2f} dB is below the certification gate")
+    contributors = [r for r in ranks if r.get("K_r", 0) > 0]
+    accounting = _rank_accounting(ranks, spec.max_rel_rmse)
+    if not contributors or any(r.get("distortion_mse") is None for r in contributors):
+        problems.append("missing global contraction measurement")
     relay_ids = {int(r["node_id"]) for r in ranks if r.get("K_r") == 0 and r.get("relay_active") and r.get("relay_rx_bytes", 0) > 0}
     if relay_ids != set(candidate.relay_ranks):
         problems.append(f"Expected forwarding from relays {candidate.relay_ranks}, got {sorted(relay_ids)}")
@@ -1641,7 +1646,7 @@ def _entry_from_tp_results(
     timing = {key: [max(float(r[key][i]) for r in ranks) for i in range(n_trials)] if ok else []
               for key in timing_keys}
     dispatch_count = max((int(r.get("dispatch_count", 0)) for r in ranks), default=0)
-    compile_ms = max((float(r.get("compile_ms", 0.0)) for r in ranks), default=0.0)
+    compile_ms = accounting["cold_synthesis_ms"] if accounting["cold_synthesis_ms"] is not None else math.nan
     realized = len(candidate.compute_ranks) if ok else 0
     utilization = realized / available_cluster_ranks
     flops = 2 * spec.m * spec.d_in * spec.d_out
@@ -1657,7 +1662,7 @@ def _entry_from_tp_results(
             -tflops / peak_bf16_tf, -flops / max(1, payload_bytes),
             -utilization * (standalone_gpu_us / max(gpu_us, 1e-6) if standalone_gpu_us else 1.0),
             1.0, 8.0 * payload_bytes / payload_elements,
-            float(dispatch_count), compile_ms, 10.0 ** (-min_snr / 10.0),
+            float(dispatch_count), compile_ms, accounting["distortion_mse"],
         ])
     medians = {f"median_{key}": sorted(values)[len(values) // 2] if values else None for key, values in timing.items()}
     zero = (0.0,) * len(DEFAULT_AXES)
@@ -1666,12 +1671,13 @@ def _entry_from_tp_results(
         spec.program_id, spec.is_reference, spec.topology,
         (spec.m, spec.d_in, spec.d_out, spec.d_hidden), spec.codecs,
         spec.world_size, available_cluster_ranks, realized, utilization, dispatch_count,
-        max((int(r.get("transient_bytes", 0)) for r in ranks), default=0), min_snr,
+        max((int(r.get("transient_bytes", 0)) for r in ranks), default=0), accounting["snr_db"],
         moments, status="OK" if ok else "ERROR", error=" | ".join(problems),
         extra={
             **asdict(candidate), "requested_world_size": spec.world_size,
             "live_multi_gpu_ranks": len(ranks) if ok else sum(bool(r.get("ok")) for r in ranks),
-            "live_dist_executed": any("active_transport" in r for r in ranks), "snr_db": min_snr,
+            "live_dist_executed": any("active_transport" in r for r in ranks), **accounting,
+            "verification_mode": "same_representation_autobisection", "refinement_codec": "dyadic_q50_i128",
             "relay_verified": bool(relay_ids) and ok,
             "rank_summaries": list(ranks), "exposed_comm_frac_is_upper_bound": True,
             **timing, **medians,
