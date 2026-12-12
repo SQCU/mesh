@@ -23,7 +23,7 @@ from .air_emitter import (
 from .algebra import ContractOp, PointwiseOp, RowFoldOp
 from .fabric_flow_ir import PersistentKernelPlan
 from .hardware_model import AirCapability, NodeArch, TGPlacementLaw, air_capability_for_node
-from .tile_monoid_ir import LoweringISA, TileMonoidProgram, resolve_canonical_epilogue
+from .tile_monoid_ir import LoweringISA, TileMonoidProgram, resolve_canonical_epilogue, is_megakernel_eligible
 
 MEGA_CTRL_BYTES = 16384
 MEGA_RING_SLOTS = 64
@@ -219,39 +219,6 @@ class MegakernelArtifact:
 
 def _align16(n: int) -> int:
     return (int(n) + 15) & ~15
-
-
-def _op_is_megakernel_lowerable(op: Any, edges: Mapping[str, Any]) -> bool:
-    del edges
-    isa = getattr(op, "lowering_isa", None)
-    if isa not in (LoweringISA.APPLE_NAX, LoweringISA.APPLE_SIMT):
-        return False
-    prog: TileMonoidProgram | None = getattr(op, "tile_program", None)
-    if prog is not None:
-        return True
-    return bool(str(getattr(op, "op_kind", "")).strip())
-
-
-def is_megakernel_eligible(
-    live_ops: Sequence[Any],
-    edges: Mapping[str, Any],
-    node: NodeArch,
-    *,
-    input_names: Sequence[str] = (),
-    output_names: Sequence[str] = (),
-    writeback_pairs: Sequence[tuple[str, str, int]] = (),
-) -> bool:
-    del input_names, output_names, writeback_pairs
-    if not live_ops or not (node.supports_isa("apple_nax") and node.supports_isa("apple_simt")):
-        return False
-    for op in live_ops:
-        prog = op.tile_program
-        if prog is not None and ("nax_activation_transducer" in dict(prog.metadata)
-                                 or getattr(op.plan, "exec_mode", "") == "per_stratum_nax"):
-            return False
-        if not _op_is_megakernel_lowerable(op, edges):
-            return False
-    return True
 
 
 def _emit_domain_index_ir(

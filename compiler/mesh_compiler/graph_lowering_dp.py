@@ -1589,13 +1589,19 @@ def _linear_port_codomain(spec: _NodeSpec, in_state: PhysicalEdgeRepr, node: Nod
 def _get_or_solve_cached_plan(
     spec: _NodeSpec, in_state: PhysicalEdgeRepr, out_state: PhysicalEdgeRepr, eff_dp_ep: tuple[str, ...],
     eid: str, node: NodeArch, plan_cache: dict[tuple[Any, ...], tuple[TileMonoidProgram, ParetoTilePlan]],
-) -> tuple[TileMonoidProgram, ParetoTilePlan]:
+    *, ceiling_us: float = math.inf,
+) -> tuple[TileMonoidProgram, ParetoTilePlan] | None:
     req_cd = _linear_port_codomain(spec, in_state, node)
     ckey = (spec.idx, spec.eff_weight_codec, in_state, out_state, eff_dp_ep, eid, req_cd)
     if (cached := plan_cache.get(ckey)) is None:
         built = _build_tile_program_for_node(spec, in_state, out_state, epilogue_ops=eff_dp_ep)
         if eff_dp_ep and not dict(built.metadata).get("epilogue_op_kinds"):
             built = dc_replace(built, metadata=tuple((k, v) for k, v in built.metadata if k != "epilogue_op_kinds") + (("epilogue_op_kinds", eff_dp_ep),))
+        if ceiling_us < math.inf:
+            from .tile_monoid_ir import stream_gpu_floor_us
+            # Account for rounding the tile to .001 us and the graph to .0001 us.
+            if stream_gpu_floor_us(built, node) > ceiling_us + 0.001:
+                return None
         cached = plan_cache[ckey] = _solve_program_and_plan(built, node, engine_id=eid, exec_codomain=req_cd)
     return cached
 
@@ -1680,6 +1686,7 @@ def _evaluate_node_choices(
     plan_cache: dict[tuple[Any, ...], tuple[TileMonoidProgram, ParetoTilePlan]], *,
     cluster: ClusterGraph | None = None, fabric: Any = None, dma_caps: DmaDriverCaps | None = None,
     transport_profile: TransportProfile | None = None, link_bw_hint_gbs: float | None = None,
+    incumbent_us: float = math.inf,
     op_chain: tuple[tuple[TileOp, str], ...] = (),
 ) -> list[tuple[OpNodeLoweringChoice, float]]:
     if isinstance(spec.op, TransferOp):
@@ -1756,14 +1763,18 @@ def _evaluate_node_choices(
             x_opts.append((OpNodeLoweringChoice(spec.node_id, spec.op_kind, in_state, out_state, None, _seam_convert_isa(node), fb_us, False, None, wire_codec=fb_tag), 0.0))
         return x_opts
     eff_dp_ep = _effective_dp_epilogue(spec, in_state, out_state)
-    try:
-        solved_prog, plan = _get_or_solve_cached_plan(spec, in_state, out_state, eff_dp_ep, "gpu", node, plan_cache)
-    except ValueError:
-        return []
     bw = _eff_dram_bytes_per_us(node)
     op = spec.op
     is_c_or_s2c = isinstance(op, (ContractOp, Stream2COp))
     delta_us = (float(spec.out_elems) * (out_state.bytes_per_elem - 2.0)) / bw if is_c_or_s2c else ((float(spec.out_elems) * (out_state.bytes_per_elem - in_state.bytes_per_elem)) / bw if (isinstance(op, RowFoldOp) and op.is_welford) else 0.0)
+    try:
+        result = _get_or_solve_cached_plan(spec, in_state, out_state, eff_dp_ep, "gpu", node, plan_cache,
+                                           ceiling_us=incumbent_us - delta_us)
+    except ValueError:
+        return []
+    if result is None:
+        return []
+    solved_prog, plan = result
     fused_pack, ep_us = False, 0.0
     def _fused_enc_us(hoisted: bool) -> float:
         ebw = derive_codec_bw(node, codec_expr_structure(out_state.codec), basis_hoisted=hoisted)[0]
@@ -2177,7 +2188,25 @@ def _nax_contraction_moments(sp: _NodeSpec, graph: MeshIRGraph, node: NodeArch) 
     return None
 
 
-_activation_breakpoints = lru_cache(maxsize=128)(synthesize_waterfilling_breakpoint_table)
+@dataclass(frozen=True)
+class ActivationWaterfilling:
+    node_arch: NodeArch
+    m: int
+    n: int
+    align_k: int
+    depth_L: int
+    target_kl: float
+    temperature: float
+
+    @lru_cache(maxsize=128)
+    def solve(self) -> WaterfillingBreakpointTable:
+        return synthesize_waterfilling_breakpoint_table(
+            node_arch=self.node_arch, m=self.m, n=self.n, align_k=self.align_k,
+            depth_L=self.depth_L, target_kl=self.target_kl, temperature=self.temperature,
+        )
+
+
+
 _unmeasured_pairs = lru_cache(maxsize=16)(solve_operand_tuple_dp)
 _unmeasured_codecs = lru_cache(maxsize=16)(solve_compositional_codec_dp)
 
@@ -2389,6 +2418,16 @@ def solve_graph_lowering_plan(
     ec_g, ef_g, etp_g, elink = cluster or ir_graph.metadata.get("cluster_graph"), fabric or ir_graph.metadata.get("resolved_fabric"), transport_profile or ir_graph.metadata.get("transport_profile"), ir_graph.metadata.get("link_gbs")
     edma = dma_caps or (DmaDriverCaps.from_transport_profile(etp_g) if etp_g is not None else getattr(ef_g, "dma_caps", None))
     pcache: dict[tuple[Any, ...], tuple[TileMonoidProgram, ParetoTilePlan]] = {}
+    ext_in_map, ext_out_map, out_set = {}, {}, (set(output_names) if output_names is not None else None)
+    for i, nd in enumerate(ir_graph.nodes):
+        if not in_by_dst[i]:
+            op_i = specs[i].op
+            is_aff_i = isinstance(op_i, ScanOp) and not op_i.is_matrix_scan and not op_i.is_single_step
+            cval = _c2_data_input(nd, ir_graph.values) if is_aff_i else next((ir_graph.values[nm] for nm in nd.inputs if nm is not None and nm in ir_graph.values and not _is_weight_value(ir_graph.values[nm]) and int(ir_graph.values[nm].mg_dtype) not in (3, 4)), None)
+            if cval is not None and not _is_weight_value(cval) and int(cval.mg_dtype) not in (3, 4): ext_in_map[i] = (pinned_edge_states[cval.name] if (pinned_edge_states and cval.name in pinned_edge_states) else _infer_external_value_state(cval), _value_elems(cval) or specs[i].out_elems)
+        if any(o is not None and o in out_set for o in nd.outputs) if out_set is not None else not out_by_src[i]:
+            if (ov := next((ir_graph.values[o] for o in nd.outputs if o is not None and o in ir_graph.values and (out_set is None or o in out_set) and int(ir_graph.values[o].mg_dtype) not in (3, 4)), None)) is not None:
+                ext_out_map[i] = (pinned_edge_states[ov.name] if (pinned_edge_states and ov.name in pinned_edge_states) else _infer_external_value_state(ov), _value_elems(ov) or specs[i].out_elems)
     node_opts: dict[int, list[tuple[OpNodeLoweringChoice, float]]] = {}
     def _downstream_chain(u_idx: int, max_hops: int = 4) -> tuple[tuple[TileOp, str], ...]:
         ch_list: list[tuple[TileOp, str]] = []; cur_i = u_idx
@@ -2479,20 +2518,20 @@ def solve_graph_lowering_plan(
                     if (a_rmse + w_rmse) > max_rmse_u + 1e-12:
                         continue
                 for s_out in _feasible_output_states(sp_w, s_in, cand_tuple, pinned_out=p_out):
-                    opts_u.extend(_evaluate_node_choices(sp_w, s_in, s_out, node, pcache, cluster=ec_g, fabric=ef_g, dma_caps=edma, transport_profile=etp_g, link_bw_hint_gbs=elink, op_chain=u_chain))
+                    # A terminal stream has no downstream encoding demands. Compare
+                    # only against a realized plan with no extra boundary work.
+                    incumbent = math.inf
+                    if isinstance(sp_w.op, Stream2COp) and not out_by_src[u]:
+                        for prior, _ in opts_u:
+                            if u in ext_out_map and prior.output_state != ext_out_map[u][0]:
+                                continue
+                            if prior.input_state == s_in or (not in_by_dst[u] and
+                                    (u not in ext_in_map or prior.input_state == ext_in_map[u][0])):
+                                incumbent = min(incumbent, prior.node_est_us)
+                    opts_u.extend(_evaluate_node_choices(sp_w, s_in, s_out, node, pcache, incumbent_us=incumbent, cluster=ec_g, fabric=ef_g, dma_caps=edma, transport_profile=etp_g, link_bw_hint_gbs=elink, op_chain=u_chain))
         node_opts[u] = opts_u
         if not node_opts[u]:
             raise ValueError(f"No feasible lowering option for node {sp.node_id!r} ({sp.op_kind}) on {node.sku_id!r}")
-    ext_in_map, ext_out_map, out_set = {}, {}, (set(output_names) if output_names is not None else None)
-    for i, nd in enumerate(ir_graph.nodes):
-        if not in_by_dst[i]:
-            op_i = specs[i].op
-            is_aff_i = isinstance(op_i, ScanOp) and not op_i.is_matrix_scan and not op_i.is_single_step
-            cval = _c2_data_input(nd, ir_graph.values) if is_aff_i else next((ir_graph.values[nm] for nm in nd.inputs if nm is not None and nm in ir_graph.values and not _is_weight_value(ir_graph.values[nm]) and int(ir_graph.values[nm].mg_dtype) not in (3, 4)), None)
-            if cval is not None and not _is_weight_value(cval) and int(cval.mg_dtype) not in (3, 4): ext_in_map[i] = (pinned_edge_states[cval.name] if (pinned_edge_states and cval.name in pinned_edge_states) else _infer_external_value_state(cval), _value_elems(cval) or specs[i].out_elems)
-        if any(o is not None and o in out_set for o in nd.outputs) if out_set is not None else not out_by_src[i]:
-            if (ov := next((ir_graph.values[o] for o in nd.outputs if o is not None and o in ir_graph.values and (out_set is None or o in out_set) and int(ir_graph.values[o].mg_dtype) not in (3, 4)), None)) is not None:
-                ext_out_map[i] = (pinned_edge_states[ov.name] if (pinned_edge_states and ov.name in pinned_edge_states) else _infer_external_value_state(ov), _value_elems(ov) or specs[i].out_elems)
     SourceRef = tuple[str, int | None]
     SeamKey = tuple[SourceRef, PhysicalEdgeRepr, CodecTransducerSpec, int, tuple[int, int, int]]
     FrontierKey = tuple[tuple[tuple[int, PhysicalEdgeRepr, str], ...], frozenset[SeamKey], tuple[tuple[int, int], ...]]
@@ -4149,8 +4188,7 @@ def solve_persistent_kernel_plan(
     writeback_pairs: Sequence[tuple[str, str, int]] = (),
 ) -> PersistentKernelPlan | None:
     """Jointly solve ``(grid_tgs, num_subgroups, per_op_tiles, domain_execution)`` from ``NodeArch`` occupancy, wave, and multi-domain fabric physics."""
-    from .air_megakernel import is_megakernel_eligible
-    from .tile_monoid_ir import _evaluate_candidate_plan
+    from .tile_monoid_ir import _evaluate_candidate_plan, is_megakernel_eligible
 
     if not is_megakernel_eligible(
         live_ops, edges, node,
@@ -5988,14 +6026,13 @@ def _compile_physical_graph(
         )
         verify_cert.verify_within_budget(error_budget, context="compile_to_solved_tile_graph")
     ledger = mg.solver_ledger.with_property("error_certificate", "graph", err_cert, producer="graph_lowering_dp.compile_to_solved_tile_graph", consumer_scope=SCOPE_VERIFICATION, allow_refine=True)
-    # Synthesize closed-loop online activation WaterfillingBreakpointTable via the single compositional solver
-    act_bp_table: WaterfillingBreakpointTable = _activation_breakpoints(
+    online = ActivationWaterfilling(
         node_arch=node,
         m=max(1, max((op.tile_program.m for op in final_ops if op.tile_program is not None), default=8)),
         n=max(64, max((op.tile_program.n for op in final_ops if op.tile_program is not None), default=4096)),
         align_k=64, depth_L=max(1, len(final_ops)), target_kl=eff_budget.max_total_kl, temperature=err_temp,
     )
-    ledger = ledger.with_property("activation_breakpoint_table", "graph", act_bp_table, producer="graph_lowering_dp.compile_to_solved_tile_graph", consumer_scope=SCOPE_EXECUTION_BACKEND, allow_refine=True)
+    ledger = ledger.with_property("activation_waterfilling", "graph", online, producer="graph_lowering_dp.compile_to_solved_tile_graph", consumer_scope=SCOPE_EXECUTION_BACKEND, allow_refine=True)
     sync_edges = derive_sync_edges_from_ops(final_ops, unified_memory_fabric=(node.memory_model == "unified_zero_copy"))
     for op in final_ops:
         if op.orig_ir_node is not None and isinstance(getattr(op.orig_ir_node, "attrs", None), Mapping) and isinstance((orig_nid := op.orig_ir_node.attrs.get("node_id")), str) and orig_nid and orig_nid != op.op_id:

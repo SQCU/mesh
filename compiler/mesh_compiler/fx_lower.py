@@ -1010,7 +1010,7 @@ def _mk_contract(m: int, n: int, k: int, *, batch: int = 1, in_a: TensorAtom = T
 
 def _mk_softmax(tb: int, ql: int, kvl: int, dk: int, dv: int, *, scale: float = 0.0, causal: bool = True, softcap: float = 0.0, win: int = 0, save_lse: bool = False, q_domain: MixedTensorDomain | None = None, k_domain: MixedTensorDomain | None = None, v_domain: MixedTensorDomain | None = None) -> StreamingSoftmaxContract:
     B, Q, KV, Dk, Dv = max(1, int(tb)), max(1, int(ql)), max(1, int(kvl)), max(1, int(dk)), max(1, int(dv))
-    return StreamingSoftmaxContract((B,), (Q * Dk,), (KV * Dk,), (KV * Dv,), (Q * Dv,), Q, KV, Dk, Dv, Dk, 1, Dk, 1, Dv, 1, Dv, 1, float(scale) if float(scale) > 0.0 else (1.0 / math.sqrt(float(Dk))), float(softcap), bool(causal), max(0, int(win)), bool(save_lse), q_domain=q_domain, k_domain=k_domain, v_domain=v_domain)
+    return StreamingSoftmaxContract((B,), (Q * Dk,), (KV * Dk,), (KV * Dv,), (Q * Dv,), Q, KV, Dk, Dv, Dk, 1, Dk, 1, Dv, 1, Dv, 1, scale=float(scale) if float(scale) > 0.0 else (1.0 / math.sqrt(float(Dk))), softcap=float(softcap), causal=bool(causal), window_size=max(0, int(win)), save_lse=bool(save_lse), q_domain=q_domain, k_domain=k_domain, v_domain=v_domain)
 
 def _preserve_node_annotations(prog: TileMonoidProgram, attrs: Mapping[str, Any]) -> TileMonoidProgram:
     upd: dict[str, Any] = {}

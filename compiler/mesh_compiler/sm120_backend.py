@@ -10,6 +10,8 @@ Single lowering & execution path::
 
 from __future__ import annotations
 
+from functools import cached_property
+
 from collections.abc import Callable, Mapping, Sequence
 import contextlib
 import ctypes
@@ -1475,13 +1477,7 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                     del active_lanes[sk]
 
         with open_execution_receipt(solved, "CompiledSM120MeshGraph", world_size=self.world_size, acknowledge_single_rank=False) as receipt:
-            self.activation_breakpoint_table: Any = receipt.consume_optional("activation_breakpoint_table", "graph") if receipt is not None else None
-            self.waterfilling_table_bytes: bytes = b""
-            self.waterfilling_cuda_src: str = ""
-            if self.activation_breakpoint_table is not None:
-                from .codec_micro_ir import emit_waterfilling_dispatch_cuda, pack_waterfilling_breakpoint_table
-                self.waterfilling_table_bytes = pack_waterfilling_breakpoint_table(self.activation_breakpoint_table)
-                self.waterfilling_cuda_src = emit_waterfilling_dispatch_cuda(self.activation_breakpoint_table)
+            self._bind_waterfilling(receipt)
             sched = resolve_compiled_schedule(solved, receipt, node_arch=self.node_arch, world_size=self.world_size)
             self._execution_schedule: DagExecutionSchedule = sched
             self._concurrent_overlaps: int = int(sched.concurrent_overlaps)
@@ -1744,6 +1740,12 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
         return self.shared_page_table_buf.view(torch.uint8).reshape(-1)[off : off + (math.prod(sh) if sh else 1) * torch_dtype_nbytes(dt)].view(dt).view(sh)
     def capture(self, *sample_inputs: torch.Tensor) -> None:
         _ = self(*sample_inputs)
+
+    @cached_property
+    def waterfilling_cuda_src(self):
+        from .codec_micro_ir import emit_waterfilling_dispatch_cuda
+        table = self.activation_breakpoint_table
+        return emit_waterfilling_dispatch_cuda(table) if table is not None else ""
 
     def run_online_waterfilling(
         self, x: torch.Tensor, *, lam_scale: float = 1.0, page_bytes: int = 4096,

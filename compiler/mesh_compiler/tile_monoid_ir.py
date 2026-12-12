@@ -1247,6 +1247,39 @@ def _program_elem_op_counts(prog: TileMonoidProgram, node: NodeArch) -> tuple[fl
     return (max(1.0, alu_c), sfu_c)
 
 
+def _op_is_megakernel_lowerable(op: Any, edges: Mapping[str, Any]) -> bool:
+    del edges
+    isa = getattr(op, "lowering_isa", None)
+    if isa not in (LoweringISA.APPLE_NAX, LoweringISA.APPLE_SIMT):
+        return False
+    prog: TileMonoidProgram | None = getattr(op, "tile_program", None)
+    if prog is not None:
+        return True
+    return bool(str(getattr(op, "op_kind", "")).strip())
+
+
+def is_megakernel_eligible(
+    live_ops: Sequence[Any],
+    edges: Mapping[str, Any],
+    node: NodeArch,
+    *,
+    input_names: Sequence[str] = (),
+    output_names: Sequence[str] = (),
+    writeback_pairs: Sequence[tuple[str, str, int]] = (),
+) -> bool:
+    del input_names, output_names, writeback_pairs
+    if not live_ops or not (node.supports_isa("apple_nax") and node.supports_isa("apple_simt")):
+        return False
+    for op in live_ops:
+        prog = op.tile_program
+        if prog is not None and ("nax_activation_transducer" in dict(prog.metadata)
+                                 or getattr(op.plan, "exec_mode", "") == "per_stratum_nax"):
+            return False
+        if not _op_is_megakernel_lowerable(op, edges):
+            return False
+    return True
+
+
 def _evaluate_candidate_plan(
     prog: TileMonoidProgram, node: NodeArch, bm: int, bn: int, bk: int, stages: int, num_subgroups: int, q_in_regs: bool, *,
     split_override: int | None = None, exec_mode: str = "mma", lowering_isa: LoweringISA,
@@ -1667,6 +1700,21 @@ def _isa_2c_context(prog: TileMonoidProgram, node: NodeArch) -> tuple[int, int, 
         and node.supports_mma(_stratum_pair_hw_operand(prog.inputs[0].primary_atom, prog.inputs[1].primary_atom)) and node.supports_mma(HwOperand.BF16)
     )
     return dk, dv, std_sm, mma_2c_ok
+
+
+def stream_gpu_floor_us(prog: TileMonoidProgram, node: NodeArch) -> float:
+    """PV alone at full occupancy bounds every vector attention tile from below."""
+    if not prog.is_two_contract_stream or any(
+        isa_engine_id(isa) == "gpu" and isa not in ("apple_nax", "apple_simt")
+        for isa in node.supported_isas
+    ):
+        return 0.0
+    _, dv, _, mma = _isa_2c_context(prog, node)
+    if mma and node.supports_isa(LoweringISA.APPLE_NAX):
+        return 0.0
+    fraction = 0.5 if dict(prog.metadata).get("causal") and prog.m == prog.k else 1.0
+    pv = 2.0 * prog.batch * prog.m * prog.k * dv * fraction
+    return node.launch_alpha_us + pv / (max(0.1, node.alu_f32_tflops) * 1e6)
 
 
 def _isa_contract_codomains(prog: TileMonoidProgram, node: NodeArch, tspec: CodecTransducerSpec | None, exec_codomain: str | None) -> tuple[str, ...]:

@@ -412,3 +412,35 @@ Real-plane reduction
     carries BF16 physical coordinates at the contraction boundaries.
     Neither native complex64 precision nor general cross-target
     bitwise reproducibility follows from the hashes.
+
+{December 11    Where the online decision diverges}
+
+  _compile_physical_graph selects the graph plan, aggregates error
+  and checks the requested budget before attaching the graph-wide
+  ActivationWaterfilling recipe. The recipe takes independent maxima
+  of M and N, a 64-element block, operation count, temperature and
+  the total KL cap. These maxima can even come from different ops.
+  It has no edge identity, measured operand pair, consumer layout,
+  allocated share of error or schedule price.
+
+  synthesize_waterfilling_breakpoint_table uses the common
+  solve_compositional_codec_dp. Its default Pareto vector is time,
+  bits per element and KL. It projects that frontier to time and
+  KL for the breakpoint envelope. target_kl is stored in the table.
+  dispatch_blocks_online uses it for a host multiplier search.
+  run_online_waterfilling on Metal and SM120 instead accepts a
+  multiplier from the caller, default 1. Neither produces an edge
+  consumed by the ordinary solved schedule.
+
+  Deferring this standalone query until requested removes unused
+  work from graph construction. It leaves the joint allocation item
+  in checklist 10 open. The graph needs a policy per value shared by
+  its uses. Retain numerical support, permitted operations in each
+  coding domain, error transport, block layout and placement as
+  simultaneous annotations. Price the policy including encode,
+  movement and consumer work before choosing it. A static encoding
+  is a constant policy. A dynamic policy must carry its feasible
+  choices and budget rule to the scheduled producer and consumers.
+  Record the realized allocation and error against that same value.
+  Calling the standalone encoder on every edge would add work and
+  could change the numerical program after error accounting.

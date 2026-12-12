@@ -8,6 +8,8 @@ Executes pre-solved graphs through ONE ``MTLCommandBuffer`` per step with
 
 from __future__ import annotations
 
+from functools import cached_property
+
 from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -1373,15 +1375,8 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
         dispatches, xfers = list[_MetalKernelDispatch](), list[TileTransferEdge]()
         op_pos, op_span, op_xfer = dict[str, tuple[int, SolvedTileOp]](), dict[str, tuple[int, int]](), dict[str, bool]()
         with open_execution_receipt(solved, "CompiledMetalSolvedGraph", world_size=self.world_size, acknowledge_single_rank=True) as receipt:
-            self.activation_breakpoint_table: Any = receipt.consume_optional("activation_breakpoint_table", "graph") if receipt is not None else None
-            self.waterfilling_table_bytes: bytes = b""
-            self.waterfilling_air_ir: str = ""
-            self._waterfill_dyn_args: tuple[tuple[str, str, str], ...] = ()
+            self._bind_waterfilling(receipt)
             self._waterfill_pipes: dict[int, MetalPipeline] = {}
-            if self.activation_breakpoint_table is not None:
-                from .codec_micro_ir import emit_waterfilling_dispatch_air_ssa, pack_waterfilling_breakpoint_table
-                self.waterfilling_table_bytes = pack_waterfilling_breakpoint_table(self.activation_breakpoint_table)
-                self.waterfilling_air_ir, self._waterfill_dyn_args = emit_waterfilling_dispatch_air_ssa(self.activation_breakpoint_table)
             sched = resolve_compiled_schedule(solved, receipt, node_arch=self.node_arch, world_size=self.world_size)
             self._execution_schedule: DagExecutionSchedule = sched
             self._concurrent_overlaps = int(sched.concurrent_overlaps)
@@ -2586,6 +2581,16 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
         pending.phase_channels, pending.phase_owner, pending.phase_inputs = channels, alternate, args
         return pending
 
+    @cached_property
+    def _waterfilling_air(self):
+        from .codec_micro_ir import emit_waterfilling_dispatch_air_ssa
+        table = self.activation_breakpoint_table
+        return emit_waterfilling_dispatch_air_ssa(table) if table is not None else ("", ())
+
+    @property
+    def waterfilling_air_ir(self):
+        return self._waterfilling_air[0]
+
     def run_online_waterfilling(
         self, x: torch.Tensor, *, lam_scale: float = 1.0, page_bytes: int = 4096,
     ) -> tuple[torch.Tensor, torch.Tensor, bytes]:
@@ -2624,7 +2629,7 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
             from . import air_emitter as ae
             from .hardware_model import air_capability_for_node
             cap = air_capability_for_node(self.node_arch)
-            wf_ir, wf_args = (self.waterfilling_air_ir, self._waterfill_dyn_args) if pb == 4096 else emit_waterfilling_dispatch_air_ssa(self.activation_breakpoint_table, page_bytes=pb)
+            wf_ir, wf_args = self._waterfilling_air if pb == 4096 else emit_waterfilling_dispatch_air_ssa(self.activation_breakpoint_table, page_bytes=pb)
             mb = ae.AirModuleBuilder(cap, module_name=f"mesh_online_waterfill_p{pb}")
             mb._specs.append(ae.AirKernelSpec(name="mesh_waterfill_dispatch", kind="custom", max_wg_size=32, dyn_args=wf_args))
             mb._bodies.append(wf_ir)

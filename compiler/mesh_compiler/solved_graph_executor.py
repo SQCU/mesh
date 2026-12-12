@@ -7,6 +7,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 import ctypes
 from dataclasses import dataclass, replace
+from functools import cached_property
 import math
 from typing import Any, TypeVar
 
@@ -815,6 +816,20 @@ def prepare_graph_memory_layout(solved: Any, *, param_tensors: Mapping[str, torc
 class BaseSolvedGraphExecutor:
     """Shared validation and factory helpers for flat ``SolvedTileGraph`` executors."""
     _bundle_node_kw: str = "node_arch"
+    def _bind_waterfilling(self, receipt):
+        self._online_problem = receipt.consume_optional("activation_waterfilling", "graph") if receipt is not None else None
+        self._online_table = receipt.consume_optional("activation_breakpoint_table", "graph") if receipt is not None else None
+
+    @cached_property
+    def activation_breakpoint_table(self):
+        return self._online_table if self._online_table is not None or self._online_problem is None else self._online_problem.solve()
+
+    @cached_property
+    def waterfilling_table_bytes(self):
+        from .codec_micro_ir import pack_waterfilling_breakpoint_table
+        table = self.activation_breakpoint_table
+        return pack_waterfilling_breakpoint_table(table) if table is not None else b""
+
     @staticmethod
     def _validate_rank_world(rank: int, world_size: int) -> tuple[int, int]:
         eff_ws, eff_rank = int(world_size), int(rank)
