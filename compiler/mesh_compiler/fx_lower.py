@@ -142,7 +142,7 @@ def node_meta_info_sym(node: fx.Node) -> tuple[tuple[int | None, ...] | None, to
     src = node.meta.get("val") if isinstance(node.meta.get("val"), torch.Tensor) else node.meta.get("tensor_meta")
     if src is not None and hasattr(src, "shape"):
         raw = tuple(src.shape)
-        return tuple(int(s) if (isinstance(s, int) and not isinstance(s, bool)) else None for s in raw), getattr(src, "dtype", None), getattr(src, "device", None), raw
+        return tuple(int(s) if (isinstance(s, int) and not isinstance(s, bool)) else None for s in raw), node.meta.get("mesh_operand_dtype", getattr(src, "dtype", None)), getattr(src, "device", None), raw
     return None, None, None, None
 
 def node_meta_info(node: fx.Node) -> tuple[tuple[int, ...] | None, torch.dtype | None, torch.device | None]:
@@ -887,12 +887,62 @@ def capture_fx_program(source: Any) -> FXProgram:
     return FXProgram(source, graph, root, frozenset(weights))
 
 
+_CAST_METHODS = frozenset((
+    "to", "type", "type_as", "float", "double", "half", "bfloat16", "bool",
+    "byte", "char", "short", "int", "long", "cfloat", "cdouble",
+))
+
+
+def _dtype_alias(fn: fx.Node) -> bool:
+    if not fn.args or not isinstance(fn.args[0], fx.Node):
+        return False
+    if fn.op == "call_method":
+        return fn.target in _CAST_METHODS
+    return is_op(fn, "aten::_to_copy", "aten::to", "aten::type_as", "prims::convert_element_type",
+                 "aten::_cast_Byte", "aten::_cast_Char", "aten::_cast_Short", "aten::_cast_Int",
+                 "aten::_cast_Long", "aten::_cast_Half", "aten::_cast_Float", "aten::_cast_Double")
+
+
+def _numerical_projection(graph: fx.Graph) -> tuple[fx.Graph, dict[str, str]]:
+    """Quotient source casts, keeping the captured FX graph intact for provenance."""
+    if not any(_dtype_alias(n) for n in graph.nodes):
+        return graph, {}
+    projected = fx.Graph()
+    env = {}
+    aliases = {}
+    affected = set()
+    for original in graph.nodes:
+        if _dtype_alias(original):
+            operand = env[original.args[0]]
+            env[original] = operand
+            aliases[original.name] = operand.name
+            affected.add(original)
+            continue
+        if is_op(original, "aten::_assert_tensor_metadata") and not original.users and "dtype" in original.kwargs:
+            continue
+        n = projected.node_copy(original, lambda arg: env[arg])
+        env[original] = n
+        if any(x in affected for x in original.all_input_nodes):
+            affected.add(original)
+            # Export propagated the erased cast through FakeTensor metadata.
+            # Reconstruct the operand domain without materializing a tensor.
+            dt = node_meta_info_sym(original)[1]
+            if dt is not None and (dt.is_floating_point or dt.is_complex or any(
+                    node_meta_info_sym(a)[1] == dt for a in original.all_input_nodes if a in affected)):
+                operands = [node_meta_info_sym(a)[1] for a in n.all_input_nodes]
+                numeric = [t for t in operands if t is not None and (t.is_floating_point or t.is_complex)]
+                if numeric:
+                    n.meta["mesh_operand_dtype"] = next((t for t in numeric if t.is_complex), numeric[0])
+    return projected, aliases
+
+
 def lift_fx_to_mesh_ir(
     graph: fx.Graph | fx.GraphModule | Any, *, opaque_op_kind: int = FX_OP_OPAQUE_USE,
 ) -> tuple[MeshIRGraph, dict[str, fx.Node]]:
     """Annotate captured source calls without inventing semantics for unexpanded calls."""
     source = capture_fx_program(graph)
-    fx_graph, sig_weights, root_gm = source.graph, source.weights, source.root
+    fx_graph, aliases = _numerical_projection(source.graph)
+    sig_weights, root_gm = source.weights, source.root
     values: dict[str, IRValue] = {}; nodes: list[IRNode] = []; fx_map: dict[str, fx.Node] = {}
     strided_views: dict[str, tuple[str, tuple[int, ...], tuple[int, ...] | None]] = {}
     for fn in fx_graph.nodes:
@@ -925,7 +975,10 @@ def lift_fx_to_mesh_ir(
             names = [arg.name for arg in fn.all_input_nodes]
             nodes.append(IRNode(opaque_op_kind, mg_dt, names, [fn.name], region_id=reg, branch_id=br,
                                 attrs={"fx_node": fn.name}, op=SourceCall(fn.name, fn.op, tname)))
-    return MeshIRGraph(nodes=nodes, values=values, source_program=source), fx_map
+    if aliases:
+        fx_map = {n.name: n for n in source.graph.nodes}
+    metadata = {"source_aliases": aliases} if aliases else {}
+    return MeshIRGraph(nodes=nodes, values=values, source_program=source, metadata=metadata), fx_map
 
 def lower_fx_to_mesh_ir(
     program_or_graph: fx.Graph | fx.GraphModule | Any, *, world_size: int = 1, rank: int = 0,

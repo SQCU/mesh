@@ -5261,6 +5261,19 @@ def compile_to_solved_tile_graph(
     world_size: int = 1, rank: int = 0, participants: Sequence[Any] | None = None,
 ) -> SolvedTileGraph:
     """Compile a canonical ``MeshIRGraph`` into a seam-closed ``SolvedTileGraph``."""
+    aliases = ir_graph.metadata.get("source_aliases", {})
+    if aliases:
+        def resolve(name):
+            return aliases.get(name, name)
+        if output_names is not None:
+            output_names = tuple(resolve(n) for n in output_names)
+        state_pairs = tuple((resolve(a), resolve(b)) for a, b in state_pairs)
+        if pinned_edge_states:
+            pinned_edge_states = {resolve(n): v for n, v in pinned_edge_states.items()}
+        if weight_codecs:
+            weight_codecs = {resolve(n): v for n, v in weight_codecs.items()}
+        if edge_codec_constraints:
+            edge_codec_constraints = {resolve(n): v for n, v in edge_codec_constraints.items()}
     unresolved = [f"{nd.op.name}={nd.op.target}" for nd in ir_graph.nodes if isinstance(nd.op, SourceCall)]
     unresolved.extend(f"{v.name}={v.source_dtype}" for v in ir_graph.values.values() if v.mg_dtype == SOURCE_DTYPE)
     if unresolved:
@@ -5344,7 +5357,18 @@ def _compile_physical_graph(
         e_ports = (*persistent_ports, *(PersistentStatePort(f"state_{ie}", ie, oe, max(int(getattr(mg.values.get(ie), "nbytes", 0)), int(getattr(mg.values.get(oe), "nbytes", 0)))) for ie, oe in state_pairs if (ie, oe) not in seen_p))
         empty_pt = pack_cooperative_page_table((ProgramPageTableEntry("main", 0, (), (), e_ports),), max_total_bytes=memory_budget_bytes)
         ledger.assert_preserves(parent_ledger, pass_name="compile_to_solved_tile_graph(empty)")
-        return SolvedTileGraph(node.sku_id, (), {}, (), (), (), empty_pt, int(empty_pt.transient_peak_bytes), dp_plan, 0, 0, 0, 0.0, persistent_state_ports=e_ports, egraph_report=egraph_rep, extensive_digest=eff_digest, timing_duals_summary=eff_duals, error_budget=eff_budget, error_certificate=err_cert, solver_ledger=ledger, source_graph=orig_source_graph, lowering_residual=LoweringResidual((), (), (), stripped_sentinels, egraph_rep), fabric=fabric, participants=tuple(participants or ()))
+        outputs = tuple(output_names or ())
+        inputs = tuple(input_names) if input_names is not None else tuple(
+            name for name, value in mg.values.items() if not _is_weight_value(value))
+        weights = tuple(name for name in outputs if _is_weight_value(mg.values[name]))
+        edges = {}
+        for name in dict.fromkeys((*inputs, *outputs)):
+            value = mg.values[name]
+            state = eff_pinned[name] if eff_pinned and name in eff_pinned else _infer_external_value_state(value)
+            size = _value_elems(value)
+            edges[name] = SolvedTileEdge(name, tuple(value.shape), size, state, _compute_edge_nbytes(size, state),
+                                         -1, name in inputs, name in outputs, name in weights, None)
+        return SolvedTileGraph(node.sku_id, (), edges, inputs, outputs, weights, empty_pt, int(empty_pt.transient_peak_bytes), dp_plan, 0, 0, 0, 0.0, persistent_state_ports=e_ports, egraph_report=egraph_rep, extensive_digest=eff_digest, timing_duals_summary=eff_duals, error_budget=eff_budget, error_certificate=err_cert, solver_ledger=ledger, source_graph=orig_source_graph, lowering_residual=LoweringResidual((), (), (), stripped_sentinels, egraph_rep), fabric=fabric, participants=tuple(participants or ()))
 
     specs = _infer_specs_for_graph(mg)
     topo, _ = _extract_dataflow_dag(mg, specs)
