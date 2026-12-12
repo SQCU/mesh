@@ -52,3 +52,36 @@ The post-commit run of
 `~/vllm/.venv/bin/python bin/mesh-pareto-certify.py fleet --git-rev HEAD`
 started at `afb8551be`, before the later embedding, label and dominance
 changes. Keep fleet coverage and independent review open.
+
+## FX and coefficient support
+
+- [\] Preserve source calls and logical dtypes through FX capture and
+  graph derivation. Expose decomposition on exported programs.
+- [\] Select scalar or full coefficient storage for ordinary complex
+  tensors in supported linear graphs on Metal and SM120.
+- [\] Share single-word CRT recovery across support cases on SM120
+  and use fused signed block accumulation on both targets.
+- [ ] Extend the support analysis to independently varying blocks and
+  subgraphs, state transitions and changes of ring degree.
+- [ ] Price support scans, coordinate copies and coexistence of cached
+  weight packs in the joint memory and schedule constraints.
+- [ ] Recover native implementations of outstanding source calls.
+  Keep source replay and physical execution separately observable.
+
+Implementations `e755562e2`, `c52b6f49e`, `ac6eab0f7` and `24a1e1b5e`.
+See [allocation notes section 6](../prolegomena-allocation.txt) for
+inputs, physical constraints and results. The local command was
+`MESH_METAL_ICB_GPU_COUNTERS=1 PYTHONPATH=compiler ~/vllm/.venv/bin/python -Bu -`.
+On ws-1 the command was
+`PYTHONPATH=compiler PATH=/usr/local/cuda/bin:$PATH ~/vllm/.venv/bin/python -Bu -`
+in an isolated archive of committed main. The two target measurements
+used the same generated dyadic complex data. A separate uint16 export
+with roll, erfcx and dictionary output survived device-free annotation
+and source replay. Explicit decomposition of negation into multiplication
+by −1 enabled native execution over complex input on Metal.
+
+The fleet command `bin/mesh-pareto-certify.py fleet --git-rev HEAD` at
+`c52b6f49e` used an isolated remote staging directory to coexist with
+the earlier job. Both 5090 hosts reported 59/69 on the general domain.
+This predates the signed FMA change. No fleet-wide sign-off or
+independent review is implied.

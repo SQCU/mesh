@@ -74,3 +74,53 @@ This extends [SPEC-01](SPEC-01-factored-algebraic-ir-and-parsing.md),
 [the schedule fixed point](SPEC-total-closure-extensive-magnitudes.md)
 and [SPEC-11](SPEC-11-solver-drop-and-lowering-purity.md).
 Track work and evidence in [checklist 10](../docs/checklists/10-annotated-program-and-joint-allocation.md).
+
+## FX source and coefficient support
+
+Capture comes before physical typing. Preserve a PyTorch operation even
+when no target currently implements it. Keep a source reference for
+every expansion, including calls that become multiple operations. A
+missing rule belongs in the physical lowering diagnostics. A source
+call never authorizes treating an unknown operation as a copy.
+
+The source entry point is `capture_fx_program` in `fx_lower.py`. Its
+`module()` exposes source replay. For an exported program, `decompose`
+takes PyTorch decomposition rules and returns a new capture. The original
+remains available. For example, a Python expression can supply a missing
+operation in terms of ones the compiler already understands.
+
+```python
+source = capture_fx_program(exported)
+expanded = source.decompose({torch.ops.aten.neg.default: lambda x: x * -1.0})
+ir, nodes = lift_fx_to_mesh_ir(expanded)
+solved = compile_to_solved_tile_graph(ir, node)
+```
+
+A logical complex value has a component dtype, a logical shape and
+coefficient support. Within the ring with relation X^C = −1, encode
+the real part at 0 and the imaginary part at C/2. Linear maps can be
+applied coefficientwise. A product needs convolution with the sign
+from that relation. In particular a complex product cannot reuse
+coefficientwise scalar multiplication.
+
+The current compiler builds two physical programs for supported complex
+graphs. It expands shapes and broadcast strides before solving. At a
+specified error budget, unpinned phase contractions get candidates
+from the shared CRT generator with the appropriate number of terms in
+each coefficient. Explicit codec constraints remain visible. Each
+program owns its weight streams, tile choices, arena and seams.
+
+The executors inspect fixed weights when packing and check dynamic
+input support on every eligible call. The scan precedes narrowing so
+an input below BF16 resolution still selects the complex program.
+Both signs of zero are scalar. CUDA currently synchronizes the support
+word with the host. Metal checks host input storage. Only the used
+executor is instantiated initially. The alternative is retained after
+first use. Account for both allocations when caching them.
+
+This implementation specializes the whole supported graph. Independent
+subgraphs, per-block support, changes in ring degree, persistent state
+that changes support and device-only selection remain open. So do
+charging both variants against a shared residency budget and pricing
+the scans and coordinate copies. See [measurements](../docs/prolegomena-allocation.txt)
+section 6 for the scope of the agreement observations.

@@ -304,14 +304,9 @@ Real-plane reduction
     concern generated source. Device output comparisons above are
     on Metal.
 
-    For fixed materialized operands call bind_ozaki_operands(a,w,code)
-    before constructing shapes. Use the returned tensors and codec
-    together. Both imaginary parts must vanish for scalar support.
-    Any nonzero imaginary value in either tensor keeps the complex
-    layout. Future inputs need a support guarantee or a fresh binding.
-    This is whole-operand specialization. Independent block support
-    and propagation through operations that create imaginary values
-    remain open.
+    This measurement originally used an explicit binding step.
+    The compiler now derives the layouts and the executors select
+    among them. See section 6 for the replacement and its scope.
 
     Repeating the signed section 4 controls on persistent ICB gave
     the following medians, including input encoding and contraction.
@@ -351,3 +346,69 @@ Real-plane reduction
     custom moduli and a complex row layout round-tripped through
     parse_codec_expr. The exported 46 dB integer case repeated at
     96.25 µs with identical output.
+
+
+6    Source capture and physical support    2026-12-11
+
+    The exact FX graph remains addressable through source_program.
+    A SourceCall identifies an expression whose physical expansion
+    is outstanding. Its node in the source graph still has the actual
+    target, ordered positional arguments, keyword arguments, symbolic
+    metadata and users. Replaying the source and executing a lowered
+    graph are separate operations.
+
+    Metal, Gemma section 4 inputs. Export a real linear projection
+    and its complex64 counterpart with zero imaginary weights. Give
+    both the same signed p=2, four-modulus, Q2047, B128 constraint.
+    Submission now takes ordinary tensors in the source shape.
+
+      real source                      1585152 resident weight bytes
+      complex source, scalar support   1585152
+      after the first imaginary input  4743168 total across both plans
+
+    All 131072 real values agreed. An imaginary input moved every
+    value to the imaginary coordinate and left zero real components.
+    Returning to real input reproduced the original result. The
+    alternate layout is cached after first use, so memory does not
+    fall back to the single-plan footprint on the next scalar call.
+
+    Chain two complex linear projections, using the first 128 rows
+    and 256 columns of the same weight for the second projection.
+    With the same fixed lattice all 65536 outputs of the rotated
+    input equaled i times the scalar output. When the two plans have
+    different peaks, their rounded results can differ. The unpinned
+    run exhibited this difference. Equality at fixed Q does not
+    certify a requested dB on new complex data.
+
+    On a 5090, 64 × 256 by 128 × 256 with real coefficients in
+    complex64 tensors, rotating x by i originally changed 133 of
+    8192 values after rotating the result back. Scalar and mixed
+    paths had different fractional CRT summation laws. At c52b6f49e
+    both use the inverse transform and word-sized integer recovery
+    for P < 2^32. Each CRT term u_j (P / m_j) is strictly below P.
+    If its addition wraps a word or reaches P, subtract P in the
+    same word. Center only after the final modulus. Repeating the
+    measurement gave zero discrepancies.
+
+    Cross-device measurement at 24a1e1b5e. For each of x and W fill
+    row-major positions j starting at zero with
+
+        ((31 j mod 131) − 65) / 64 + i ((37 j mod 149) − 74) / 64.
+
+    Use the same 64 × 256 and 128 × 256 shapes, Q2047, p=2, B128,
+    moduli 241,233,229,197, no bias. The two implementations initially
+    differed on two imaginary coordinates near a BF16 midpoint.
+    Accumulating each signed block by explicit fused multiply-add
+    made the contiguous complex64 result hashes agree on the M5 Max
+    and RTX 5090 for both calls.
+
+    SHA-256 of Y(x)
+    1b1d688edd66fdad140b9beb2b06cd31b4afa9256bc9180e7b0da6a6b7ee460f
+
+    SHA-256 of Y(i x)
+    ad1a290a77ba9430bb1a45314968fa2c627844f8933df1f22f9fd27a62c0b93c
+
+    These are agreement measurements. The complex64 API currently
+    carries BF16 physical coordinates at the contraction boundaries.
+    Neither native complex64 precision nor general cross-target
+    bitwise reproducibility follows from the hashes.
