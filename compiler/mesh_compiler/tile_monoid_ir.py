@@ -1335,7 +1335,7 @@ def _evaluate_candidate_plan(
         swz_row = 64
     elif is_offload: sram_b, est_regs, swz_row = 0, 0, 64
     elif per_stratum:
-        from .air_stratum_gemm import stratum_accumulator_layout, stratum_scale_workspace
+        from .air_stratum_gemm import residual_product_basis, stratum_accumulator_layout, stratum_scale_workspace
         _, exchanges = stratum_accumulator_layout(transducer)
         _, words = stratum_scale_workspace(transducer, exchanges, bm, bn, None)
         sram_b = 4 * words
@@ -1346,6 +1346,8 @@ def _evaluate_candidate_plan(
             for work, product in zip(products, transducer.products)
             if work.exchange or work.operand != HwOperand.BF16 or transducer.strata[product.w_stratum].gain_stream
         ), default=0)
+        if residual_product_basis(transducer):
+            product_regs = len(products) * math.ceil(bm * bn / threads)
         est_regs = abi_frame_regs + carrier_regs + math.ceil(bm * bn / threads) + product_regs + transducer.peak_live_vregs
         swz_row = bm * 4
     else:
@@ -1726,11 +1728,22 @@ class _NaxProductWork:
 
 def _nax_products_work(ts: CodecTransducerSpec, node: NodeArch, m: int, n: int,
                        m_tiles: int = 1, n_tiles: int = 1, batches: tuple[int, ...] = ()) -> tuple[_NaxProductWork, ...]:
-    from .air_stratum_gemm import stratum_accumulator_layout
+    from .air_stratum_gemm import residual_product_basis, stratum_accumulator_layout
 
     _, exchanges = stratum_accumulator_layout(ts)
-    return tuple(_nax_product_work(ts, p, node, m, n, exchange, m_tiles, n_tiles, batch)
+    results = tuple(_nax_product_work(ts, p, node, m, n, exchange, m_tiles, n_tiles, batch)
                  for p, exchange, batch in zip(ts.products, exchanges, batches or (1,) * len(ts.products)))
+    if residual_product_basis(ts):
+        # Both base operand scales are reused in the three-product fold.
+        # The four unique scale streams have identical row/block geometry.
+        base, right, left = results
+        st = ts.strata[ts.products[0].a_stratum]
+        blocks = math.ceil(st.k_len / (st.scale_block_k or st.k_len))
+        cells = base.windows * m * n
+        results = (base,
+                   replace(right, barriers=0, scratch_bytes=right.scratch_bytes - 4 * (blocks * m * n_tiles + cells)),
+                   replace(left, barriers=0, scratch_bytes=left.scratch_bytes - 4 * (blocks * n * m_tiles + cells)))
+    return results
 
 
 def _nax_product_work(
