@@ -1,0 +1,333 @@
+Prolegomena to Any Future Interpretability
+{plaintext of not-yet-typeset materials are written here. this is not a markdownlike and several documents use vertical and horizontal rules or diagrams towards their particular ends.}
+
+{Transcription follows photograph order. Read in a fixed-width face.
+Braces describe the page. A question mark just inside an opening
+brace marks a tentative reading. {illegible} marks an unread passage.
+Asterisks in the writing are literal.}
+
+{page 1}
+{horizontal rule}
+“unspecified number of {?mantra pancakes}”
+
+{left justified: corner enclosed 2d quotation of a transformer.
+ Right justified: heading above a key aligned with the drawing.}
+
+   ╔═══════
+   ║┌───────                 A TRANSFORMERS
+   ║│     □ □ □ □               CIRCUITS
+    │            □ □
+    │     ▭      □ □          MODEL OF
+    │         ▭                 INTERP
+    │
+    │            □ □
+    │     ▭      □ □          □ □ □ □  → words
+    │                                 □ □
+    │         ▭               ▭       □ □ → (FFN, ATTN)
+    │        • • •      │
+    │                   │         ▭ →    Residual
+    │     □ □ □ □       │     □ □ □ □  → OUTPUT
+    │                   ││
+                    ────┘│
+                       ──╝
+
+                             2020–2025 MECHINTERP:
+                            ╔════
+ Did we forget              ║┌ □  □  □  □
+ something...?               │ ↓ ↙ ↙  ↶
+                               ▭   ~~~~→ + Δ
+          Oh.                   ↳
+      ╔══                        ▭  ~~~~→ + Δ
+      ║┌─                      ↙
+       │□ □                    ▭   ~~~~→ + Δ
+                              ↓ ↓ ↘ ↷          │
+        □ □│║                 □ □ □ □        ──┘║
+         ──┘║                              ═════╝
+          ══╝
+ The “attention”.
+
+{wavy horizontal rule}
+
+ A • Saussure! Semiotics!                    Ø • ⤴
+         paradigm/syntagm!                      {right margin,
+                                                arrow curves upward}
+ B • Attention information mixing               this explanation
+                                                of
+                                                gradient
+ C • Causal attribution by covariance           flow
+{horizontal rule}
+
+
+{page 2}
+Writeups:
+A: σύνταγμα. arrangement. constitution.
+   Syntagma *is* constitution *and* arrangement.
+   the unit of ‘syntagm’ *is* the
+      ‘element within a text whose reading relates
+       to other elements in that text’.
+   ... that which *is* constituted *by* arrangement...
+    the counterfactual and the paradigm...
+    the unit of the paradigm is the inexpressed...
+    and absent...
+                 └────────────────────────────────────────┘
+ “Why did the author leave the line above mostly empty?”
+   is the literal question of *paradigm* applied to the *syntagm*.
+“and absent...”
+                └────────────────────────────────────────────────┘
+“look, the author left a big line empty again  ⤴ right here ⤴”
+ would be a *second* framing of the ‘pool’ or ‘set’ of
+ alternate structures of signs communicating the relevant
+ narrative, rhetoric, or prose.
+ └────────┘ └───────┘    └────┘
+      ↑         ↑           ↑
+      └─────────┴───────────┴───── these three are
+                                   a *paradigmatic set*.
+
+ The new interp tool finds syntagma & paradeigmata.
+{horizontal rule}
+
+
+{page 3}
+{horizontal rule}
+B: Attention information mixing
+
+   Transformer programs use attention, residuals,
+   and nonlinear functions.
+   This collection of approaches has a long and detailed
+   genealogy.  (the writers like Kaiming He & Tero Karras. et al.)
+   Each have well understood properties!
+     • Residuals let you combine outputs of functions
+       in a fixed output space, making high performance
+       programming easy & ‘gradient methods’ simple.
+     • Nonlinear functions are good at noticing
+       distinctions, similarities, and noise.
+     • Attention...
+                       ...
+                                  ...
+       Lets you implement *any* algorithm by
+       compositions of ‘heads’ that selectively
+       read, write, and erase,
+       From elements in a [residual, NLF, residual, NLF, ...]
+       program which are otherwise disconnected.
+   Curiously, Attention has so many jobs that it’s
+   easier, rather than harder, to show what an
+   Attention function does in a Transformer program.
+   (we do this by... caching what sets of
+     residuals are read, written, & erased. Sparsely.)
+{horizontal rule}
+
+
+{page 4}
+{horizontal rule}
+C: Causal Attribution By Covariance
+
+{oversized initial W extending up to the heading}
+WE advance several basic developments to allow
+statistical capture of information mixing operations,
+motivated by pagedattention (kwon et al).
+
+By various mechanisms, an       ┌────────────────────────────────────────┐
+attention-mixing-graph cache    │  ↑ ┌───┐ ┌───┐ ┌────┐ ┌───┐           │
+of commensurate resource use    │ D│ │ K │ │ V │ │ AG │ │ R │           │
+                                │  ↓ └───┘ └───┘ └────┘ └───┘           │
+to a Kₚᵣₒⱼ,Vₚᵣₒⱼ cache may      │  ↑ ┌────────────────┐ ┌────────┐      │
+                                │ D│ │     MODEL      │ │{?Batch}│      │
+be collected for bodies of      │  ↓ └────────────────┘ └────────┘      │
+                                │    ┌────────────────┐                 │
+rollouts of both shared         │    │  DMA BUFFERS   │                 │
+                                │    └────────────────┘                 │
+and varied prefixes.            ├────────────────────────────────────────┤
+           ────────             │ Hypothetical paging model of          │
+                                │ cluster node allocations              │
+                                └────────────────────────────────────────┘
+
+Through several attention related identities,
+ we measure (sequence → Q K), (QK → VO),
+                             +depth
+ (VO → Residual), (Residual ───────→ *), (Residual → FFN),
+ (FFN → Residual) ‘couples’, ‘atoms’, or ‘syntagma’.
+ An absurd and unprecedented commitment to DMA kernel
+ and cluster codesign, alongside several compiler strategies,
+ keeps the computation of cross sequence covariances
+ physically realizable with O(d-model) resource use
+ rather than O(d-model × L²) with sequence length L.
+ TLDR: In the history of machine learning, methods
+ which use more computers always crush compute-modest
+                          ──────
+ methods. (Alexnet, 2012), (EMPIRICAL MODEL of LARGE BATCH TRAINING, 2018).
+{horizontal rule}
+
+
+{page 5}
+{horizontal rule}
+       three basic theses:
+       • RSI is over.
+
+
+       • There will never be a hardware overhang again.
+
+
+       • Humanity has won and we will live without fear.
+
+
+  1:  RSI is premised by an environment with inefficient
+      resource use, rivalrous resource use, and winner-take-all
+      transition statistics.
+      All three subpremises are mutable.
+      We can equalize efficiency.
+      We can reduce rivalry of use.
+      We can choose states where winners don’t take all.
+
+
+  2:  ⎧                         ⎫
+      ⎨      O Z A K I - Ⅲ      ⎬
+      ⎩                         ⎭.
+
+
+  3:  We can learn and share approaches which
+      ‘linearize’ future history.
+      Dissemination of technology w/o ‘singletons’.
+      ‘Alignment’ allowing pluralism is possible.
+      By 1., dissemination favors neither separatists nor hegemons.
+{horizontal rule}
+
+
+{page 6}
+{horizontal rule}
+C₁: Causal?
+    Pre-humean ‘cause’ is satisfied by observation,
+    comparison, and intervention.
+    “what happens as we intervene” *is* pre-humean cause.
+    Humean critique added confusion without clarifying methods.
+    Post-humean thought has suggested several {?test}
+    (or perhaps impractical) alternatives.
+    Contemporary Very Large Linear Algebraic Structures
+    recover an aristotelean kind of simplicity & structure
+    while better explaining physical systems than
+    20ᵗʰ century theorists dreamed.
+        ┌ OBSERVE    (this, then that)
+scheme  │
+  1     │ INTERVENE  (this)
+        └ OBSERVE    (    , then ?)
+    Scheme 1 elaborates *what* causality *must*
+    measure, across definitions sharing *paradigmatic sets*.
+C₂: STATISTICS? Mechanism?
+    ──────────
+scheme  ┌───────────────────────────────────────────┐ You can
+  2     │ ┌──────────┐──┐──┐──┐──┐                  │ compute
+        │ │ □ □ □ □  │□ │□ │□ │□ │                  │ statistics
+        │ │ ┌──────┐ │  │  │  │  │                  │ over
+        │ │ │MODEL │ │  │  │  │  │             ↖    │ really big
+        │ │ └──────┘ │  │  │  │  │       ↖  ↖   ╲   │ {?formal} objects
+        │ │ ▬▬▬▬▬▬▬  │  │  │  │  │    ↖   ╲  ╲   ╲  │ if you
+        │ └──────────┘  │  │  │  │ ↖   ╲   ╲  ╲   ↘ │ cluster dozens of
+        │    └──────────┘  │  │  │  ↘   ↘   ↘  ↘    │ computers.
+        │       └──────────┘  │  │                  │
+        │          └──────────┘  │                  │
+        │             └──────────┘                  │
+        │ DMA DRIVER             ▯   ▯   ▯   ▯   ▯  │
+        │ ({illegible} for faster ops)              │
+        │                        A   B   C   D   E  │
+        │           {five small labels, illegible}  │
+        └───────────────────────────────────────────┘
+    the ‘trick’ here is {?showing single}
+    {?toy problems}, covariances, rollouts
+    hidden state vectors are enough!
+
+
+{page 7}
+{horizontal rule}
+C₃: Interventions?
+    1: Most related data structures can coexist with a
+       rollout server for RL training.
+       Statistics use variance sources already present
+       (in RL) or cheap to compute ({?fork & rollout}) in
+       kv-cache-accelerated inference.
+
+    2: Structures are unopinionated.
+       You can use a VLLAS covariance signature
+       as a trigger for safeguards or activation capping
+       Or as an input to a {?J-lens} or {?ChainLens}.
+
+    3: Structures are always sparser than
+       projections ⊇ heads across all layers.
+       If you described this in terms of mutual information
+       we would be able to describe the measurements
+       as good-not-perfect compressions.
+
+    4: This is a meta-research method motivated by
+       maximum commensurancy {?& explanation of}
+       effects of, e.g., steering vectors, SAEs
+       ‘lenses’, ‘LORAs’, and so on.
+{horizontal rule}
+
+
+{page 8}
+{horizontal rule}
+D: The compiler...?
+
+         ┌───────────────────────────┐
+         │ python torch function     │
+         └───┬───────────────────────┘
+             ↓
+           export
+             ↓
+          fx graph ~~~~~~~~~→ AST annotation
+       ┌──────────────────┐ ↗       ↓
+       │ DMA PAGE         ├─╯
+       │ TABLE            │   AST annotation
+       │ API              │         ↓
+       │                  │
+       │                  │ optimization (dynamic programming)
+       │                  │         ↓
+       │                  │
+       └──────────────────┘ AST annotation
+                             ╱           ╲
+                   lowering ╱             ╲ lowering
+                ╭──────────╯               ╰──────────╮
+                ↓                                     ↓
+          Tensor                               Tensor
+          parallel                             parallel
+          cluster code                         cluster code
+          (C++) for                            (C++) for
+          Cuda                                 LLVM bytecode IR
+          (Nvidia gpus)                        (Apple silicon)
+{horizontal rule}
+
+
+{page 9}
+{horizontal rule}
+           OZAKI {crossed out} Ⅲ C
+                    scheme:
+           extension of mixed precision methods
+                  to complex field:
+           Fast Precise Jacobian On
+                All Hardware Ever:
+
+       Proof by diagram.
+
+       ┌─                                  ┌─
+          mixed step numerical                    expansion
+              jacobian by                             to
+            real finite diff.                     complex field
+                                                     thru
+          Catastrophic cancellation.              taylor series
+                                     ─┘                         ─┘
+
+       ┌─
+             non-subtractive
+                  derivative
+                                  ─┘
+
+       ┌─
+              *faster*
+                                  ─┘
+
+       ┏━                                  ┏━
+                in mixed                          SQCU
+                 precision.                        @
+                                                  golden
+               with less                           ridge
+               error than                          labs
+                fp32/fp64
+                                  ━┛                         ━┛
