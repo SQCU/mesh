@@ -108,7 +108,7 @@ class KVectorMoments:
                 raise ValueError(f"Sample dim {len(s)} != axes dim {k}")
         mu = [sum(float(s[j]) for s in samples) / float(n) for j in range(k)]
         if n == 1:
-            cov = [[0.0] * k for _ in range(k)]
+            cov = [[0.0 if math.isfinite(a) and math.isfinite(b) else math.nan for b in mu] for a in mu]
         else:
             inv_df = 1.0 / float(n - 1)
             cov = [[0.0] * k for _ in range(k)]
@@ -586,11 +586,17 @@ def compare_certificates(
     counts = {"DOMINATES": 0, "EQUIVALENT_NOISE": 0, "INCOMPARABLE_REGRESSED": 0, "REGRESSED": 0}
     reg_wits: list[dict[str, Any]] = []
     imp_wits: list[dict[str, Any]] = []
+    def same_compile_protocol(en, eo):
+        return bool(en.extra.get("warm_compile_trials_ms")) == bool(eo.extra.get("warm_compile_trials_ms"))
+
     for pid in sorted(set(old_comp) & set(new_comp)):
         en, eo = new_comp[pid], old_comp[pid]
         if en.status != "OK" or eo.status != "OK":
             continue
-        ed = compare_moment_vectors(en.moments, eo.moments, alpha=alpha, min_rel_effect=min_rel_effect)
+        axes = [a for a in en.moments.available_axes if a in eo.moments.available_axes
+                and (a != "compile_ms" or same_compile_protocol(en, eo))]
+        ed = compare_moment_vectors(en.moments.project(axes), eo.moments.project(axes),
+                                    alpha=alpha, min_rel_effect=min_rel_effect)
         counts[ed.verdict] = counts.get(ed.verdict, 0) + 1
         disp_delta = en.dispatch_count - eo.dispatch_count
         if ed.verdict in ("REGRESSED", "INCOMPARABLE_REGRESSED") or (disp_delta > 0 and ed.verdict != "DOMINATES"):
@@ -599,7 +605,7 @@ def compare_certificates(
                 "verdict": ed.verdict,
                 "regressed_axes": list(ed.regressed_axes),
                 "improved_axes": list(ed.improved_axes),
-                "compared_axes": [a for a in en.moments.available_axes if a in eo.moments.available_axes],
+                "compared_axes": axes,
                 "delta_mean": [round(x, 6) for x in ed.delta_mean],
                 "z_scores": [round(x, 3) for x in ed.z_scores],
                 "dispatch_delta": disp_delta,
@@ -617,7 +623,11 @@ def compare_certificates(
     proj_metrics: dict[str, dict[str, float]] = {}
     ok_new = [e for e in new_comp.values() if e.status == "OK"]
     ok_old = [e for e in old_comp.values() if e.status == "OK"]
+    compile_protocol_changed = any(not same_compile_protocol(en, old_comp[pid]) for pid, en in new_comp.items()
+                                   if pid in old_comp and en.status == old_comp[pid].status == "OK")
     for pname, paxes in TRADEOFF_PROJECTIONS.items():
+        if compile_protocol_changed:
+            paxes = tuple(a for a in paxes if a != "compile_ms")
         pts_n = [e.moments.project(paxes).mean for e in ok_new if e.moments.covers(paxes)]
         pts_o = [e.moments.project(paxes).mean for e in ok_old if e.moments.covers(paxes)]
         fn = [pts_n[i] for i in pareto_frontier_indices(pts_n)]

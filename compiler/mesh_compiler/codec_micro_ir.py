@@ -4235,10 +4235,14 @@ def lower_codec_to_transducer(
 
     def product_term(st: TransducerStratum) -> BilinearTerm:
         width = st.k_len or (1 if k_dim == 0 else 0)
-        support = list(range(max(1, int(k_dim)))) if st.permutations else []
+        support = range(max(1, int(k_dim))) if st.permutations else ()
         for perm in st.permutations:
             start = perm.k_start
-            support[start:start + len(perm.indices)] = [support[start + i] for i in perm.indices]
+            if isinstance(support, range) and start == 0 and len(perm.indices) == len(support):
+                support = perm.indices
+            else:
+                support = list(support)
+                support[start:start + len(perm.indices)] = [support[start + i] for i in perm.indices]
         return BilinearTerm(
             st.stratum_name, "interval", width, int(k_dim), st.codec,
             radix_spec=st.radix_spec, stage_idx=st.stage_idx, k_start=st.k_start,

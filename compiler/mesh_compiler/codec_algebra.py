@@ -9,7 +9,7 @@ transfers is a recursive ``CodecExpr`` lowering to a factorized 32-bit
 from __future__ import annotations
 
 import math
-from functools import cache
+from functools import cache, cached_property, lru_cache
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum
@@ -313,15 +313,19 @@ class SparseOutlierSplit(_MicroIRMixin):
 class BlockStratum:
     name: str; width: int; codec: CodecExpr
 
+@lru_cache(maxsize=128)
+def _checked_k_permutation(perm: tuple[int, ...], width: int) -> tuple[int, ...]:
+    if perm and (len(perm) != width or set(perm) != set(range(width))):
+        raise ValueError(f"BlockSplitSum requires a permutation of all {width} K coordinates")
+    return perm
+
+
 @dataclass(frozen=True)
 class BlockSplitSum(_MicroIRMixin):
     strata: tuple[BlockStratum, ...]; perm_indices: tuple[int, ...] = (); k_total: int = 0; is_adjoint: bool = False
     tail_to_k: bool = False
     def k_permutation(self, width: int) -> tuple[int, ...]:
-        perm = self.perm_indices
-        if perm and (len(perm) != width or set(perm) != set(range(width))):
-            raise ValueError(f"BlockSplitSum requires a permutation of all {width} K coordinates")
-        return perm
+        return _checked_k_permutation(self.perm_indices, width)
     def children(self) -> tuple[CodecExpr, ...]: return tuple(s.codec for s in self.strata)
     def label(self) -> str: return f"BlockSplit{'^T' if self.is_adjoint else ''}(" + " + ".join(f"{s.name}:{s.width}@{s.codec.label()}" for s in self.strata if s.width > 0) + ")"
 
@@ -807,6 +811,10 @@ class TensorMoments:
     measure_contraction_split: Callable[[tuple[tuple[int, int, CodecExpr], ...], bool], float] | None = field(
         default=None, repr=False, compare=False,
     )
+
+    @cached_property
+    def _contraction_frontiers(self) -> dict:
+        return {}
 
     def covers_contraction(self, codec: CodecExpr) -> bool:
         core = unwrap_codec_transforms(codec).core
@@ -1882,9 +1890,12 @@ def to_bilinear_terms(expr: CodecExpr, *, total_width: int | None = None, channe
             if not (active := [s for s in core.strata if int(s.width) > 0]): return
             sw_sum = max(1, sum(int(s.width) for s in active))
             perm = core.k_permutation(w)
-            src = cols or tuple(range(e_off, e_off + w))
-            if perm:
-                src = tuple(src[i] for i in perm)
+            if perm and not cols and not e_off:
+                src = perm
+            else:
+                src = cols or range(e_off, e_off + w)
+                if perm:
+                    src = tuple(src[i] for i in perm)
             intervals = resolve_k_axis_block_split_strata(core, w)
             cur = 0
             for i, s in enumerate(active):
@@ -2637,10 +2648,15 @@ def solve_compositional_codec_dp(
     max_rel_rmse: float | None = None, max_kl: float = math.inf, bf16_output: bool = False,
 ) -> tuple[CodecFrontierPoint, ...]:
     if max_rel_rmse is not None and tensor_moments is not None and tensor_moments.measured_contraction_mse:
-        return _solve_nax_contraction_frontier(
-            resolve_target_node(node if node is not None else node_or_link), tensor_moments, m=m, n=n, k=k,
-            max_rel_rmse=max_rel_rmse, max_kl=max_kl, temperature=temperature, bf16_output=bf16_output,
-        )
+        arch = resolve_target_node(node if node is not None else node_or_link)
+        key = (arch, m, n, k, max_rel_rmse, max_kl, temperature, bf16_output)
+        frontiers = tensor_moments._contraction_frontiers
+        if key not in frontiers:
+            frontiers[key] = _solve_nax_contraction_frontier(
+                arch, tensor_moments, m=m, n=n, k=k, max_rel_rmse=max_rel_rmse,
+                max_kl=max_kl, temperature=temperature, bf16_output=bf16_output,
+            )
+        return frontiers[key]
     if require_measured and (tensor_moments is None or not tensor_moments.is_measured):
         raise NoFeasiblePlanError("solve_compositional_codec_dp requires measured TensorMoments (is_measured=True)")
     is_link = isinstance(node_or_link, DirectedLink)

@@ -1784,7 +1784,7 @@ def _nax_product_work(
 
     planes = 1 if product.a_stratum != product.w_stratum else _nax_scale_planes(a)
     scale_values = (full_blocks + bool(tail_block)) * planes
-    a_bytes += m * scale_values * _nax_scale_bytes(a, product.a_coarse)
+    a_bytes += m * scale_values * 4
     w_bytes += n * scale_values * _nax_scale_bytes(w, product.w_coarse)
     int_fold, float_fold = reconstruction_op_counts(radix, moduli)
     packed_cells = math.ceil(m / rp) * math.ceil(n / cp) * windows
