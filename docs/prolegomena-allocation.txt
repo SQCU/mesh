@@ -106,7 +106,7 @@ No λ works. The LP permits a mixture the block cannot execute. Keep
 the discrete frontier alongside the lower convex envelope.
 
 
-3    Where the translation loses choices
+3    Where the translation lost choices    snapshot before section 5
 
 Paths in this section are under compiler/mesh_compiler/.
 
@@ -248,3 +248,106 @@ Real-plane reduction
     establishes equivalence for these operands. Channel collapse
     was explicitly selected. Automatic discovery of zero imaginary
     support has not been established.
+
+
+5    Recovering the two missing choices    2026-12-11
+
+    See design/SPEC-13-annotated-program-and-joint-allocation.md.
+    Revision afb8551be separates the support of an operand from the
+    ring, and the requested digit width from the usable integer peak.
+    Both distinctions survive into physical layout.
+
+    Let P be the product of the moduli, B the effective reduction
+    block length in ring elements and C the active coefficient count.
+    Each coefficient of a negacyclic dot sums at most BC products.
+    For equal signed peaks, 2 BC Q² < P gives unique centered recovery.
+    Set L = isqrt(floor((P − 1)/(2 BC))). A request for b bits gives
+    Q = min(2^b − 1, L). This bounds the integer part of one block.
+    It says nothing about the error of scale selection, summing
+    blocks, metadata rounding, conversion or an entire program.
+
+    For P = 251 × 243 × 241 and B = 128, C = 1, L = 239.
+    _integer_crt_candidates offers both the largest complete binary
+    range and the full safe peak when distinct. This applies to both
+    the compositional grammar and native NAX measurements. Layout
+    charges a byte per coefficient per modulus plus block metadata.
+    The two peaks have the same storage and can have different errors.
+    Keep both until the actual objective and observable are known.
+
+    _waterfilling_assignments traverses the changes on each lower
+    hull in price order. Equal-price changes are serialized in block
+    order. This visits one ordering of ties. The measured search
+    additionally considers every two-run cut in both orders, then
+    checks alignment. Unsupported discrete points, other tied subsets,
+    coherent cross terms and legal multi-run optima can still escape
+    this search. A global solver needs those distinctions.
+
+    Repeat the section 4 projection by exporting the bias-free
+    torch.nn.Linear with torch.export.export, lifting with
+    lift_fx_to_mesh_ir and annotating linear with the result of
+    measure_nax_contraction_moments. Pin the BF16 input and output
+    and pass max_rel_rmse = 10^(−46/20) to compile_to_solved_tile_graph.
+    For the integer comparison retain every uniform Ozaki entry of
+    measured_contraction_mse and clear block and split measurements.
+    Leave the weight codec free. CompiledMetalSolvedGraph selected
+    ozaki3_up1_m3_b8_bk128, 1216512 resident bytes, 96.00 µs median
+    GPU over 71 calls after 32 warmups. The output matched the saved
+    Q239 tensor bit for bit, so its section 4 result of 48.55 dB
+    applies. With all measurements available the same 46 dB query
+    selected BF16, 786432 resident bytes and 50.08 µs median GPU.
+    There is no reason to force a residue code on that query.
+
+    On SM120, lowering the pinned Q127 and Q239 cases produced
+    activation source with divisors 127 and 239 respectively and
+    distinct NVRTC cache keys. The integer GEMM source was identical.
+    Both support layouts for p=2 also lowered. These observations
+    concern generated source. Device output comparisons above are
+    on Metal.
+
+    For fixed materialized operands call bind_ozaki_operands(a,w,code)
+    before constructing shapes. Use the returned tensors and codec
+    together. Both imaginary parts must vanish for scalar support.
+    Any nonzero imaginary value in either tensor keeps the complex
+    layout. Future inputs need a support guarantee or a fresh binding.
+    This is whole-operand specialization. Independent block support
+    and propagation through operations that create imaginary values
+    remain open.
+
+    Repeating the signed section 4 controls on persistent ICB gave
+    the following medians, including input encoding and contraction.
+
+        representation          bytes       GPU µs
+        p=1 real               1585152      150.625
+        p=2 bound real         1585152      151.208
+        p=2 explicit complex   3158016      193.083
+
+    All 131072 real results agreed bitwise and the imaginary output
+    vanished. Substituting imaginary weights retained two coordinates.
+
+    Revision 8760a0185 fixes the embedding for wider rings. When
+    X^C = −1 the imaginary unit is X^(C/2). Index 1 works only for
+    C = 2. Using i times the first 128 weights in row zero, direct
+    complex packing and binding followed by packing gave identical
+    streams. With four moduli and nine requested bits the integer
+    self-products for C = 2, 4, 8 had real coefficients −3489378,
+    −3489378, −3315243 and every other coefficient zero. The safe
+    peaks need not coincide. This is a bilinear product without
+    conjugation.
+
+    For a future comparison against FP32, fix the same input dyadics
+    and observable, record exact integer residual energies for both
+    executed programs, and count every conversion and scale. First
+    carry a coded intermediate through consecutive operations and
+    establish the range at each reduction. A complex-step derivative
+    would require a separate bound on the imaginary readout after
+    division by its step. None of the above measurements establishes
+    lower end-to-end distortion than FP32.
+
+    Revision 5c0c85b61 preserves a nondefault ordered modulus tuple
+    in a _mods suffix and restores the adjoint flag. The real control
+    uses the p=2 moduli in p=1. Replacing these by the p=1 defaults
+    merely because the counts agree changes the experiment. All 11
+    generated layouts at K=1536, a transposed signed control with
+    custom moduli and a complex row layout round-tripped through
+    parse_codec_expr. The exported 46 dB integer case repeated at
+    96.25 µs with identical output.
