@@ -111,3 +111,114 @@ objects. It builds a source-keyed shared library on first use with a C++17
 compiler. Candidate generation, pair scoring and tile planning still involve
 Python. The runtime has resident replay. A persistent incremental compiler
 and a general page snapshot loader remain open work.
+
+## Four-Studio replay, 2026-12-11
+
+### Where placement was lost
+
+The fleet driver distributes different programs and tensor-parallel evaluation.
+Each rank calls the graph solver locally. In graph_lowering_dp.py the call to
+solve_graph_lowering_plan precedes _pack_page_table_with_workspaces. That
+page table describes the descendant's work. It cannot retroactively place
+the solver computations that created it. Metal already performs some local
+calibration arithmetic. There was no distributed witness search in the
+operand solver.
+
+A read-only mesh-stat snapshot found four M5 Ultras with 88,046,829,568
+registered bytes apiece, about 325 GiB unleased across the four. Among the
+Studios the paired links formed a ring in the order studio-1, studio-3,
+studio-2, m5ult2. Nonzero hop estimates were in single-digit microseconds.
+An interface's IP link state did not reliably indicate pairing. Use live
+bridge data when assigning work. The bridge exchanges pages through the
+transport described in [pages and functions](pages-and-functions.md).
+Each core has local caches. The aggregate capacity does not give any one
+core uniform access to remote SRAM.
+
+### One compiler operation with its own placement
+
+native_frontier.FrontierProgram packs the costs, permutation, subtree bounds,
+hot records, result masks and selection output through page_table_ir.
+MetalDevice supplies a mesh0-backed allocation on the Studios. The ordinary
+solver uses local native CPU execution with reusable thread-local storage.
+The native pass builds disjoint subtrees concurrently and joins their minima.
+The Apple GPU traversal uses explicit successor and skip indices. It compares
+integer order keys against the same host-rounded thresholds, handling signed
+zeros and NaNs. No floating-point conversion of host costs to shader floats
+is required.
+
+A rank needs every potential witness but owns only a stripe of queries at a
+time. Taking the Pareto frontier of local frontiers can discard a necessary
+witness when epsilon is positive. Instead, bind identical ordered matrices
+once and check the digest, dimensions and tolerance at group entry.
+Each rank produces the bit mask for its own ordered query tiles. Concatenate
+these byte strings in rank order with the empty string as identity. Invert the
+stripe permutation and discard the final padding. A successful witness for
+one query may discharge the next query only after the full dominance predicate
+passes again.
+
+The machines reported 128 KiB and 64 KiB data caches on the two CPU levels.
+The 3-axis plan packed 511 upper tree nodes into 24,528 bytes and assigned
+512 queries (12,288 cost bytes) per tile. The native scheduler distributes
+tiles among cores. This sizes working sets and does not pin cache lines or
+assign physical cores. The group negotiates the smallest power-of-two tile.
+The largest per-rank result contribution was 2,176 bytes including padding.
+The coordinator sends it in one chunk per peer. It waits for data and
+acknowledgements. The old loop slept 20 microseconds after each incomplete
+poll. It now polls for up to 100 microseconds before resuming that backoff.
+This trades bounded CPU occupancy for latency.
+
+### Operational evidence
+
+The input was the 69,268 by 3 matrix from the actual K=4096 operand search
+above. Four isolated archives of main used the host Python environment,
+MetalDevice, and the committed rdma library built with
+`make -C rdma .build/libmesh.dylib`. The installed bridges were left running.
+Staging replicated input data separately. Only the result exchange used
+mesh_coord_allgather during replay. No SSH invocation was in a timed replay.
+Each of the four ranks allocated 8,908,800 bytes in the final run.
+All final CPU and GPU masks had 1,233 set bits and the same SHA-256
+`dafb7cc49eab5300e854ca9fb8fd4b0e4edab28d4f67b160ec3e9364a9f72454`.
+
+| Stage | Range of rank medians in microseconds |
+| --- | ---: |
+| Initial local serial query | 2,957–3,093 |
+| Initial distributed query, one CPU thread per rank | 1,515–1,545 |
+| Exchange alone, original coordination | 78–81 |
+| Exchange alone, final striped run | 44–46 |
+| Striped local work and result copy per rank | 187–195 |
+| Striped four-rank replay with exchange | 308–312 |
+| Repeat run, single Studio multicore replay | 671–688 |
+| Repeat run, four-Studio multicore replay | 310–324 |
+| Repeat run, four-Studio Metal replay | 488–600 |
+
+The instrumented striped run used 64 timed queries after four warmups
+and 32 exchange-only calls after four warmups. The repeat used 33 calls
+per configuration. Different medians need not add. The 308–312 µs result
+includes rank synchronization, mask exchange and inverse striping. It
+excludes materializing a Python survivor list. In the instrumented run
+binding and indexing cost 1.28–1.35 ms per rank on four ranks. First
+native library compilation and initial GPU pipeline creation can take
+hundreds of milliseconds. Keep those artifacts resident.
+
+### Remaining boundary
+
+The cluster result is an explicit group execution of a real solver pass.
+An arbitrary Python compile does not launch remote processes. The per-rank
+matrix is replicated and indexed on each machine. Placement still needs
+to price replicated work and first-use residency against a local solve.
+A fast local query can beat a collective. The observed 5x improvement
+over the first four-rank implementation combines multicore parallelism,
+locality and transport changes. It is not a 5x four-node scaling claim.
+
+At 98c0a07c9 a source-scoped snapshot reuses the last solved specialization
+when declarative planning inputs match. Opaque callbacks or dynamic values
+use the ordinary solver. Weight packing and mutable execution state remain
+separate. Containers copied for replay include the edge, choice, offset
+and scratch maps. Nested solver artifacts are shared as immutable values.
+On the M5 Max case above six repeated calls took 99–191 µs after an
+8.86 s first solve. The last returned plan ran on Metal with the same
+resident weight bytes and SNR. Fresh K=4096 operand search still took
+3.45 s. Candidate generation, scoring and tile selection remain the main
+targets for further placement. The held-out measured calibration case in
+[checklist 10](../docs/checklists/10-subsecond-compile-and-bounded-memory.md)
+has a distinct cost and is not covered by these timings.
