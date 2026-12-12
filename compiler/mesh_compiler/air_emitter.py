@@ -3,6 +3,10 @@
 
 from __future__ import annotations
 
+from .codec_types import ExecCodomain, ScaleEncoding, StreamRole
+
+from .codec_algebra import CodecExpr, ATOM_WIRE_BF16
+
 from dataclasses import dataclass, replace
 import math
 import os
@@ -1088,7 +1092,7 @@ def _emit_sparse_a_gather_ir(
     return "".join(lines)
 
 
-def _emit_radix_extract_ir(ci_var: str, pack_mode: str, base_a: int, base_w: int, pfx: str) -> str:
+def _emit_radix_extract_ir(ci_var: str, pack_mode: tuple[int, int], base_a: int, base_w: int, pfx: str) -> str:
     """Stage 4 helper: exact parametric Horner register mixed-radix extraction for arbitrary ``(r_a, r_w, B_a, B_w)``."""
     def _rdiv_rem(src: str, base: int, q_var: str, r_var: str, tag: str) -> str:
         b = int(base)
@@ -1105,7 +1109,7 @@ def _emit_radix_extract_ir(ci_var: str, pack_mode: str, base_a: int, base_w: int
             f"  %{tag}_s = mul i32 %{tag}_adj, {b}\n"
             f"  {r_var} = sub i32 %{tag}_rem, %{tag}_s\n"
         )
-    ra, rw = map(int, pack_mode.split("x"))
+    ra, rw = pack_mode
     places = sorted((base_a**u * base_w**v, u, v) for u in range(ra) for v in range(rw))
     lines: List[str] = []
     cur = ci_var
@@ -1123,7 +1127,7 @@ def _emit_radix_extract_ir(ci_var: str, pack_mode: str, base_a: int, base_w: int
 
 def _emit_nax_pipelined_tg_strata(
     name: str, eff_strata: Sequence[Tuple[int, int, Any, str]], *,
-    N: int, BN: int, nsg: int, eff_bk: int, target_atom: str,
+    N: int, BN: int, nsg: int, eff_bk: int, target_atom: ExecCodomain,
     sb0_ptr: str, sb1_ptr: str, a_buf: str, a_stride: int, ext_m: str, tc_a: int, tc_b: int,
     lut_budget: int, done_lbl: str = "bulk_done", ext_n: Optional[str] = None,
     sm_invsw: str = "", a_gather_fn: Optional[Callable[[str, str, str, str], str]] = None,
@@ -1132,7 +1136,7 @@ def _emit_nax_pipelined_tg_strata(
     """Unified software-pipelined ping-pong TG-SRAM ``CodecMicroProgram`` loader + NAX MMA for all codecs (``i8`` and ``bf16``)."""
     from .codec_micro_ir import CombineStrataOp, ScaleApplyOp, _micro_has_cross_lane_ops, _micro_needs_i8_blk_scale, emit_codec_air_ssa
 
-    is_i8 = target_atom == "i8"
+    is_i8 = target_atom == ExecCodomain.I8
     el_ty, vec_ty, el_align, mma_op = (
         ("i8", "<2 x i8>", 2, _NAX_TGTG_RUN_I8 if a_gather_fn is not None else _NAX_TG_RUN_I8)
         if is_i8 else
@@ -1152,9 +1156,9 @@ def _emit_nax_pipelined_tg_strata(
         tg_lut_map: Dict[str, str] = {}
         stream_specs: List[Tuple[Any, str, str, int]] = []
         for sp in micro.inputs:
-            if sp.is_scalar or (is_i8 and (sp.role == "row_scale" or (sp.role == "scale" and sp.dtype != "u8" and not uses_blk_sc))):
+            if sp.is_scalar or (is_i8 and (sp.role == StreamRole.ROW_SCALE or (sp.role == StreamRole.SCALE and sp.dtype != "u8" and not uses_blk_sc))):
                 continue
-            if is_i8 and sp.role == "lut":
+            if is_i8 and sp.role == StreamRole.LUT:
                 ir_ty, eb = "i8", 1
                 n_el = 16 if (sp.dtype == "f32" and int(sp.block_bytes) == 64) else max(1, int(sp.block_bytes))
                 bb_eff = n_el
@@ -1162,7 +1166,7 @@ def _emit_nax_pipelined_tg_strata(
                 _mty, ir_ty, eb = _AIR_DT_MAP.get(sp.dtype, ("u8", "i8", 1))
                 n_el, bb_eff = max(1, int(sp.block_bytes) // eb), int(sp.block_bytes)
             anm = f"{wpfx}{sp.name}"
-            if sp.role == "lut" and ir_ty in ("float", "i8") and 0 < bb_eff and (used_lut + bb_eff) <= lut_budget:
+            if sp.role == StreamRole.LUT and ir_ty in ("float", "i8") and 0 < bb_eff and (used_lut + bb_eff) <= lut_budget:
                 sm_l, tg_p = f"@{name}_lut_{lut_seq}", f"%tg_lut_p_{lut_seq}"
                 tg_lut_globals.append(f"{sm_l} = internal addrspace(3) global [{n_el} x {ir_ty}] undef, align 16")
                 tg_lut_preload.append(_emit_tg_lut_preload(n_el, ir_ty, eb, f"%{anm}", sm_l, nsg * 32, str(lut_seq)) + f"  {tg_p} = getelementptr inbounds [{n_el} x {ir_ty}], [{n_el} x {ir_ty}] addrspace(3)* {sm_l}, i64 0, i64 0\n")
@@ -1181,14 +1185,14 @@ def _emit_nax_pipelined_tg_strata(
                 if sp.name in tg_lut_map:
                     buf_types[sp.name] = ir_ty
                     continue
-                if sp.role == "row_scale":
+                if sp.role == StreamRole.ROW_SCALE:
                     gep_lines.append(f"  %{utag}_p_{sp.name} = getelementptr inbounds {ir_ty}, {ir_ty} addrspace(1)* %{anm}, i64 %{utag}_nr64")
-                elif sp.role == "diag":
+                elif sp.role == StreamRole.DIAG:
                     gep_lines.append(
                         f"  %{utag}_{sp.name}_o = shl nuw i64 %{utag}_kb64, 6\n"
                         f"  %{utag}_p_{sp.name} = getelementptr inbounds {ir_ty}, {ir_ty} addrspace(1)* %{anm}, i64 %{utag}_{sp.name}_o"
                     )
-                elif sp.role in ("lut", "global_scale"):
+                elif sp.role in (StreamRole.LUT, StreamRole.GLOBAL_SCALE):
                     gep_lines.append(f"  %{utag}_p_{sp.name} = getelementptr inbounds {ir_ty}, {ir_ty} addrspace(1)* %{anm}, i64 0")
                 elif int(getattr(sp, "row_pack_stride", 1)) > 1:
                     rps = int(sp.row_pack_stride)
@@ -1209,7 +1213,7 @@ def _emit_nax_pipelined_tg_strata(
                 f"  %{utag}_invr = load float, float addrspace(3)* %{utag}_invp, align 4\n"
             ) if uses_blk_sc else ""
             ssa_txt = emit_codec_air_ssa(
-                micro, prefix=f"{utag}_d", tg_lut_bufs=tg_lut_map, target_atom=("i8" if is_i8 else "bf16"),
+                micro, prefix=f"{utag}_d", tg_lut_bufs=tg_lut_map, target_atom=(ExecCodomain.I8 if is_i8 else ExecCodomain.BF16),
                 defer_row_scale=is_i8, defer_blk_scale=(is_i8 and not uses_blk_sc), buf_map=buf_map, buf_types=buf_types,
                 inv_row_scale_var=inv_var, row_var=f"%{utag}_nrow",
             )
@@ -1354,7 +1358,7 @@ def _emit_nax_pipelined_tg_strata(
 
 
 def _emit_nax_publish_stage(
-    *, pub_mode: bool, accum_out: bool, vec_pub: bool, publish_wire_codec: str,
+    *, pub_mode: bool, accum_out: bool, vec_pub: bool, publish_wire_codec: CodecExpr,
     LM: int, LN: int, N: int, nsg: int, ext_m: Any, ext_n: Any, pred: bool,
     out_buf: str, sm_pub_ptr: str, strided_f32: bool, row_base: str, col_base: str,
     use_coop_store: bool, ct_d: _CtCfg, tY_init: str, sync_contract: Any,
@@ -1364,7 +1368,7 @@ def _emit_nax_publish_stage(
     """Stage 6 helper: ``store_dv_b16`` | TG-coalesced ``i64`` ``system_coherent`` | ``publish_wire_codec`` hook."""
     strip_tg_var = "%gy" if strip_axis == "col" else "%gx"
     if pub_mode and not accum_out:
-        if vec_pub and publish_wire_codec != "bf16":
+        if vec_pub and publish_wire_codec != ATOM_WIRE_BF16:
             from .metal_direct_ring import _emit_pub_had_flush_ir
             return _emit_pub_had_flush_ir(
                 LM, LN, N, nsg * 32, publish_wire_codec, sm_pub_ptr, out_buf,
@@ -1430,10 +1434,10 @@ class AirModuleBuilder:
         weight_micro: Any = None,
         strata: Optional[Sequence[Tuple[int, int, Any, str]]] = None,
         k_hi: int = 0, nsg: int = 4, bk_step: Optional[int] = None,
-        pack_mode: str = "1x1", base_a: int = 1, base_w: int = 64, K_win: Optional[int] = None,
+        pack_mode: tuple[int, int] = (1, 1), base_a: int = 1, base_w: int = 64, K_win: Optional[int] = None,
         accum_out: bool = False, M_exact: Optional[int] = None, has_softcap: bool = False,
         n_col_offset: int = 0, epilogue_spec: Any = None, scale_const: Optional[float] = None,
-        pub_mode: bool = False, publish_wire_codec: str = "bf16", sync_contract: Any = None,
+        pub_mode: bool = False, publish_wire_codec: CodecExpr = ATOM_WIRE_BF16, sync_contract: Any = None,
         publish_strip_axis: str = "row",
         trans_a: bool = False, trans_b: bool = True,
         a_hi_stride: Optional[int] = None, a_lo_stride: Optional[int] = None, a_lo_k_offset: Optional[int] = None,
@@ -1950,13 +1954,10 @@ class AirModuleBuilder:
             )
             return self._register(AirKernelSpec(name, "air_dyn", max_wg, dyn_args=oz_args, strict_ieee=True), ir)
 
-        pwc = str(publish_wire_codec or "bf16").strip().lower()
-        if pwc != "bf16" and not _is_compressed_wire_codec(pwc):
+        pwc = publish_wire_codec
+        if pwc != ATOM_WIRE_BF16 and not _is_compressed_wire_codec(pwc):
             raise ValueError(f"Unsupported publish_wire_codec={publish_wire_codec!r}; expected 'bf16' or a compressed CodecExpr wire codec")
-        pm_parts = str(pack_mode).strip().lower().split("x")
-        if len(pm_parts) != 2 or not (pm_parts[0].isdigit() and pm_parts[1].isdigit()):
-            raise ValueError(f"Unsupported pack_mode={pack_mode!r}; expected '<ra>x<rw>'")
-        row_pack, col_pack = int(pm_parts[0]), int(pm_parts[1])
+        row_pack, col_pack = pack_mode
         if row_pack not in (1, 2, 3) or col_pack not in (1, 2, 3):
             raise ValueError(f"Unsupported pack_mode={pack_mode!r}; expected row_pack, col_pack in (1, 2, 3)")
         if BM not in (16, 32, 64, 128) or BN not in (16, 32, 64, 128) or nsg not in (1, 2, 4):
@@ -1969,14 +1970,14 @@ class AirModuleBuilder:
         is_mr = (row_pack > 1) or (col_pack > 1)
         eff_mr_strata: Tuple[Tuple[int, int, str, str, int, int, Optional[int], str], ...] = tuple(mr_strata) if mr_strata else ()
         if is_mr:
-            if mr_radix is None or (mr_radix.pack_mode, mr_radix.base_a, mr_radix.base_w) != (pack_mode, base_a, base_w):
+            if mr_radix is None or (mr_radix.packing, mr_radix.base_a, mr_radix.base_w) != (pack_mode, base_a, base_w):
                 raise ValueError("Mixed-radix AIR needs the operand digit limits for its packing geometry")
             K_win = min(K_win or K, mr_radix.proven_k_window())
             bounded = []
             for (start, length, data, scale, ba, bw, window, gain), rad in zip(
                 eff_mr_strata, mr_stratum_radices, strict=True,
             ):
-                if (rad.pack_mode, rad.base_a, rad.base_w) != (pack_mode, ba, bw):
+                if (rad.packing, rad.base_a, rad.base_w) != (pack_mode, ba, bw):
                     raise ValueError("Mixed-radix stratum geometry differs from its carry proof")
                 bounded.append((start, length, data, scale, ba, bw, min(window or length, rad.proven_k_window()), gain))
             eff_mr_strata = tuple(bounded)
@@ -2039,9 +2040,9 @@ class AirModuleBuilder:
         if (not has_tg_micro) and is_i8 and not is_mr and (k_lo % 64 != 0 or (not pred and (N - n_col_offset) % BN != 0)):
             raise ValueError(f"Unsupported shape K={K}, N={N} off={n_col_offset} for BN={BN}")
 
-        uses_e4m3_only = has_tg_micro and is_i8 and any(isinstance(op, ScaleApplyOp) and op.scale_fmt == "e4m3" for _, _, mc, _ in eff_strata for op in mc.ops)
+        uses_e4m3_only = has_tg_micro and is_i8 and any(isinstance(op, ScaleApplyOp) and op.scale_fmt == ScaleEncoding.E4M3 for _, _, mc, _ in eff_strata for op in mc.ops)
         uses_e4m3 = has_tg_micro and is_i8 and any(_micro_needs_i8_blk_scale(mc) for _, _, mc, _ in eff_strata)
-        gscale_arg = next((f"{wpfx}{sp.name}" for _, _, mc, wpfx in eff_strata for sp in mc.inputs if sp.role == "global_scale"), "") if uses_e4m3_only else ""
+        gscale_arg = next((f"{wpfx}{sp.name}" for _, _, mc, wpfx in eff_strata for sp in mc.inputs if sp.role == StreamRole.GLOBAL_SCALE), "") if uses_e4m3_only else ""
         slc_out = pub_mode or bool(coherent_out)
         need_tid = sparse_tiles or (spec_kind is None) or (spec_kind in ("air_dyn", "gemm_i8", "gemm_i8_sc", "air_7b_mixed_tid_u3")) or slc_out or has_tg_micro
         eff_coop_store = (not slc_out) and (not is_mr) if use_coop_store is None else (bool(use_coop_store) and not slc_out and not is_mr)
@@ -2064,7 +2065,7 @@ class AirModuleBuilder:
             sram_lay.sb_bytes, sram_lay.eff_alias, sram_lay.scales_in_tg, sram_lay.aux_sram, sram_lay.work_sram,
         )
         vec_pub = slc_out and (not accum_out) and ((N % 4) == 0) and ((LN % 4) == 0) and ((n_col_offset % 4) == 0)
-        if (not coherent_out) and pwc == "bf16" and plan is not None and hasattr(plan, "vec_pub") and not bool(plan.vec_pub) and k_hi_i == 0 and sb_bytes == 0:
+        if (not coherent_out) and pwc == ATOM_WIRE_BF16 and plan is not None and hasattr(plan, "vec_pub") and not bool(plan.vec_pub) and k_hi_i == 0 and sb_bytes == 0:
             vec_pub = False
         if _is_compressed_wire_codec(pwc) and pub_mode and (not vec_pub or (LN % 64) != 0 or (N % 64) != 0):
             raise ValueError(f"publish_wire_codec={pwc!r} requires pub_mode with 64-aligned LN={LN} and N={N}")
@@ -2074,7 +2075,7 @@ class AirModuleBuilder:
             assert sram_budget_bytes is not None
             extra_pub_sram = 0 if (k_hi_i > 0 or (sb_bytes >= LM * LN * 2)) else (LM * LN * 2 - sb_bytes)
             if (aux_sram + work_sram + extra_pub_sram) > int(sram_budget_bytes):
-                if pwc != "bf16":
+                if pwc != ATOM_WIRE_BF16:
                     raise ValueError(f"publish_wire_codec={pwc!r} exceeds SRAM budget {sram_budget_bytes} B")
                 vec_pub = False
         if sram_budget_bytes is not None and (aux_sram + work_sram) > int(sram_budget_bytes):
@@ -2096,9 +2097,9 @@ class AirModuleBuilder:
             for _ks, _kl, micro, wpfx in eff_strata:
                 st_blk_sc = is_i8 and _micro_needs_i8_blk_scale(micro)
                 for sp in micro.inputs:
-                    if sp.is_scalar or (is_i8 and (sp.role == "row_scale" or (sp.role == "scale" and sp.dtype != "u8" and not st_blk_sc))):
+                    if sp.is_scalar or (is_i8 and (sp.role == StreamRole.ROW_SCALE or (sp.role == StreamRole.SCALE and sp.dtype != "u8" and not st_blk_sc))):
                         continue
-                    mty = "i8" if (is_i8 and sp.role == "lut") else _AIR_DT_MAP.get(sp.dtype, ("u8", "i8", 1))[0]
+                    mty = "i8" if (is_i8 and sp.role == StreamRole.LUT) else _AIR_DT_MAP.get(sp.dtype, ("u8", "i8", 1))[0]
                     dyn_args_list.append(("buf_r", mty, f"{wpfx}{sp.name}"))
         if is_i8:
             if multi_mr:
@@ -2663,7 +2664,7 @@ class AirModuleBuilder:
             )
             _ptg_ag = (lambda kv, dst_p, pf, prev_b: _emit_sparse_a_gather_ir(BM, eff_bk, max_wg, f"%{bnm['A_lo']}", eff_alo_s, 0, kv, sm_tok, LM, dst_p, ext_m_lo, (not is_i8), pf).replace("{PREV}", prev_b)) if sparse_gather_a else None
             st_blocks, tg_lut_globals, tg_lut_preload, used_lut = _emit_nax_pipelined_tg_strata(
-                name, eff_strata, N=N, BN=BN, nsg=nsg, eff_bk=eff_bk, target_atom=("i8" if is_i8 else "bf16"),
+                name, eff_strata, N=N, BN=BN, nsg=nsg, eff_bk=eff_bk, target_atom=(ExecCodomain.I8 if is_i8 else ExecCodomain.BF16),
                 sb0_ptr="%sb0_el", sb1_ptr="%sb1_el", a_buf=f"%{bnm['A_lo']}", a_stride=eff_alo_s, ext_m=ext_m_lo,
                 tc_a=tc_a_lo, tc_b=tc_b_lo, lut_budget=lut_budget, done_lbl="bulk_done", ext_n=ext_n_lo,
                 sm_invsw=(sm_invsw if uses_e4m3 else ""), a_gather_fn=_ptg_ag, split_k=sk,

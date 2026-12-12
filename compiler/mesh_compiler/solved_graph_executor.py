@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from .codec_types import ExecCodomain
+
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 import ctypes
@@ -16,7 +18,7 @@ import torch
 from .abi_schema import align_up_bytes
 from .algebra import ALG_C0_COMM, ALG_C1_LIFTED, ALG_C2_INTERVAL, TransferOp
 from .basis_gauge_types import check_tile_transfer_edge, verify_solved_sync_edges
-from .codec_algebra import CodecExpr, parse_codec_expr, unwrap_codec_transforms
+from .codec_algebra import CodecExpr, unwrap_codec_transforms
 from .fabric_flow_ir import (
     DEFAULT_TRANSFER_CODEC, CrossingEpilogueFusion, DagExecutionSchedule, MemorySpace,
     OpConcurrencyPlan, Placement, TileTransferEdge,
@@ -37,16 +39,13 @@ def is_transfer_solved_op(op: SolvedTileOp) -> bool:
         raise TypeError(f"SolvedTileOp {op.op_id!r} missing required tile_program")
     return isinstance(op.tile_program.op, TransferOp)
 
-CODOMAIN_TO_TORCH: dict[str, torch.dtype] = {
-    **dict.fromkeys(("f32", "fp32"), torch.float32), **dict.fromkeys(("i32", "int32", "u32"), torch.int32),
-    **dict.fromkeys(("i64", "int64"), torch.int64), **dict.fromkeys(("bf16", "bfloat16"), torch.bfloat16),
-    **dict.fromkeys(("f16", "fp16", "mpp_f16"), torch.float16), **dict.fromkeys(("i16", "int16"), torch.int16), "bool": torch.bool,
-    **dict.fromkeys(("i8", "int8", "int8_sym", "mpp_i8", "had_int8"), torch.int8),
-    **dict.fromkeys(("u8", "uint8", "raw_u8", "zero", "i6", "int6", "had_int6", "had6_pk", "fp8", "fp8_e4m3", "mxfp8", "had_fp8", "i4", "int4", "had_int4", "fp4", "nvfp4", "nvfp4_e2m1"), torch.uint8),
+CODOMAIN_TO_TORCH = {
+    ExecCodomain.F32: torch.float32, ExecCodomain.F16: torch.float16, ExecCodomain.BF16: torch.bfloat16,
+    ExecCodomain.I32: torch.int32, ExecCodomain.U32: torch.int32, ExecCodomain.I64: torch.int64,
+    ExecCodomain.I8: torch.int8, ExecCodomain.ZERO: torch.uint8, ExecCodomain.FP8: torch.uint8,
+    ExecCodomain.I4: torch.uint8, ExecCodomain.FP4: torch.uint8, ExecCodomain.I6: torch.uint8,
 }
-_SUB_BYTE_PACKED_CODOMAINS: frozenset[str] = frozenset({
-    "i4", "int4", "had_int4", "fp4", "nvfp4", "nvfp4_e2m1", "i6", "int6", "had_int6", "had6_pk",
-})
+_SUB_BYTE_PACKED_CODOMAINS = frozenset({ExecCodomain.I4, ExecCodomain.FP4, ExecCodomain.I6})
 TORCH_DTYPE_BYTES: dict[torch.dtype, int] = {torch.float32: 4, torch.float16: 2, torch.bfloat16: 2, torch.int64: 8, torch.int32: 4, torch.int16: 2, torch.int8: 1, torch.uint8: 1, torch.bool: 1}
 COLLECTIVE_ALIASES: dict[str, str] = {
     **{k: v[1] for k, v in _IR_COLLECTIVE_ALIASES.items()},
@@ -106,12 +105,11 @@ def torch_dtype_nbytes(dt: torch.dtype) -> int:
     if (sz := TORCH_DTYPE_BYTES.get(dt)) is not None: return sz
     with allow_frontend("executor_dtype_size"): return int(torch.empty((), dtype=dt).element_size())
 
-def codomain_to_torch_dtype(codomain: str, *, codec_label: str = "") -> torch.dtype:
-    if (dt := CODOMAIN_TO_TORCH.get(str(codomain).strip().lower()) or (CODOMAIN_TO_TORCH.get(str(codec_label).strip().lower()) if codec_label else None)) is None:
-        raise ValueError(f"Unknown codomain={codomain!r} / codec_label={codec_label!r}; refusing silent dtype fallback")
-    return dt
+def codomain_to_torch_dtype(codomain: ExecCodomain) -> torch.dtype:
+    return CODOMAIN_TO_TORCH[codomain]
 
-def edge_torch_dtype(state: Any) -> torch.dtype: return codomain_to_torch_dtype(str(getattr(state, "exec_codomain", "")), codec_label=str(getattr(state, "codec_label", "")))
+
+def edge_torch_dtype(state: Any) -> torch.dtype: return codomain_to_torch_dtype(state.exec_codomain)
 
 def merge_param_tensors(param_tensors: Mapping[str, torch.Tensor] | None, packed_weights: Any, *, packed_overrides_param: bool = True) -> dict[str, torch.Tensor]:
     merged, packed = dict[str, torch.Tensor](), (getattr(packed_weights, "packed_tensors", None) if packed_weights is not None else None)
@@ -163,7 +161,7 @@ def open_execution_receipt(solved: Any, consumer_name: str, *, world_size: int =
                 receipt.consume_optional(key, "graph")
         yield receipt
 
-def discharge_transfer_receipt(receipt: Any, op_id: str, *, world_size: int, local_reason: str = "world_size==1 local blit") -> tuple[Any, Any]:
+def discharge_transfer_receipt(receipt: Any, op_id: str, *, world_size: int, local_reason: str = "world_size==1 local blit") -> tuple[Any, CodecExpr | None]:
     if receipt is None: return None, None
     if world_size == 1:
         for k in ("crossing_transport", "collective_execution", "chained_transfer", "direct_ring_publish", "mixed_stratum_tp_plan", "stage_participant_subset", "wire_codec"):
@@ -249,7 +247,7 @@ def apply_discharged_transfer_plans(
     sp_row_offsets: tuple[int, ...] = ()
     sp_shard_bytes: tuple[int, ...] = ()
     subgroup_ranks: frozenset[int] | None = None
-    subgroup_wire_codec: str | None = None
+    subgroup_wire_codec: CodecExpr | None = None
     subgroup_cex: Any = None
     stratum_leader_ranks: tuple[int, ...] = ()
     if sp_plan is not None and world_size > 0:
@@ -265,8 +263,8 @@ def apply_discharged_transfer_plans(
                 if rank in resolved_rs:
                     subgroup_ranks = frozenset(resolved_rs)
                     wc_a = getattr(asgn, "wire_codec", None)
-                    if isinstance(wc_a, str) and wc_a.strip():
-                        subgroup_wire_codec = wc_a.strip().lower()
+                    if wc_a is not None:
+                        subgroup_wire_codec = wc_a
                     if getattr(asgn, "collective_plan", None) is not None:
                         subgroup_cex = getattr(asgn, "collective_plan")
             stratum_leader_ranks = tuple(dict.fromkeys(leaders))
@@ -639,15 +637,11 @@ def extract_transfer_spec(op: SolvedTileOp, solved: SolvedTileGraph, *, rank: in
         alg_cls = int(merged["alg_class"])
     solved_wc = solved.solver_ledger.get("wire_codec", op.op_id) if getattr(solved, "solver_ledger", None) is not None else None
     wc_expr, raw_wc = merged.get("wire_codec_expr", merged.get("codec_expr")), (solved_wc if solved_wc is not None else merged.get("wire_codec"))
-    cexpr: CodecExpr = (
-        parse_codec_expr(raw_wc)
-        if isinstance(raw_wc, str) and raw_wc.strip()
-        else (wc_expr if isinstance(wc_expr, CodecExpr) else (raw_wc if isinstance(raw_wc, CodecExpr) else DEFAULT_TRANSFER_CODEC))
-    )
+    cexpr = solved_wc or wc_expr or raw_wc or (raw_te.codec if isinstance(raw_te, TileTransferEdge) else DEFAULT_TRANSFER_CODEC)
     src_fw, dst_fw = bool(op.in_state.is_fwht64 or merged.get("src_fwht64", False)), bool(op.out_state.is_fwht64 or merged.get("dst_fwht64", False))
     is_ortho = any(b.is_hadamard for b in unwrap_codec_transforms(cexpr).ortho_bases)
     hom, (n_rows, row_e) = (is_ortho and mkind in ("overwrite", "c0_sum", "c1_online_softmax", "c2_affine_scan")), resolve_transfer_rows_cols(op, solved)
-    edge = raw_te if isinstance(raw_te, TileTransferEdge) else TileTransferEdge(edge_id=f"{op.op_id}_{ckind}_r{rank}_w{world_size}", src=Placement(node_id=rank, device_id=0, space=MemorySpace.UNIFIED), dst=Placement(node_id=(rank + 1) % world_size if world_size > 1 else rank, device_id=0, space=MemorySpace.UNIFIED), num_rows=n_rows, row_elems=row_e, codec=cexpr, monoid_kind=mkind, alg_class=alg_cls, src_basis="had64" if src_fw else "identity", dst_basis="had64" if dst_fw else "identity", skip_encode_fwht=src_fw and hom, skip_decode_fwht=dst_fw and hom)
+    edge = replace(raw_te, codec=cexpr) if isinstance(raw_te, TileTransferEdge) else TileTransferEdge(edge_id=f"{op.op_id}_{ckind}_r{rank}_w{world_size}", src=Placement(node_id=rank, device_id=0, space=MemorySpace.UNIFIED), dst=Placement(node_id=(rank + 1) % world_size if world_size > 1 else rank, device_id=0, space=MemorySpace.UNIFIED), num_rows=n_rows, row_elems=row_e, codec=cexpr, monoid_kind=mkind, alg_class=alg_cls, src_basis="had64" if src_fw else "identity", dst_basis="had64" if dst_fw else "identity", skip_encode_fwht=src_fw and hom, skip_decode_fwht=dst_fw and hom)
     check_tile_transfer_edge(edge)
     return ckind, mkind, cexpr, edge
 
@@ -778,9 +772,8 @@ def prepare_graph_memory_layout(solved: Any, *, param_tensors: Mapping[str, torc
         dt = edge_torch_dtype(st)
         e_nb = eb(str(nm))
         raw_sh = tuple(int(d) for d in getattr(e, "shape", ()) or ()) if e is not None else ()
-        cod_l = str(getattr(st, "exec_codomain", "")).strip().lower()
-        lbl_l = str(getattr(st, "codec_label", "")).strip().lower()
-        if dt == torch.uint8 and (cod_l in _SUB_BYTE_PACKED_CODOMAINS or lbl_l in _SUB_BYTE_PACKED_CODOMAINS):
+        cod_l = st.exec_codomain
+        if dt == torch.uint8 and cod_l in _SUB_BYTE_PACKED_CODOMAINS:
             out_sh: tuple[int, ...] = (int(e_nb),)
         else:
             out_sh = raw_sh

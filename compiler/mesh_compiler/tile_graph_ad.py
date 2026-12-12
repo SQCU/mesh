@@ -17,7 +17,7 @@ from .algebra import (
     ScalarBinary, ScalarConst, ScalarExpr, ScalarUnary, ScalarVar,
     TransferOp, classify_monoid_algebra, scalar_expr_diff, tile_op_is_rematerializable, tile_op_label,
 )
-from .codec_algebra import CodecExpr, DataDomain, adjoint_codec_expr, is_homomorphic_for_monoid, parse_codec_expr, unwrap_codec_transforms
+from .codec_algebra import CodecExpr, DataDomain, adjoint_codec_expr, is_homomorphic_for_monoid, ATOM_WIRE_BF16, unwrap_codec_transforms
 from .contract_ir import MixedTensorDomain, StratumSpec, TensorAtom, TensorContract
 from .graph_lowering_dp import compile_to_solved_tile_graph
 from .hardware_model import NodeArch
@@ -108,13 +108,13 @@ def _topo_order(g: MeshIRGraph) -> list[int]:
     return g.dataflow_index()[2]
 
 def _transfer_prog(
-    ck: str, r: int, c: int, ws: int, wc: str, lin: bool, ia: TensorAtom, oa: TensorAtom,
+    ck: str, r: int, c: int, ws: int, wc: CodecExpr, lin: bool, ia: TensorAtom, oa: TensorAtom,
     *, monoid_kind: str | None = None, combine_ir: MonoidCombineIR | None = None,
     wire_codec_expr: CodecExpr | None = None, is_block_scalar_gain: bool = True,
     extra_meta: tuple[tuple[str, Any], ...] = (),
 ) -> TileMonoidProgram:
     ck = _XFER_ALIASES.get(ck.strip().lower(), "all_reduce")
-    bas = "fwht64" if "had" in wc else "id"
+    bas = "fwht64" if any(b.is_hadamard for b in unwrap_codec_transforms(wire_codec_expr or wc).ortho_bases) else "id"
     return tmi.lift_transfer_to_tile_ir(
         ck, r, c, ws, in_atom=ia, out_atom=oa, in_basis=bas, out_basis=bas,
         wire_codec=wc, wire_codec_expr=wire_codec_expr, is_linear_homomorphic=lin,
@@ -141,17 +141,17 @@ def _resolve_participant_loci(a: Mapping[str, Any], ws: int) -> tuple[Locus, ...
 
 
 def _adj_transfer_stages(
-    nd: IRNode, ck: str, ws: int, wc: str, lin: bool, r: int, c: int,
+    nd: IRNode, ck: str, ws: int, wc: CodecExpr, lin: bool, r: int, c: int,
 ) -> tuple[tuple[str, ff.TileTransferEdge, tuple[ff.TileTransferEdge, ...], RoutingHypergraph, CodecExpr, MonoidCombineIR | None, bool], ...]:
     a, rex, eed = nd.attrs, nd.attrs.get("wire_codec_expr"), nd.attrs.get("transfer_edge")
     fwd_op = nd.op if isinstance(nd.op, TransferOp) else None
     bex = (
         rex if isinstance(rex, CodecExpr)
-        else (eed.codec if isinstance(eed, ff.TileTransferEdge) else parse_codec_expr(wc, -1.0, "fwht64" if "had" in wc else "identity"))
+        else (eed.codec if isinstance(eed, ff.TileTransferEdge) else wc)
     )
     sk, dk, red = _XFER_IMAPS.get(ck, (ff.TileIndexMapKind.CONTIGUOUS, ff.TileIndexMapKind.CONTIGUOUS, False))
     is_ortho = any(b.is_hadamard for b in unwrap_codec_transforms(bex).ortho_bases)
-    ihad = ("had" in wc) or is_ortho or bool(a.get("egraph_wire_hadamard_legal", False))
+    ihad = is_ortho or bool(a.get("egraph_wire_hadamard_legal", False))
     sb = str(a.get("src_basis", eed.src_basis if isinstance(eed, ff.TileTransferEdge) else ("had64" if (ihad and lin) else "id")))
     db = str(a.get("dst_basis", eed.dst_basis if isinstance(eed, ff.TileTransferEdge) else ("had64" if (ihad and lin) else "id")))
     default_mk = (
@@ -436,7 +436,7 @@ class _ReverseModeEmitter:
         tpm = dict(tp.metadata) if isinstance(tp, TileMonoidProgram) else {}
         op_ck = op.collective_kind if isinstance(op, (ContractOp, TransferOp)) else ""
         ck = _XFER_ALIASES.get(str(op_ck or tpm.get("collective_kind") or dck or "").strip().lower(), "") or _XFER_ALIASES.get(dck, "") or "p2p"
-        ws, wc = max(1, int(a.get("world_size", a.get("tp_size", tpm.get("world_size", 2))) or 2)), str(a.get("wire_codec", tpm.get("wire_codec", "bf16"))).strip().lower() or "bf16"
+        ws, wc = max(1, int(a.get("world_size", a.get("tp_size", tpm.get("world_size", 2))) or 2)), a.get("wire_codec_expr") or tpm.get("wire_codec_expr") or a.get("wire_codec") or ATOM_WIRE_BF16
         ml = (str(a.get("monoid_kind", a.get("monoid", "c0_add"))).strip().lower() in ("c0_add", "c0_sum", "sum", "add", "overwrite")) if ck in ("all_reduce", "reduce_scatter") else True
         lin = bool(tpm.get("is_linear_homomorphic", a.get("egraph_wire_hadamard_legal", ml))) and ml
         ref = next((x for x in fwd.inputs if x), None) or next((x for x in fwd.outputs if x), None)
@@ -458,7 +458,7 @@ class _ReverseModeEmitter:
                 "node_id": self._nid(f"transfer_{ack}_{suf}_p{st_i}" if len(stages) > 1 else f"transfer_{ack}_{suf}"),
                 "adjoint_of_transfer": True, "adjoint_product_idx": st_i, "adjoint_product_arity": len(stages),
                 "collective": True, "collective_kind": ack, "fwd_collective_kind": ck, "world_size": ws,
-                "wire_codec": wc, "wire_codec_expr": aex,
+                "wire_codec": aex, "wire_codec_expr": aex,
                 "transfer_edge": ae, "transfer_edges": adj_edges, "routing_hypergraph": adj_rhg,
                 "monoid_kind": ae.monoid_kind, "scan_gain_mode": ae.scan_gain_mode,
                 "is_block_scalar_gain": ae.is_block_scalar_gain, "scan_direction": ae.scan_direction,
@@ -469,7 +469,7 @@ class _ReverseModeEmitter:
                 "skip_encode_fwht": ae.skip_encode_fwht, "skip_decode_fwht": ae.skip_decode_fwht,
                 "egraph_wire_hadamard_legal": ahad,
                 "tile_program": _transfer_prog(
-                    ack, r, c, ws, wc, ahad or lin, at, at,
+                    ack, r, c, ws, aex, ahad or lin, at, at,
                     monoid_kind=ae.monoid_kind, combine_ir=st_cir, wire_codec_expr=aex,
                     is_block_scalar_gain=ae.is_block_scalar_gain, extra_meta=ex_meta,
                 ),

@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from .codec_types import ScaleGranularity, StratumKind
+
 from collections.abc import Callable
 from math import lcm
 
@@ -38,7 +40,7 @@ def block_major_data(spec, st, rows, cacheline_bytes):
     # worst alignment, a contiguous slab must use strictly fewer lines.
     bk = st.scale_block_k
     line = cacheline_bytes
-    if not (st.residual_bits == 8 and line and bk and st.stratum_kind == "direct_i8"
+    if not (st.residual_bits == 8 and line and bk and st.stratum_kind == StratumKind.DIRECT_I8
             and st.k_len >= line + bk and bk < line
             and (rows * bk + 2 * (line - 1)) // line < rows):
         return False
@@ -52,11 +54,11 @@ def block_major_data(spec, st, rows, cacheline_bytes):
 def _streams(st: TransducerStratum, rows: int, spec: CodecTransducerSpec) -> StreamLayouts:
     prefix = "a_" + st.stream_prefix.removeprefix("w_")
     k = st.k_len
-    if st.stratum_kind == "bf16":
+    if st.stratum_kind == StratumKind.BF16:
         return ((prefix + "data", "bfloat", (rows, k)),)
-    if st.stratum_kind == "fp16" and not st.scale_block_k:
+    if st.stratum_kind == StratumKind.FP16 and not st.scale_block_k:
         return ((prefix + "data", "half", (rows, k)),)
-    if st.stratum_kind == "fp16":
+    if st.stratum_kind == StratumKind.FP16:
         return ((prefix + "data", "half", (rows, k)), (prefix + "scale", st.activation_scale_type(spec), (rows, (k+st.scale_block_k-1)//st.scale_block_k)))
     if oz := st.ozaki_spec:
         channels = oz.active_phase_channels
@@ -133,7 +135,7 @@ def _encoding_stages(spec: CodecTransducerSpec):
 def _stage_groups(st: TransducerStratum, simd_width: int) -> int:
     if st.ozaki_spec:
         return 1
-    width = simd_width if st.stratum_kind in ("bf16", "fp16") and not st.scale_block_k else (st.scale_block_k or st.k_len)
+    width = simd_width if st.stratum_kind in (StratumKind.BF16, StratumKind.FP16) and not st.scale_block_k else (st.scale_block_k or st.k_len)
     return (st.k_len + width - 1) // width
 
 
@@ -171,9 +173,9 @@ def activation_encode_work(
         digit_pack = (
             3  # convert to integer, multiply by radix power, add to packed byte
         )
-        if st.stratum_kind == "bf16":
+        if st.stratum_kind == StratumKind.BF16:
             nreads, work = elements, elements
-        elif st.stratum_kind == "fp16":
+        elif st.stratum_kind == StratumKind.FP16:
             nreads = elements if _lane_block_values(st, simd_width) else 2 * elements
             work = 4 * elements + blocks
         elif oz := st.ozaki_spec:
@@ -352,7 +354,7 @@ def emit_activation_seam(
                 out_atom=TensorAtom.INT8_SYM,
                 do_fwht=False,
                 do_qi8=True,
-                scale_mode="per_row",
+                scale_mode=ScaleGranularity.PER_ROW,
                 q_a_max=_INT8_QMAX,
                 outlier_split_k=0,
                 rad_hoist_mask=None,
@@ -425,7 +427,7 @@ def emit_activation_seam(
                             length, (("max", zero, lambda i: em.air_f32("fast_fabs", x(i))),),
                         )
                     scale = em.f32_div(maximum, _f32_llvm_hex(_INT8_QMAX if is_residual else limit))
-                    if st.stratum_kind == "fp16":
+                    if st.stratum_kind == StratumKind.FP16:
                         scale = maximum
                     if is_residual:
                         if base_scale_stream[1] == "half":
@@ -483,7 +485,7 @@ def emit_activation_seam(
                     return em.i32_add(acc, term, flags="")
 
                 def write(i, _):
-                    if st.stratum_kind == "fp16":
+                    if st.stratum_kind == StratumKind.FP16:
                         load_x, scale, _ = digits[0]
                         divisor = em.f32_sel(em.f32_cmp("oeq", scale, zero), one, scale)
                         value = em.f32_div(load_x(i), divisor)

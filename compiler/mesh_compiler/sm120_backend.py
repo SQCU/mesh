@@ -28,6 +28,7 @@ from typing import Any
 
 import torch
 
+from .codec_algebra import ATOM_FP32, CodecExpr
 from .abi_schema import (
     SM120_CU_FUNC_FLAG_BIND_SLOTS, SM120_CU_FUNC_MAX_PARAMS, SM120_GRAPH_MAX_AUX_STREAMS,
     Sm120CuFuncLaunchDesc, Sm120Fa4FnTable, Sm120GraphOpKind, Sm120OpDesc,
@@ -146,7 +147,7 @@ def is_sm120_ops_backend_available(device: Any = None) -> bool:
 
 @dataclass(frozen=True)
 class SM120CollectiveBinding:
-    op_index: int; kind: str; alg_class: int; red_op: int; wire_codec: str; native_push_symbol: str; native_wait_symbol: str
+    op_index: int; kind: str; alg_class: int; red_op: int; wire_codec: CodecExpr; native_push_symbol: str; native_wait_symbol: str
     slot_in: int; slot_out: int; rows: int; cols: int; pipeline_tiles: int; est_exposed_comm_us: float
     collective_schedule: tuple[Any, ...] = (); fabric_schedule: Any = None; wire_codec_id: int = 3; monoid_op_id: int = 1; transfer_edge: Any = None
     strip_axis: str = "row"; chain_stages: tuple[tuple[int, int], ...] = (); self_sync_prev: bool = False
@@ -599,12 +600,11 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
         self_sync = bool(getattr(op_plan, "self_sync_prev", False)) if op_plan is not None else False
         if not self_sync:
             emit_join(join_mask | ((1 << (active_lanes[in_s] - 1)) if in_s in active_lanes else 0))
-        raw_wc = solved_wc if solved_wc is not None else (getattr(tx, "wire_codec", None) or attrs.get("wire_codec"))
-        wc = str(getattr(raw_wc, "name", raw_wc) or "").strip()
-        if not wc or wc.lower() in ("auto", "default", "none"):
-            raise UnsupportedMeshIROpError(f"Transfer op {sop.op_id!r} missing solved wire_codec (got {raw_wc!r}; silent bf16 fallback forbidden)")
+        wc = solved_wc if solved_wc is not None else (getattr(tx, "codec", None) or attrs.get("wire_codec_expr") or attrs.get("wire_codec"))
+        if wc is None:
+            raise UnsupportedMeshIROpError(f"Transfer op {sop.op_id!r} missing solved wire_codec (got {wc!r}; silent bf16 fallback forbidden)")
         rows_pre, cols_pre = resolve_transfer_rows_cols(sop, solved, tx)
-        elem_b_pre = 4 if wc.lower() in ("fp32", "f32") else 2
+        elem_b_pre = 4 if wc == ATOM_FP32 else 2
         cex, active_ranks = apply_discharged_transfer_plans(
             cex, rank=self.rank, world_size=self.world_size,
             total_rows=max(1, rows_pre), row_bytes=max(elem_b_pre, cols_pre * elem_b_pre),
@@ -767,7 +767,7 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
         any_stage_used_nic = False
         n_stages = max(1, len(stages))
         last_lane = lane
-        elem_b_sm = 4 if (is_custom_or_matrix_ir or str(wc).strip().lower() in ("fp32", "f32")) else 2
+        elem_b_sm = 4 if (is_custom_or_matrix_ir or wc == ATOM_FP32) else 2
         row_b_sm = max(1, int(cols) * elem_b_sm)
         in_edge_obj = solved.edges.get(sop.in_edges[0]) if sop.in_edges else None
         out_edge_obj = solved.edges.get(sop.out_edges[0]) if sop.out_edges else None

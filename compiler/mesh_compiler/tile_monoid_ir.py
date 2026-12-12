@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from .codec_types import ScaleGranularity, ExecCodomain, ExecutionMode, StratumKind
+
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from functools import lru_cache
@@ -384,8 +386,8 @@ class ParetoTilePlan:
     way_tag: str; bm: int; bn: int; bk: int; stages: int; num_subgroups: int; split_factor: int
     q_in_regs: bool; swizzle_bits: int; swizzle_base: int; swizzle_shift: int; sram_bytes: int
     est_regs_per_thread: int; active_tgs_per_cu: int; total_tgs: int; arithmetic_intensity: float
-    est_us: float; uses_hw_oob_zero: bool; bank_conflict_degree: int = 1; exec_mode: str = "mma"
-    lowering_isa: LoweringISA = LoweringISA.SM120_TC; exec_codomain: str = "bf16"; lut_sram_bytes: int = 0
+    est_us: float; uses_hw_oob_zero: bool; bank_conflict_degree: int = 1; exec_mode: ExecutionMode = ExecutionMode.MMA
+    lowering_isa: LoweringISA = LoweringISA.SM120_TC; exec_codomain: ExecCodomain = ExecCodomain.BF16; lut_sram_bytes: int = 0
     warp_grid: tuple[int, int] = (0, 0); vector_lanes: int = 0; use_vec_4sg: bool = False
     sync_contract: InterDieSyncContract = InterDieSyncContract()
     use_tg_cache: bool = False; vec_pub: bool = False; full_dv_resident: bool = True
@@ -488,7 +490,12 @@ class TileMonoidProgram:
 
 _ATOM_BYTES = {TensorAtom.BF16: 2, TensorAtom.FP8_E4M3: 1, TensorAtom.INT8_SYM: 1, TensorAtom.INT4_SYM: 1, TensorAtom.NVFP4_E2M1: 1, TensorAtom.FP32: 4}
 _ATOM_BPE = {TensorAtom.BF16: 2.0, TensorAtom.FP8_E4M3: 1.0, TensorAtom.INT8_SYM: 1.0, TensorAtom.INT4_SYM: 0.5, TensorAtom.NVFP4_E2M1: 0.5, TensorAtom.FP32: 4.0}
-_CODOMAIN_TO_ATOM = {"bf16": TensorAtom.BF16, "f32": TensorAtom.FP32, "fp32": TensorAtom.FP32, "fp8": TensorAtom.FP8_E4M3, "fp8_e4m3": TensorAtom.FP8_E4M3, "i8": TensorAtom.INT8_SYM, "int8": TensorAtom.INT8_SYM, "i6": TensorAtom.INT8_SYM, "int6": TensorAtom.INT8_SYM, "i4": TensorAtom.INT4_SYM, "int4": TensorAtom.INT4_SYM, "fp4": TensorAtom.NVFP4_E2M1, "nvfp4": TensorAtom.NVFP4_E2M1}
+_CODOMAIN_TO_ATOM = {
+    ExecCodomain.BF16: TensorAtom.BF16, ExecCodomain.F32: TensorAtom.FP32, ExecCodomain.F16: TensorAtom.FP16,
+    ExecCodomain.FP8: TensorAtom.FP8_E4M3, ExecCodomain.I8: TensorAtom.INT8_SYM,
+    ExecCodomain.I6: TensorAtom.INT8_SYM, ExecCodomain.I4: TensorAtom.INT4_SYM,
+    ExecCodomain.FP4: TensorAtom.NVFP4_E2M1, ExecCodomain.ZERO: TensorAtom.ZERO,
+}
 _INTERNAL_LIFT_ATTR_KEYS = frozenset({"contract", "tile_program", "streaming_softmax", "streaming_softmax_splitkv", "indirect_domain", "dual_view_kv", "dual_view_morphism", "collective_spec", "weight_codec", "kv_codec", "codec_expr", "selected_plan", "solver_plan", "pareto_frontier", "ops", "epilogue_ops", "epilogue_op_kinds"})
 
 def _row_major_layout(shape: tuple[int, ...], atom: TensorAtom) -> LayoutMorphism:
@@ -615,7 +622,7 @@ def lift_contract_to_tile_ir(
     elif str(ad_m.get("publish_mode", "")).strip().upper() == "DIRECT_RING": meta_d["direct_ring_publish"] = True
     if "publish_mode" in ad_m and str(ad_m["publish_mode"]).strip(): meta_d["publish_mode"] = str(ad_m["publish_mode"]).strip()
     if "skip_fwht" in ad_m: meta_d["skip_fwht"] = bool(ad_m["skip_fwht"])
-    if "act_codomain" in ad_m and str(ad_m["act_codomain"]).strip(): meta_d["act_codomain"] = str(ad_m["act_codomain"]).strip().lower()
+    if ad_m.get("act_codomain"): meta_d["act_codomain"] = ad_m["act_codomain"]
     for mk, mv in ad_m.items():
         ks = str(mk)
         if ks not in meta_d and ks not in _INTERNAL_LIFT_ATTR_KEYS and not ks.startswith("_") and mv is not None and not (isinstance(mv, str) and not mv.strip()):
@@ -728,11 +735,10 @@ def lift_rope_to_tile_ir(
     fold = MonoidFoldNode("rope_map", "pair_blk", 1, 1, _overwrite_monoid(M, D), (MapCoordNode("rope_so2", "X", ("row_head_idx", "pair_idx"), "rope", (("rows", R), ("num_heads", H), ("head_dim", D), ("inverse", bool(inverse)), ("sign", sign)), AffineGuard.bounds(D)),))
     return TileMonoidProgram(name or f"rope_{'inv_' if inverse else ''}r{R}_h{H}_d{D}", "rope", 1, M, D, 1, inputs, fold, EpilogueNode("rope_ep", ("out",), "rope_epilogue", (("inverse", bool(inverse)), ("head_dim", D)), _uniform_tensor("Y", (1, M, D), a)), FrameCastOp(is_rope=True, rope_inverse=bool(inverse)), metadata=tuple(meta))
 
-def lift_repr_convert_to_tile_ir(rows: int, cols: int, *, src_basis: str = "identity", dst_basis: str = "identity", src_codomain: str = "bf16", dst_codomain: str = "bf16", src_gauge: str = "unit", dst_gauge: str = "unit", name: str | None = None) -> TileMonoidProgram:
+def lift_repr_convert_to_tile_ir(rows: int, cols: int, *, src_basis: str = "identity", dst_basis: str = "identity", src_codomain: ExecCodomain = ExecCodomain.BF16, dst_codomain: ExecCodomain = ExecCodomain.BF16, src_gauge: str = "unit", dst_gauge: str = "unit", name: str | None = None) -> TileMonoidProgram:
     R, C = max(1, int(rows)), max(1, int(cols))
-    sb, db, sc, dc, sg, dg = (s.strip().lower() for s in (src_basis, dst_basis, src_codomain, dst_codomain, src_gauge, dst_gauge))
-    if sc not in _CODOMAIN_TO_ATOM: raise ValueError(f"Unsupported src_codomain={src_codomain!r}")
-    if dc not in _CODOMAIN_TO_ATOM: raise ValueError(f"Unsupported dst_codomain={dst_codomain!r}")
+    sb, db, sg, dg = (s.strip().lower() for s in (src_basis, dst_basis, src_gauge, dst_gauge))
+    sc, dc = src_codomain, dst_codomain
     sa, da = _CODOMAIN_TO_ATOM[sc], _CODOMAIN_TO_ATOM[dc]
     meta = (("src_basis", sb), ("dst_basis", db), ("src_codomain", sc), ("dst_codomain", dc), ("src_gauge", sg), ("dst_gauge", dg), ("needs_fwht", (sb != db) and ("fwht" in sb or "fwht" in db)), ("needs_gauge", sg != dg), ("needs_quant", sa != da))
     fold = MonoidFoldNode("repr_convert_fold", "tile_blk", 1, 1, _overwrite_monoid(R, C), (MapCoordNode("repr_convert_map", "X", ("row_idx", "col_idx"), "repr_convert", meta, AffineGuard.bounds(C)),))
@@ -833,8 +839,8 @@ def lift_transfer_to_tile_ir(
     out_atom: TensorAtom | None = None,
     in_basis: str = "id",
     out_basis: str | None = None,
-    wire_codec: str | None = None,
-    wire_codec_expr: Any = None,
+    wire_codec: CodecExpr | None = None,
+    wire_codec_expr: CodecExpr | None = None,
     is_linear_homomorphic: bool = True,
     collective_spec: ClusterCollectiveSpec | None = None,
     extra_meta: tuple[tuple[str, Any], ...] = (),
@@ -872,7 +878,7 @@ def lift_transfer_to_tile_ir(
     if resolved_cir is not None:
         meta_list.append(("combine_ir", resolved_cir))
     if wire_codec is not None:
-        meta_list.append(("wire_codec", str(wire_codec)))
+        meta_list.append(("wire_codec", wire_codec_expr or wire_codec))
     if wire_codec_expr is not None:
         meta_list.append(("wire_codec_expr", wire_codec_expr))
     if extra_meta:
@@ -1077,7 +1083,7 @@ def pass_elaborate_uniformity_and_lifetimes(prog: TileMonoidProgram, node: NodeA
 
 # 5. Reflective Multi-ISA Pareto Tile Plan Selector
 
-_CODOMAIN_TO_HW_OPERAND = {"fp4": HwOperand.FP4, "fp8": HwOperand.FP8, "i8": HwOperand.I8, "bf16": HwOperand.BF16, "f16": HwOperand.F16, "f32": HwOperand.F32}
+_CODOMAIN_TO_HW_OPERAND = {ExecCodomain.FP4: HwOperand.FP4, ExecCodomain.FP8: HwOperand.FP8, ExecCodomain.I8: HwOperand.I8, ExecCodomain.BF16: HwOperand.BF16, ExecCodomain.F16: HwOperand.F16, ExecCodomain.F32: HwOperand.F32}
 
 from .codec_algebra import CodecExpr, INT8_SCALE_LAYOUTS, RadixSpec as MixedRadixSpec
 from .codec_micro_ir import (
@@ -1166,8 +1172,9 @@ def resolve_canonical_epilogue(prog: TileMonoidProgram, epilogue_expr: Any = Non
                     has_fwht64, walsh_row = True, int(pd.get("walsh_row", walsh_row)) & 63
                 skip_fwht = skip_fwht or bool(pd.get("skip_fwht", False))
             elif op in ("wire_encode", "wire_decode"):
-                codec = str(pd.get("codec", "")).lower()
-                has_fwht64 = has_fwht64 or ("had" in codec or "fwht" in codec)
+                codec = pd.get("codec_expr") or pd.get("wire_codec") or pd.get("codec")
+                if isinstance(codec, CodecExpr):
+                    has_fwht64 |= any(b.is_hadamard for b in codec.unwrap_transforms().ortho_bases)
                 skip_fwht = skip_fwht or bool(pd.get("skip_fwht", False))
             elif op == "skip_fwht": has_fwht64, skip_fwht = True, bool(pd.get("skip_fwht", True))
             elif op == "scale": alpha *= float(pd.get("scale", pd.get("alpha", pd.get("value", 1.0))))
@@ -1217,11 +1224,11 @@ def reject_dense_int8_materialization(prog: TileMonoidProgram) -> None:
                 raise ValueError(f"Forbidden uniform dense INT8_SYM tensor {inp.name!r} across all tiles in {prog.name!r}; compose via MixedRadixPack, BlockSplitSum, SparseOutlierSplit, StreamLutCode, or ResidualCode")
 
 
-def _resolve_default_exec_codomain(prog: TileMonoidProgram, node: NodeArch, sops: tuple[StratumMmaOp, ...], exec_mode: str, has_c: bool) -> str:
-    if not has_c or exec_mode == "vector": return "f32"
+def _resolve_default_exec_codomain(prog: TileMonoidProgram, node: NodeArch, sops: tuple[StratumMmaOp, ...], exec_mode: ExecutionMode, has_c: bool) -> ExecCodomain:
+    if not has_c or exec_mode == ExecutionMode.VECTOR: return ExecCodomain.F32
     best = max(((s.col_extent, s.hw_operand) for s in sops if s.mma_spec is not None), default=None, key=lambda x: x[0])
     op = best[1] if best is not None else (_stratum_pair_hw_operand(prog.inputs[0].primary_atom, prog.inputs[1].primary_atom) if (len(prog.inputs) >= 2 and node.supports_mma(_stratum_pair_hw_operand(prog.inputs[0].primary_atom, prog.inputs[1].primary_atom))) else None)
-    return ("bf16" if node.supports_mma(HwOperand.BF16) else "f32") if op is None else ("bf16" if op is HwOperand.F16 else op.value)
+    return (ExecCodomain.BF16 if node.supports_mma(HwOperand.BF16) else ExecCodomain.F32) if op is None else (ExecCodomain.BF16 if op is HwOperand.F16 else ExecCodomain(op.value))
 
 def _solve_sm120_warp_grid(bm: int, bn: int, num_subgroups: int) -> tuple[int, int] | None:
     if (nsg := int(num_subgroups)) <= 0: return None
@@ -1288,7 +1295,7 @@ def is_megakernel_eligible(
     for op in live_ops:
         prog = op.tile_program
         if prog is not None and ("nax_activation_transducer" in dict(prog.metadata)
-                                 or getattr(op.plan, "exec_mode", "") == "per_stratum_nax"):
+                                 or getattr(op.plan, "exec_mode", "") == ExecutionMode.PER_STRATUM_NAX):
             return False
         if not _op_is_megakernel_lowerable(op, edges):
             return False
@@ -1297,8 +1304,8 @@ def is_megakernel_eligible(
 
 def _evaluate_candidate_plan(
     prog: TileMonoidProgram, node: NodeArch, bm: int, bn: int, bk: int, stages: int, num_subgroups: int, q_in_regs: bool, *,
-    split_override: int | None = None, exec_mode: str = "mma", lowering_isa: LoweringISA,
-    transducer: CodecTransducerSpec | None = None, exec_codomain_override: str | None = None,
+    split_override: int | None = None, exec_mode: ExecutionMode = ExecutionMode.MMA, lowering_isa: LoweringISA,
+    transducer: CodecTransducerSpec | None = None, exec_codomain_override: ExecCodomain | None = None,
     use_tg_cache: bool = False, extra_regs: int = 0, max_occ_per_cu: int | None = None,
 ) -> ParetoTilePlan | None:
     cu = node.primary_cu
@@ -1335,11 +1342,11 @@ def _evaluate_candidate_plan(
     ac, skip_fwht = _effective_contraction_codec(prog, is_2c), bool(dict(prog.metadata).get("skip_fwht", False))
     if transducer is None and ac is not None:
         transducer = lower_codec_to_transducer(ac, int(prog.k), node, skip_fwht=skip_fwht)
-    exec_cd = str(exec_codomain_override).strip().lower() if exec_codomain_override else (
-        (transducer.legal_codomains[0] if transducer.legal_codomains else "bf16") if transducer is not None else _resolve_default_exec_codomain(prog, node, sops, exec_mode, has_c)
+    exec_cd = exec_codomain_override if exec_codomain_override else (
+        (transducer.legal_codomains[0] if transducer.legal_codomains else ExecCodomain.BF16) if transducer is not None else _resolve_default_exec_codomain(prog, node, sops, exec_mode, has_c)
     )
-    per_stratum = exec_mode == "per_stratum_nax"
-    is_mma_exec = exec_mode in ("mma", "ozaki_crt", "per_stratum_nax")
+    per_stratum = exec_mode == ExecutionMode.PER_STRATUM_NAX
+    is_mma_exec = exec_mode in (ExecutionMode.MMA, ExecutionMode.OZAKI_CRT, ExecutionMode.PER_STRATUM_NAX)
     ref: MmaUnitSpec | None = None
     if is_mma_exec and has_c and not is_offload:
         chw_ref = _CODOMAIN_TO_HW_OPERAND.get(exec_cd, HwOperand.BF16)
@@ -1413,9 +1420,9 @@ def _evaluate_candidate_plan(
         )
         if fp_contract is None: return None
         sram_b, est_regs, c_dec_ops, lut_b, vec_pub = fp_contract.sram_bytes, fp_contract.est_regs, fp_contract.decode_alu_ops, fp_contract.lut_sram_bytes, fp_contract.vec_pub
-        smem_elem_b = 0.5 if exec_cd == "fp4" else (1.0 if exec_cd in ("fp8", "i8") else (4.0 if exec_cd == "f32" else 2.0))
-        swz_row = max(32, fp_contract.codebook_space_s * 4) if exec_mode == "codebook_space" else max(32, int(round(bk * smem_elem_b)))
-        if cu.explicit_smem_staging and exec_mode == "mma" and exec_cd == "fp8" and prog.inputs and prog.inputs[0].primary_atom is TensorAtom.BF16:
+        smem_elem_b = 0.5 if exec_cd == ExecCodomain.FP4 else (1.0 if exec_cd in (ExecCodomain.FP8, ExecCodomain.I8) else (4.0 if exec_cd == ExecCodomain.F32 else 2.0))
+        swz_row = max(32, fp_contract.codebook_space_s * 4) if exec_mode == ExecutionMode.CODEBOOK_SPACE else max(32, int(round(bk * smem_elem_b)))
+        if cu.explicit_smem_staging and exec_mode == ExecutionMode.MMA and exec_cd == ExecCodomain.FP8 and prog.inputs and prog.inputs[0].primary_atom is TensorAtom.BF16:
             est_regs += 32
     est_regs += int(extra_regs)
     if sram_b > cu.usable_sram_bytes or est_regs > cu.max_regs_per_thread: return None
@@ -1504,14 +1511,14 @@ def _evaluate_candidate_plan(
         t_comp = ((elem_alu * n_work) / (alu_tf * occ_eff * wave_eff * 1e6)) + ((elem_sfu * n_work) / (sfu_tf * occ_eff * wave_eff * 1e6))
         ot = prog.epilogue.out_type
         in_read_b = float(sum(math.prod(max(1, int(d)) for d in i.shape) * _domain_avg_bpe(i.domain) for i in prog.inputs))
-        is_2pass_pr = str(m.get("scale_mode", "")).strip().lower() == "per_row"
+        is_2pass_pr = m.get("scale_mode", ScaleGranularity.NONE) == ScaleGranularity.PER_ROW
         tot_b = (in_read_b * (1.0 if (not is_2pass_pr or use_tg_cache) else 2.0)) + (math.prod(max(1, int(d)) for d in ot.shape) * _domain_avg_bpe(ot.domain) if ot else float(prog.batch * prog.m * prog.n) * 2.0)
         ai = fl / max(1.0, tot_b)
     else:
         m_eff, n_eff = math.ceil(prog.m / bm) * bm, math.ceil(prog.n / bn) * bn
         in0_bpe = _domain_avg_bpe(prog.inputs[0].domain) if prog.inputs else 2.0
         tm_c, tn_c, l2_b = math.ceil(prog.m / bm), math.ceil(prog.n / bn), float(max(1, node.total_l2_bytes))
-        ab_eff = (1.0 if exec_cd == "i8" else (0.5 if exec_cd == "fp4" else (1.0 if exec_cd == "fp8" else in0_bpe)))
+        ab_eff = (1.0 if exec_cd == ExecCodomain.I8 else (0.5 if exec_cd == ExecCodomain.FP4 else (1.0 if exec_cd == ExecCodomain.FP8 else in0_bpe)))
         t_comp, ab_tot, l2_tot, t_smem_us = 0.0, 0.0, 0.0, 0.0
         l2p = lambda wb, ab_: (1.0 + max(0, tm_c - 1) * (1.0 - min(1.0, l2_b / max(1.0, wb))), 1.0 + max(0, tn_c - 1) * (1.0 - min(1.0, l2_b / max(1.0, ab_))))
         wm_c, wn_c = warp_grid
@@ -1522,7 +1529,7 @@ def _evaluate_candidate_plan(
             n_kt = max(1, math.ceil(prog.k / max(1, sp * bk)))
             if stages > 2 and n_kt < stages:
                 return None
-            oz_sync_passes = max(1, int(round(1.0 / max(1e-6, float(transducer.macs_per_hw_op))))) if (exec_mode == "ozaki_crt" and transducer is not None and transducer.ozaki_spec is not None) else 1
+            oz_sync_passes = max(1, int(round(1.0 / max(1e-6, float(transducer.macs_per_hw_op))))) if (exec_mode == ExecutionMode.OZAKI_CRT and transducer is not None and transducer.ozaki_spec is not None) else 1
             kt_mma_cyc = (2.0 * float(bm * bn * bk)) / max(1.0, float(ref.ops_per_cycle))
             dram_lat_cyc = float(pdie.dram_latency_ns) * float(cu.clock_ghz)
             ctas_per_cu = float(total_tgs) / max(1.0, float(node.total_cus))
@@ -1559,14 +1566,14 @@ def _evaluate_candidate_plan(
         elif is_offload:
             if transducer is None:
                 return None
-            is_iq = (exec_cd == "i8") or transducer.direct_hw_i4 or transducer.direct_hw_i8
+            is_iq = (exec_cd == ExecCodomain.I8) or transducer.direct_hw_i4 or transducer.direct_hw_i8
             es_off = node.engine_spec("ane" if is_ane else "sme2")
             if es_off is None: return None
             btf = float(es_off.peak_i8_tops if is_iq else es_off.peak_fp16_tflops)
             if btf <= 0.0: return None
             bb_eff = transducer.bpe_bytes
-            ab_tot, t_comp, exec_cd = float(prog.batch) * (prog.m * prog.k * ab_eff + prog.n * prog.k * bb_eff), (2.0 * prog.batch * m_eff * n_eff * prog.k) / (max(0.1, btf) * 1e6), ("i8" if is_iq else "bf16")
-        elif exec_mode == "codebook_space":
+            ab_tot, t_comp, exec_cd = float(prog.batch) * (prog.m * prog.k * ab_eff + prog.n * prog.k * bb_eff), (2.0 * prog.batch * m_eff * n_eff * prog.k) / (max(0.1, btf) * 1e6), (ExecCodomain.I8 if is_iq else ExecCodomain.BF16)
+        elif exec_mode == ExecutionMode.CODEBOOK_SPACE:
             if transducer is None or fp_contract is None or fp_contract.codebook_space_s <= 0:
                 return None
             cb_s, cb_g = fp_contract.codebook_space_s, max(1, fp_contract.codebook_group_dim)
@@ -1594,13 +1601,13 @@ def _evaluate_candidate_plan(
             if not node.supports_mma(chw):
                 return None
             ms_q = cu.mma_for(chw)
-            online_q_a = bool(exec_mode == "mma" and ms_q is not None and ms_q.supports_online_input_quant and prog.inputs and prog.inputs[0].primary_atom is TensorAtom.BF16)
-            oz_slices = int(round(1.0 / max(1e-6, float(transducer.macs_per_hw_op)))) if (transducer.ozaki_spec is not None and exec_cd == "i8") else 0
+            online_q_a = bool(exec_mode == ExecutionMode.MMA and ms_q is not None and ms_q.supports_online_input_quant and prog.inputs and prog.inputs[0].primary_atom is TensorAtom.BF16)
+            oz_slices = int(round(1.0 / max(1e-6, float(transducer.macs_per_hw_op)))) if (transducer.ozaki_spec is not None and exec_cd == ExecCodomain.I8) else 0
             k_passes = max(1.0, float(sum(int(s.k_len) for s in transducer.strata)) / float(max(1, prog.k)))
             eff_ab = float(oz_slices) if oz_slices > 0 else (in0_bpe if online_q_a else (ab_eff / float(rp)))
             wb_c, ab_c = float(prog.n * prog.k) * bb_eff, float(prog.m * prog.k) * eff_ab * k_passes; ew, ea = l2p(wb_c, ab_c)
             ab_tot, l2_tot = prog.batch * (ab_c * ea + wb_c * ew), prog.batch * (ab_c * tn_c + wb_c * tm_c)
-            if cu.explicit_smem_staging and exec_cd in ("fp4", "fp8"):
+            if cu.explicit_smem_staging and exec_cd in (ExecCodomain.FP4, ExecCodomain.FP8):
                 sf_rows = (0 if online_q_a else bm) + (0 if fp_contract.uses_tg_decode else bn)
                 if sf_rows > 0:
                     sf_sector_b = float(max(32, cu.cacheline_bytes // 4))
@@ -1635,7 +1642,7 @@ def _evaluate_candidate_plan(
                 n_ksteps_tg = max(1, k_lo_c // max(64, bk))
                 n_dec_units = max(1, bn * max(1, bk // 64))
                 tg_dec_waves = math.ceil(float(n_dec_units) / max(1.0, float(num_subgroups)))
-                tg_elem_b = 1.0 if exec_cd == "i8" else 2.0
+                tg_elem_b = 1.0 if exec_cd == ExecCodomain.I8 else 2.0
                 t_smem_us = max(t_smem_us, (2.0 * float(prog.batch * tm_c * n_eff * k_lo_c) * tg_elem_b / (smem_bw_gbs * chip_bw_frac * occ_eff * 1e9)) * 1e6)
                 t_dec = t_dec * max(1.0, tg_dec_waves * float(cu.warp_schedulers) / float(n_dec_units)) + cu_waves * float(n_ksteps_tg) * (float(cu.barrier_latency_cycles) / (max(0.5, float(cu.clock_ghz)) * 1e3))
             elif fp_contract.uses_tg_decode and cu.explicit_smem_staging:
@@ -1695,8 +1702,8 @@ def _evaluate_candidate_plan(
     bits, base, shift, deg = solve_zero_conflict_swizzle(swz_row, cu.sram_banks, cu.sram_bank_width_bytes)
     pm_md_out = dict(prog.metadata)
     skip_blk_out = int(pm_md_out.get("skip_mask_block", 0)) if (has_c and not is_2c and not is_offload and int(pm_md_out.get("skip_mask_block", 0)) > 0 and (prog.k % max(1, int(pm_md_out.get("skip_mask_block", 0)))) == 0) else 0
-    cb_s_out = fp_contract.codebook_space_s if (fp_contract is not None and exec_mode == "codebook_space") else 0
-    cb_g_out = fp_contract.codebook_group_dim if (fp_contract is not None and exec_mode == "codebook_space") else 1
+    cb_s_out = fp_contract.codebook_space_s if (fp_contract is not None and exec_mode == ExecutionMode.CODEBOOK_SPACE) else 0
+    cb_g_out = fp_contract.codebook_group_dim if (fp_contract is not None and exec_mode == ExecutionMode.CODEBOOK_SPACE) else 1
     tag = f"{lowering_isa.value}_{exec_cd}_{bm}x{bn}x{bk}_s{stages}_sg{num_subgroups}_sk{sp}{'_qreg' if q_in_regs else ''}{'_tgc' if use_tg_cache else ''}{f'_cb{cb_s_out}g{cb_g_out}' if cb_s_out > 0 else ''}{f'_sm{skip_blk_out}' if skip_blk_out > 0 else ''}"
     return ParetoTilePlan(tag, bm, bn, bk, stages, num_subgroups, sp, q_in_regs, bits, base, shift, sram_b, est_regs, active_tgs, total_tgs, round(ai, 2), round(l_us + max(t_comp, t_mem, t_dep_us) + t_l2_ov + t_tg_setup_us + t_comb + sync_c.t_inter_die_us, 3), _cu_supports_hw_oob_zero(cu), deg, exec_mode, lowering_isa, exec_cd, lut_b, warp_grid, vector_lanes, use_vec_4sg, sync_c, use_tg_cache, vec_pub, full_dv_resident, skip_blk_out, cb_s_out, cb_g_out)
 
@@ -1732,12 +1739,12 @@ def stream_gpu_floor_us(prog: TileMonoidProgram, node: NodeArch) -> float:
     return node.launch_alpha_us + pv / (max(0.1, node.alu_f32_tflops) * 1e6)
 
 
-def _isa_contract_codomains(prog: TileMonoidProgram, node: NodeArch, tspec: CodecTransducerSpec | None, exec_codomain: str | None) -> tuple[str, ...]:
+def _isa_contract_codomains(prog: TileMonoidProgram, node: NodeArch, tspec: CodecTransducerSpec | None, exec_codomain: ExecCodomain | None) -> tuple[ExecCodomain, ...]:
     if tspec is None:
         return ()
     hw_legal = tuple(cd for cd in tspec.legal_codomains if node.supports_mma(_CODOMAIN_TO_HW_OPERAND.get(cd, HwOperand.BF16)))
     if exec_codomain is not None:
-        req = str(exec_codomain).strip().lower()
+        req = exec_codomain
         return (req,) if req in hw_legal else ()
     return hw_legal
 
@@ -1757,14 +1764,14 @@ def _isa_offload_ok(prog: TileMonoidProgram, tspec: CodecTransducerSpec | None, 
         and (
             (len(prog.inputs[0].domain.strata) == 1 and prog.inputs[0].primary_atom in (TensorAtom.BF16, TensorAtom.FP32)
              and (tspec.is_direct_bf16 or (len(tspec.strata) == 1
-                  and tspec.strata[0].stratum_kind == "direct_i8" and not tspec.strata[0].scale_block_k)))
+                  and tspec.strata[0].stratum_kind == StratumKind.DIRECT_I8 and not tspec.strata[0].scale_block_k)))
             or (int(tspec.k_hi) == 0 and tspec.radix_spec is None and tspec.direct_hw_i4 and bool(meta.get("skip_fwht", False)))
         )
     )
 
 
 def _nax_scale_planes(st: TransducerStratum) -> int:
-    if st.stratum_kind in ("bf16", "fp16") and not st.scale_fmt:
+    if st.stratum_kind in (StratumKind.BF16, StratumKind.FP16) and not st.scale_fmt:
         return 0
     if st.ozaki_spec and st.ozaki_spec.unsigned_intra_block:
         return 3
@@ -1774,7 +1781,7 @@ def _nax_scale_planes(st: TransducerStratum) -> int:
 
 
 def _nax_scale_bytes(st: TransducerStratum, coarse: bool) -> int:
-    return 2 if not coarse and st.scale_fmt and INT8_SCALE_LAYOUTS[st.scale_fmt][1] == "f16" else 4
+    return 2 if not coarse and st.scale_fmt and INT8_SCALE_LAYOUTS[st.scale_fmt][1] is ExecCodomain.F16 else 4
 
 
 @dataclass(frozen=True)
@@ -1821,7 +1828,7 @@ def _nax_product_work(
     m_tiles: int, n_tiles: int, batch: int, length: int | None = None,
 ) -> _NaxProductWork:
     a, w = ts.strata[product.a_stratum], ts.strata[product.w_stratum]
-    operand = {"bf16": HwOperand.BF16, "fp16": HwOperand.F16}.get(a.stratum_kind, HwOperand.I8)
+    operand = {StratumKind.BF16: HwOperand.BF16, StratumKind.FP16: HwOperand.F16}.get(a.stratum_kind, HwOperand.I8)
     k = a.k_len if length is None else length
     return _product_cost(operand, node.primary_cu.mma_for(operand).tile_k, k,
                          a.scale_block_k or w.scale_block_k or k, product.radix_spec,
@@ -1931,7 +1938,7 @@ def nax_codec_roofline_us(
     dram_bytes_per_us = node.total_dram_bw_gbs * node.mem_bw_efficiency * 1e3
     out_bytes = m * n * output_bytes_per_elem if include_output else 0
     launch = node.launch_alpha_us if include_launch else 0.0
-    if any(st.stratum_kind not in ("bf16", "fp16", "direct_i8", "mr", "ozaki") for st in ts.strata):
+    if any(st.stratum_kind not in (StratumKind.BF16, StratumKind.FP16, StratumKind.DIRECT_I8, StratumKind.MR, StratumKind.OZAKI) for st in ts.strata):
         modes = tuple(_CODOMAIN_TO_HW_OPERAND[cd] for cd in ts.legal_codomains
                       if cd in _CODOMAIN_TO_HW_OPERAND and node.supports_mma(_CODOMAIN_TO_HW_OPERAND[cd]))
         def mma_decode_us(op: HwOperand) -> float:
@@ -1987,7 +1994,7 @@ def nax_activation_seam_cost_us(
     return (node.launch_alpha_us if include_launch else 0.0) + max(dram_us, l2_us, compute_us)
 
 
-def _gen_apple_nax_cands(prog: TileMonoidProgram, node: NodeArch, tspec: CodecTransducerSpec | None, exec_codomain: str | None, add: _AddPlanFn) -> None:
+def _gen_apple_nax_cands(prog: TileMonoidProgram, node: NodeArch, tspec: CodecTransducerSpec | None, exec_codomain: ExecCodomain | None, add: _AddPlanFn) -> None:
     if prog.is_two_contract_stream:
         _, dv, _, mma_2c_ok = _isa_2c_context(prog, node)
         if mma_2c_ok:
@@ -1995,7 +2002,7 @@ def _gen_apple_nax_cands(prog: TileMonoidProgram, node: NodeArch, tspec: CodecTr
                 for bkv in (32, 64):
                     for sp in ((1, 2, 4, 8, 16) if bkv <= max(64, prog.k) else ()):
                         if sp == 1 or (prog.k >= sp * bkv and (prog.k % sp) == 0):
-                            add(bq, dv, bkv, 2, 4, False, sp, "mma", LoweringISA.APPLE_NAX)
+                            add(bq, dv, bkv, 2, 4, False, sp, ExecutionMode.MMA, LoweringISA.APPLE_NAX)
         return
     if not prog.has_contraction or prog.is_interval_scan or tspec is None:
         return
@@ -2009,10 +2016,10 @@ def _gen_apple_nax_cands(prog: TileMonoidProgram, node: NodeArch, tspec: CodecTr
             prog.epilogue.out_type is not None and prog.epilogue.out_type.domain.strata[0].atom is TensorAtom.FP32):
         if prog.batch != 1 or prog.indirect_domain is not None or not isinstance(prog.op, ContractOp):
             return
-        if not all(st.stratum_kind in ("bf16", "fp16", "direct_i8", "mr", "ozaki") and
+        if not all(st.stratum_kind in (StratumKind.BF16, StratumKind.FP16, StratumKind.DIRECT_I8, StratumKind.MR, StratumKind.OZAKI) and
                    (not st.ozaki_spec or st.ozaki_spec.active_phase_channels == 1) for st in tspec.strata):
             return
-        cd = "i8" if "i8" in tspec.legal_codomains else "f16" if "f16" in tspec.legal_codomains else "bf16"
+        cd = ExecCodomain.I8 if ExecCodomain.I8 in tspec.legal_codomains else ExecCodomain.F16 if ExecCodomain.F16 in tspec.legal_codomains else ExecCodomain.BF16
         if cd not in cand_cds:
             return
         bms, bns, groups = _nax_matrix_geometry(tspec, node)
@@ -2020,7 +2027,7 @@ def _gen_apple_nax_cands(prog: TileMonoidProgram, node: NodeArch, tspec: CodecTr
         for bm in bms:
             for bn in bns:
                 for nsg in groups:
-                    add(bm, bn, bk, 1, nsg, False, 1, "per_stratum_nax", LoweringISA.APPLE_NAX, cd=cd)
+                    add(bm, bn, bk, 1, nsg, False, 1, ExecutionMode.PER_STRATUM_NAX, LoweringISA.APPLE_NAX, cd=cd)
         return
     is_sp_moe = prog.indirect_domain is not None and str(prog.indirect_domain.mode) == "grouped_moe"
     ref_mma = cu.mma_for(HwOperand.BF16) or cu.mma_units[0]
@@ -2033,11 +2040,11 @@ def _gen_apple_nax_cands(prog: TileMonoidProgram, node: NodeArch, tspec: CodecTr
         bm_grid = tuple(m for m in cap.nax_matrix_extents if m <= max_bm)
         bn_grid = tuple(n for n in cap.nax_matrix_extents if n <= max_bn)
         sg_grid = tuple(sg for sg in cap.nax_simdgroups if sg <= max_sg_hw)
-    if (not is_sp_moe) and tspec.codebook_space_s > 0 and tspec.codebook_space_s < prog.n and (exec_codomain is None or exec_codomain in ("bf16", "codebook_space")):
+    if (not is_sp_moe) and tspec.codebook_space_s > 0 and tspec.codebook_space_s < prog.n and (exec_codomain is None or exec_codomain is ExecCodomain.BF16):
         for bm in _pow2_range(min_tile, min(32, max_bm)):
             for bn in _pow2_range(64, min(512, max(64, prog.n))):
                 if bn <= prog.n and (prog.n % bn) == 0:
-                    add(bm, bn, 64, 2, min(4, max_sg_hw), False, 1, "codebook_space", LoweringISA.APPLE_NAX, cd="bf16")
+                    add(bm, bn, 64, 2, min(4, max_sg_hw), False, 1, ExecutionMode.CODEBOOK_SPACE, LoweringISA.APPLE_NAX, cd=ExecCodomain.BF16)
     meta = dict(prog.metadata)
     ta_nax = prog.op.trans_a if isinstance(prog.op, ContractOp) else bool(meta.get("trans_a", False))
     tb_nax = prog.op.trans_b if isinstance(prog.op, ContractOp) else bool(meta.get("trans_b", True))
@@ -2055,12 +2062,12 @@ def _gen_apple_nax_cands(prog: TileMonoidProgram, node: NodeArch, tspec: CodecTr
         and (not bool(meta.get("softcap", 0.0)))
     )
     for cd in cand_cds:
-        is_oz_cd = (cd == "i8" and tspec.ozaki_spec is not None)
-        is_direct_cd = (cd == "bf16" and tspec.is_direct_bf16) or (cd == "f32" and tspec.is_direct_f32) or (cd == "i8" and (tspec.direct_hw_i8 or tspec.direct_hw_i4 or tspec.radix_spec is not None or is_oz_cd))
+        is_oz_cd = (cd == ExecCodomain.I8 and tspec.ozaki_spec is not None)
+        is_direct_cd = (cd == ExecCodomain.BF16 and tspec.is_direct_bf16) or (cd == ExecCodomain.F32 and tspec.is_direct_f32) or (cd == ExecCodomain.I8 and (tspec.direct_hw_i8 or tspec.direct_hw_i4 or tspec.radix_spec is not None or is_oz_cd))
         bks = (64,) if is_direct_cd else _pow2_range(node.fwht_quantum, 128)
         if is_oz_cd:
             bks = (cu.mma_for(HwOperand.I8).tile_k,)
-        em_cd = "ozaki_crt" if is_oz_cd else "mma"
+        em_cd = ExecutionMode.OZAKI_CRT if is_oz_cd else ExecutionMode.MMA
         k_lo_nax = int(prog.k) - int(tspec.k_hi)
         for bm in bm_grid:
             for bn in bn_grid:
@@ -2078,7 +2085,7 @@ def _gen_apple_nax_cands(prog: TileMonoidProgram, node: NodeArch, tspec: CodecTr
                                 if layout.channels == 1 and n_blk_oz % sp == 0:
                                     legal_sp.append(sp)
                             elif not is_direct_cd:
-                                st_list = tspec.lo_strata if (cd == "i8" and len(tspec.strata) >= 2) else (tspec.strata if cd != "i8" else ((tspec.lo_strata[0],) if tspec.lo_strata else ()))
+                                st_list = tspec.lo_strata if (cd == ExecCodomain.I8 and len(tspec.strata) >= 2) else (tspec.strata if cd != ExecCodomain.I8 else ((tspec.lo_strata[0],) if tspec.lo_strata else ()))
                                 if st_list and all((int(s.k_len) // bk) >= sp and ((int(s.k_len) // bk) % sp) == 0 for s in st_list):
                                     legal_sp.append(sp)
                             elif tspec.radix_spec is not None:
@@ -2088,8 +2095,8 @@ def _gen_apple_nax_cands(prog: TileMonoidProgram, node: NodeArch, tspec: CodecTr
                                 elif (k_lo_nax % sp) == 0 and (k_lo_nax // sp) >= 16:
                                     legal_sp.append(sp)
                             else:
-                                k_al = 64 if cd == "i8" else 16
-                                k_split_dim = int(prog.k) if (cd in ("bf16", "f32") and is_direct_cd) else k_lo_nax
+                                k_al = 64 if cd == ExecCodomain.I8 else 16
+                                k_split_dim = int(prog.k) if (cd in (ExecCodomain.BF16, ExecCodomain.F32) and is_direct_cd) else k_lo_nax
                                 if (k_split_dim % sp) == 0 and (k_split_dim // sp) >= k_al and ((k_split_dim // sp) % k_al) == 0:
                                     legal_sp.append(sp)
                         sk_cands = tuple(legal_sp)
@@ -2098,7 +2105,7 @@ def _gen_apple_nax_cands(prog: TileMonoidProgram, node: NodeArch, tspec: CodecTr
                             add(bm, bn, bk, 2, nsg, False, sp, em_cd, LoweringISA.APPLE_NAX, cd=cd)
 
 
-def _gen_apple_simt_cands(prog: TileMonoidProgram, node: NodeArch, tspec: CodecTransducerSpec | None, exec_codomain: str | None, add: _AddPlanFn) -> None:
+def _gen_apple_simt_cands(prog: TileMonoidProgram, node: NodeArch, tspec: CodecTransducerSpec | None, exec_codomain: ExecCodomain | None, add: _AddPlanFn) -> None:
     _ = (tspec, exec_codomain)
     meta = dict(prog.metadata)
     if prog.is_two_contract_stream:
@@ -2118,25 +2125,25 @@ def _gen_apple_simt_cands(prog: TileMonoidProgram, node: NodeArch, tspec: CodecT
                         for qr in (False, True):
                             for sp in sp_cands:
                                 if sp == 1 or prog.k >= sp * bkv:
-                                    add(bq, dv, bkv, st, nsg, qr, sp, "vector", LoweringISA.APPLE_SIMT)
+                                    add(bq, dv, bkv, st, nsg, qr, sp, ExecutionMode.VECTOR, LoweringISA.APPLE_SIMT)
     elif prog.is_interval_scan:
         L_ext = max(1, int(prog.fold.domain_extent))
         for sp in (1, 2, 4, 8, 16, 32):
             if sp == 1 or (L_ext // sp) >= 32:
-                add(32, min(64, max(1, prog.n)), 64, 1, 1, False, sp, "vector", LoweringISA.APPLE_SIMT)
+                add(32, min(64, max(1, prog.n)), 64, 1, 1, False, sp, ExecutionMode.VECTOR, LoweringISA.APPLE_SIMT)
     elif not prog.has_contraction:
         is_elem = prog.is_elementwise_map
-        tgc_opts = (False, True) if str(meta.get("scale_mode", "")).strip().lower() == "per_row" else (False,)
+        tgc_opts = (False, True) if meta.get("scale_mode", ScaleGranularity.NONE) == ScaleGranularity.PER_ROW else (False,)
         for bm in ((1, 4, 16) if not is_elem else (16, 32, 64)):
             for bk in ((min(64, max(1, prog.k)),) if is_elem else (32, 64, 128)):
                 if is_elem or bk <= max(64, prog.k):
                     for st in ((1,) if is_elem else (1, 2)):
                         for nsg in (2, 4, 8):
                             for tgc in tgc_opts:
-                                add(bm, min(64, max(1, prog.n)), bk, st, nsg, False, 1 if is_elem else None, "vector", LoweringISA.APPLE_SIMT, tgc)
+                                add(bm, min(64, max(1, prog.n)), bk, st, nsg, False, 1 if is_elem else None, ExecutionMode.VECTOR, LoweringISA.APPLE_SIMT, tgc)
 
 
-def _gen_apple_ane_cands(prog: TileMonoidProgram, node: NodeArch, tspec: CodecTransducerSpec | None, exec_codomain: str | None, add: _AddPlanFn) -> None:
+def _gen_apple_ane_cands(prog: TileMonoidProgram, node: NodeArch, tspec: CodecTransducerSpec | None, exec_codomain: ExecCodomain | None, add: _AddPlanFn) -> None:
     if (not prog.has_contraction) or prog.is_two_contract_stream or prog.is_interval_scan or tspec is None:
         return
     if not _isa_offload_ok(prog, tspec, dict(prog.metadata)):
@@ -2144,20 +2151,20 @@ def _gen_apple_ane_cands(prog: TileMonoidProgram, node: NodeArch, tspec: CodecTr
     ane_fits = int(math.ceil(float(prog.k) * float(prog.n) * float(tspec.bpe_bytes))) <= int(node.primary_die.ane_sram_bytes)
     if ane_fits and _apple_ane_tflops(node) > 0.0:
         cds = _isa_contract_codomains(prog, node, tspec, exec_codomain)
-        add(prog.m, prog.n, prog.k, 1, 1, False, 1, "mma", LoweringISA.APPLE_ANE, cd=cds[0] if cds else None)
+        add(prog.m, prog.n, prog.k, 1, 1, False, 1, ExecutionMode.MMA, LoweringISA.APPLE_ANE, cd=cds[0] if cds else None)
 
 
-def _gen_apple_sme2_cands(prog: TileMonoidProgram, node: NodeArch, tspec: CodecTransducerSpec | None, exec_codomain: str | None, add: _AddPlanFn) -> None:
+def _gen_apple_sme2_cands(prog: TileMonoidProgram, node: NodeArch, tspec: CodecTransducerSpec | None, exec_codomain: ExecCodomain | None, add: _AddPlanFn) -> None:
     if (not prog.has_contraction) or prog.is_two_contract_stream or prog.is_interval_scan or tspec is None:
         return
     if not _isa_offload_ok(prog, tspec, dict(prog.metadata)):
         return
     if _apple_sme2_tflops(node) > 0.0:
         cds = _isa_contract_codomains(prog, node, tspec, exec_codomain)
-        add(prog.m, prog.n, prog.k, 1, 1, False, 1, "mma", LoweringISA.APPLE_SME2, cd=cds[0] if cds else None)
+        add(prog.m, prog.n, prog.k, 1, 1, False, 1, ExecutionMode.MMA, LoweringISA.APPLE_SME2, cd=cds[0] if cds else None)
 
 
-def _gen_sm120_tc_cands(prog: TileMonoidProgram, node: NodeArch, tspec: CodecTransducerSpec | None, exec_codomain: str | None, add: _AddPlanFn) -> None:
+def _gen_sm120_tc_cands(prog: TileMonoidProgram, node: NodeArch, tspec: CodecTransducerSpec | None, exec_codomain: ExecCodomain | None, add: _AddPlanFn) -> None:
     meta = dict(prog.metadata)
     if prog.is_two_contract_stream:
         _, dv, std_sm, _ = _isa_2c_context(prog, node)
@@ -2175,7 +2182,7 @@ def _gen_sm120_tc_cands(prog: TileMonoidProgram, node: NodeArch, tspec: CodecTra
                     for qr in (False, True):
                         for sp in sp_cands:
                             if sp == 1 or prog.k >= sp * bkv:
-                                add(64, dv, bkv, st, nsg, qr, sp, "mma", LoweringISA.SM120_TC)
+                                add(64, dv, bkv, st, nsg, qr, sp, ExecutionMode.MMA, LoweringISA.SM120_TC)
         return
     if not prog.has_contraction or prog.is_interval_scan or tspec is None:
         return
@@ -2187,15 +2194,15 @@ def _gen_sm120_tc_cands(prog: TileMonoidProgram, node: NodeArch, tspec: CodecTra
     max_bm_sm = min(256, max(64, 1 << (max(1, int(prog.m)) - 1).bit_length()))
     bm_tiles, bn_tiles, sm_sgs = _pow2_range(64, max_bm_sm), _pow2_range(64, 128), _pow2_range(4, min(8, max_sg_hw))
     for cd in cand_cds:
-        is_oz_sm = (cd == "i8" and tspec.ozaki_spec is not None)
-        mr_p_sm = tspec.radix_spec if cd in ("i8", "fp4") else None
+        is_oz_sm = (cd == ExecCodomain.I8 and tspec.ozaki_spec is not None)
+        mr_p_sm = tspec.radix_spec if cd in (ExecCodomain.I8, ExecCodomain.FP4) else None
         min_bk = 32 if (tspec.is_direct_bf16 or tspec.is_direct_f32 or mr_p_sm is not None or is_oz_sm) else node.fwht_quantum
         max_bk_sm = 128
         if is_oz_sm and tspec.ozaki_spec is not None:
             layout = tspec.ozaki_spec.layout(prog.k)
             max_bk_sm = min(max_bk_sm, max(min_bk, layout.block))
         bks_sm = _pow2_range(min_bk, max_bk_sm)
-        em_sm = "ozaki_crt" if is_oz_sm else "mma"
+        em_sm = ExecutionMode.OZAKI_CRT if is_oz_sm else ExecutionMode.MMA
         for bm in bm_tiles:
             for bn in bn_tiles:
                 for bk in bks_sm:
@@ -2207,7 +2214,7 @@ def _gen_sm120_tc_cands(prog: TileMonoidProgram, node: NodeArch, tspec: CodecTra
                                     add(bm, bn, bk, st, nsg, False, sp, em_sm, LoweringISA.SM120_TC, cd=cd)
 
 
-def _gen_sm120_simt_cands(prog: TileMonoidProgram, node: NodeArch, tspec: CodecTransducerSpec | None, exec_codomain: str | None, add: _AddPlanFn) -> None:
+def _gen_sm120_simt_cands(prog: TileMonoidProgram, node: NodeArch, tspec: CodecTransducerSpec | None, exec_codomain: ExecCodomain | None, add: _AddPlanFn) -> None:
     _ = (tspec, exec_codomain)
     meta = dict(prog.metadata)
     if prog.is_two_contract_stream:
@@ -2223,12 +2230,12 @@ def _gen_sm120_simt_cands(prog: TileMonoidProgram, node: NodeArch, tspec: CodecT
             for st in (1, 2, 3):
                 for nsg in (4, 8):
                     for qr in (False, True):
-                        add(64, dv, bkv, st, nsg, qr, 1, "vector", LoweringISA.SM120_SIMT)
+                        add(64, dv, bkv, st, nsg, qr, 1, ExecutionMode.VECTOR, LoweringISA.SM120_SIMT)
     elif prog.is_interval_scan:
         L_ext = max(1, int(prog.fold.domain_extent))
         for sp in (1, 2, 4, 8, 16, 32):
             if sp == 1 or (L_ext // sp) >= 32:
-                add(32, min(64, max(1, prog.n)), 64, 1, 4, False, sp, "vector", LoweringISA.SM120_SIMT)
+                add(32, min(64, max(1, prog.n)), 64, 1, 4, False, sp, ExecutionMode.VECTOR, LoweringISA.SM120_SIMT)
     elif not prog.has_contraction:
         is_elem = prog.is_elementwise_map
         for bm in ((1, 4, 16) if not is_elem else (16, 32, 64)):
@@ -2236,12 +2243,12 @@ def _gen_sm120_simt_cands(prog: TileMonoidProgram, node: NodeArch, tspec: CodecT
                 if is_elem or bk <= max(64, prog.k):
                     for st in ((1,) if is_elem else (1, 2)):
                         for nsg in (2, 4, 8):
-                            add(bm, min(64, max(1, prog.n)), bk, st, nsg, False, 1 if is_elem else None, "vector", LoweringISA.SM120_SIMT, False)
+                            add(bm, min(64, max(1, prog.n)), bk, st, nsg, False, 1 if is_elem else None, ExecutionMode.VECTOR, LoweringISA.SM120_SIMT, False)
 
 
-def _gen_python_ref_cands(prog: TileMonoidProgram, node: NodeArch, tspec: CodecTransducerSpec | None, exec_codomain: str | None, add: _AddPlanFn) -> None:
+def _gen_python_ref_cands(prog: TileMonoidProgram, node: NodeArch, tspec: CodecTransducerSpec | None, exec_codomain: ExecCodomain | None, add: _AddPlanFn) -> None:
     _ = (prog, node, tspec, exec_codomain)
-    add(1, 1, 1, 1, 1, False, 1, "python_ref", LoweringISA.PYTHON_REF, cd="f32")
+    add(1, 1, 1, 1, 1, False, 1, ExecutionMode.PYTHON_REF, LoweringISA.PYTHON_REF, cd=ExecCodomain.F32)
 
 
 _ISA_CANDIDATE_GENERATORS: dict[LoweringISA, Callable[[TileMonoidProgram, NodeArch, CodecTransducerSpec | None, str | None, _AddPlanFn], None]] = {
@@ -2259,7 +2266,7 @@ assert set(_ISA_CANDIDATE_GENERATORS.keys()) == set(LoweringISA), "Incomplete _I
 def pass_select_pareto_tile_plans(
     prog: TileMonoidProgram, node: NodeArch, *, max_frontier: int = 8,
     measure_fn: Callable[[ParetoTilePlan], float] | None = None,
-    engine_id: str | None = None, exec_codomain: str | None = None,
+    engine_id: str | None = None, exec_codomain: ExecCodomain | None = None,
 ) -> TileMonoidProgram:
     priced = pass_price_tile_plans(prog, node, max_frontier=max_frontier, measure_fn=measure_fn,
                                    engine_id=engine_id, exec_codomain=exec_codomain)
@@ -2269,7 +2276,7 @@ def pass_select_pareto_tile_plans(
 def pass_price_tile_plans(
     prog: TileMonoidProgram, node: NodeArch, *, max_frontier: int | None = None,
     measure_fn: Callable[[ParetoTilePlan], float] | None = None,
-    engine_id: str | None = None, exec_codomain: str | None = None,
+    engine_id: str | None = None, exec_codomain: ExecCodomain | None = None,
 ) -> TileMonoidProgram:
     """Single hardware-polytope tile & target solver driven by ``node.supported_isas`` + ``prog.fold``."""
     args = prog, node, max_frontier, engine_id, exec_codomain
@@ -2296,7 +2303,7 @@ def _price_tile_candidates(prog, node, max_frontier, engine_id, exec_codomain, m
     tspec = lower_codec_to_transducer(ac, int(prog.k), node, skip_fwht=skip_fwht) if ac is not None else None
     req_eng = str(engine_id).strip().lower() if engine_id is not None else None
     cands: list[ParetoTilePlan] = []
-    def add(bm: int, bn: int, bk: int, st: int, nsg: int, qr: bool, sp: int | None, mode: str, isa: LoweringISA, tgc: bool = False, cd: str | None = None) -> None:
+    def add(bm: int, bn: int, bk: int, st: int, nsg: int, qr: bool, sp: int | None, mode: ExecutionMode, isa: LoweringISA, tgc: bool = False, cd: ExecCodomain | None = None) -> None:
         if req_eng is not None and isa_engine_id(isa) != req_eng: return
         p = _evaluate_candidate_plan(prog, node, bm, bn, bk, st, nsg, qr, split_override=sp, exec_mode=mode, lowering_isa=isa, transducer=tspec, exec_codomain_override=cd, use_tg_cache=tgc)
         if p is not None: cands.append(p)
@@ -2327,7 +2334,7 @@ def _price_tile_candidates(prog, node, max_frontier, engine_id, exec_codomain, m
 
 # 6. Collectives, Pipeline Driver, Adjoint Functor, & Machine Backends
 
-def compile_tile_monoid_program(prog: TileMonoidProgram, node: NodeArch, *, measure_fn: Callable[[ParetoTilePlan], float] | None = None, collective: ClusterCollectiveSpec | None = None, fabric: InterconnectFabric | None = None, participants: Sequence[Placement] | None = None, engine_id: str | None = None, exec_codomain: str | None = None) -> TileMonoidProgram:
+def compile_tile_monoid_program(prog: TileMonoidProgram, node: NodeArch, *, measure_fn: Callable[[ParetoTilePlan], float] | None = None, collective: ClusterCollectiveSpec | None = None, fabric: InterconnectFabric | None = None, participants: Sequence[Placement] | None = None, engine_id: str | None = None, exec_codomain: ExecCodomain | None = None) -> TileMonoidProgram:
     p = pass_elaborate_uniformity_and_lifetimes(pass_solve_sram_swizzle(pass_split_affine_domains(pass_select_pareto_tile_plans(pass_elaborate_multi_stratum_domains(prog, node), node, measure_fn=measure_fn, engine_id=engine_id, exec_codomain=exec_codomain), node), node), node)
     return replace(p, arch_name=p.arch_name or node.sku_id, collective_spec=collective or p.collective_spec)
 
@@ -2391,7 +2398,7 @@ def _lower_plan_desc(backend: Any, prog: TileMonoidProgram, bname: str, sg_key: 
     if (plan := prog.selected_plan) is None: raise ValueError("TileMonoidProgram must be elaborated before lowering")
     from .codec_algebra import codec_expr_tag
     return {
-        "backend": bname, "exec_mode": plan.exec_mode, "way_tag": plan.way_tag, "bm": plan.bm, "bn": plan.bn, "bk": plan.bk, "stages": plan.stages, sg_key: plan.num_subgroups,
+        "backend": bname, "exec_mode": plan.exec_mode.value, "way_tag": plan.way_tag, "bm": plan.bm, "bn": plan.bn, "bk": plan.bk, "stages": plan.stages, sg_key: plan.num_subgroups,
         "threads": plan.num_subgroups * backend.node.primary_cu.warp_size, "split_factor": plan.split_factor, "requires_combine": plan.split_factor > 1,
         "swizzle_bits": plan.swizzle_bits, "uses_tma_oob_zero": tma_oob and plan.uses_hw_oob_zero, "row_reduce_xor_masks": backend.derive_row_reduce_xor_masks(_dominant_mma_spec(prog, backend.node)),
         "domain_partitions": prog.fold.domain_partitions, "sram_bytes": plan.sram_bytes, "collective_ops": len(prog.collective_schedule),

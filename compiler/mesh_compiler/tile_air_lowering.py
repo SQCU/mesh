@@ -11,6 +11,8 @@ Recursively lowers the 4 orthogonal TileMonoidIR primitives:
 
 from __future__ import annotations
 
+from .codec_types import ScaleGranularity, Direction, StreamRole
+
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 import math
@@ -70,8 +72,8 @@ _F32_ZERO = "0.000000e+00"
 _F32_ONE = "1.000000e+00"
 
 _AIR_TG_LUT_BUDGET_BYTES = 1024
-_AIR_CODEC_UNOFFSET_ROLES = frozenset({"global_scale", "lut", "codebook", "rans_lut"})
-_AIR_CODEC_LUT_PRELOAD_ROLES = frozenset({"lut", "codebook"})
+_AIR_CODEC_UNOFFSET_ROLES = frozenset({StreamRole.GLOBAL_SCALE, StreamRole.LUT, StreamRole.CODEBOOK, StreamRole.RANS_LUT})
+_AIR_CODEC_LUT_PRELOAD_ROLES = frozenset({StreamRole.LUT, StreamRole.CODEBOOK})
 _RMS_NORM_ALLOWED_OP_KINDS = frozenset({"fwht64", "ifwht64", "quant_i8"})
 _ACTIVE_STRICT_IEEE: bool = False
 _ACTIVE_UNIFORM_VALUES: frozenset[str] = frozenset()
@@ -512,7 +514,7 @@ def _splice_codec_air_decode_block(
         if spec.role in _AIR_CODEC_UNOFFSET_ROLES:
             blk_ptr = arg_var
         else:
-            idx64 = k_blk64 if spec.role == "diag" else blk_idx64
+            idx64 = k_blk64 if spec.role == StreamRole.DIAG else blk_idx64
             if idx64 == "0":
                 blk_ptr = arg_var
             else:
@@ -1651,7 +1653,7 @@ def _emit_store_pair_opt(
 
 def _emit_row_quant_or_fwht_tail(
     em: _AirFuncEmitter, *, cols: int, nsg: int, rbase: str, out_buf: str, scale_buf: str, scale_idx: str,
-    sbase: str | None, out_atom: TensorAtom, do_fwht: bool, do_qi8: bool, scale_mode: str, q_a_max: int,
+    sbase: str | None, out_atom: TensorAtom, do_fwht: bool, do_qi8: bool, scale_mode: ScaleGranularity, q_a_max: int,
     outlier_split_k: int, rad_hoist_mask: int | None, use_tg_cache: bool, eval_col: Callable[[str, str], str],
     eval_pair_vec: Callable[[str, str], tuple[str, str]] | None, ret_blk: str, tg_pfx: str,
     deadzone_thresh: float = 0.0, skip_mask_block: int = 0, km_row64: str = "",
@@ -1868,7 +1870,7 @@ def _emit_row_quant_or_fwht_tail(
             z1 = _emit_deadzone_f32(em, z1, deadzone_thresh, f"{pfx}_dz1")
         return c0, c1, z0, z1, ok0, ok1
 
-    if outlier_split_k > 0 or (do_qi8 and scale_mode == "per_row"):
+    if outlier_split_k > 0 or (do_qi8 and scale_mode == ScaleGranularity.PER_ROW):
         col_off = outlier_split_k
         k_span = max(1, cols - col_off)
         ep_fn = (lambda blk, p: _eval_pair(blk, p, unguarded=True)) if col_off > 0 else _eval_pair
@@ -1929,7 +1931,7 @@ def _emit_row_quant_or_fwht_tail(
 def _emit_row_transform_kernel(
     kernel_name: str, *, batch: int = 1, rows: int, cols: int, nsg: int, args: tuple[tuple[str, str, str], ...],
     out_buf: str, scale_buf: str, tg_pfx: str, out_atom: TensorAtom = TensorAtom.INT8_SYM,
-    do_fwht: bool = False, do_qi8: bool = True, scale_mode: str = "per_row", q_a_max: int = 127,
+    do_fwht: bool = False, do_qi8: bool = True, scale_mode: ScaleGranularity = ScaleGranularity.PER_ROW, q_a_max: int = 127,
     outlier_split_k: int = 0, rad_hoist_mask: int | None = None, use_tg_cache: bool = False,
     eval_col_fn: Callable[[_AirFuncEmitter, str, str, str], str] | None = None,
     eval_pair_fn: Callable[[_AirFuncEmitter, str, str, str], tuple[str, str]] | None = None,
@@ -2104,9 +2106,9 @@ def _lower_rms_norm_kernel(prog: TileMonoidProgram, kernel_name: str, plan: Cano
 
     if outlier_split_k > 0 or do_fwht or do_qi8 or smb > 0:
         assert tile_plan is not None
-        scale_mode = str(meta.get("scale_mode", "per_row" if (do_qi8 and q_a_max < 127) else "block64")).strip().lower()
-        if do_qi8 and q_a_max < 127 and scale_mode == "block64":
-            scale_mode = "per_row"
+        scale_mode = meta.get("scale_mode", ScaleGranularity.PER_ROW if (do_qi8 and q_a_max < 127) else ScaleGranularity.BLOCK64)
+        if do_qi8 and q_a_max < 127 and scale_mode == ScaleGranularity.BLOCK64:
+            scale_mode = ScaleGranularity.PER_ROW
         n_blks = (D + 63) // 64
         flat_row = "%row_idx" if B <= 1 else em.i32_add(em.op("br_m", f"mul i32 %b_idx, {R}"), "%row_idx", "frow")
         km_row64 = _emit_km_row_offset(em, flat_row, D - outlier_split_k, smb, sm_bm, "rms")
@@ -2235,7 +2237,7 @@ def _lower_pointwise_kernel(prog: TileMonoidProgram, kernel_name: str, plan: Can
         )
 
     if do_fwht or do_qi8 or outlier_split_k > 0 or smb > 0:
-        scale_mode = str(meta.get("scale_mode", "per_row" if do_qi8 else "block64")).strip().lower()
+        scale_mode = meta.get("scale_mode", ScaleGranularity.PER_ROW if do_qi8 else ScaleGranularity.BLOCK64)
         args_rw = tuple(in_args + [("buf_w", _atom_llvm_ty(o_atom)[1], "Z")] + ([("buf_w", "float", "SX")] if do_qi8 else []) + ([("buf_w", "bfloat", "O_hi")] if outlier_split_k > 0 else []) + ([("buf_rw", "i32", "K_MASK")] if smb > 0 else []) + ([("tid", "", "tid"), ("group_u2", "", "group")] if pw_nsg > 1 else [("lane", "", "lane"), ("group_u2", "", "group")]))
         rad_m = int(plan.rad_sign_mask) & ((1 << 64) - 1)
         is_inv_fwht_pw = any(str(op).lower() == "ifwht64" for op in (meta.get("epilogue_op_kinds") or ())) or any(
@@ -2391,7 +2393,7 @@ def _lower_repr_convert_kernel(prog: TileMonoidProgram, kernel_name: str, plan: 
         em.emit_if(em.i32_cmp("ult", n_blk, n_blks, "nbok"), _vec_body, pfx="vrc", done_lbl=ret_blk)
         return em.finish_kernel(args_v, ret_blk, max_wg=128)
 
-    scale_mode = str(meta.get("scale_mode", "block64")).strip().lower()
+    scale_mode = meta.get("scale_mode", ScaleGranularity.BLOCK64)
     rc_nsg = max(1, min(8, int(tile_plan.num_subgroups))) if (tile_plan is not None and int(tile_plan.num_subgroups) > 0) else 4
     rc_sys = [("tid", "", "tid"), ("group_u2", "", "group")] if rc_nsg > 1 else [("lane", "", "lane"), ("group_u2", "", "group")]
     rc_eval_one = (
@@ -2412,8 +2414,8 @@ def _lower_repr_convert_kernel(prog: TileMonoidProgram, kernel_name: str, plan: 
         )
     radix_pack, _ = _parse_streaming_ext_meta(meta, C, f"repr_convert ({prog.name!r})")
     q_a_max = max(1, min(127, int(meta.get("q_a_max", 127) or 127)))
-    if dst_a == TensorAtom.INT8_SYM and q_a_max < 127 and scale_mode == "block64":
-        scale_mode = "per_row"
+    if dst_a == TensorAtom.INT8_SYM and q_a_max < 127 and scale_mode == ScaleGranularity.BLOCK64:
+        scale_mode = ScaleGranularity.PER_ROW
     if dst_a == TensorAtom.INT8_SYM and not src_q and not needs_gauge and radix_pack[0] >= 2:
         args_rp = tuple([("buf_r", x_in_ty, "X"), ("buf_w", "i8", "Y"), ("buf_w", "float", "SY_OUT")] + ([("buf_rw", "i32", "K_MASK")] if smb > 0 else []) + rc_sys)
         return _emit_row_transform_kernel(
@@ -2424,7 +2426,7 @@ def _lower_repr_convert_kernel(prog: TileMonoidProgram, kernel_name: str, plan: 
             coherent_in_va=coh_in_va,
         )
 
-    if (not src_q and not needs_gauge) and ((dst_a == TensorAtom.INT8_SYM and scale_mode == "per_row") or smb > 0):
+    if (not src_q and not needs_gauge) and ((dst_a == TensorAtom.INT8_SYM and scale_mode == ScaleGranularity.PER_ROW) or smb > 0):
         do_rc_qi8 = dst_a == TensorAtom.INT8_SYM
         args_pr = tuple([("buf_r", x_in_ty, "X"), ("buf_w", _atom_llvm_ty(dst_a)[1], "Y")] + ([("buf_w", "float", "SY_OUT")] if do_rc_qi8 else []) + ([("buf_rw", "i32", "K_MASK")] if smb > 0 else []) + rc_sys)
         vec_rc = (src_a == TensorAtom.BF16) and ((C % 64) == 0)
@@ -2450,7 +2452,7 @@ def _lower_repr_convert_kernel(prog: TileMonoidProgram, kernel_name: str, plan: 
     v0 = em.emit_if_val(ok0, lambda: em.load_elem_f32("%X", em.i64_offset(rbase, c0, 1, "x0i"), src_a, "x0"), _F32_ZERO, pfx="v0")
     v1 = em.emit_if_val(ok1, lambda: em.load_elem_f32("%X", em.i64_offset(rbase, c1, 1, "x1i"), src_a, "x1"), _F32_ZERO, pfx="v1")
     if src_q:
-        s_idx = em.zext32("%row_idx", "sr64") if str(meta.get("src_scale_mode", "")).strip().lower() == "per_row" else bflat
+        s_idx = em.zext32("%row_idx", "sr64") if meta.get("src_scale_mode", ScaleGranularity.NONE) == ScaleGranularity.PER_ROW else bflat
         sxi = em.load_elem_f32("%SX_IN", s_idx, TensorAtom.FP32, "sxi")
         v0, v1 = em.f32_mul(v0, sxi, "d0"), em.f32_mul(v1, sxi, "d1")
     if needs_gauge:
@@ -2679,7 +2681,7 @@ def _compute_tile_air_launch_contract(
         is_v4 = bool(eff_plan.use_vec_4sg) if eff_plan is not None else (wg == 128)
         has_km = any(anm == "K_MASK" for _, _, anm in arg_schema)
         qa_m = max(1, min(127, int(p_meta.get("q_a_max", 127) or 127)))
-        grid = (cdiv(b * m, rp_rows), 1, 1) if (rp_rows > 1 or has_km or qa_m < 127 or str(p_meta.get("scale_mode", "")).strip().lower() == "per_row") else (cdiv(cdiv(n, 64), 4) if is_v4 else cdiv(n, 64), b * m, 1)
+        grid = (cdiv(b * m, rp_rows), 1, 1) if (rp_rows > 1 or has_km or qa_m < 127 or p_meta.get("scale_mode", ScaleGranularity.NONE) == ScaleGranularity.PER_ROW) else (cdiv(cdiv(n, 64), 4) if is_v4 else cdiv(n, 64), b * m, 1)
     elif any(ak == "gid_u1" for ak, _, _ in arg_schema):
         grid = (cdiv(b * m * n, wg), 1, 1)
     elif any(ak == "group_u2" for ak, _, _ in arg_schema) and any(ak == "tid" for ak, _, _ in arg_schema):
@@ -2737,8 +2739,8 @@ def _lower_program_into_builder(
 
     eff_skip_fwht = bool(skip_fwht or ep_plan.skip_fwht or meta.get("skip_fwht", False))
     eff_wc, eff_kc = (weight_codec if weight_codec is not None else prog.weight_codec), (kv_codec if kv_codec is not None else prog.kv_codec)
-    weight_micro = lower_codec_expr(eff_wc, direction="decode", skip_fwht=eff_skip_fwht) if eff_wc is not None else None
-    kv_micro = lower_codec_expr(eff_kc, direction="decode", skip_fwht=eff_skip_fwht) if eff_kc is not None else None
+    weight_micro = lower_codec_expr(eff_wc, direction=Direction.DECODE, skip_fwht=eff_skip_fwht) if eff_wc is not None else None
+    kv_micro = lower_codec_expr(eff_kc, direction=Direction.DECODE, skip_fwht=eff_skip_fwht) if eff_kc is not None else None
 
     from .tile_monoid_ir import reject_dense_int8_materialization
     reject_dense_int8_materialization(prog)

@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Sole SM120 CUDA Driver / NVRTC FFI, L1/L2 ArtifactCache Facade & Device Snippets."""
 from __future__ import annotations
+
+from .codec_types import StreamRole
 import ctypes, math, os, re, shutil, subprocess, sys, tempfile, threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -27,8 +29,8 @@ _CUDA_CODEC_SPEC_DTYPES: dict[str, tuple[str, int]] = {
     "bf16": ("uint16_t", 2), "u32": ("uint32_t", 4), "i32": ("int32_t", 4),
     "u32_scalar": ("uint32_t", 4), "f16": ("uint16_t", 2), "f32": ("float", 4),
 }
-_CODEC_UNOFFSET_ROLES = frozenset({"global_scale", "lut", "codebook", "rans_lut"})
-_CODEC_LUT_PRELOAD_ROLES = frozenset({"lut", "codebook"})
+_CODEC_UNOFFSET_ROLES = frozenset({StreamRole.GLOBAL_SCALE, StreamRole.LUT, StreamRole.CODEBOOK, StreamRole.RANS_LUT})
+_CODEC_LUT_PRELOAD_ROLES = frozenset({StreamRole.LUT, StreamRole.CODEBOOK})
 def fmt_f32(val: float) -> str:
     v = float(val)
     if math.isnan(v): return "__uint_as_float(0x7FC00000U)"
@@ -102,10 +104,10 @@ def cuda_codec_params_and_call_args(
         params.append((f"const {cty}* __restrict__ {pname}", pname, "ptr"))
         if spec.name in overrides: call_args.append(overrides[spec.name]); continue
         epb = max(1, spec.block_bytes // eb)
-        if spec.role == "row_scale": call_args.append(f"{pname} + ({row_idx_expr})")
+        if spec.role == StreamRole.ROW_SCALE: call_args.append(f"{pname} + ({row_idx_expr})")
         elif spec.role in _CODEC_UNOFFSET_ROLES: call_args.append(pname)
         else:
-            idx_expr = k_blk_expr if spec.role == "diag" else blk_idx_expr
+            idx_expr = k_blk_expr if spec.role == StreamRole.DIAG else blk_idx_expr
             call_args.append(f"{pname} + ({idx_expr})" if epb == 1 else f"{pname} + ({idx_expr}) * {epb}LL")
     return params, call_args
 def plan_sm120_cta_lut_preload(

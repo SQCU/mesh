@@ -9,6 +9,8 @@ into a pure seam-DP compiler emitting ``SolvedTileGraph`` (with ``sync_edges`` a
 
 from __future__ import annotations
 
+from .codec_types import ScaleGranularity, MicroAtom, KernelExecutionMode, Direction, ExecCodomain, ExecutionMode, StratumKind, StreamRole
+
 import hashlib
 import math
 from collections import deque
@@ -37,11 +39,11 @@ from .codec_algebra import (
     ATOM_FP4_E2M1, ATOM_FP8_E4M3, ATOM_FP16, ATOM_FP32, ATOM_INT4, ATOM_INT6, ATOM_INT8, ATOM_WIRE_BF16, ATOM_ZERO,
     IDENTITY_BASIS, AtomKind, BilinearPairSpec, BilinearTermExpr, BlockSplitSum, BlockStratum, CodecAtom, CodecExpr, DataDomain, ResidualCode, SubspaceSplitSum,
     DiagonalGauge, KVCacheCodec, MixedRadixPack, OrthoBasis, OrthoKind, OrthoWrap, OzakiCrtCode,
-    RAD_FWHT64_BASIS, RadixSpec, RecurrentCarryCodec, ScaleFmt, SparseOutlierSplit,
+    RAD_FWHT64_BASIS, RadixSpec, RecurrentCarryCodec, SparseOutlierSplit,
     StreamLutCode, TensorMoments, WaterfillingBreakpointTable, antithetic_fwht64_basis, calibrate_kl_from_mse, codec_expr_structure,
     recover_walsh_row64, resolve_k_axis_block_split_strata, walsh_row_mask64,
-    codec_expr_tag, effective_bpe, evaluate_bilinear_pair, evaluate_codec_expr, evaluate_operator_moments,
-    is_forbidden_dense_int8_codec, is_homomorphic_for_monoid, lower_expr_to_descriptor, parse_codec_expr, price_chain_homomorphic_flow,
+    effective_bpe, evaluate_bilinear_pair, evaluate_codec_expr, evaluate_operator_moments,
+    is_forbidden_dense_int8_codec, is_homomorphic_for_monoid, lower_expr_to_descriptor, LowRankSupport, price_chain_homomorphic_flow,
     solve_compositional_codec_dp, solve_operand_tuple_dp, synthesize_waterfilling_breakpoint_table, to_bilinear_terms,
     unwrap_codec_transforms,
 )
@@ -91,17 +93,16 @@ _ATOM_CODOMAIN_INFO: dict[AtomKind, tuple[int, str, TensorAtom]] = {
     AtomKind.RVQ_27B: (0, "i4", TensorAtom.INT4_SYM), AtomKind.INT8: (0, "i8", TensorAtom.INT8_SYM),
     AtomKind.STREAM_LUT_I8: (0, "i8", TensorAtom.STREAM_LUT_I8),
 }
-_TENSOR_ATOM_INFO: dict[TensorAtom, tuple[str, float]] = {
-    TensorAtom.FP16: ("f16", 2.0),
-    TensorAtom.ZERO: ("zero", 0.0), TensorAtom.FP32: ("f32", 4.0), TensorAtom.BF16: ("bf16", 2.0),
-    TensorAtom.FP8_E4M3: ("fp8", 1.0), TensorAtom.INT8_SYM: ("i8", 1.0), TensorAtom.STREAM_LUT_I8: ("i8", 1.0),
-    TensorAtom.INT4_SYM: ("i4", 0.5), TensorAtom.NVFP4_E2M1: ("fp4", 0.5),
+_TENSOR_ATOM_INFO: dict[TensorAtom, tuple[ExecCodomain, float]] = {
+    TensorAtom.FP16: (ExecCodomain.F16, 2.0),
+    TensorAtom.ZERO: (ExecCodomain.ZERO, 0.0), TensorAtom.FP32: (ExecCodomain.F32, 4.0), TensorAtom.BF16: (ExecCodomain.BF16, 2.0),
+    TensorAtom.FP8_E4M3: (ExecCodomain.FP8, 1.0), TensorAtom.INT8_SYM: (ExecCodomain.I8, 1.0), TensorAtom.STREAM_LUT_I8: (ExecCodomain.I8, 1.0),
+    TensorAtom.INT4_SYM: (ExecCodomain.I4, 0.5), TensorAtom.NVFP4_E2M1: (ExecCodomain.FP4, 0.5),
 }
-_CODOMAIN_TO_HW_OPERAND: dict[str, HwOperand] = {
-    "f16": HwOperand.F16, "bf16": HwOperand.BF16, "f32": HwOperand.F32, "fp8": HwOperand.FP8,
-    "i8": HwOperand.I8, "fp4": HwOperand.FP4,
+_CODOMAIN_TO_HW_OPERAND: dict[ExecCodomain, HwOperand] = {
+    ExecCodomain.F16: HwOperand.F16, ExecCodomain.BF16: HwOperand.BF16, ExecCodomain.F32: HwOperand.F32, ExecCodomain.FP8: HwOperand.FP8,
+    ExecCodomain.I8: HwOperand.I8, ExecCodomain.FP4: HwOperand.FP4,
 }
-_INDEX_DTYPES = frozenset({"i32", "u32", "i64"})
 
 def _iter_codec_children(core: CodecExpr) -> tuple[CodecExpr, ...]:
     """Return all structural child ``CodecExpr`` nodes of a composite codec."""
@@ -223,12 +224,12 @@ def _propagate_antithetic_walsh_row(expr: CodecExpr, walsh_row: int) -> CodecExp
 class PhysicalStreamSpec:
     """One typed physical tensor stream carried by an edge (data, row_scale, blk64_scale, or hi_data)."""
 
-    role: str
+    role: StreamRole
     atom: TensorAtom
     granularity: str = "elem"
     q_max: int = 127
     extent_k: int = 0
-    storage_dtype: str = ""
+    storage_dtype: ExecCodomain | None = None
 
     def __post_init__(self) -> None:
         q = int(self.q_max)
@@ -250,7 +251,7 @@ def _leaf_atom_and_scales(leaf: CodecExpr) -> tuple[TensorAtom, int, bool, bool]
         bs = ta in (TensorAtom.FP8_E4M3, TensorAtom.INT4_SYM, TensorAtom.NVFP4_E2M1)
         return ta, dq, rs, bs
     if isinstance(leaf, StreamLutCode):
-        ta = TensorAtom.STREAM_LUT_I8 if leaf.codebook_codomain == "int8" else TensorAtom.BF16
+        ta = TensorAtom.STREAM_LUT_I8 if leaf.codebook_codomain == ExecCodomain.I8 else TensorAtom.BF16
         return ta, 127, (ta is TensorAtom.STREAM_LUT_I8), False
     if isinstance(leaf, MixedRadixPack):
         return TensorAtom.INT8_SYM, max(1, min(127, int(leaf.q_a_max))), True, False
@@ -265,9 +266,9 @@ def _default_streams_for_codec(
     q_max: int | None = None, hi_k: int = 0,
 ) -> tuple[PhysicalStreamSpec, ...]:
     if index_dtype:
-        return (PhysicalStreamSpec("data", TensorAtom.FP32, "elem"),)
+        return (PhysicalStreamSpec(StreamRole.DATA, TensorAtom.FP32, "elem"),)
     if _is_zero_codec_expr(codec, is_zero_flag=is_zero):
-        return (PhysicalStreamSpec("data", TensorAtom.ZERO, "elem"),)
+        return (PhysicalStreamSpec(StreamRole.DATA, TensorAtom.ZERO, "elem"),)
     primary = _codec_leaf(codec)
     ta, def_q, p_rs, p_bs = _leaf_atom_and_scales(primary)
     eff_q = def_q if q_max is None else int(q_max)
@@ -283,13 +284,13 @@ def _default_streams_for_codec(
         any_bs = any_bs or l_bs
     eff_rs = any_rs if row_scaled is None else bool(row_scaled)
     eff_bs = bool(blk64_scaled) or (any_bs if len(all_leaves) > 1 else ((not eff_rs) and p_bs))
-    s_list: list[PhysicalStreamSpec] = [PhysicalStreamSpec("data", ta, "elem", q_max=eff_q)]
+    s_list: list[PhysicalStreamSpec] = [PhysicalStreamSpec(StreamRole.DATA, ta, "elem", q_max=eff_q)]
     if eff_bs:
-        s_list.append(PhysicalStreamSpec("blk64_scale", TensorAtom.FP32, "blk64"))
+        s_list.append(PhysicalStreamSpec(StreamRole.BLK64_SCALE, TensorAtom.FP32, "blk64"))
     if eff_rs:
-        s_list.append(PhysicalStreamSpec("row_scale", TensorAtom.FP32, "row"))
+        s_list.append(PhysicalStreamSpec(StreamRole.ROW_SCALE, TensorAtom.FP32, "row"))
     if int(hi_k) > 0:
-        s_list.append(PhysicalStreamSpec("hi_data", TensorAtom.BF16, "elem", extent_k=int(hi_k)))
+        s_list.append(PhysicalStreamSpec(StreamRole.HI_DATA, TensorAtom.BF16, "elem", extent_k=int(hi_k)))
     return tuple(s_list)
 
 
@@ -300,25 +301,15 @@ class PhysicalEdgeRepr:
     basis: BasisType = IDENTITY_BASIS_TYPE
     gauge: GaugeType = UNIT_GAUGE_TYPE
     codec: CodecExpr = ATOM_WIRE_BF16
-    streams: tuple[PhysicalStreamSpec, ...] = (PhysicalStreamSpec("data", TensorAtom.BF16, "elem"),)
+    streams: tuple[PhysicalStreamSpec, ...] = (PhysicalStreamSpec(StreamRole.DATA, TensorAtom.BF16, "elem"),)
     index_dtype: str = ""
     radix_pack: tuple[int, int] = (1, 1)
     skip_mask_block: int = 0
     active_block_frac: float = 1.0
 
     def __post_init__(self) -> None:
-        raw_c: Any = self.codec
-        if isinstance(raw_c, str):
-            key = raw_c.strip().lower()
-            if key in _INDEX_DTYPES:
-                object.__setattr__(self, "codec", ATOM_FP32)
-                object.__setattr__(self, "index_dtype", key)
-                object.__setattr__(self, "streams", (PhysicalStreamSpec("data", TensorAtom.FP32, "elem"),))
-            else:
-                ce = parse_codec_expr(key, -1.0, "fwht64" if isinstance(self.basis, Fwht64Basis) else "identity")
-                object.__setattr__(self, "codec", ce)
-                if self.index_dtype and self.index_dtype not in _INDEX_DTYPES:
-                    object.__setattr__(self, "index_dtype", "")
+        if not isinstance(self.codec, CodecExpr):
+            raise TypeError("PhysicalEdgeRepr requires a CodecExpr")
         raw_st: Any = self.streams
         if not isinstance(raw_st, tuple) or not raw_st:
             raise ValueError(f"PhysicalEdgeRepr.streams must be a non-empty tuple of PhysicalStreamSpec, got {raw_st!r}")
@@ -404,7 +395,7 @@ class PhysicalEdgeRepr:
 
     @property
     def data_stream(self) -> PhysicalStreamSpec:
-        return next((s for s in self.streams if s.role == "data"), self.streams[0])
+        return next((s for s in self.streams if s.role == StreamRole.DATA), self.streams[0])
 
     @property
     def strata_terms(self) -> BilinearTermExpr:
@@ -424,13 +415,13 @@ class PhysicalEdgeRepr:
         return TensorAtom.FP32 if self.index_dtype else self.data_stream.atom
 
     @property
-    def exec_codomain(self) -> str:
-        return self.index_dtype or self.data_stream.storage_dtype or _TENSOR_ATOM_INFO[self.data_stream.atom][0]
+    def exec_codomain(self) -> ExecCodomain:
+        return ExecCodomain(self.index_dtype) if self.index_dtype else self.data_stream.storage_dtype or _TENSOR_ATOM_INFO[self.data_stream.atom][0]
 
     @property
     def bytes_per_elem(self) -> float:
-        if self.data_stream.storage_dtype == "f16": return 2.0
-        if self.data_stream.storage_dtype == "i8": return 1.0
+        if self.data_stream.storage_dtype == ExecCodomain.F16: return 2.0
+        if self.data_stream.storage_dtype == ExecCodomain.I8: return 1.0
         if self.index_dtype == "i64": return 8.0
         if self.index_dtype in ("i32", "u32"): return 4.0
         if self.radix_pack[0] > 1: return 1.0 / float(self.radix_pack[0])
@@ -438,7 +429,7 @@ class PhysicalEdgeRepr:
 
     @property
     def outlier_split_k(self) -> int:
-        return next((s.extent_k for s in self.streams if s.role == "hi_data"), 0)
+        return next((s.extent_k for s in self.streams if s.role == StreamRole.HI_DATA), 0)
 
     @property
     def q_max(self) -> int:
@@ -446,11 +437,11 @@ class PhysicalEdgeRepr:
 
     @property
     def has_row_scale(self) -> bool:
-        return any(s.role == "row_scale" for s in self.streams)
+        return any(s.role == StreamRole.ROW_SCALE for s in self.streams)
 
     @property
     def has_blk64_scale(self) -> bool:
-        return any(s.role == "blk64_scale" for s in self.streams)
+        return any(s.role == StreamRole.BLK64_SCALE for s in self.streams)
 
     frame = property(lambda self: AlgebraicFrame(self.basis, self.gauge))
     is_identity_basis = property(lambda self: isinstance(self.basis, IdentityBasis))
@@ -465,13 +456,13 @@ class PhysicalEdgeRepr:
     is_f32 = property(lambda self: not self.index_dtype and self.tensor_atom is TensorAtom.FP32)
     is_bf16 = property(lambda self: not self.index_dtype and self.tensor_atom is TensorAtom.BF16)
     is_fp8 = property(lambda self: not self.index_dtype and self.tensor_atom is TensorAtom.FP8_E4M3)
-    is_i8 = property(lambda self: not self.index_dtype and self.exec_codomain == "i8")
-    is_subbyte_4b = property(lambda self: not self.index_dtype and self.exec_codomain in ("i4", "fp4"))
+    is_i8 = property(lambda self: not self.index_dtype and self.exec_codomain == ExecCodomain.I8)
+    is_subbyte_4b = property(lambda self: not self.index_dtype and self.exec_codomain in (ExecCodomain.I4, ExecCodomain.FP4))
     is_quantized = property(lambda self: not self.index_dtype and (self.is_fp8 or self.is_i8 or self.is_subbyte_4b))
 
     def pretty(self) -> str:
         st_s = "+".join(
-            f"{s.role}:{s.atom.value}" + (f"@q{s.q_max}" if s.role == "data" and s.q_max < 127 else "") + (f"@k{s.extent_k}" if s.extent_k > 0 else "")
+            f"{s.role}:{s.atom.value}" + (f"@q{s.q_max}" if s.role == StreamRole.DATA and s.q_max < 127 else "") + (f"@k{s.extent_k}" if s.extent_k > 0 else "")
             for s in self.streams
         )
         rp = f", radix_pack={self.radix_pack[0]}x{self.radix_pack[1]}" if self.radix_pack != (1, 1) else ""
@@ -482,8 +473,8 @@ class PhysicalEdgeRepr:
 STD_F32_STATE = PhysicalEdgeRepr.from_codec(ATOM_FP32)
 STD_I32_STATE = PhysicalEdgeRepr.from_codec(ATOM_FP32, index_dtype="i32")
 STD_BF16_STATE = PhysicalEdgeRepr.from_codec(ATOM_WIRE_BF16)
-_NAX_F16_STATE = PhysicalEdgeRepr.from_codec(ATOM_FP16, streams=(PhysicalStreamSpec("data", TensorAtom.FP16, storage_dtype="f16"),))
-_NAX_I8_STATE = PhysicalEdgeRepr.from_codec(ATOM_INT8, streams=(PhysicalStreamSpec("data", TensorAtom.INT8_SYM, storage_dtype="i8"),))
+_NAX_F16_STATE = PhysicalEdgeRepr.from_codec(ATOM_FP16, streams=(PhysicalStreamSpec(StreamRole.DATA, TensorAtom.FP16, storage_dtype=ExecCodomain.F16),))
+_NAX_I8_STATE = PhysicalEdgeRepr.from_codec(ATOM_INT8, streams=(PhysicalStreamSpec(StreamRole.DATA, TensorAtom.INT8_SYM, storage_dtype=ExecCodomain.I8),))
 HAD64_BF16_STATE = PhysicalEdgeRepr.from_codec(OrthoWrap(RAD_FWHT64_BASIS, ATOM_WIRE_BF16))
 STD_I6_STATE = PhysicalEdgeRepr.from_codec(ATOM_INT6, row_scaled=True, q_max=31)
 HAD64_I6_STATE = PhysicalEdgeRepr.from_codec(OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT6), row_scaled=True, q_max=31)
@@ -500,7 +491,7 @@ SEL2_FP8_STATE = PhysicalEdgeRepr.from_codec(SparseOutlierSplit(2, 64, ATOM_WIRE
 SEL2_FP4_STATE = PhysicalEdgeRepr.from_codec(SparseOutlierSplit(2, 64, ATOM_FP8_E4M3, ATOM_FP4_E2M1))
 MR1X2_I8_STATE = PhysicalEdgeRepr.from_codec(MixedRadixPack(ATOM_INT8, 1, 2, 1, 64, 64, 1.0, q_a_max=3, q_w_max=1))
 HAD64_MR1X2_I8_STATE = PhysicalEdgeRepr.from_codec(OrthoWrap(RAD_FWHT64_BASIS, MixedRadixPack(ATOM_INT8, 1, 2, 1, 64, 64, 1.0, q_a_max=3, q_w_max=1)))
-HAD64_SLUT4_STATE = PhysicalEdgeRepr.from_codec(OrthoWrap(RAD_FWHT64_BASIS, StreamLutCode(4, 1, 1, "int8", True, scale_fmt=ScaleFmt.BLK64_FP16)))
+HAD64_SLUT4_STATE = PhysicalEdgeRepr.from_codec(OrthoWrap(RAD_FWHT64_BASIS, StreamLutCode(4, 1, 1, ExecCodomain.I8, True, scale_fmt=ScaleFmt.BLK64_FP16)))
 STD_ZERO_STATE = PhysicalEdgeRepr.from_codec(ATOM_ZERO)
 
 
@@ -535,7 +526,7 @@ class OpNodeLoweringChoice:
     node_id: str; op_kind: str; input_state: PhysicalEdgeRepr; output_state: PhysicalEdgeRepr
     plan: ParetoTilePlan | None; isa: LoweringISA; node_est_us: float; fused_boundary_pack: bool
     tile_program: TileMonoidProgram | None = None
-    wire_codec: str = ""
+    wire_codec: CodecExpr | None = None
     weight_codec: CodecExpr | None = None
     bilinear_pair: BilinearPairSpec | None = None
     activation: ActivationAllocation | None = None
@@ -549,7 +540,7 @@ class OpNodeLoweringChoice:
 def _pair_error(name: str, pair: BilinearPairSpec) -> ErrorCertificate:
     return ErrorCertificate(
         kl_divergence=pair.coupled_kl, rel_rmse_bound=math.sqrt(pair.coupled_mse),
-        witness_tier=WitnessTier.RATE_DISTORTION, sources=(f"{name}:{pair.w_expr.label()}",),
+        witness_tier=WitnessTier.RATE_DISTORTION, sources=((name, pair.w_expr),),
     )
 
 
@@ -1252,7 +1243,7 @@ def _infer_node_spec(idx: int, ir_node: IRNode, values: Mapping[str, IRValue], *
     lidx = int(raw_lidx) if raw_lidx is not None else int(default_layer_idx)
     tspec_w: CodecTransducerSpec | None = lower_codec_to_transducer(eff_wc, k_dim, skip_fwht=(w_had or _is_had_act_act_ta(op, eff_wc))) if (is_contraction and isinstance(eff_wc, CodecExpr) and not w_zero) else None
     w_osplit = max(0, int(ad.get("outlier_split_k", 0) or 0))
-    if w_osplit == 0 and tspec_w is not None and "i8" in tspec_w.legal_codomains and tspec_w.k_hi > 0:
+    if w_osplit == 0 and tspec_w is not None and ExecCodomain.I8 in tspec_w.legal_codomains and tspec_w.k_hi > 0:
         w_osplit = int(tspec_w.k_hi)
     raw_rp = ad.get("radix_pack")
     mr_wc = _extract_mixed_radix_from_codec(eff_wc) if (is_contraction and not w_zero) else None
@@ -1302,7 +1293,7 @@ def _infer_specs_for_graph(ir_graph: MeshIRGraph) -> list[_NodeSpec]:
     ]
 
 
-def _solve_program_and_plan(prog: TileMonoidProgram, node: NodeArch, *, engine_id: str | None = None, exec_codomain: str | None = None) -> tuple[TileMonoidProgram, ParetoTilePlan]:
+def _solve_program_and_plan(prog: TileMonoidProgram, node: NodeArch, *, engine_id: str | None = None, exec_codomain: ExecCodomain | None = None) -> tuple[TileMonoidProgram, ParetoTilePlan]:
     solved = pass_select_pareto_tile_plans(pass_elaborate_multi_stratum_domains(prog, node), node, engine_id=engine_id, exec_codomain=exec_codomain)
     if solved.selected_plan is None:
         raise RuntimeError(f"pass_select_pareto_tile_plans returned no plan for {prog.name!r} (engine={engine_id!r}, codomain={exec_codomain!r}) on {node.sku_id!r}")
@@ -1318,7 +1309,7 @@ def _build_vector_tile_program(name: str, batch: int, m: int, n: int, in_atom: T
 
 def _rms_epilogue_and_atom(out_state: PhysicalEdgeRepr, epilogue_ops: tuple[str, ...]) -> tuple[tuple[str, ...], TensorAtom]:
     ep_k = tuple(str(e).strip().lower() for e in epilogue_ops if str(e).strip())
-    for tag, cond, atom in (("quant_i8", out_state.has_row_scale and out_state.is_i8, TensorAtom.INT8_SYM), ("quant_fp8", out_state.is_fp8, TensorAtom.FP8_E4M3), ("quant_fp4", out_state.exec_codomain == "fp4", TensorAtom.NVFP4_E2M1), ("quant_i4", out_state.exec_codomain == "i4", TensorAtom.INT4_SYM)):
+    for tag, cond, atom in (("quant_i8", out_state.has_row_scale and out_state.is_i8, TensorAtom.INT8_SYM), ("quant_fp8", out_state.is_fp8, TensorAtom.FP8_E4M3), ("quant_fp4", out_state.exec_codomain == ExecCodomain.FP4, TensorAtom.NVFP4_E2M1), ("quant_i4", out_state.exec_codomain == ExecCodomain.I4, TensorAtom.INT4_SYM)):
         if tag in ep_k or cond: return (ep_k if tag in ep_k else (*ep_k, tag), atom)
     return ep_k, out_state.tensor_atom
 
@@ -1356,7 +1347,6 @@ def _resolve_preserved_attrs(spec: _NodeSpec, in_state: PhysicalEdgeRepr) -> tup
             if not ks.startswith("_") and ks not in skip and mv is not None and (not isinstance(mv, str) or mv.strip()): meta_out[ks] = mv
     if "direct_ring_publish" not in meta_out and (str(meta_out.get("publish_mode", "")).strip().upper() == "DIRECT_RING" or (isinstance(spec.op, ContractOp) and spec.op.is_publish)):
         meta_out["direct_ring_publish"] = True
-    if isinstance(meta_out.get("act_codomain"), str): meta_out["act_codomain"] = meta_out["act_codomain"].strip().lower()
     if in_state.is_fwht64: meta_out["skip_fwht"] = True
     return fields, meta_out
 
@@ -1383,7 +1373,7 @@ def _can_reuse_attached_program(spec: _NodeSpec, in_state: PhysicalEdgeRepr, out
     if tp is None or tp.weight_codec != spec.weight_codec or (spec.kv_codec is not None and tp.kv_codec != spec.kv_codec): return False
     op, tp_op = spec.op, tp.op
     tm, ad = dict(tp.metadata), (spec.ir_node.attrs if spec.ir_node is not None else {})
-    if ("direct_ring_publish" in ad and bool(tm.get("direct_ring_publish", False)) != bool(ad["direct_ring_publish"])) or ("act_codomain" in ad and str(ad["act_codomain"]).strip().lower() != str(tm.get("act_codomain", "")).strip().lower()):
+    if ("direct_ring_publish" in ad and bool(tm.get("direct_ring_publish", False)) != bool(ad["direct_ring_publish"])) or ("act_codomain" in ad and ad["act_codomain"] != tm.get("act_codomain")):
         return False
     if type(tp_op) is not type(op): return False
     if isinstance(op, ContractOp) and isinstance(tp_op, ContractOp):
@@ -1434,7 +1424,7 @@ def _infer_collective_kind(op: TileOp) -> tuple[str, str]:
 
 def _stream_ext_meta(out_state: PhysicalEdgeRepr) -> dict[str, Any]:
     m: dict[str, Any] = {}
-    if out_state.has_row_scale: m["scale_mode"] = "per_row"
+    if out_state.has_row_scale: m["scale_mode"] = ScaleGranularity.PER_ROW
     if out_state.is_radix_packed: m["radix_pack"] = out_state.radix_pack
     if out_state.q_max < 127: m["q_a_max"] = out_state.q_max
     if out_state.has_outlier_split: m["outlier_split_k"] = out_state.outlier_split_k
@@ -1450,10 +1440,7 @@ def _build_transfer_tile_program(spec: _NodeSpec, in_state: PhysicalEdgeRepr, ou
     is_red = ck in ("all_reduce", "reduce_scatter")
     ws = max(1, int(ad.get("world_size", ad.get("tp_size", 2 if ck in ("all_reduce", "all_to_all", "reduce_scatter") else 1)) or 1))
     r_dim, c_dim = max(1, spec.batch * spec.m), max(1, spec.n)
-    wc = str(ad.get("wire_codec", ad.get("wire_mode", in_state.exec_codomain))).strip()
-    if isinstance(ad.get("wire_codec_expr"), CodecExpr): wce = ad["wire_codec_expr"]
-    elif ("wire_codec" in ad or "wire_mode" in ad) and wc: wce = parse_codec_expr(wc.lower(), -1.0, "fwht64" if in_state.is_fwht64 else "id")
-    else: wce = in_state.codec
+    wce = _resolve_explicit_codec_pin(ad.get("wire_codec"), ad.get("wire_codec_expr")) or in_state.codec
     from .algebra import MonoidCombineIR as _MCIR
     op_cir = (spec.op.combine if isinstance(spec.op, TransferOp) else None) or ad.get("combine_ir", ad.get("monoid_combine_ir"))
     op_mk = ad.get("monoid_kind", ad.get("monoid"))
@@ -1464,7 +1451,7 @@ def _build_transfer_tile_program(spec: _NodeSpec, in_state: PhysicalEdgeRepr, ou
         in_atom=in_state.tensor_atom, out_atom=out_state.tensor_atom,
         in_basis="fwht64" if in_state.is_fwht64 else "id",
         out_basis="fwht64" if out_state.is_fwht64 else "id",
-        wire_codec=wc, wire_codec_expr=wce,
+        wire_codec=wce, wire_codec_expr=wce,
         is_linear_homomorphic=spec.wire_hadamard_legal if is_red else True,
         monoid_kind=(str(getattr(op_mk, "value", op_mk)) if op_mk is not None else None),
         combine_ir=(op_cir if isinstance(op_cir, _MCIR) else None),
@@ -1511,7 +1498,7 @@ def _build_tile_program_for_node(spec: _NodeSpec, in_state: PhysicalEdgeRepr, ou
         if out_state.is_radix_packed:
             extra_meta["out_radix_pack"] = out_state.radix_pack
             extra_meta["out_q_a_max"] = int(out_state.q_max)
-            extra_meta["scale_mode"] = "per_row"
+            extra_meta["scale_mode"] = ScaleGranularity.PER_ROW
         return _apply_preserved_program_fields(dc_replace(prog, weight_codec=eff_wc if eff_wc is not None else prog.weight_codec), spec, in_state, extra_meta=extra_meta)
     if isinstance(op, TransferOp):
         return _build_transfer_tile_program(spec, in_state, out_state)
@@ -1573,7 +1560,7 @@ def _build_tile_program_for_node(spec: _NodeSpec, in_state: PhysicalEdgeRepr, ou
                 spec, in_state,
             )
         r_rc, c_rc = max(1, spec.batch * spec.m), max(1, spec.n)
-        return _apply_preserved_program_fields(lift_repr_convert_to_tile_ir(r_rc, c_rc, src_basis=str(ad.get("src_basis", _basis_str(in_state))), dst_basis=str(ad.get("dst_basis", _basis_str(out_state))), src_codomain=str(ad.get("src_codomain", in_state.exec_codomain)), dst_codomain=str(ad.get("dst_codomain", out_state.exec_codomain)), src_gauge=str(ad.get("src_gauge", "unit" if isinstance(in_state.gauge, UnitGauge) else "diag")), dst_gauge=str(ad.get("dst_gauge", "unit" if isinstance(out_state.gauge, UnitGauge) else "diag")), name=spec.node_id), spec, in_state)
+        return _apply_preserved_program_fields(lift_repr_convert_to_tile_ir(r_rc, c_rc, src_basis=str(ad.get("src_basis", _basis_str(in_state))), dst_basis=str(ad.get("dst_basis", _basis_str(out_state))), src_codomain=in_state.exec_codomain, dst_codomain=out_state.exec_codomain, src_gauge=str(ad.get("src_gauge", "unit" if isinstance(in_state.gauge, UnitGauge) else "diag")), dst_gauge=str(ad.get("dst_gauge", "unit" if isinstance(out_state.gauge, UnitGauge) else "diag")), name=spec.node_id), spec, in_state)
     if isinstance(op, PointwiseOp):
         pw = "add" if (op.broadcast_mod > 0 or kind in ("elementwise", "pointwise", "c0_add", "residual_add", "bias_add")) else ("copy" if kind == "zero_f32" else kind)
         ep_k, poa = _rms_epilogue_and_atom(out_state, epilogue_ops)
@@ -1617,26 +1604,26 @@ def _effective_dp_epilogue(spec: _NodeSpec, in_state: PhysicalEdgeRepr, out_stat
     return tuple(dict.fromkeys((*alg_eps, *dp_ep)))
 
 
-def _linear_port_codomain(spec: _NodeSpec, in_state: PhysicalEdgeRepr, node: NodeArch) -> str | None:
+def _linear_port_codomain(spec: _NodeSpec, in_state: PhysicalEdgeRepr, node: NodeArch) -> ExecCodomain | None:
     if not isinstance(spec.op, ContractOp) or spec.w_is_zero:
         return None
     cd = in_state.exec_codomain
-    if cd in ("bf16", "f32") and isinstance(spec.eff_weight_codec, CodecExpr):
+    if cd in (ExecCodomain.BF16, ExecCodomain.F32) and isinstance(spec.eff_weight_codec, CodecExpr):
         tspec = lower_codec_to_transducer(spec.eff_weight_codec, spec.k, node, skip_fwht=(spec.w_is_had or _is_had_act_act_ta(spec.op, spec.eff_weight_codec)))
         if tspec.needs_stratum_encoder(spec.out_is_f32) and node.supports_isa(LoweringISA.APPLE_NAX):
             return None
-        if cd == "bf16" and any(
+        if cd == ExecCodomain.BF16 and any(
             (ms := node.primary_cu.mma_for(hw_op)) is not None and ms.supports_online_input_quant
             for c in tspec.legal_codomains
             if (hw_op := _CODOMAIN_TO_HW_OPERAND.get(c)) is not None
         ):
             return None
-    return cd if cd in ("i8", "bf16", "fp8", "fp4", "i4") else None
+    return cd if cd in (ExecCodomain.I8, ExecCodomain.BF16, ExecCodomain.FP8, ExecCodomain.FP4, ExecCodomain.I4) else None
 
 
 def _staged_weight_gather(ts: CodecTransducerSpec, node: NodeArch) -> CodecTransducerSpec | None:
     """Gather A once for a shared K permutation when B decodes in the MMA tile."""
-    if not ts.strata or not any(s.stratum_kind in ("pipe_i8", "pipe_bf16") for s in ts.strata):
+    if not ts.strata or not any(s.stratum_kind in (StratumKind.PIPE_I8, StratumKind.PIPE_BF16) for s in ts.strata):
         return None
     perms = ts.strata[0].permutations
     if not perms or any(s.permutations != perms or s.scale_fmt is not None or s.radix_spec or s.ozaki_spec
@@ -1666,7 +1653,7 @@ def _price_tile_domain(
             gather = _staged_weight_gather(ts, node)
             if gather is not None:
                 built = dc_replace(built, metadata=(*built.metadata, ("activation_gather", gather)))
-                req_cd = "bf16"
+                req_cd = ExecCodomain.BF16
         if eff_dp_ep and not dict(built.metadata).get("epilogue_op_kinds"):
             built = dc_replace(built, metadata=tuple((k, v) for k, v in built.metadata if k != "epilogue_op_kinds") + (("epilogue_op_kinds", eff_dp_ep),))
         if ceiling_us < math.inf:
@@ -1709,7 +1696,7 @@ def _transfer_node_meta(spec: _NodeSpec) -> tuple[str, str, float, Any, Any]:
 
 def compute_physical_wire_transfer_cost(
     num_elems: int,
-    wire_codec: str,
+    wire_codec: CodecExpr,
     *,
     codec_expr: CodecExpr | None = None,
     raw_bytes_per_elem: float = 2.0,
@@ -1771,7 +1758,7 @@ def _evaluate_node_choices(
         )
         lbw, llat = max(0.1, env.bw_gbs), env.latency_us
         ck, mk_str, max_wire_kl, raw_wc, raw_wce = _transfer_node_meta(spec)
-        pinned_expr = _resolve_explicit_codec_pin(raw_wc, raw_wce, in_state)
+        pinned_expr = _resolve_explicit_codec_pin(raw_wc, raw_wce)
         is_fwht64_i8_exit = out_state.is_fwht64 and out_state.is_i8 and (int(spec.n) == 64 or out_state.has_blk64_scale)
         is_fwht64_exit = is_fwht64_i8_exit or (out_state.is_fwht64 and out_state.is_bf16)
         if out_state.is_fwht64 and not is_fwht64_exit:
@@ -1806,10 +1793,10 @@ def _evaluate_node_choices(
             cand_exprs.append(in_state.codec if fb_in_ok else ATOM_WIRE_BF16)
         dram_bw = _eff_dram_bytes_per_us(node)
         x_opts: list[tuple[OpNodeLoweringChoice, float]] = []
-        seen_tags: set[str] = set()
+        seen_tags: set[CodecExpr] = set()
         inf_link = DirectedLink(0, 1, 1, 1e9, 0.0)
         for c_expr in cand_exprs:
-            cand_wc = codec_expr_tag(c_expr)
+            cand_wc = c_expr
             if cand_wc in seen_tags:
                 continue
             seen_tags.add(cand_wc)
@@ -1828,7 +1815,7 @@ def _evaluate_node_choices(
                 and (spec.wire_hadamard_legal or not any(b.is_hadamard for b in unwrap_codec_transforms(in_state.codec).ortho_bases))
             )
             fb_expr = in_state.codec if fb_ok else ATOM_WIRE_BF16
-            fb_tag = codec_expr_tag(fb_expr)
+            fb_tag = fb_expr
             _, _, _, fb_us = compute_physical_wire_transfer_cost(
                 spec.out_elems, fb_tag, codec_expr=None, raw_bytes_per_elem=(in_state.bytes_per_elem if fb_ok else 2.0),
                 node=node, bw_gbs=lbw, latency_us=llat, caps=caps, basis_hoisted=in_state.is_fwht64,
@@ -1886,8 +1873,8 @@ def _evaluate_node_choices(
             pair = None
             if isinstance(op, ContractOp) and isinstance(w_ce, CodecExpr) and not spec.w_is_zero:
                 act_codec = in_state.codec
-                if tile.exec_mode == "per_stratum_nax" or (
-                    eid != "gpu" and (in_state.is_f32 or tile.exec_codomain == "i8")
+                if tile.exec_mode == ExecutionMode.PER_STRATUM_NAX or (
+                    eid != "gpu" and (in_state.is_f32 or tile.exec_codomain == ExecCodomain.I8)
                 ):
                     if encoding is None:
                         ts = lower_codec_to_transducer(w_ce, prog.k, node,
@@ -1951,18 +1938,18 @@ def _node_legal_input_states(spec: _NodeSpec, legal: list[PhysicalEdgeRepr], nod
             oz_w_spec = tspec.ozaki_spec if isinstance(tspec.ozaki_spec, OzakiCrtCode) else None
             legal_cds = {cd for cd in tspec.legal_codomains if cd in _CODOMAIN_TO_HW_OPERAND and node.supports_mma(_CODOMAIN_TO_HW_OPERAND[cd])}
             if tspec.is_direct_f32:
-                legal_cds.add("f32")
+                legal_cds.add(ExecCodomain.F32)
             if not legal_cds:
                 raise BasisGaugeTypeError(f"{spec.node_id} ({kind}) weight codec {eff_wc_l.label()!r} has no hardware-supported MMA codomain on {node.sku_id!r} (legal={tspec.legal_codomains!r})", op=kind, expected=str(tspec.legal_codomains), actual="()")
         else:
-            legal_cds = {"f32", "bf16"} if spec.in_is_f32 else {"bf16"}
-        if oz_w_spec is not None and "i8" in legal_cds:
+            legal_cds = {ExecCodomain.F32, ExecCodomain.BF16} if spec.in_is_f32 else {ExecCodomain.BF16}
+        if oz_w_spec is not None and ExecCodomain.I8 in legal_cds:
             oz_in = [s for s in legal if s.codec == oz_w_spec]
             if pinned_in is not None and pinned_in in oz_in:
                 return [pinned_in]
             if oz_in:
                 return oz_in
-        use_mr_i8 = "i8" in legal_cds
+        use_mr_i8 = ExecCodomain.I8 in legal_cds
         eff_rp = spec.w_radix_pack if use_mr_i8 else (1, 1)
         eff_qa = spec.w_q_a_max if use_mr_i8 else 127
         w_core_bs = eff_wc_l.unwrap_transforms().core if isinstance(eff_wc_l, CodecExpr) else None
@@ -2028,7 +2015,7 @@ def _node_legal_input_states(spec: _NodeSpec, legal: list[PhysicalEdgeRepr], nod
                 if _is_dynamic_bs_or_mr(s)
                 else (
                     s.exec_codomain in legal_cds
-                    and (s.has_row_scale if s.exec_codomain == "i8" else True)
+                    and (s.has_row_scale if s.exec_codomain == ExecCodomain.I8 else True)
                     and (not s.is_quantized or not is_forbidden_dense_int8_codec(s.codec) or s.is_radix_packed or s.has_outlier_split)
                 )
             )
@@ -2047,7 +2034,7 @@ def _node_legal_input_states(spec: _NodeSpec, legal: list[PhysicalEdgeRepr], nod
         if (eff_rp != (1, 1) or eff_qa < 127) and not filt:
             raise BasisGaugeTypeError(f"{spec.node_id} ({kind}) mixed-radix/quant weight requires matching radix_pack={eff_rp}, q_a_max={eff_qa} input", op=kind, expected=f"(i8, radix_pack={eff_rp}, q_a_max={eff_qa})", actual=", ".join(s.pretty() for s in legal))
         if not filt:
-            raise BasisGaugeTypeError(f"{spec.node_id} ({kind}) has no legal input representation for hardware-supported codomains {sorted(legal_cds)!r} on {node.sku_id!r}", op=kind, expected=str(sorted(legal_cds)), actual=", ".join(s.pretty() for s in legal))
+            raise BasisGaugeTypeError(f"{spec.node_id} ({kind}) has no legal input representation for hardware-supported codomains {sorted(legal_cds, key=lambda cd: cd.value)!r} on {node.sku_id!r}", op=kind, expected=str(sorted(legal_cds, key=lambda cd: cd.value)), actual=", ".join(s.pretty() for s in legal))
         return filt
     if pinned_in is not None and pinned_in in legal: return [pinned_in]
     unscaled_legal = [s for s in legal if not s.is_quantized and not s.has_row_scale and not s.has_blk64_scale and not s.is_radix_packed and not s.has_outlier_split]
@@ -2071,7 +2058,7 @@ def _feasible_output_states(spec: _NodeSpec, in_state: PhysicalEdgeRepr, candida
     if isinstance(op, TransferOp):
         outs = [in_state]
         ck, mk_str, max_wire_kl, raw_wc, raw_wce = _transfer_node_meta(spec)
-        pinned_expr = _resolve_explicit_codec_pin(raw_wc, raw_wce, in_state)
+        pinned_expr = _resolve_explicit_codec_pin(raw_wc, raw_wce)
         can_had_exit = _can_compress_transfer(ck, mk_str, spec.out_elems, spec.wire_hadamard_legal) and ((pinned_expr is not None and any(b.is_hadamard for b in unwrap_codec_transforms(pinned_expr).ortho_bases)) or (pinned_expr is None and max_wire_kl > 0.0))
         if can_had_exit:
             for hs in candidates:
@@ -2161,7 +2148,7 @@ def _spec_with_weight_codec(sp: _NodeSpec, wc: CodecExpr | None, node: NodeArch)
     w_f32 = isinstance(w_core, CodecAtom) and w_core.kind is AtomKind.FP32
     w_bdom = None if w_zero else MixedTensorDomain.from_codec_expr(wc, sp.k)
     tspec_w = lower_codec_to_transducer(wc, sp.k, node, skip_fwht=w_had) if not w_zero else None
-    w_osplit = int(tspec_w.k_hi) if (tspec_w is not None and "i8" in tspec_w.legal_codomains and tspec_w.k_hi > 0) else 0
+    w_osplit = int(tspec_w.k_hi) if (tspec_w is not None and ExecCodomain.I8 in tspec_w.legal_codomains and tspec_w.k_hi > 0) else 0
     mr_wc = _extract_mixed_radix_from_codec(wc) if not w_zero else None
     w_rp = (int(mr_wc.row_pack), max(2, int(mr_wc.base_a))) if (mr_wc is not None and int(mr_wc.row_pack) > 1) else (1, 1)
     w_qa = max(1, min(127, int(mr_wc.q_a_max))) if mr_wc is not None else 127
@@ -2588,7 +2575,7 @@ def solve_graph_lowering_plan(
         joint_moments = _nax_contraction_moments(sp, ir_graph, node) if budget_active_u else None
         input_pools: dict[bool, list[PhysicalEdgeRepr]] = {}
         for wc_cand in w_cands_by_node[u]:
-            if joint_moments and wc_cand is not None and wc_cand.label() in joint_moments.unrepresentable_scale_codecs:
+            if joint_moments and wc_cand is not None and wc_cand in joint_moments.unrepresentable_scale_codecs:
                 if len(w_cands_by_node[u]) == 1:
                     raise ValueError(f"Unrepresentable block scales for {sp.node_id}:{wc_cand.label()} on calibration operands")
                 continue
@@ -2936,7 +2923,7 @@ def _consumer_weight_frame_key(
     eff_wc: CodecExpr | None,
     plan: ParetoTilePlan | None,
     isa: LoweringISA,
-) -> tuple[tuple[Any, ...], tuple[Any, ...], str, bool]:
+) -> tuple[tuple[Any, ...], tuple[Any, ...], CodecExpr | None, bool]:
     """Canonical order-independent frame key required on a consumed weight parameter."""
     if isinstance(in_state.basis, Fwht64Basis):
         in_bk: tuple[Any, ...] = (
@@ -2960,10 +2947,9 @@ def _consumer_weight_frame_key(
         )
     else:
         out_bk = ("id", 0, 0, 64, False)
-    wc_lbl = eff_wc.label() if isinstance(eff_wc, CodecExpr) else ""
-    exec_cd = str(plan.exec_codomain).strip().lower() if plan is not None else ""
-    per_row_i8 = bool(exec_cd in ("i8", "int8", "mpp_i8") and getattr(isa, "value", str(isa)) == "apple_nax")
-    return (in_bk, out_bk, wc_lbl, per_row_i8)
+    exec_cd = plan.exec_codomain if plan is not None else None
+    per_row_i8 = bool(exec_cd == ExecCodomain.I8 and isa == LoweringISA.APPLE_NAX)
+    return (in_bk, out_bk, eff_wc, per_row_i8)
 
 
 # ---------------------------------------------------------------------------
@@ -3510,15 +3496,11 @@ def _cluster_to_interconnect_fabric(cluster: ClusterGraph, caps: DmaDriverCaps |
     return InterconnectFabric("cluster_fabric", tuple(links), dma_caps=caps, node_arches={int(nid): arch for nid, arch in cluster.nodes if isinstance(nid, int)})
 
 
-def _resolve_explicit_codec_pin(raw_wc: Any, raw_wce: Any, in_state: PhysicalEdgeRepr) -> CodecExpr | None:
-    if isinstance(raw_wce, CodecExpr):
-        return raw_wce
-    if isinstance(raw_wc, str) and raw_wc.strip():
-        wl = raw_wc.strip().lower()
-        if wl in ("auto", "default", "none"):
-            return None
-        return parse_codec_expr(wl, -1.0, "fwht64" if in_state.is_fwht64 else "identity")
-    return None
+def _resolve_explicit_codec_pin(raw_wc: CodecExpr | None, raw_wce: CodecExpr | None) -> CodecExpr | None:
+    pin = raw_wce or raw_wc
+    if pin is not None and not isinstance(pin, CodecExpr):
+        raise TypeError("Wire pins must be parsed at graph ingress")
+    return pin
 
 
 def lower_full_tensor_tp_collective(
@@ -3587,7 +3569,7 @@ def _solve_collective_plans_into_ledger(
     peer_arches = {**{int(k): v for k, v in (getattr(eff_fab, "node_arches", None) or {}).items()}, int(eff_parts[min(int(rank), len(eff_parts) - 1)].node_id): node}
     for p_part in eff_parts: peer_arches.setdefault(int(p_part.node_id), node)
     rem_slots = max(1, int(eff_caps.direct_ring_slots) - 1)
-    xfer_meta: dict[str, tuple[str, int, str]] = {}
+    xfer_meta: dict[str, tuple[str, int, CodecExpr]] = {}
     for op in transfer_ops:
         if not op.in_edges or not op.out_edges: continue
         in_e, out_e = final_edges[op.in_edges[0]], final_edges[op.out_edges[0]]
@@ -3604,7 +3586,7 @@ def _solve_collective_plans_into_ledger(
         shp = in_e.shape if ck != "reducescatter" else out_e.shape
         if len(shp) >= 2: rows, cols = max(1, int(math.prod(max(1, int(d)) for d in shp[:-1]))), max(1, int(shp[-1]))
         else: nel = max(1, min(in_b, out_b) // elem_b); rows, cols = (nel // 64, 64) if (nel >= 64 and nel % 64 == 0) else (1, nel)
-        pinned_expr = _resolve_explicit_codec_pin(op_a.get("wire_codec", op_a.get("wire_mode", ir_a.get("wire_codec", ir_a.get("wire_mode")))), op_a.get("wire_codec_expr") or ir_a.get("wire_codec_expr"), st_in)
+        pinned_expr = _resolve_explicit_codec_pin(op_a.get("wire_codec", op_a.get("wire_mode", ir_a.get("wire_codec", ir_a.get("wire_mode")))), op_a.get("wire_codec_expr") or ir_a.get("wire_codec_expr"))
         prod_op, prod_idx = prod_by_edge.get(op.in_edges[0]), prod_idx_by_edge.get(op.in_edges[0])
         prod_is_contract = prod_op is not None and isinstance(_solved_op_tile_op(prod_op), ContractOp)
         has_fused_prod = prod_op is not None and not prod_op.is_inserted_seam and prod_is_contract and node.engine_supports_doorbell(isa_engine_id(prod_op.lowering_isa), "dma_nhi") and edge_consumers.get(op.in_edges[0], 0) == 1 and ck in ("allreduce", "broadcast", "p2p")
@@ -3650,7 +3632,7 @@ def _solve_collective_plans_into_ledger(
         shard_el, max_wire_kl = max(1, (int(out_e.num_elems) if ck == "reducescatter" else int(in_e.num_elems)) if out_is_fwht64_i8 else ((out_b if ck == "reducescatter" else min(in_b, out_b)) // elem_b)), float(ma.get("max_wire_kl", 0.01))
         any_prod_fused_had = any(has_fused_prod and (cols % 64) == 0 and (p_tn % 64) == 0 for _, _, _, p_tn, _, _ in prod_cands)
         can_comp = _can_compress_transfer(ck, mk_str, shard_el, elem_b == 2 and (not bool(st_in.is_quantized) or any_prod_fused_had))
-        dp_wc = str(op_a.get("dp_wire_codec") or "").strip().lower()
+        dp_ex = op_a.get("dp_wire_codec")
         inter_lks = [lk for lk in eff_fab.links if not lk.is_intra_node] or list(eff_fab.links)
         if not inter_lks: raise ValueError(f"InterconnectFabric {eff_fab.fabric_id!r} has no links for collective op {op.op_id!r}")
         fab_bw = max(0.1, sum(float(lk.effective_bw_gbs()) for lk in inter_lks) / len(inter_lks))
@@ -3679,13 +3661,11 @@ def _solve_collective_plans_into_ledger(
                 if not _coll_codec_legal(pt.expr):
                     continue
                 cand_exprs_c.append(pt.expr)
-        if dp_wc:
-            dp_ex = parse_codec_expr(dp_wc)
-            if _coll_codec_legal(dp_ex):
-                cand_exprs_c.append(dp_ex)
+        if dp_ex is not None and _coll_codec_legal(dp_ex):
+            cand_exprs_c.append(dp_ex)
         if not cand_exprs_c:
             cand_exprs_c.append(st_in.codec if _coll_codec_legal(st_in.codec) else ATOM_WIRE_BF16)
-        dedup_cands = [(codec_expr_tag(cx), cx) for cx in dict.fromkeys(cand_exprs_c)]
+        dedup_cands = tuple(dict.fromkeys(cand_exprs_c))
         dram_bw_c = _eff_dram_bytes_per_us(node)
         placements = {}
         if len(eff_parts) >= 2 and peer_arches and (prod_is_contract or "global_k" in ma or (prod_op is not None and prod_op.op_kind == "transfer")):
@@ -3695,31 +3675,31 @@ def _solve_collective_plans_into_ledger(
                 inherited = ledger.get("stage_participant_subset", prod_op.op_id)
             p_wc = prod_op.tile_program.weight_codec if prod_op is not None and prod_op.tile_program else None
             p_k = max(64, int(ma.get("global_k", 0) or (prod_op.tile_program.k if prod_op and prod_op.tile_program else 0) or cols))
-            for tag, cx in dedup_cands:
+            for cx in dedup_cands:
                 subset = inherited or solve_stage_participant_subset(
                     codec_expr=p_wc, m=max(1, int(rows)), n=max(1, int(cols)), k=p_k,
                     fabric=eff_fab, participants=eff_parts, node_arches=peer_arches, dma_caps=eff_caps,
-                    elem_bytes=elem_b, collective_kind=ck, wire_codec=tag,
-                    wire_ratio=max(0.25, float(effective_bpe(cx)) / 8.0), is_packed_wire=is_compressed_wire_codec(tag),
+                    elem_bytes=elem_b, collective_kind=ck, wire_codec=cx,
+                    wire_ratio=max(0.25, float(effective_bpe(cx)) / 8.0), is_packed_wire=is_compressed_wire_codec(cx),
                 )
                 selected = set(subset.active_participants)
                 placements[cx] = subset, tuple(p for p in eff_parts if p.node_id in selected) or eff_parts
-        best_cexec, best_wc, best_fused, best_prod_plan, best_key = None, dedup_cands[0][0], False, (prod_op.plan if prod_op is not None else None), (float("inf"), float("inf"))
+        best_cexec, best_wc, best_fused, best_prod_plan, best_key = None, dedup_cands[0], False, (prod_op.plan if prod_op is not None else None), (float("inf"), float("inf"))
         sram_cap_c = int(node.primary_cu.usable_sram_bytes)
         inf_link_c = DirectedLink(0, 1, 1, 1e9, 0.0)
         for p_plan, p_us, p_tm, p_tn, p_grow, p_gcol in prod_cands:
             p_can_fused_had = bool(has_fused_prod and (cols % 64) == 0 and (p_tn % 64) == 0 and (p_tm * p_tn * 2 + (p_tm + p_tn) * 4 <= sram_cap_c))
-            for cand_wc, c_wce in dedup_cands:
-                stage_sub_plan, active_parts = placements.get(c_wce, (None, eff_parts))
+            for cand_wc in dedup_cands:
+                stage_sub_plan, active_parts = placements.get(cand_wc, (None, eff_parts))
                 c_is_comp = is_compressed_wire_codec(cand_wc)
-                c_leaf = _codec_leaf(c_wce)
+                c_leaf = _codec_leaf(cand_wc)
                 c_is_float_unpacked = isinstance(c_leaf, CodecAtom) and c_leaf.kind in (AtomKind.BF16, AtomKind.FP32)
-                c_ratio = max(0.25, float(effective_bpe(c_wce)) / 8.0)
+                c_ratio = max(0.25, float(effective_bpe(cand_wc)) / 8.0)
                 c_packed, c_fused = (not c_is_float_unpacked), (p_can_fused_had if c_is_comp else has_fused_prod)
                 c_use_strips = c_fused and ((not c_is_comp) or ((cols % 64) == 0 and (p_grow >= 2 or p_gcol >= 2)))
                 eff_in_b = in_b if (c_is_comp or not c_packed) else max(1, int(round(rows * cols * c_ratio)))
                 op_comb_ir = getattr(getattr(getattr(op.tile_program, "fold", None), "monoid", None), "combine_ir", None) if op.tile_program is not None else None
-                cand_plan = solve_collective_execution_plan(rows=rows, cols=cols, elem_bytes=elem_b, wire_ratio=c_ratio, is_packed_wire=c_packed, grid_row=(p_grow if c_use_strips else 1), grid_col=(p_gcol if c_use_strips else 1), producer_compute_us=p_us, fabric=eff_fab, participants=active_parts, rank=min(int(rank), max(0, len(active_parts) - 1)), node_arches=peer_arches, dma_caps=eff_caps, remaining_ring_slots=rem_slots, collective_kind=ck, root_rank=root_r, src_rank=src_r, dst_rank=dst_r, in_bytes=eff_in_b, out_bytes=eff_out_b, wire_codec=cand_wc, producer_fused_stage0=c_fused, monoid_kind=mk_str, combine_ir=op_comb_ir, wire_codec_expr=c_wce)
+                cand_plan = solve_collective_execution_plan(rows=rows, cols=cols, elem_bytes=elem_b, wire_ratio=c_ratio, is_packed_wire=c_packed, grid_row=(p_grow if c_use_strips else 1), grid_col=(p_gcol if c_use_strips else 1), producer_compute_us=p_us, fabric=eff_fab, participants=active_parts, rank=min(int(rank), max(0, len(active_parts) - 1)), node_arches=peer_arches, dma_caps=eff_caps, remaining_ring_slots=rem_slots, collective_kind=ck, root_rank=root_r, src_rank=src_r, dst_rank=dst_r, in_bytes=eff_in_b, out_bytes=eff_out_b, wire_codec=cand_wc, producer_fused_stage0=c_fused, monoid_kind=mk_str, combine_ir=op_comb_ir, wire_codec_expr=cand_wc)
                 if stage_sub_plan is not None:
                     cand_plan = dc_replace(
                         cand_plan, active_participants=stage_sub_plan.active_participants,
@@ -3730,17 +3710,17 @@ def _solve_collective_plans_into_ledger(
                 if c_is_comp:
                     for st in cand_plan.stages:
                         st_el = max(64, int(st.shard_bytes) // elem_b)
-                        _, _, st_kl, st_enc_us = evaluate_codec_expr(c_wce, m=1, n=st_el, k=64, node_arch=node, basis_hoisted=bool(st_in.is_fwht64), depth_L=1, link=inf_link_c, pipelined=True)
+                        _, _, st_kl, st_enc_us = evaluate_codec_expr(cand_wc, m=1, n=st_el, k=64, node_arch=node, basis_hoisted=bool(st_in.is_fwht64), depth_L=1, link=inf_link_c, pipelined=True)
                         t_codec_us += _transfer_codec_time_us(float(st_enc_us), st_el, dram_bw_c, out_is_fwht64_exit, out_is_fwht64_i8)
                         c_kl = max(c_kl, float(st_kl))
                     if pinned_expr is None and not out_is_fwht64_exit and c_kl > max_wire_kl + 1e-12: continue
                     if c_fused:
                         t_codec_us = max(0.0, t_codec_us - float(node.launch_alpha_us) - (2.0 * float(shard_el) * 2.0) / dram_bw_c)
-                ep_credit = ep_fusion_save_us if (not c_is_comp and cand_wc in ("bf16", "fp32")) else 0.0
+                ep_credit = ep_fusion_save_us if (not c_is_comp and cand_wc in (ATOM_WIRE_BF16, ATOM_FP32)) else 0.0
                 cand_key = (max(0.0, float(cand_plan.est_us) + t_codec_us - ep_credit), c_kl)
                 if cand_key < (best_key[0] - 1e-9, best_key[1]):
                     best_key, best_cexec, best_wc, best_fused, best_prod_plan = cand_key, cand_plan, cand_wc, c_fused, p_plan
-                    best_expr = c_wce
+                    best_expr = cand_wc
         assert best_cexec is not None
         stage_sub_plan, active_parts = placements.get(best_expr, (None, eff_parts))
         if stage_sub_plan is not None:
@@ -3908,8 +3888,8 @@ def solve_dag_execution_schedule(
             ck = str(getattr(cex, "collective_kind", "") or dict(op.attrs).get("collective_kind", "allreduce")).strip().lower()
             ck = _COLL_KIND_MAP[ck][1] if ck in _COLL_KIND_MAP else ck
             mk = _norm_monoid_kind(dict(op.attrs).get("monoid_kind", dict(op.attrs).get("monoid", "c0_sum")))
-            wc = str(ledger.get("wire_codec", op.op_id) or "bf16").strip().lower()
-            if ck != "allreduce" or mk != "c0_sum" or wc not in ("bf16", "fp32") or op.out_state.is_fwht64:
+            wc = ledger.get("wire_codec", op.op_id) or ATOM_WIRE_BF16
+            if ck != "allreduce" or mk != "c0_sum" or wc not in (ATOM_WIRE_BF16, ATOM_FP32) or op.out_state.is_fwht64:
                 continue
             ar_out = op.out_edges[0]
             if ar_out in out_set or len(ar_cons := consumers.get(ar_out, [])) != 1:
@@ -4268,7 +4248,7 @@ def _can_row_partition_across_domains(
             bm = int(tile_by_op.get(op.op_id, (16, 0, 0))[0])
             if bm <= 0 or (rows_per_dom % bm) != 0:
                 return False
-            if prog.weight_codec is not None and str(prog.weight_codec.label()) != "bf16":
+            if prog.weight_codec is not None and prog.weight_codec != ATOM_WIRE_BF16:
                 has_quant_scales = True
         elif isinstance(top, PointwiseOp):
             ok = str(op.op_kind).strip().lower()
@@ -4486,9 +4466,9 @@ def solve_persistent_kernel_plan(
             cands_i: list[tuple[int, int, int, int, int, float, int, int, Any]] = []
             if isinstance(top, ContractOp) and not str(op.op_kind).endswith("_split_s2"):
                 M, N, K = int(prog.m), int(prog.n), int(prog.k)
-                op_cd = str(op.plan.exec_codomain) if op.plan is not None else "bf16"
+                op_cd = op.plan.exec_codomain if op.plan is not None else ExecCodomain.BF16
                 op_bk = int(op.plan.bk) if (op.plan is not None and int(op.plan.bk) > 0) else 64
-                op_mode = str(op.plan.exec_mode) if op.plan is not None else "mma"
+                op_mode = op.plan.exec_mode if op.plan is not None else ExecutionMode.MMA
                 op_sf = max(1, int(getattr(op.plan, "split_factor", 1) or 1)) if op.plan is not None else 1
                 s1_share = 0.85 if str(op.op_kind).endswith("_split_s1") else 1.0
                 max_bm = min(128, max(min_tile, 1 << (max(1, M) - 1).bit_length()))
@@ -4517,7 +4497,7 @@ def solve_persistent_kernel_plan(
                 numel = int(dict(prog.metadata).get("numel", max(1, int(prog.batch) * int(prog.m) * int(prog.n))))
                 p = _evaluate_candidate_plan(
                     prog, node, 16, min(64, max(1, int(prog.n))), min(64, max(1, int(prog.k))),
-                    1, nsg, False, split_override=1, exec_mode="vector", lowering_isa=LoweringISA.APPLE_SIMT,
+                    1, nsg, False, split_override=1, exec_mode=ExecutionMode.VECTOR, lowering_isa=LoweringISA.APPLE_SIMT,
                     extra_regs=mega_extra_regs,
                 )
                 body_us = max(0.05, (float(p.est_us) - float(node.launch_alpha_us)) if p is not None else ((float(numel) * 4.0 / (l2_bw * 1e9)) * 1e6))
@@ -4671,8 +4651,8 @@ def solve_persistent_kernel_plan(
                     if active_doms <= 1:
                         bar_us = _persistent_barrier_us(node, G, cross_domain=False)
                         n_bars = n_op_bars + (1 if in_bytes > 0 else 0) + (1 if wb_bytes > 0 else 0)
-                        cand_modes: list[tuple[str, bool, str, tuple[str, ...], str, float, float, float, bool]] = [
-                            ("single_domain", False, "none", (), "domain", float(n_bars) * bar_us, 0.0, alpha_db, False),
+                        cand_modes: list[tuple[KernelExecutionMode, bool, str, tuple[str, ...], str, float, float, float, bool]] = [
+                            (KernelExecutionMode.SINGLE_DOMAIN, False, "none", (), "domain", float(n_bars) * bar_us, 0.0, alpha_db, False),
                         ]
                     else:
                         row_local = (not has_split_k) and _can_row_partition_across_domains(
@@ -4709,10 +4689,10 @@ def solve_persistent_kernel_plan(
                         if geom_kind == "unpinned" and ec.single_dispatch_spans_domains:
                             needs_prb = pl.mapping_kind == "hardware_probe"
                             probe_tax = (0.05 * bar_xd_us) if needs_prb else 0.0
-                            cand_modes.append(("die_partitioned", True, dom_split, xd_edges, sync_mode, t_bar_common + probe_tax, t_xd_us, alpha_db, needs_prb))
+                            cand_modes.append((KernelExecutionMode.DIE_PARTITIONED, True, dom_split, xd_edges, sync_mode, t_bar_common + probe_tax, t_xd_us, alpha_db, needs_prb))
                         elif geom_kind == "multi_dispatch" and ec.supports_independent_domain_megakernels:
                             alpha_md = alpha_db + float(active_doms) * (float(node.launch_alpha_us) / 256.0)
-                            cand_modes.append(("multi_dispatch_domain", True, dom_split, xd_edges, sync_mode, t_bar_common, t_xd_us, alpha_md, False))
+                            cand_modes.append((KernelExecutionMode.MULTI_DISPATCH_DOMAIN, True, dom_split, xd_edges, sync_mode, t_bar_common, t_xd_us, alpha_md, False))
 
                     for exec_mode, dom_part, dom_split, xd_edges, sync_mode, t_bar_us, t_xd_us, eff_alpha, req_probe in cand_modes:
                         total_us = eff_alpha + eff_t_io + t_bar_us + t_xd_us + comp_us
@@ -4962,7 +4942,7 @@ def _rewrite_factored_low_rank_contracts(
             new_nodes.append(nd)
             continue
         bterms = to_bilinear_terms(wc_raw, total_width=k_dim)
-        if not any(t.support_kind == "low_rank" and int(t.rank_r) > 0 for t in bterms.terms):
+        if not any(isinstance(t.support, LowRankSupport) and t.support.rank > 0 for t in bterms.terms):
             new_nodes.append(nd)
             continue
         core, outer_transforms = _extract_outer_transforms(wc_raw)
@@ -5121,7 +5101,7 @@ def _extract_walsh_rows_for_codec(expr: CodecExpr) -> tuple[int, ...]:
 def _codec_error(name: str, expr: CodecExpr, temperature: float, rep: Any,
                  trace: float | None) -> ErrorCertificate:
     rows = _extract_walsh_rows_for_codec(expr)
-    src = (f"{name}:{expr.label()}",)
+    src = ((name, expr),)
     witness = getattr(rep, "rel_mse", getattr(rep, "distortion_mse", None))
     if getattr(rep, "codec", None) == expr and witness is not None:
         mse = float(witness() if callable(witness) else witness)
@@ -5191,7 +5171,7 @@ def _aggregate_error_certificate(
     for op in final_ops:
         if op.bilinear_pair and op.bilinear_pair.measured_contraction:
             continue
-        if op.plan is not None and op.plan.exec_mode == "per_stratum_nax" and op.bilinear_pair is not None:
+        if op.plan is not None and op.plan.exec_mode == ExecutionMode.PER_STRATUM_NAX and op.bilinear_pair is not None:
             image = next((edge for _, edge in (dict(op.attrs).get("act_sideband_edges") or ()) if edge in activation_images), None)
             if image is not None:
                 _add_codec(image, op.bilinear_pair.a_expr)
@@ -5400,7 +5380,7 @@ def _compile_physical_graph(
     def _skip_edge_state_check(op: TileOp, idx: int, n_in: int, st: PhysicalEdgeRepr) -> bool:
         is_aff = isinstance(op, ScanOp) and not op.is_matrix_scan and not op.is_single_step
         is_tx_aux = isinstance(op, TransferOp) and idx >= 1 and st == STD_F32_STATE
-        return st.exec_codomain in _INDEX_DTYPES or (isinstance(op, IndexMapOp) and st.is_identity_basis) or (is_aff and idx == 0 and n_in >= 2 and st == STD_F32_STATE) or (isinstance(op, ScanOp) and op.is_single_step and idx in (1, 2)) or is_tx_aux
+        return st.is_index or (isinstance(op, IndexMapOp) and st.is_identity_basis) or (is_aff and idx == 0 and n_in >= 2 and st == STD_F32_STATE) or (isinstance(op, ScanOp) and op.is_single_step and idx in (1, 2)) or is_tx_aux
 
     prod_ir = {o for nd in mg.nodes for o in nd.outputs if o is not None}
     for vn, iv in mg.values.items():
@@ -5443,7 +5423,7 @@ def _compile_physical_graph(
         s_cols = max(1, int(sh[-1])) if sh else max(1, int(el))
         n_sblks = max(1, (s_cols + 63) // 64)
         for pstream in st.streams:
-            if pstream.role == "row_scale":
+            if pstream.role == StreamRole.ROW_SCALE:
                 se = f"{base_edge}__row_scale"
                 sb_map["row_scale"] = se
                 st_core = st.codec.unwrap_transforms().core
@@ -5460,12 +5440,12 @@ def _compile_physical_graph(
                 else:
                     _reg_edge(se, (2 * s_rows,), 2 * s_rows, STD_F32_STATE, prod_id, pus)
                 extra_outs.append(se)
-            elif pstream.role == "blk64_scale":
+            elif pstream.role == StreamRole.BLK64_SCALE:
                 se = f"{base_edge}__blk64_scale"
                 sb_map["blk64_scale"] = se
                 _reg_edge(se, (s_rows, n_sblks) if len(sh) >= 2 else (max(1, (el + 63) // 64),), s_rows * n_sblks if len(sh) >= 2 else max(1, (el + 63) // 64), STD_F32_STATE, prod_id, pus)
                 extra_outs.append(se)
-            elif pstream.role == "hi_data" and include_hi:
+            elif pstream.role == StreamRole.HI_DATA and include_hi:
                 he = f"{base_edge}__outlier_hi"
                 sb_map["hi_data"] = he
                 hi_edge_of[base_edge] = he
@@ -5476,13 +5456,13 @@ def _compile_physical_graph(
         if isinstance(st_core, (BlockSplitSum, ResidualCode, SubspaceSplitSum, SparseOutlierSplit, RecurrentCarryCodec, KVCacheCodec)):
             from .codec_micro_ir import QuantEncodeOp, lower_codec_expr
             from .ozaki_cyclotomic import ozaki_scale_elements
-            enc_micro = lower_codec_expr(st.codec, direction="encode", skip_fwht=True)
+            enc_micro = lower_codec_expr(st.codec, direction=Direction.ENCODE, skip_fwht=True)
             s_cols = max(1, int(sh[-1])) if sh else max(1, int(el))
             n_blks_2d = (s_rows * max(1, (s_cols + 63) // 64)) if len(sh) >= 2 else max(1, (int(el) + 63) // 64)
             oz_scale_ops = {
                 op.scale_buf: op
                 for op in enc_micro.ops
-                if isinstance(op, QuantEncodeOp) and op.atom_kind == "OZAKI_CRT_I8" and op.scale_buf
+                if isinstance(op, QuantEncodeOp) and op.atom_kind == MicroAtom.OZAKI_CRT_I8 and op.scale_buf
             }
             nv4_stratum_pfxs: set[str] = set()
             if isinstance(st_core, BlockSplitSum):
@@ -5493,12 +5473,12 @@ def _compile_physical_graph(
                         if isinstance(sc_bs, CodecAtom) and sc_bs.kind == AtomKind.FP4_E2M1:
                             nv4_stratum_pfxs.add(f"s{si_bs}_")
             for bsp in enc_micro.outputs:
-                is_aux_nv4_data = bsp.role in ("output", "payload") and any(bsp.name == f"{p_nv}data" for p_nv in nv4_stratum_pfxs)
-                if (bsp.role in ("output", "payload") and not is_aux_nv4_data) or bsp.is_scalar:
+                is_aux_nv4_data = bsp.role in (StreamRole.OUTPUT, StreamRole.PAYLOAD) and any(bsp.name == f"{p_nv}data" for p_nv in nv4_stratum_pfxs)
+                if (bsp.role in (StreamRole.OUTPUT, StreamRole.PAYLOAD) and not is_aux_nv4_data) or bsp.is_scalar:
                     continue
-                if bsp.role == "row_scale" and bsp.name in ("rscale", "row_scale") and "row_scale" in sb_map:
+                if bsp.role == StreamRole.ROW_SCALE and bsp.name in ("rscale", "row_scale") and "row_scale" in sb_map:
                     continue
-                if bsp.role == "scale" and bsp.name == "scale" and "blk64_scale" in sb_map:
+                if bsp.role == StreamRole.SCALE and bsp.name == "scale" and "blk64_scale" in sb_map:
                     continue
                 sb_key = bsp.name
                 if sb_key in sb_map:
@@ -5513,7 +5493,7 @@ def _compile_physical_graph(
                     k_oz = max(1, (s_cols + (1 << max(0, int(oz_op.ozaki_phase_bits) - 1)) - 1) // (1 << max(0, int(oz_op.ozaki_phase_bits) - 1))) if (oz_op.ozaki_is_complex and int(oz_op.ozaki_phase_bits) > 1) else s_cols
                     sp_el = ozaki_scale_elements(s_rows, k_oz, int(oz_op.block_size), bool(oz_op.ozaki_unsigned and not oz_op.ozaki_is_complex))
                 else:
-                    sp_el = 1 if bsp.role == "global_scale" else max(1, (n_blks_2d * max(1, int(bsp.block_bytes)) + eb_sp - 1) // eb_sp)
+                    sp_el = 1 if bsp.role == StreamRole.GLOBAL_SCALE else max(1, (n_blks_2d * max(1, int(bsp.block_bytes)) + eb_sp - 1) // eb_sp)
                 sp_st = STD_F32_STATE if eb_sp == 4 else (STD_BF16_STATE if eb_sp == 2 else PhysicalEdgeRepr.from_codec(ATOM_INT8, row_scaled=False))
                 _reg_edge(se_nm, (sp_el,), sp_el, sp_st, prod_id, pus)
                 extra_outs.append(se_nm)
@@ -5632,13 +5612,13 @@ def _compile_physical_graph(
                 tag = f"{'fwht64' if tgt_st.is_fwht64 else ('rope' if tgt_st.is_rope else 'id')}_{'u' if isinstance(tgt_st.gauge, UnitGauge) else 'd'}_{tgt_st.exec_codomain}"
                 ce_nm, seam_ctr, cel, csh = f"{inp}__seam_{seam_ctr}_{tag}", seam_ctr + 1, eelems.get(inp, sp.out_elems), eshape.get(inp, ())
                 sus, _, srsn = estimate_seam_transition_us(cur_st, tgt_st, cel, node, consumer_op=sp.op, consumer_gain_mode=sp.gain_mode, consumer_monoid_kind=sp.monoid_kind, consumer_scalar_norm_weight=sp.scalar_norm_weight, consumer_wire_hadamard_legal=sp.wire_hadamard_legal)
-                s_md: list[tuple[str, Any]] = ([("rad_sign_mask", int(RAD_FWHT64_BASIS.rad_sign_mask))] if tgt_st.is_fwht64 else []) + ([("scale_mode", "per_row")] if tgt_st.has_row_scale else [])
+                s_md: list[tuple[str, Any]] = ([("rad_sign_mask", int(RAD_FWHT64_BASIS.rad_sign_mask))] if tgt_st.is_fwht64 else []) + ([("scale_mode", ScaleGranularity.PER_ROW)] if tgt_st.has_row_scale else [])
                 if tgt_st.is_radix_packed: s_md.append(("radix_pack", tgt_st.radix_pack))
                 if tgt_st.q_max < 127: s_md.append(("q_a_max", tgt_st.q_max))
                 s_at: list[tuple[str, Any]] = [("epilogue_ops", _epilogue_ops_for_transition(cur_st, tgt_st)), ("reason", srsn), ("source_edge", inp)]
                 if (se_in := _primary_scale_edge(inp, cur_st)) is not None:
                     s_at.append(("act_scale_edge", se_in))
-                    if cur_st.has_row_scale: s_md.append(("src_scale_mode", "per_row"))
+                    if cur_st.has_row_scale: s_md.append(("src_scale_mode", ScaleGranularity.PER_ROW))
                 if (sb_in := sideband_edges_of.get(inp)):
                     s_at.append(("act_sideband_edges", tuple(sorted(sb_in.items()))))
                 if cur_st.is_bf16 and cur_st.is_identity_basis: hi_edge_of[ce_nm] = inp
@@ -5891,7 +5871,7 @@ def _compile_physical_graph(
                 ctp = cop.tile_program
                 if not isinstance(ctop, ContractOp) or ctp is None or int(ctp.batch) != 1 or cslot not in (0, 1) or cslot >= len(ctp.inputs):
                     can_elide_all = False; break
-                if cop.plan is not None and str(cop.plan.exec_mode) == "codebook_space":
+                if cop.plan is not None and cop.plan.exec_mode == ExecutionMode.CODEBOOK_SPACE:
                     can_elide_all = False; break
                 if isinstance(ctp.weight_codec, CodecExpr) and isinstance(ctp.weight_codec.unwrap_transforms().core, OzakiCrtCode):
                     can_elide_all = False; break
@@ -5922,7 +5902,7 @@ def _compile_physical_graph(
                     can_elide_all = False; break
                 # For slot 0 with TG-pipelined quantized weights or i8, disallow non-unit K stride unless hardware trans_a (sr == 1).
                 if cslot == 0 and int(lm_2d.strides[-1]) != 1 and not need_trans:
-                    if cop.plan is not None and str(cop.plan.exec_codomain).strip().lower() in ("i8", "int8", "mpp_i8"):
+                    if cop.plan is not None and cop.plan.exec_codomain == ExecCodomain.I8:
                         can_elide_all = False; break
                 planned_rewires.append((ci, cslot, lm_2d, need_trans))
             if not can_elide_all:
@@ -6043,7 +6023,7 @@ def _compile_physical_graph(
         st, nel, val = estate[nm], eelems.get(nm, 0), mg.values.get(nm)
         if st.is_zero or st.bytes_per_elem <= 0.0 or _val_is_zero(val): nb = 0
         elif nm in w_set and val is not None and val.nbytes > 0: nb = int(val.nbytes) if (w_has_codec.get(nm, False) or not _val_is_plain_bf16(val)) else _compute_edge_nbytes(nel, st)
-        elif val is not None and val.nbytes > 0 and (int(val.mg_dtype) in (3, 4) or st.exec_codomain in _INDEX_DTYPES or st == _infer_external_value_state(val)): nb = int(val.nbytes)
+        elif val is not None and val.nbytes > 0 and (int(val.mg_dtype) in (3, 4) or st.is_index or st == _infer_external_value_state(val)): nb = int(val.nbytes)
         else: nb = _compute_edge_nbytes(nel, st)
         enbytes[nm] = nb
         if nm not in in_set and nm not in out_set and nm not in w_set and nm not in pers_set:
@@ -6154,7 +6134,7 @@ def _compile_physical_graph(
         is_split_s2 = int(op_ad.get("split_stage", 0) or 0) == 2
         s2_partials = set(dict(op_ad.get("split_partial_edge_map") or ()).values()) if is_split_s2 else set()
         activation_inputs = (set(dict(op_ad.get("act_sideband_edges") or ()).values())
-                             if op.plan is not None and op.plan.exec_mode == "per_stratum_nax" else set())
+                             if op.plan is not None and op.plan.exec_mode == ExecutionMode.PER_STRATUM_NAX else set())
         for ei, enm in enumerate(op.in_edges):
             if enm not in final_edges: raise RuntimeError(f"Op {op.op_id!r} references unknown input edge {enm!r}")
             ed = final_edges[enm]

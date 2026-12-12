@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from .codec_types import KernelExecutionMode
+
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from functools import lru_cache
@@ -13,7 +15,7 @@ from .abi_schema import is_compressed_wire_codec, resolve_wire_page_spec
 from .algebra import ALG_C0_COMM, ALG_C2_INTERVAL, RED_SUM_F32, RED_SUM_HAD_I6, RED_SUM_HAD_I8, AlgebraicOp, classify_monoid_algebra
 from .basis_gauge_types import SyncEdge, SyncTypestateError, verify_solved_sync_edges as _verify_sync_edges_bg
 from .codec_algebra import (
-    ATOM_INT6, RAD_FWHT64_BASIS, CodecExpr, OrthoWrap, effective_bpe,
+    ATOM_FP32, ATOM_WIRE_BF16, ATOM_INT6, RAD_FWHT64_BASIS, CodecExpr, OrthoWrap, effective_bpe,
 )
 from .hardware_model import (
     TRANSPORT_DIRECT_RING, ClusterGraph, CodecStructure, CrossingLinkSummary, DieFabricCaps,
@@ -508,7 +510,7 @@ class CollectiveStagePlan:
     tx_row_offset: int = 0; src_stage_idx: int = -1; own_stage_idx: int = -1; dst_is_final: bool = True; ring_slots_used: int = 0
     collective_kind: str = "allreduce"; shard_bytes: int = 0; shard_pages: int = 0; tx_pages: int = 0
     all_peer_masks: tuple[int, ...] = (); all_rx_row_offsets: tuple[int, ...] = (); all_tx_row_offsets: tuple[int, ...] = ()
-    flow_slices: tuple[StageFlowSlice, ...] = (); root_rank: int = 0; src_rank: int = 0; dst_rank: int = 1; wire_codec: str = "bf16"
+    flow_slices: tuple[StageFlowSlice, ...] = (); root_rank: int = 0; src_rank: int = 0; dst_rank: int = 1; wire_codec: CodecExpr = ATOM_WIRE_BF16
     sync_contract: InterDieSyncContract = InterDieSyncContract()
     strip_axis: str = "row"
     producer_fused: bool = False
@@ -530,7 +532,7 @@ class CollectiveStagePlan:
 class CollectiveExecutionPlan:
     stages: tuple[CollectiveStagePlan, ...]; est_us: float; bottleneck_node_id: int; strip_count: int
     participants: tuple[int, ...] = (); collective_kind: str = "allreduce"; world_size: int = 1
-    in_bytes: int = 0; out_bytes: int = 0; elem_bytes: int = 2; row_bytes: int = 0; wire_codec: str = "bf16"
+    in_bytes: int = 0; out_bytes: int = 0; elem_bytes: int = 2; row_bytes: int = 0; wire_codec: CodecExpr = ATOM_WIRE_BF16
     sync_contract: InterDieSyncContract = InterDieSyncContract()
     rank_row_counts: tuple[int, ...] = ()
     active_participants: tuple[int, ...] = ()
@@ -612,7 +614,7 @@ class PersistentKernelPlan:
     active_domains: int = 1
     domain_tg_counts: tuple[int, ...] = ()
     domain_partitioned: bool = False
-    execution_mode: str = "single_domain"
+    execution_mode: KernelExecutionMode = KernelExecutionMode.SINGLE_DOMAIN
     domain_split_mode: str = "none"
     cross_domain_edges: tuple[str, ...] = ()
     sync_mode: str = "domain"
@@ -653,12 +655,11 @@ class DagExecutionSchedule:
 @dataclass(frozen=True)
 class StratumRankAssignment:
     """Disjoint rank-subgroup assignment for a single stratum of a multi-stratum ``BlockSplitSum``."""
-    stratum_name: str; k_width: int; codec_label: str; is_homomorphic: bool
-    participants: tuple[int, ...]; wire_codec: str
+    stratum_name: str; k_width: int; codec: CodecExpr; is_homomorphic: bool
+    participants: tuple[int, ...]; wire_codec: CodecExpr
     compute_us: float; intra_comm_us: float; total_stratum_us: float
     collective_plan: Optional[CollectiveExecutionPlan] = None
 
-    codec: CodecExpr | None = None
     k_start: int = 0
     source_indices: tuple[int, ...] = ()
 
@@ -1009,8 +1010,8 @@ def _build_stage_flow_slices(
                 slot_cur += 1
     return tuple(out)
 
-def _wire_codec_shard_pages(raw_bytes: int, elem_bytes: int, wire_codec: str, page_bytes: int) -> int:
-    wc = str(wire_codec or "bf16").strip().lower()
+def _wire_codec_shard_pages(raw_bytes: int, elem_bytes: int, wire_codec: CodecExpr, page_bytes: int) -> int:
+    wc = wire_codec
     if is_compressed_wire_codec(wc):
         bpp = resolve_wire_page_spec(wc, page_bytes=max(1, int(page_bytes)))[0]
         return max(1, (max(1, (max(1, int(raw_bytes) // max(1, int(elem_bytes))) + 63) // 64) + bpp - 1) // bpp)
@@ -1024,16 +1025,16 @@ def solve_collective_execution_plan(
     pages_per_frame_override: Optional[int] = None, producer_k: int = 0, producer_bpe: float = 8.5,
     collective_kind: str = "allreduce", root_rank: int = 0, src_rank: int = 0, dst_rank: int = 1,
     in_bytes: Optional[int] = None, out_bytes: Optional[int] = None,
-    wire_codec: str = "bf16", grid_col: int = 1, producer_fused_stage0: bool = False,
+    wire_codec: CodecExpr = ATOM_WIRE_BF16, grid_col: int = 1, producer_fused_stage0: bool = False,
     rank_shard_rows: Optional[Sequence[int]] = None,
     relay_ranks: Sequence[int] = (),
     monoid_kind: str = "",
     combine_ir: Any = None,
-    wire_codec_expr: Any = None,
+    wire_codec_expr: CodecExpr | None = None,
     full_tensor_stages: bool = False,
 ) -> CollectiveExecutionPlan:
     """Backend-agnostic AOT collective & streaming-tile polytope solver for any world size W >= 2."""
-    ck, wc_norm = str(collective_kind or "allreduce").strip().lower(), str(wire_codec or "bf16").strip().lower()
+    ck, wc_norm = str(collective_kind or "allreduce").strip().lower(), wire_codec_expr or wire_codec
     is_comp_wc, eb = is_compressed_wire_codec(wc_norm), max(1, int(elem_bytes))
     ws, pn, my_r = len(participants), [int(p.node_id) for p in participants], max(0, min(int(rank), max(0, len(participants) - 1)))
     row_bytes_v = max(1, int(cols) * eb)
@@ -1093,7 +1094,6 @@ def solve_collective_execution_plan(
             WELFORD_COMBINE_IR,
             MonoidCombineIR as _MCIR,
         )
-        from .codec_algebra import parse_codec_expr as _parse_ce
         from .tile_morphism_ir import (
             Locus as _TMLocus,
             MonoidSpecLaw as _MonLaw,
@@ -1125,7 +1125,7 @@ def solve_collective_execution_plan(
             elif k_l in ("allreduce", "all_reduce", "reducescatter", "reduce_scatter", "rooted_reduce") or mk_l in ("c0_sum", "c0_add", "sum"):
                 c_ir = SUM_COMBINE_IR
         mon_law: _MonLaw[Any] | None = _MonLaw.from_combine_ir(c_ir) if c_ir is not None else None
-        wc_ce = wire_codec_expr if isinstance(wire_codec_expr, CodecExpr) else _parse_ce(wc_norm)
+        wc_ce = wc_norm
         rhg_sol = _solve_steiner(
             loci_p, fab_links, demand_mode=kind, payload_bytes=max(1, tot_in_b),
             wire_codec=wc_ce, monoid=mon_law,
@@ -2052,7 +2052,7 @@ def solve_mixed_stratum_tp_plan(
     The rank-count DP minimizes the maximum subgroup time for a fixed ring.
     """
     from .codec_algebra import (
-        BlockSplitSum, codec_expr_structure, codec_expr_tag, is_homomorphic_for_monoid,
+        BlockSplitSum, codec_expr_structure, is_homomorphic_for_monoid,
         resolve_k_axis_block_split_strata,
         select_by_cost_vector, solve_compositional_codec_dp,
     )
@@ -2086,8 +2086,8 @@ def solve_mixed_stratum_tp_plan(
                 and is_homomorphic_for_monoid(pt.expr, "c0_sum")]
         if feas:
             wire_expr = select_by_cost_vector(feas, lambda pt: (pt.time_us, pt.kl, pt.bpe)).expr
-    uni_wc, uni_wr = ((codec_expr_tag(wire_expr), max(0.25, effective_bpe(wire_expr) / 8.0))
-                      if wire_expr is not None else ("fp32" if elem_bytes == 4 else "bf16", float(elem_bytes)))
+    uni_wc, uni_wr = ((wire_expr, max(0.25, effective_bpe(wire_expr) / 8.0))
+                      if wire_expr is not None else (ATOM_FP32 if elem_bytes == 4 else ATOM_WIRE_BF16, float(elem_bytes)))
     stratum_meta: list[tuple[str, int, CodecExpr, bool, CodecStructure]] = []
     for name, (_, width, codec) in zip(names, intervals, strict=True):
         for wrap in reversed(unwrapped.outer_to_inner):
@@ -2105,8 +2105,8 @@ def solve_mixed_stratum_tp_plan(
     def assignment(i, ids, wire, compute, comm, plan):
         name, width, codec, hom, *_ = stratum_meta[i]
         start = intervals[i][0]
-        return StratumRankAssignment(name, width, codec.label(), hom, ids, wire, compute,
-                                     comm, compute + comm, plan, codec, start, perm[start:start + width])
+        return StratumRankAssignment(name, width, codec, hom, ids, wire, compute,
+                                     comm, compute + comm, plan, start, perm[start:start + width])
 
     uni_comp = max(sum(local_cost(i, nid, ws) for i in range(S)) for nid in pn)
     uni_cplan = solve_collective_execution_plan(
@@ -2201,7 +2201,7 @@ def solve_stage_participant_subset(
     dma_caps: Optional[DmaDriverCaps] = None,
     elem_bytes: int = 2,
     collective_kind: str = "allreduce",
-    wire_codec: str = "bf16",
+    wire_codec: CodecExpr = ATOM_WIRE_BF16,
     wire_ratio: float = 2.0,
     is_packed_wire: bool = False,
     grain: int = 64,

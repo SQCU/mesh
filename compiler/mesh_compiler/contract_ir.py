@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from .codec_types import ExecCodomain
+
 from dataclasses import dataclass, field, replace as _dc_replace
 from enum import IntEnum
 import math
@@ -122,7 +124,7 @@ class MixedTensorDomain:
             TensorAtom.FP16: ATOM_FP16, TensorAtom.BF16: ATOM_WIRE_BF16, TensorAtom.FP8_E4M3: ATOM_FP8_E4M3,
             TensorAtom.INT8_SYM: ATOM_INT8, TensorAtom.INT4_SYM: ATOM_INT4,
             TensorAtom.NVFP4_E2M1: ATOM_FP4_E2M1, TensorAtom.FP32: ATOM_FP32,
-            TensorAtom.ZERO: ATOM_ZERO, TensorAtom.STREAM_LUT_I8: StreamLutCode(bits_per_index=2, codebook_codomain="int8"),
+            TensorAtom.ZERO: ATOM_ZERO, TensorAtom.STREAM_LUT_I8: StreamLutCode(bits_per_index=2, codebook_codomain=ExecCodomain.I8),
         }
         def s_expr(s: StratumSpec) -> CodecExpr:
             if s.codec_expr is not None: return s.codec_expr

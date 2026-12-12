@@ -8,7 +8,11 @@ from dataclasses import dataclass
 from enum import Enum
 import math
 import sys
-from typing import Any, Literal, TypedDict, TypeVar, assert_never
+from typing import TYPE_CHECKING, Any, Literal, TypedDict, TypeVar, assert_never
+
+if TYPE_CHECKING:
+    from .codec_algebra import CodecExpr
+
 
 from .abi_schema import RAD_SIGN_MASK64, recover_walsh_row64 as _recover_walsh_row_from_mask, walsh_row_mask64 as _walsh_row_mask64_local
 
@@ -443,7 +447,7 @@ class DiagonalGaugePayload:
 
 @dataclass(frozen=True)
 class CollectiveAxisPayload:
-    axis: str = ""; group_name: str = ""; wire_codec: str = ""
+    axis: str = ""; group_name: str = ""; wire_codec: CodecExpr | None = None
 
 @dataclass(frozen=True)
 class GenericENodePayload:
@@ -476,7 +480,7 @@ def parse_enode_payload(op: str, raw: Any) -> ENodePayload:
             return OrthoBasisPayload(RopeBasis(str(d.get("theta_id", "default")), sgn), int(d.get("group_size", 2)))
         return OrthoBasisPayload(Fwht64Basis(int(d.get("walsh_row", 0))), int(d.get("group_size", 64)))
     if op_l in ("allreduce", "reduce_scatter", "allgather", "alltoall", "p2p_send", "p2p_recv"):
-        return CollectiveAxisPayload(str(d.get("axis", "")), str(d.get("group", d.get("group_name", ""))), str(d.get("wire_codec", d.get("codec", ""))))
+        return CollectiveAxisPayload(str(d.get("axis", "")), str(d.get("group", d.get("group_name", ""))), d.get("wire_codec_expr") or d.get("wire_codec"))
     return GenericENodePayload(tuple((str(k), v) for k, v in d.items()))
 
 @dataclass(frozen=True)
@@ -579,7 +583,10 @@ def type_check_program(
     if "norm_frame" in meta: check_rms_norm(meta["norm_frame"]); checked_contracts += 1
     eff_weight_codec = weight_codec if weight_codec is not None else getattr(prog, "weight_codec", None)
     eff_kv_codec = kv_codec if kv_codec is not None else getattr(prog, "kv_codec", None)
-    for codec_label, c_obj in (("weight_codec", eff_weight_codec), ("kv_codec", eff_kv_codec)):
+    for codec_label, c_obj, operand_frame, explicit_k in (
+        ("weight_codec", eff_weight_codec, active, False),
+        ("kv_codec", eff_kv_codec, meta.get("k_frame", active), "k_frame" in meta),
+    ):
         if c_obj is None or not hasattr(c_obj, "unwrap_transforms"):
             continue
         unw = c_obj.unwrap_transforms()
@@ -596,9 +603,8 @@ def type_check_program(
             # Verify codec DiagonalGauge polarity against active/operand frame:
             # weight/KV codec scales parameter by D; compensating activation/Q must carry D^{-1}
             # (unless folded_into_norm=False with fused_inline=True handles both inline).
-            operand_frame = meta.get("k_frame", active) if codec_label == "kv_codec" else active
             has_explicit_frame = (
-                (("k_frame" in meta) if codec_label == "kv_codec" else False)
+                explicit_k
                 or ("input_frame" in meta)
                 or bool(meta.get("gauge"))
                 or (not operand_frame.is_unit_gauge)
@@ -676,7 +682,7 @@ class ErrorBudget:
 @dataclass(frozen=True)
 class ErrorCertificate:
     kl_divergence: float = 0.0; rel_rmse_bound: float = 0.0
-    witness_tier: WitnessTier = WitnessTier.EXACT; min_acc_bits: int = 32; sources: tuple[str, ...] = ()
+    witness_tier: WitnessTier = WitnessTier.EXACT; min_acc_bits: int = 32; sources: tuple[str | tuple[str, CodecExpr], ...] = ()
     walsh_rows: tuple[int, ...] = ()
     correlated_rmse: float | None = None
     row_rmse_buckets: tuple[tuple[int, float], ...] = ()
@@ -723,7 +729,7 @@ class ErrorCertificate:
         kl = math.fsum(kl_t) if kl_t else 0.0
         tier = worst_tier(self.witness_tier, other.witness_tier)
         bits = min(self.min_acc_bits, other.min_acc_bits)
-        srcs = tuple(sorted((*self.sources, *other.sources)))
+        srcs = tuple(sorted((*self.sources, *other.sources), key=repr))
         if independent is False:
             def _flat_l1(c: ErrorCertificate) -> tuple[float, ...]:
                 if c._corr_terms or c._row_terms:

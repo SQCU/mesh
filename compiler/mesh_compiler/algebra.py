@@ -6,6 +6,8 @@ Pure Python stdlib only.
 
 from __future__ import annotations
 
+from .codec_types import ExecCodomain
+
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
@@ -1154,8 +1156,8 @@ class PointwiseOp:
 class FrameCastOp:
     src_basis: str = "identity"
     dst_basis: str = "identity"
-    src_codomain: str = "bf16"
-    dst_codomain: str = "bf16"
+    src_codomain: ExecCodomain = ExecCodomain.BF16
+    dst_codomain: ExecCodomain = ExecCodomain.BF16
     src_gauge: str = "unit"
     dst_gauge: str = "unit"
     is_rope: bool = False

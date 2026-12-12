@@ -8,6 +8,8 @@ transfers is a recursive ``CodecExpr`` lowering to a factorized 32-bit
 
 from __future__ import annotations
 
+from .codec_types import Direction, ExecCodomain, StratumKind
+
 import math
 from functools import cache, cached_property, lru_cache
 from collections.abc import Callable, Iterable, Iterator, Sequence
@@ -155,7 +157,7 @@ class _MicroIRMixin:
     @property
     def has_hadamard_basis(self) -> bool:
         return any(b.is_hadamard for b in self.unwrap_transforms().ortho_bases)
-    def to_micro_ir(self, *, direction: str = "decode", skip_fwht: bool = False) -> Any:
+    def to_micro_ir(self, *, direction: Direction = Direction.DECODE, skip_fwht: bool = False) -> Any:
         return lower_to_micro_ir(self, direction=direction, skip_fwht=skip_fwht)  # type: ignore[arg-type]
     def unwrap_transforms(self) -> UnwrappedCodecExpr:
         return unwrap_codec_transforms(self)  # type: ignore[arg-type]
@@ -178,11 +180,11 @@ _ATOM_STRUCTURES: dict[AtomKind, CodecStructure] = {
 }
 
 INT8_SCALE_LAYOUTS = {
-    ScaleFmt.PER_ROW_FP32: (0, "f32", 4),
-    ScaleFmt.BLK64_FP16: (64, "f16", 2),
-    ScaleFmt.BLK128_FP16: (128, "f16", 2),
-    ScaleFmt.BLK64_FP32: (64, "f32", 4),
-    ScaleFmt.BLK128_FP32: (128, "f32", 4),
+    ScaleFmt.PER_ROW_FP32: (0, ExecCodomain.F32, 4),
+    ScaleFmt.BLK64_FP16: (64, ExecCodomain.F16, 2),
+    ScaleFmt.BLK128_FP16: (128, ExecCodomain.F16, 2),
+    ScaleFmt.BLK64_FP32: (64, ExecCodomain.F32, 4),
+    ScaleFmt.BLK128_FP32: (128, ExecCodomain.F32, 4),
 }
 
 
@@ -199,7 +201,7 @@ class CodecAtom(_MicroIRMixin):
         suffix = ""
         if scale is not None:
             block, dtype, _ = INT8_SCALE_LAYOUTS[scale]
-            suffix = (f"_bk{block}" + ("_f32" if dtype == "f32" else "")) if block else "_row"
+            suffix = (f"_bk{block}" + ("_f32" if dtype == ExecCodomain.F32 else "")) if block else "_row"
         return f"{self.kind.value}{suffix}{'/ldlq' if self.rounding == RoundingMode.LDLQ_HESSIAN else ''}{'^T' if self.is_adjoint else ''}"
     def with_rounding(self, mode: RoundingMode) -> CodecAtom: return replace(self, rounding=mode)
     def codec_structure(self) -> CodecStructure:
@@ -232,13 +234,13 @@ ATOM_ZERO = _atom_from_spec(AtomKind.ZERO)
 
 @dataclass(frozen=True)
 class StreamLutCode(_MicroIRMixin):
-    bits_per_index: int = 2; group_dim: int = 1; stages: int = 1; codebook_codomain: str = "int8"
+    bits_per_index: int = 2; group_dim: int = 1; stages: int = 1; codebook_codomain: ExecCodomain = ExecCodomain.I8
     dyadic_default: bool = True; lattice_coset: str | None = None; entropy_wrap: str | None = None
     block_size: int = 64; scale_fmt: ScaleFmt = ScaleFmt.PER_ROW_FP32; is_adjoint: bool = False
     def __post_init__(self) -> None:
         if self.bits_per_index not in (1, 2, 3, 4, 6) or self.group_dim not in (1, 2, 4, 8, 16, 32, 64) or not (1 <= self.stages <= 4):
             raise ValueError(f"Invalid StreamLutCode geometry: {self}")
-        if self.codebook_codomain not in ("int8", "f32") or self.lattice_coset not in (None, "e8", "d8", "d4") or self.entropy_wrap not in (None, "mealy_rans", "rans"):
+        if self.codebook_codomain not in (ExecCodomain.I8, ExecCodomain.F32) or self.lattice_coset not in (None, "e8", "d8", "d4") or self.entropy_wrap not in (None, "mealy_rans", "rans"):
             raise ValueError(f"Invalid StreamLutCode options: {self}")
     @property
     def lut_entries(self) -> int: return 1 << int(self.bits_per_index)
@@ -248,13 +250,13 @@ class StreamLutCode(_MicroIRMixin):
         scale_bpe = 0.0 if self.scale_fmt in (ScaleFmt.NONE, ScaleFmt.PER_ROW_FP32) else ((16.0 * float(self.stages)) / max(1, self.block_size))
         coset_bpe = (1.0 / float(max(8, self.group_dim))) if self.lattice_coset in ("e8", "d8") else ((1.0 / float(max(4, self.group_dim))) if self.lattice_coset == "d4" else 0.0)
         return raw + scale_bpe + coset_bpe
-    def supported_hw_operands(self) -> tuple[HwOperand, ...]: return (HwOperand.I8, HwOperand.BF16, HwOperand.F16) if self.codebook_codomain == "int8" else (HwOperand.BF16, HwOperand.F16)
+    def supported_hw_operands(self) -> tuple[HwOperand, ...]: return (HwOperand.I8, HwOperand.BF16, HwOperand.F16) if self.codebook_codomain == ExecCodomain.I8 else (HwOperand.BF16, HwOperand.F16)
     def best_hw_operand(self, node: NodeArch) -> HwOperand:
-        if self.codebook_codomain == "int8" and node.supports_mma(HwOperand.I8): return HwOperand.I8
+        if self.codebook_codomain == ExecCodomain.I8 and node.supports_mma(HwOperand.I8): return HwOperand.I8
         return best if (best := node.best_mma_operand(self.supported_hw_operands())) is not None else (HwOperand.BF16 if node.supports_mma(HwOperand.BF16) else HwOperand.F32)
     def codec_structure(self) -> CodecStructure:
         ui8 = 1.2 + 0.35 * float(self.stages) + (0.8 if self.entropy_wrap else 0.0)
-        lut_b = self.lut_entries * self.group_dim * self.stages * (1 if self.codebook_codomain == "int8" else 4)
+        lut_b = self.lut_entries * self.group_dim * self.stages * (1 if self.codebook_codomain == ExecCodomain.I8 else 4)
         is_online_dyadic = bool(self.dyadic_default) and int(self.group_dim) == 1 and self.lattice_coset is None and self.entropy_wrap is None
         pk_ops = (1.5 * float(self.bits_per_index) + 2.0) * float(self.stages) if is_online_dyadic else 14000.0
         return CodecStructure(self.effective_rate_bpe, self.block_size, self.block_size, 0.0, ((HwOperand.I8, ui8), (HwOperand.BF16, ui8 + 2.0), (HwOperand.F16, ui8 + 2.0)), pk_ops, 0.0, max(4, lut_b), not is_online_dyadic, True, None, 0.97, 0.85)
@@ -282,7 +284,9 @@ class LogRangeCode(_MicroIRMixin):
         return (math.log(2.0) ** 2 / 12.0) * (step * step)
     def codec_structure(self) -> CodecStructure:
         return CodecStructure(self.effective_rate_bpe, max(1, int(self.block_size) or 1), 1, unpack_ops_by_operand=((HwOperand.F32, 3.0), (HwOperand.F16, 3.0), (HwOperand.BF16, 3.0)), pack_ops_per_elem=4.0, requires_aot=False)
-    def label(self) -> str:
+    def label(self) -> str: return self.wire_tag()
+
+    def wire_tag(self) -> str:
         blk = f"_g{self.block_size}" if int(self.block_size) > 0 else ""
         sgn = "s" if self.signed else "u"
         return f"{sgn}log{self.bits}{blk}{'^T' if self.is_adjoint else ''}"
@@ -377,7 +381,7 @@ class ResidualCode(_MicroIRMixin):
         if not self.is_bilinear_i8 or self.is_bilinear_i8_mr or self.residual.kind != AtomKind.INT8:
             return self.residual
         block = INT8_SCALE_LAYOUTS[self.residual.scale_fmt][0]
-        scale = next(fmt for fmt, (bk, dtype, _) in INT8_SCALE_LAYOUTS.items() if bk == block and dtype == "f32")
+        scale = next(fmt for fmt, (bk, dtype, _) in INT8_SCALE_LAYOUTS.items() if bk == block and dtype == ExecCodomain.F32)
         return replace(self.residual, scale_fmt=scale)
     def label(self) -> str:
         rhs = f"LR[r={self.rank_r}@{self.residual.label()}]" if self.rank_r > 0 else self.residual.label()
@@ -419,6 +423,8 @@ class RadixSpec:
     hw_a_bits: int = 8; hw_w_bits: int = 8; acc_bits: int = 32; active_fraction: float = 1.0
     unsigned_intra_block: bool = False; phase_bits: int = 1
 
+    @property
+    def packing(self) -> tuple[int, int]: return self.row_pack, self.col_pack
     @property
     def pack_mode(self) -> str: return f"{int(self.row_pack)}x{int(self.col_pack)}"
     @property
@@ -624,6 +630,8 @@ class MixedRadixPack(_MicroIRMixin):
     @property
     def macs_per_hw_op(self) -> float: return float(int(self.row_pack) * int(self.col_pack)) if self.carry_free_mma else 1.0
     @property
+    def packing(self) -> tuple[int, int]: return self.row_pack, self.col_pack
+    @property
     def pack_mode(self) -> str: return f"{int(self.row_pack)}x{int(self.col_pack)}"
     @property
     def acc_guard_k(self) -> int: return self.radix_spec.proven_k_window() if self.carry_free_mma else 0
@@ -727,7 +735,9 @@ class OzakiCrtCode(_MicroIRMixin):
             macs_per_hw_op=1.0 / sl,
         )
 
-    def label(self) -> str:
+    def label(self) -> str: return self.wire_tag()
+
+    def wire_tag(self) -> str:
         c_tag = "c" if int(self.phase_bits) >= 2 else ""
         u_tag = "u" if self.unsigned_intra_block else "s"
         geometry = f"_bk{self.block_size}" if self.block_size else "_row"
@@ -831,6 +841,28 @@ def _contraction_block_alignment(codec: CodecExpr, k: int, block: int) -> int:
 
 
 @dataclass(frozen=True)
+class RadixMeasurement:
+    base: int
+    block_scaled: bool
+
+
+@dataclass(frozen=True)
+class RadixResidualMeasurement:
+    base: RadixMeasurement
+    residual: RadixMeasurement
+
+
+MeasurementSubject = CodecExpr | RadixMeasurement | RadixResidualMeasurement
+
+
+@dataclass(frozen=True)
+class MeasurementKey:
+    codec: MeasurementSubject
+    rotated: bool = False
+    folded: bool | None = None
+
+
+@dataclass(frozen=True)
 class TensorMoments:
     raw_bulk_peak_to_rms2: tuple[float, float, float, float] = (1.0, 1.0, 1.0, 1.0)
     raw_topk_energy_frac: tuple[float, float, float, float] = (0.0, 1.0 / 64.0, 2.0 / 64.0, 3.0 / 64.0)
@@ -845,19 +877,19 @@ class TensorMoments:
     norm_log2_span_global: float = 0.0
     norm_log2_span_blk64: float = 0.0
     norm_has_neg: bool = False
-    measured_codec_mse: tuple[tuple[str, float], ...] = ()
+    measured_codec_mse: tuple[tuple[MeasurementKey, float], ...] = ()
     subspace_energy_fracs: tuple[tuple[int, float], ...] = ()
     residual_subspace_energy_fracs: tuple[tuple[int, float], ...] = ()
     act_active_fraction: float = 1.0
     block_size: int = 64
     block_energy_fracs: tuple[float, ...] = ()
-    measured_block_codec_mse: tuple[tuple[str, tuple[float, ...]], ...] = ()
+    measured_block_codec_mse: tuple[tuple[MeasurementKey, tuple[float, ...]], ...] = ()
     channel_product_energy: tuple[float, ...] = ()
     contraction_permutation: tuple[int, ...] = ()
     signal_energy: float = 0.0
     measured_contraction_mse: tuple[tuple[CodecExpr, float], ...] = ()
     measured_contraction_block_mse: tuple[tuple[CodecExpr, tuple[float, ...]], ...] = ()
-    unrepresentable_scale_codecs: tuple[str, ...] = ()
+    unrepresentable_scale_codecs: frozenset[CodecExpr] = frozenset()
     measure_contraction_split: Callable[[tuple[tuple[int, int, CodecExpr], ...]], float] | None = field(
         default=None, repr=False, compare=False,
     )
@@ -902,7 +934,7 @@ class TensorMoments:
     @property
     def has_block_mse(self) -> bool:
         return bool(self.measured_block_codec_mse and self.block_energy_fracs)
-    def lookup_block_mse(self, key: str) -> tuple[float, ...] | None:
+    def lookup_block_mse(self, key: MeasurementKey) -> tuple[float, ...] | None:
         for k, v in self.measured_block_codec_mse:
             if k == key: return v
         return None
@@ -916,7 +948,7 @@ class TensorMoments:
         weights = [max(0.0, float(self.block_energy_fracs[b])) for b in valid]
         w_tot = sum(weights)
         norm_w = [1.0 / float(len(valid))] * len(valid) if w_tot <= 1e-24 else [w / w_tot for w in weights]
-        blk_map: dict[str, float] = {}
+        blk_map: dict[MeasurementKey, float] = {}
         for k, arr in self.measured_block_codec_mse:
             if len(arr) >= nb:
                 blk_map[k] = sum(norm_w[i] * float(arr[b]) for i, b in enumerate(valid))
@@ -929,23 +961,26 @@ class TensorMoments:
         efracs = self.rot_topk_energy_frac if rotated else self.raw_topk_energy_frac
         k = max(0, int(k_outliers))
         return (peaks[k], efracs[k]) if k <= 2 else ((0.5 * (peaks[2] + peaks[3]), 0.5 * (efracs[2] + efracs[3])) if k == 3 else (peaks[3], efracs[3]))
-    def lookup_measured_mse(self, key: str) -> float | None:
+    def lookup_measured_mse(self, key: MeasurementKey) -> float | None:
         for k, v in self.measured_codec_mse:
             if k == key: return float(v)
+        c = key.codec
+        if isinstance(c, ResidualCode) and not c.rank_r and isinstance(c.base, MixedRadixPack) and isinstance(c.residual, MixedRadixPack):
+            if all(x.carry_free_mma and not x.unsigned_intra_block and x.scale_fmt == ScaleFmt.PER_ROW_FP32
+                   for x in (c.base, c.residual)):
+                pair = RadixResidualMeasurement(RadixMeasurement(2*c.base.q_w_max + 1, False),
+                                               RadixMeasurement(2*c.residual.q_w_max + 1, False))
+                return self.lookup_measured_mse(replace(key, codec=pair))
         return None
     def lookup_radix_mse(self, base_b: int, *, rotated: bool, block_scaled: bool) -> float | None:
-        bas = "rot" if rotated else "raw"
-        pfx = f"{bas}:blk_base_" if block_scaled else f"{bas}:row_base_"
-        exact = self.lookup_measured_mse(f"{pfx}{int(base_b)}")
+        exact = self.lookup_measured_mse(MeasurementKey(RadixMeasurement(base_b, block_scaled), rotated))
         if exact is not None:
             return exact
         pts: list[tuple[int, float]] = []
         for k, v in self.measured_codec_mse:
-            if k.startswith(pfx):
-                try:
-                    pts.append((int(k[len(pfx):]), max(1e-18, float(v))))
-                except ValueError:
-                    pass
+            if (isinstance(k.codec, RadixMeasurement) and k.codec.block_scaled == block_scaled
+                    and k.rotated == rotated and k.folded is None):
+                pts.append((k.codec.base, max(1e-18, float(v))))
         if not pts:
             return None
         pts.sort()
@@ -1081,20 +1116,6 @@ def effective_bpe(expr: CodecExpr, *, k_dim: int | None = None, rows: int | None
     return _bpe_of(expr, False, k_dim, rows)
 def bulk_bpe_of(expr: CodecExpr) -> float: return _bpe_of(expr, True)
 
-def _measured_sub_key(expr: CodecExpr) -> str | None:
-    """Canonical measurement key for leaf atoms inside composed SparseOutlierSplit / ResidualCode lookups."""
-    core = unwrap_codec_transforms(expr).core
-    if isinstance(core, CodecAtom):
-        return core.label() if core.scale_fmt is not None else core.kind.value
-    if isinstance(core, StreamLutCode):
-        return core.label()
-    if isinstance(core, MixedRadixPack):
-        return f"{'umr' if core.unsigned_intra_block else 'mr'}_q{int(core.q_w_max)}"
-    if isinstance(core, OzakiCrtCode):
-        return core.label()
-    return None
-
-
 def _scaled_int8_mse_bound(
     atom: CodecAtom, k_dim: int | None, tensor_moments: TensorMoments | None, *, rotated: bool,
     k_outliers: int, residual_qmax: int | None = None, coarse_qmax: int | None = None,
@@ -1104,7 +1125,7 @@ def _scaled_int8_mse_bound(
     peak_ratio = float(span) if span else 1.0
     if tensor_moments is not None and tensor_moments.is_measured and block == tensor_moments.block_size:
         peak_ratio = tensor_moments.lookup(rotated=rotated, k_outliers=k_outliers)[0]
-    scale_error = 2.0 ** (-11 if dtype == "f16" else -24)
+    scale_error = 2.0 ** (-11 if dtype == ExecCodomain.F16 else -24)
     qmax = ATOM_SPEC_BY_NAME[AtomKind.INT8.value].quant_max_level
     peak_error = (1 + scale_error) / (2 * (coarse_qmax or qmax))
     if residual_qmax is None and coarse_qmax is None:
@@ -1124,7 +1145,7 @@ def _leaf_moments(expr: CodecExpr, *, tensor_moments: TensorMoments | None = Non
         if expr.kind is AtomKind.ZERO:
             return (0.0, 0.0, 0.0, 0.0)
         if tensor_moments is not None and tensor_moments.is_measured:
-            mk = f"{'rot' if inside_basis else 'raw'}:{_measured_sub_key(expr)}"
+            mk = MeasurementKey(expr, inside_basis)
             if (mm := tensor_moments.lookup_measured_mse(mk)) is not None:
                 return (0.0, mm, 0.0, 0.0)
         sp = ATOM_SPEC_BY_NAME[expr.kind.value]
@@ -1139,7 +1160,7 @@ def _leaf_moments(expr: CodecExpr, *, tensor_moments: TensorMoments | None = Non
         return (0.0, eps, 0.0, 0.0)
     if isinstance(expr, StreamLutCode):
         if tensor_moments is not None and tensor_moments.is_measured:
-            mk = f"{'rot' if inside_basis else 'raw'}:{expr.label()}"
+            mk = MeasurementKey(expr, inside_basis)
             if (mm := tensor_moments.lookup_measured_mse(mk)) is not None:
                 return (0.0, mm, 0.0, 0.0)
         rate = max(0.5, float(expr.bits_per_index * expr.stages) / float(max(1, int(expr.group_dim))))
@@ -1148,7 +1169,7 @@ def _leaf_moments(expr: CodecExpr, *, tensor_moments: TensorMoments | None = Non
         return (0.0, eps, 0.0, 0.0)
     if isinstance(expr, LogRangeCode):
         if tensor_moments is not None and tensor_moments.is_measured:
-            if (mm := tensor_moments.lookup_measured_mse(expr.label())) is not None:
+            if (mm := tensor_moments.lookup_measured_mse(MeasurementKey(expr))) is not None:
                 return (0.0, mm, 0.0, 0.0)
             span = tensor_moments.norm_log2_span_blk64 if (int(expr.block_size) > 0 and tensor_moments.norm_log2_span_blk64 > 0.0) else tensor_moments.norm_log2_span_global
             if span <= 0.0: span = math.log2(max(1.0, float(tensor_moments.norm_dynamic_range)))
@@ -1157,7 +1178,7 @@ def _leaf_moments(expr: CodecExpr, *, tensor_moments: TensorMoments | None = Non
         return (0.0, expr.analytical_rel_mse(8.0), 0.0, 0.0)
     if isinstance(expr, OzakiCrtCode):
         if tensor_moments is not None and tensor_moments.is_measured:
-            mk = f"{'rot' if inside_basis else 'raw'}:{expr.label()}"
+            mk = MeasurementKey(expr, inside_basis)
             if (mm := tensor_moments.lookup_measured_mse(mk)) is not None:
                 return (0.0, mm, 0.0, 0.0)
         if k_dim:
@@ -1170,8 +1191,7 @@ def _leaf_moments(expr: CodecExpr, *, tensor_moments: TensorMoments | None = Non
         return (0.0, eps, 0.0, 0.0)
     if isinstance(expr, MixedRadixPack):
         if tensor_moments is not None and tensor_moments.is_measured:
-            bas = "rot" if inside_basis else "raw"
-            if (mm := tensor_moments.lookup_measured_mse(f"{bas}:{expr.label()}")) is not None:
+            if (mm := tensor_moments.lookup_measured_mse(MeasurementKey(expr, inside_basis))) is not None:
                 return (0.0, mm, 0.0, 0.0)
             is_blk = (not expr.carry_free_mma) and expr.scale_fmt == ScaleFmt.BLK64_FP16
             rads = expr.effective_radices
@@ -1179,7 +1199,7 @@ def _leaf_moments(expr: CodecExpr, *, tensor_moments: TensorMoments | None = Non
             if all(v is not None for v in lane_mses):
                 mm = sum(float(v) for v in lane_mses if v is not None) / float(len(lane_mses))
                 return (0.0, mm, 0.0, 0.0)
-            if (mm := tensor_moments.lookup_measured_mse(f"{bas}:mr_q{int(expr.q_w_max)}")) is not None:
+            if (mm := tensor_moments.lookup_measured_mse(MeasurementKey(RadixMeasurement(2 * expr.q_w_max + 1, False), inside_basis))) is not None:
                 return (0.0, mm, 0.0, 0.0)
         rads = expr.effective_radices if (not expr.carry_free_mma and expr.lane_radices) else ()
         if rads:
@@ -1192,9 +1212,7 @@ def _leaf_moments(expr: CodecExpr, *, tensor_moments: TensorMoments | None = Non
         unw_in = unwrap_codec_transforms(expr.inner)
         in_rot = inside_basis or any(b != IDENTITY_BASIS for b in unw_in.ortho_bases)
         if tensor_moments is not None and tensor_moments.is_measured:
-            mode, bas = ("folded" if expr.folded_into_norm else "unfolded"), ("rot" if in_rot else "raw")
-            cand_keys = (unw_in.core.label(), *((unw_in.core.kind.value,) if isinstance(unw_in.core, CodecAtom) else ()))
-            mm = next((m for k_c in cand_keys if (m := tensor_moments.lookup_measured_mse(f"{mode}:{bas}:{k_c}")) is not None), None)
+            mm = tensor_moments.lookup_measured_mse(MeasurementKey(unw_in.core, in_rot, expr.folded_into_norm))
             if mm is not None:
                 if not expr.folded_into_norm and expr.norm_codec is not None:
                     bn, en, rn, ln = _leaf_moments(expr.norm_codec, tensor_moments=tensor_moments)
@@ -1217,17 +1235,11 @@ def _leaf_moments(expr: CodecExpr, *, tensor_moments: TensorMoments | None = Non
         if tensor_moments is not None and tensor_moments.is_measured:
             if rot:
                 in_c = expr.inner
-                already_rot_meas = (
-                    (isinstance(in_c, CodecAtom) and tensor_moments.lookup_measured_mse(f"rot:{in_c.kind.value}") is not None)
-                    or (isinstance(in_c, StreamLutCode) and tensor_moments.lookup_measured_mse(f"rot:{in_c.label()}") is not None)
-                    or (isinstance(in_c, MixedRadixPack) and (
-                        tensor_moments.lookup_measured_mse(f"rot:{in_c.label()}") is not None
-                        or tensor_moments.lookup_measured_mse(f"rot:mr_q{int(in_c.q_w_max)}") is not None
-                        or all(tensor_moments.lookup_radix_mse(r, rotated=True, block_scaled=(not in_c.carry_free_mma) and in_c.scale_fmt == ScaleFmt.BLK64_FP16) is not None for r in in_c.effective_radices)
-                    ))
-                    or (isinstance(in_c, SparseOutlierSplit) and (ok_s := _measured_sub_key(in_c.outlier)) is not None and (bk_s := _measured_sub_key(in_c.bulk)) is not None and tensor_moments.lookup_measured_mse(f"rot:sp{int(in_c.k_outliers)}:{ok_s}+{bk_s}") is not None)
-                    or (isinstance(in_c, ResidualCode) and int(in_c.rank_r) == 0 and (b_s := _measured_sub_key(in_c.base)) is not None and (r_s := _measured_sub_key(in_c.residual)) is not None and tensor_moments.lookup_measured_mse(f"rot:res:{b_s}+{r_s}") is not None)
-                )
+                already_rot_meas = tensor_moments.lookup_measured_mse(MeasurementKey(in_c, True)) is not None
+                if isinstance(in_c, MixedRadixPack):
+                    block = not in_c.carry_free_mma and in_c.scale_fmt == ScaleFmt.BLK64_FP16
+                    already_rot_meas |= all(tensor_moments.lookup_radix_mse(radix, rotated=True, block_scaled=block)
+                                            is not None for radix in in_c.effective_radices)
                 ratio = 1.0 if already_rot_meas else max(0.10, float(tensor_moments.rot_vs_raw_mse_ratio_unfolded))
                 eff_r = verify_antithetic_pair_correlation(expr.basis, partner_bases, base_rho=r) if (expr.basis.kind == OrthoKind.RADEMACHER_FWHT and partner_bases) else r
                 return (b * math.sqrt(ratio), e * ratio, eff_r, l * math.sqrt(ratio))
@@ -1237,12 +1249,8 @@ def _leaf_moments(expr: CodecExpr, *, tensor_moments: TensorMoments | None = Non
     if isinstance(expr, SparseOutlierSplit):
         k_o = max(0, int(expr.k_outliers))
         if tensor_moments is not None and tensor_moments.is_measured and k_o > 0:
-            ok_s, bk_s = _measured_sub_key(expr.outlier), _measured_sub_key(expr.bulk)
-            no_inner_rot = not any(b != IDENTITY_BASIS for b in unwrap_codec_transforms(expr.bulk).ortho_bases) and not any(b != IDENTITY_BASIS for b in unwrap_codec_transforms(expr.outlier).ortho_bases)
-            if ok_s is not None and bk_s is not None and no_inner_rot:
-                bas_sp = "rot" if inside_basis else "raw"
-                if (mm := tensor_moments.lookup_measured_mse(f"{bas_sp}:sp{k_o}:{ok_s}+{bk_s}")) is not None:
-                    return (math.sqrt(mm) * 0.10, mm, 0.06, 0.03 * math.sqrt(mm))
+            if (mm := tensor_moments.lookup_measured_mse(MeasurementKey(expr, inside_basis))) is not None:
+                return (math.sqrt(mm) * 0.10, mm, 0.06, 0.03 * math.sqrt(mm))
         bo, eo, ro, lo = _leaf_moments(expr.outlier)
         bb, eb, rb, lb = _leaf_moments(expr.bulk, tensor_moments=tensor_moments, inside_basis=inside_basis, inside_sparse_k=expr.k_outliers, partner_bases=partner_bases)
         if tensor_moments is not None:
@@ -1267,7 +1275,7 @@ def _leaf_moments(expr: CodecExpr, *, tensor_moments: TensorMoments | None = Non
         return (f * bs + (1.0 - f) * bc * 0.25, f * es + (1.0 - f) * ec, rc * 0.25, f * ls + (1.0 - f) * lc * 0.20)
     if isinstance(expr, ResidualCode):
         if expr.is_bilinear_i8:
-            key = f"{'rot' if inside_basis else 'raw'}:{expr.label()}"
+            key = MeasurementKey(expr, inside_basis)
             empirical = tensor_moments.lookup_measured_mse(key) if tensor_moments is not None and tensor_moments.is_measured else None
             qmax = ATOM_SPEC_BY_NAME[AtomKind.INT8.value].quant_max_level
             radix = expr.residual.radix_spec if expr.is_bilinear_i8_mr else None
@@ -1292,14 +1300,9 @@ def _leaf_moments(expr: CodecExpr, *, tensor_moments: TensorMoments | None = Non
                     + base_mse / 2)
             return (0.0, rmse**2, 0.0, 0.0)
         if expr.rank_r == 0 and tensor_moments is not None and tensor_moments.is_measured:
-            b_s, r_s = _measured_sub_key(expr.base), _measured_sub_key(expr.residual)
-            b_rot = any(b != IDENTITY_BASIS for b in unwrap_codec_transforms(expr.base).ortho_bases)
-            r_rot = any(b != IDENTITY_BASIS for b in unwrap_codec_transforms(expr.residual).ortho_bases)
-            if b_s is not None and r_s is not None and b_rot == r_rot:
-                bas_r = "rot" if (inside_basis or b_rot) else "raw"
-                if (mm := tensor_moments.lookup_measured_mse(f"{bas_r}:res:{b_s}+{r_s}")) is not None:
-                    be_m = math.sqrt(mm) * (0.08 if expr.mmse_gauge else 0.12)
-                    return (be_m, mm, 0.05, be_m * (0.35 if expr.mmse_gauge else 0.50))
+            if (mm := tensor_moments.lookup_measured_mse(MeasurementKey(expr, inside_basis))) is not None:
+                be_m = math.sqrt(mm) * (0.08 if expr.mmse_gauge else 0.12)
+                return (be_m, mm, 0.05, be_m * (0.35 if expr.mmse_gauge else 0.50))
         bb, eb, rb, lb = _leaf_moments(expr.base, tensor_moments=tensor_moments, inside_basis=inside_basis, inside_sparse_k=inside_sparse_k, partner_bases=partner_bases, k_dim=k_dim)
         br, er, rr, lr = _leaf_moments(expr.residual, partner_bases=partner_bases, k_dim=k_dim)
         if expr.rank_r > 0:
@@ -1640,9 +1643,9 @@ _WIRE_NAME_TABLE: dict[AtomKind, tuple[str, str]] = {
 
 def descriptor_to_codec_expr(desc: CodecDescriptor) -> CodecExpr:
     if desc.atom == AtomId.STREAM_LUT_I8:
-        core: CodecExpr = StreamLutCode(2, 1, 1, "int8" if desc.lut_kind == LutKind.LUT_I8_SRAM else "f32", True, block_size=64, scale_fmt=desc.scale_fmt)
+        core: CodecExpr = StreamLutCode(2, 1, 1, ExecCodomain.I8 if desc.lut_kind == LutKind.LUT_I8_SRAM else ExecCodomain.F32, True, block_size=64, scale_fmt=desc.scale_fmt)
     elif desc.atom == AtomId.QJL_1B:
-        core = StreamLutCode(1, 1, 1, "int8", True, block_size=64, scale_fmt=desc.scale_fmt)
+        core = StreamLutCode(1, 1, 1, ExecCodomain.I8, True, block_size=64, scale_fmt=desc.scale_fmt)
     else:
         core = _ATOM_ID_TO_ATOM[desc.atom]
     expr: CodecExpr = core
@@ -1672,7 +1675,7 @@ def lower_expr_to_descriptor(expr: CodecExpr) -> CodecDescriptor | None:
             cur = cur.bulk
         else: break
     if isinstance(cur, StreamLutCode):
-        return CodecDescriptor(AtomId.STREAM_LUT_I8, cur.scale_fmt, basis, walsh_row, sparse_k, sparse_dt, LutKind.LUT_I8_SRAM if cur.codebook_codomain == "int8" else LutKind.LUT16_F32)
+        return CodecDescriptor(AtomId.STREAM_LUT_I8, cur.scale_fmt, basis, walsh_row, sparse_k, sparse_dt, LutKind.LUT_I8_SRAM if cur.codebook_codomain == ExecCodomain.I8 else LutKind.LUT16_F32)
     if not isinstance(cur, CodecAtom) or cur.kind not in _ATOM_KIND_TO_ID: return None
     aid = _ATOM_KIND_TO_ID[cur.kind]
     if cur.scale_fmt is not None and cur.scale_fmt not in (ScaleFmt.BLK64_FP16, ScaleFmt.PER_ROW_FP32):
@@ -1701,10 +1704,12 @@ def codec_expr_tag(expr: CodecExpr) -> str:
     elif isinstance(core, StreamLutCode):
         st_s = f"x{core.stages}" if int(core.stages) > 1 else ""
         base = f"{'had_' if has_had else ''}slut{core.bits_per_index}b{st_s}"
-    elif isinstance(core, LogRangeCode): base = core.label()
-    elif isinstance(core, OzakiCrtCode): base = core.label()
+    elif isinstance(core, LogRangeCode): base = core.wire_tag()
+    elif isinstance(core, OzakiCrtCode): base = core.wire_tag()
     elif isinstance(core, MixedRadixPack): base = f"{'had_' if has_had else ''}{'umr' if core.unsigned_intra_block else 'mr'}{core.row_pack}x{core.col_pack}_{codec_expr_tag(core.inner)}"
-    else: base = expr.label()
+    elif isinstance(core, SubspaceSplitSum): base = f"subspace{core.rank_r}_{codec_expr_tag(core.subspace)}__{codec_expr_tag(core.complement)}"
+    elif isinstance(core, BlockSplitSum): base = "empty_split"
+    else: raise TypeError(type(core))
     return f"sp{sparse_k}{sparse_tag}_{base}" if sparse_k > 0 else base
 
 def project_codec_expr(expr: CodecExpr) -> tuple[str, str, float, int]:
@@ -1825,7 +1830,7 @@ def parse_codec_expr(name: str, bits_per_elem: float = -1.0, basis: str = "") ->
     elif "slut" in key or "stream_lut" in key:
         bits = 4 if "4b" in key else (3 if "3b" in key else 2)
         st_n = 2 if "x2" in key else (3 if "x3" in key else 1)
-        core = StreamLutCode(bits_per_index=bits, stages=st_n, codebook_codomain="int8", dyadic_default=True, scale_fmt=ScaleFmt.BLK64_FP16)
+        core = StreamLutCode(bits_per_index=bits, stages=st_n, codebook_codomain=ExecCodomain.I8, dyadic_default=True, scale_fmt=ScaleFmt.BLK64_FP16)
     elif "lut4" in key: core = ATOM_LUT4_16
     elif "rvq" in key: core = ATOM_RVQ_27B
     elif (
@@ -1869,8 +1874,27 @@ def parse_codec_expr(name: str, bits_per_elem: float = -1.0, basis: str = "") ->
 
 # 6. Pareto Image Synthesis, Wire Codec Selection, and Compositional Helpers
 @dataclass(frozen=True)
+class IntervalSupport:
+    full_plane: bool = False
+
+
+@dataclass(frozen=True)
+class LowRankSupport:
+    rank: int
+
+
+@dataclass(frozen=True)
+class TopKSupport:
+    count: int
+    block_size: int
+
+
+SupportRegion = IntervalSupport | LowRankSupport | TopKSupport
+
+
+@dataclass(frozen=True)
 class BilinearTerm:
-    name: str; support_kind: str; width: int; total_width: int; codec: CodecExpr
+    name: str; support: SupportRegion; width: int; total_width: int; codec: CodecExpr
     ortho_bases: tuple[OrthoBasis, ...] = (); gauge_alpha: float = 0.0; gauge_folded: bool = True
     radix_spec: RadixSpec | None = None; stage_idx: int = 0; k_outliers: int = 0; rank_r: int = 0; energy_frac: float = 1.0
     k_start: int = 0
@@ -1885,7 +1909,7 @@ class BilinearTermExpr:
     source: CodecExpr; terms: tuple[BilinearTerm, ...]; total_width: int = 4096
     first_order_residuals: tuple[tuple[int, int], ...] = ()
     @property
-    def is_multi_stratum(self) -> bool: return sum(1 for t in self.terms if t.support_kind == "interval") > 1
+    def is_multi_stratum(self) -> bool: return sum(1 for t in self.terms if isinstance(t.support, IntervalSupport) and not t.support.full_plane) > 1
 
 @dataclass(frozen=True)
 class BilinearProduct:
@@ -1963,7 +1987,7 @@ def to_bilinear_terms(expr: CodecExpr, *, total_width: int | None = None, channe
     first_order_residuals: list[tuple[int, int]] = []
     _tag = lambda nm, sfx: f"{nm}:{sfx}" if nm else sfx
 
-    def _emit(sub: CodecExpr, name: str, sup: str, w: int, e_off: int, e_frac: float, bases: tuple[OrthoBasis, ...], ga: float, gf: bool, stage: int, cols: tuple[int, ...] = ()) -> None:
+    def _emit(sub: CodecExpr, name: str, sup: SupportRegion, w: int, e_off: int, e_frac: float, bases: tuple[OrthoBasis, ...], ga: float, gf: bool, stage: int, cols: tuple[int, ...] = ()) -> None:
         unw = unwrap_codec_transforms(sub)
         nb, nga, ngf, core = bases + unw.ortho_bases, (unw.gauges[-1].alpha if unw.gauges else ga), (all(g.folded_into_norm for g in unw.gauges) if unw.gauges else gf), unw.core
         def emit_term(term: BilinearTerm) -> None:
@@ -1985,12 +2009,12 @@ def to_bilinear_terms(expr: CodecExpr, *, total_width: int | None = None, channe
                 sw = intervals[i][1] if intervals is not None else (int(s.width) if sw_sum == w else max(1, int(round(w * float(s.width) / float(sw_sum)))))
                 lane_ids = src[cur : cur + sw]
                 ef = (sum(ordered_e[j] for j in lane_ids) / tot_e if tot_e else 0.0) if ordered_e else e_frac * sw / w
-                _emit(s.codec, _tag(name, s.name), "interval", sw, e_off + cur, ef, nb, nga, ngf, stage, lane_ids if cols or perm else ())
+                _emit(s.codec, _tag(name, s.name), IntervalSupport(), sw, e_off + cur, ef, nb, nga, ngf, stage, lane_ids if cols or perm else ())
                 cur += sw
         elif isinstance(core, SparseOutlierSplit):
             k_o = max(0, int(core.k_outliers))
             et = min(1.0, float(k_o) / float(max(1, int(core.block_size))))
-            emit_term(BilinearTerm(_tag(name, f"sp{k_o}"), "topk_mask", w, tw, core.outlier, nb, nga, ngf, None, stage, k_o, 0, e_frac * et))
+            emit_term(BilinearTerm(_tag(name, f"sp{k_o}"), TopKSupport(k_o, core.block_size), w, tw, core.outlier, nb, nga, ngf, None, stage, k_o, 0, e_frac * et))
             _emit(core.bulk, _tag(name, "bulk"), sup, w, e_off, e_frac * (1.0 - et), nb, nga, ngf, stage, cols)
         elif isinstance(core, ResidualCode):
             base_idx = len(out)
@@ -1998,29 +2022,29 @@ def to_bilinear_terms(expr: CodecExpr, *, total_width: int | None = None, channe
             bb_m, eb_m, _, _ = _leaf_moments(core.base, inside_basis=any(b.is_hadamard for b in nb), k_dim=w if core.is_bilinear_i8 else None)
             if core.is_bilinear_i8:
                 res_idx = len(out)
-                _emit(core.bilinear_residual_codec, _tag(name, f"res{stage+1}"), "full_plane", w, e_off, e_frac * (eb_m + bb_m**2), nb, nga, ngf, stage + 1, cols)
+                _emit(core.bilinear_residual_codec, _tag(name, f"res{stage+1}"), IntervalSupport(full_plane=True), w, e_off, e_frac * (eb_m + bb_m**2), nb, nga, ngf, stage + 1, cols)
                 first_order_residuals.append((base_idx, res_idx))
             else:
                 res_ef = e_frac * min(0.25, max(1e-7, eb_m + bb_m * bb_m))
                 if int(core.rank_r) > 0:
-                    emit_term(BilinearTerm(_tag(name, f"res{stage+1}"), "low_rank", w, tw, core.residual, nb, nga, ngf, None, stage + 1, 0, int(core.rank_r), res_ef))
+                    emit_term(BilinearTerm(_tag(name, f"res{stage+1}"), LowRankSupport(core.rank_r), w, tw, core.residual, nb, nga, ngf, None, stage + 1, 0, int(core.rank_r), res_ef))
                 else:
-                    _emit(core.residual, _tag(name, f"res{stage+1}"), "full_plane", w, e_off, res_ef, nb, nga, ngf, stage + 1, cols)
+                    _emit(core.residual, _tag(name, f"res{stage+1}"), IntervalSupport(full_plane=True), w, e_off, res_ef, nb, nga, ngf, stage + 1, cols)
         elif isinstance(core, SubspaceSplitSum):
             f = min(1.0, float(core.rank_r) / max(1.0, float(core.k_total or w)))
-            emit_term(BilinearTerm(_tag(name, "sub"), "low_rank", w, tw, core.subspace, nb, nga, ngf, None, stage, 0, int(core.rank_r), e_frac * f))
+            emit_term(BilinearTerm(_tag(name, "sub"), LowRankSupport(core.rank_r), w, tw, core.subspace, nb, nga, ngf, None, stage, 0, int(core.rank_r), e_frac * f))
             _emit(core.complement, _tag(name, "comp"), sup, w, e_off, e_frac * (1.0 - f), nb, nga, ngf, stage, cols)
         elif isinstance(core, StreamLutCode) and int(core.stages) > 1:
             st_leaf = replace(core, stages=1)
             for i in range(int(core.stages)):
-                emit_term(BilinearTerm(_tag(name, f"rvq{i}"), "full_plane", w, tw, st_leaf, nb, nga, ngf, None, stage + i, 0, 0, e_frac * (0.05 ** i)))
+                emit_term(BilinearTerm(_tag(name, f"rvq{i}"), IntervalSupport(full_plane=True), w, tw, st_leaf, nb, nga, ngf, None, stage + i, 0, 0, e_frac * (0.05 ** i)))
         elif isinstance(core, MixedRadixPack):
             emit_term(BilinearTerm(name or "mr", sup, w, tw, core, nb, nga, ngf, core.radix_spec, stage, 0, 0, e_frac))
         elif isinstance(core, OzakiCrtCode):
             emit_term(BilinearTerm(name or "ozaki3", sup, w, tw, core, nb, nga, ngf, None, stage, 0, 0, e_frac))
         elif isinstance(core, RecurrentCarryCodec):
             _emit(core.base, _tag(name, "base"), sup, w, e_off, e_frac, nb, nga, ngf, stage, cols)
-            _emit(core.carry, _tag(name, "carry"), "full_plane", w, e_off, e_frac * 0.01, nb, nga, ngf, stage + 1, cols)
+            _emit(core.carry, _tag(name, "carry"), IntervalSupport(full_plane=True), w, e_off, e_frac * 0.01, nb, nga, ngf, stage + 1, cols)
         elif isinstance(core, KVCacheCodec):
             hf = core.hot_fraction; hw = max(1, int(round(w * hf)))
             _emit(core.hot, _tag(name, "hot"), "seq_window", hw, e_off, e_frac * hf, nb, nga, ngf, stage, cols)
@@ -2028,7 +2052,7 @@ def to_bilinear_terms(expr: CodecExpr, *, total_width: int | None = None, channe
         else:
             emit_term(BilinearTerm(name or "main", sup, w, tw, core, nb, nga, ngf, None, stage, 0, 0, e_frac))
 
-    _emit(expr, "", "interval", tw, 0, 1.0, (), 0.0, True, 0)
+    _emit(expr, "", IntervalSupport(), tw, 0, 1.0, (), 0.0, True, 0)
     return BilinearTermExpr(expr, tuple(out), tw, tuple(first_order_residuals))
 
 
@@ -2040,7 +2064,7 @@ def term_homomorphic_classes(expr: CodecExpr, monoid_kind: str, *, block_scalar_
         if not mp.is_known or mp.is_matrix_scan: cls = HomomorphismClass.DECODE_ONLY
         elif mp.is_overwrite: cls = HomomorphismClass.EXACT
         elif mp.is_nonlinear_coord:
-            bad = has_rot or t.radix_spec is not None or t.support_kind in ("topk_mask", "low_rank") or (isinstance(t.codec, CodecAtom) and t.codec.kind == AtomKind.RVQ_27B) or (isinstance(t.codec, StreamLutCode) and (t.codec.group_dim > 1 or t.codec.lattice_coset or t.codec.entropy_wrap))
+            bad = has_rot or t.radix_spec is not None or isinstance(t.support, (TopKSupport, LowRankSupport)) or (isinstance(t.codec, CodecAtom) and t.codec.kind == AtomKind.RVQ_27B) or (isinstance(t.codec, StreamLutCode) and (t.codec.group_dim > 1 or t.codec.lattice_coset or t.codec.entropy_wrap))
             cls = HomomorphismClass.DECODE_ONLY if bad else HomomorphismClass.EXACT
         elif (mp.is_affine_scan and (has_rot or t.rank_r > 0) and not block_scalar_gain) or (mp.is_welford and t.gauge_alpha != 0.0 and not t.gauge_folded):
             cls = HomomorphismClass.DECODE_ONLY
@@ -2666,15 +2690,15 @@ def _enumerate_single_stratum_polycodecs(
     fold_bad = bool(tensor_moments is not None and tensor_moments.is_measured and max(tensor_moments.fold_distortion_ratio_raw, tensor_moments.fold_distortion_ratio_rot) > 2.0)
     _g = (lambda ex: _g_unfold(ex, norm_cands[0])) if (has_norm_gauge and fold_bad) else _g_fold
     sfmt = ScaleFmt.BLK64_FP16 if is_link else ScaleFmt.PER_ROW_FP32
-    lut4_i8, lut2_i8 = StreamLutCode(4, 1, 1, "int8", True, scale_fmt=sfmt), StreamLutCode(2, 1, 1, "int8", True, scale_fmt=sfmt)
-    lut2_g64 = StreamLutCode(2, 1, 1, "int8", True, scale_fmt=ScaleFmt.BLK64_FP16)
-    rvq2_4b = StreamLutCode(4, 1, 2, "int8", True, scale_fmt=ScaleFmt.BLK64_FP16)
-    rvq2_2b = StreamLutCode(2, 1, 2, "int8", True, scale_fmt=ScaleFmt.BLK64_FP16)
-    rvq3_2b = StreamLutCode(2, 1, 3, "int8", True, scale_fmt=ScaleFmt.BLK64_FP16)
+    lut4_i8, lut2_i8 = StreamLutCode(4, 1, 1, ExecCodomain.I8, True, scale_fmt=sfmt), StreamLutCode(2, 1, 1, ExecCodomain.I8, True, scale_fmt=sfmt)
+    lut2_g64 = StreamLutCode(2, 1, 1, ExecCodomain.I8, True, scale_fmt=ScaleFmt.BLK64_FP16)
+    rvq2_4b = StreamLutCode(4, 1, 2, ExecCodomain.I8, True, scale_fmt=ScaleFmt.BLK64_FP16)
+    rvq2_2b = StreamLutCode(2, 1, 2, ExecCodomain.I8, True, scale_fmt=ScaleFmt.BLK64_FP16)
+    rvq3_2b = StreamLutCode(2, 1, 3, ExecCodomain.I8, True, scale_fmt=ScaleFmt.BLK64_FP16)
 
     l0_atoms: list[CodecExpr] = [a.with_rounding(rm) if isinstance(a, CodecAtom) else a for a in (ATOM_INT4, ATOM_INT4_ASYM, ATOM_FP4_E2M1, lut4_i8, lut2_i8, ATOM_LUT4_16, rvq2_2b, rvq3_2b, rvq2_4b, ATOM_INT6, ATOM_INT8, ATOM_FP8_E4M3, ATOM_WIRE_BF16)]
     if not is_link and nt >= 256 and kt >= 64:
-        l0_atoms.append(StreamLutCode(4, 64, 1, "int8", False, scale_fmt=ScaleFmt.PER_ROW_FP32))
+        l0_atoms.append(StreamLutCode(4, 64, 1, ExecCodomain.I8, False, scale_fmt=ScaleFmt.PER_ROW_FP32))
     if not is_link:
         l0_atoms.extend(_integer_crt_candidates(arch, kt))
     if not is_link and (nt == 1 or kt == 1) and tensor_moments is not None and tensor_moments.is_measured and (tensor_moments.norm_log2_span_global > 0.0 or tensor_moments.norm_log2_span_blk64 > 0.0):
@@ -3210,7 +3234,7 @@ def _solve_nax_contraction_frontier(
     def packed_minimum(ci, length):
         ts = lower_codec_to_transducer(strata[ci], k, node)
         return sum(math.ceil(m / (st.activation_radix_spec.row_pack if st.activation_radix_spec else 1))
-                   * math.ceil(length * (16 if st.stratum_kind in ("bf16", "fp16") else st.residual_bits) / 8) for st in ts.strata)
+                   * math.ceil(length * (16 if st.stratum_kind in (StratumKind.BF16, StratumKind.FP16) else st.residual_bits) / 8) for st in ts.strata)
 
     def pair_bound(hi, lo, width, compute):
         traffic = scratch[hi, width] + scratch[lo, k-width]
@@ -3365,7 +3389,7 @@ def is_ortho_invariant_op(op: TileOp | None) -> bool:
 def can_absorb_ortho_into_weight(op: TileOp | None) -> bool:
     return isinstance(op, ContractOp)
 
-def lower_to_micro_ir(expr: CodecExpr, *, direction: str = "decode", skip_fwht: bool = False) -> Any:
+def lower_to_micro_ir(expr: CodecExpr, *, direction: Direction = Direction.DECODE, skip_fwht: bool = False) -> Any:
     from .codec_micro_ir import lower_codec_expr
     return lower_codec_expr(expr, direction=direction, skip_fwht=skip_fwht)
 

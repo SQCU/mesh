@@ -8,6 +8,10 @@ Executes pre-solved graphs through ONE ``MTLCommandBuffer`` per step with
 
 from __future__ import annotations
 
+from .codec_types import KernelExecutionMode, ExecCodomain, ExecutionMode
+
+from .codec_algebra import CodecExpr, ATOM_WIRE_BF16
+
 from functools import cached_property
 
 from collections import OrderedDict
@@ -893,8 +897,8 @@ class _DispatchContext:
 
     def edge_binding_for_air_ty(self, name: str, air_ty: str) -> _BufBinding:
         edge = self.solved.edges.get(name)
-        if air_ty == "float" and edge is not None and str(edge.state.exec_codomain).lower() not in ("f32", "fp32") and name in self.seam_src:
-            if (se := self.solved.edges.get(self.seam_src[name])) is not None and str(se.state.exec_codomain).lower() in ("f32", "fp32"):
+        if air_ty == "float" and edge is not None and edge.state.exec_codomain != ExecCodomain.F32 and name in self.seam_src:
+            if (se := self.solved.edges.get(self.seam_src[name])) is not None and se.state.exec_codomain == ExecCodomain.F32:
                 return self.edge_binding(self.seam_src[name])
         return self.edge_binding(name)
 
@@ -962,7 +966,7 @@ class _DispatchContext:
                 soff, slen = w_smap[wk]
                 b, in_c = _BufBinding(w_edge_b.buf, w_edge_b.offset + soff, max(16, slen)), max(in_c, 2)
             elif ak == "buf_r" and anm.startswith("w_") and (
-                anm.endswith("perm_indices") or (op.plan is not None and op.plan.exec_mode == "per_stratum_nax")
+                anm.endswith("perm_indices") or (op.plan is not None and op.plan.exec_mode == ExecutionMode.PER_STRATUM_NAX)
             ):
                 raise ValueError(f"Op {op.op_id!r} is missing packed weight stream {anm!r}")
             elif ak == "buf_r" and (sb_m := dict(op_ad.get("act_sideband_edges") or ())) and (sb_e := next((sb_m[k] for k in (anm, anm.removeprefix("act_"), anm.removeprefix("A_"), anm.removeprefix("a_")) if k in sb_m), None)) is not None:
@@ -1239,7 +1243,7 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
                 continue
             if op.op_id in fused_ids and op.tile_program is not None:
                 xid = prod_to_xfer.get(op.op_id, "")
-                pub_wc = str(solved.solver_ledger.get("publish_wire_codec", op.op_id) or (solved.solver_ledger.get("wire_codec", xid) if xid else "") or "bf16").strip().lower()
+                pub_wc = solved.solver_ledger.get("publish_wire_codec", op.op_id) or (solved.solver_ledger.get("wire_codec", xid) if xid else None) or ATOM_WIRE_BF16
                 pub_sax = str(solved.solver_ledger.get("publish_strip_axis", op.op_id) or "row").strip().lower()
                 op = replace(op, tile_program=replace(op.tile_program, metadata=tuple((k, v) for k, v in op.tile_program.metadata if k not in ("direct_ring_publish", "publish_wire_codec", "publish_strip_axis")) + (("direct_ring_publish", True), ("publish_wire_codec", pub_wc), ("publish_strip_axis", pub_sax))))
             comp_ops.append(op)
@@ -1249,13 +1253,12 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
         merged, final_ops = list[tuple[str, LoweredDispatchArtifact]](), list[SolvedTileOp]()
         for op in solved.ops:
             if is_transfer_solved_op(op):
-                from .codec_algebra import codec_expr_tag
                 ck, mk, cexpr, edge = extract_transfer_spec(op, solved, rank=self.rank, world_size=self.world_size)
                 plan = op.plan or (op.tile_program.selected_plan if op.tile_program is not None else None)
                 if plan is None:
                     raise ValueError(f"Transfer op {op.op_id!r} missing solved ParetoTilePlan; refusing synthetic fallback")
                 frontier = op.tile_program.pareto_frontier if (op.tile_program is not None and op.tile_program.pareto_frontier) else (plan,)
-                merged.append((op.op_id, LoweredDispatchArtifact(op.lowering_isa, plan, node.sku_id, float(op.est_us), 1, (f"metal_transfer_{ck}",), (), frontier=frontier, metadata=(("op_kind", op.op_kind), ("collective_kind", ck), ("monoid_kind", mk), ("wire_codec", str(solved.solver_ledger.get("wire_codec", op.op_id) or codec_expr_tag(cexpr))), ("world_size", self.world_size), ("edge_id", edge.edge_id)))))
+                merged.append((op.op_id, LoweredDispatchArtifact(op.lowering_isa, plan, node.sku_id, float(op.est_us), 1, (f"metal_transfer_{ck}",), (), frontier=frontier, metadata=(("op_kind", op.op_kind), ("collective_kind", ck), ("monoid_kind", mk), ("wire_codec", solved.solver_ledger.get("wire_codec", op.op_id) or cexpr), ("world_size", self.world_size), ("edge_id", edge.edge_id)))))
                 final_ops.append(op if op.plan is not None else replace(op, plan=plan))
             else:
                 merged.append((op.op_id, by_id[op.op_id]))
@@ -1303,7 +1306,7 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
             # A permutation seam reads indices from the packed edge. Only a
             # reader of the same payload can require its canonical layout.
             stream_contract = (dict(op.attrs).get("permutation_weight_edge") == weight
-                               or op.plan and op.plan.exec_mode == "per_stratum_nax")
+                               or op.plan and op.plan.exec_mode == ExecutionMode.PER_STRATUM_NAX)
             whole_weight_reads.update(edge for edge in op.in_edges if edge != weight or not stream_contract)
             if weight and stream_contract:
                 streams = dict(artifact.metadata).get("packed_weight_streams", ())
@@ -1522,7 +1525,7 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
             can_bound_mtl3_mega = bool(kplan is not None and kplan.domain_binding_recipe != "none" and kplan.domain_binding_ids)
             if requested is ExecutionTransport.PERSISTENT_MEGAKERNEL and (mtl_ver >= 4 or can_bound_mtl3_mega):
                 live_ops = tuple(op for op in self.solved_tile_graph.ops if op.op_id not in self._execution_schedule.absorbed_ops)
-                if kplan is not None and kplan.execution_mode in ("single_domain", "die_partitioned", "multi_dispatch_domain"):
+                if kplan is not None and kplan.execution_mode in (KernelExecutionMode.SINGLE_DOMAIN, KernelExecutionMode.DIE_PARTITIONED, KernelExecutionMode.MULTI_DISPATCH_DOMAIN):
                     from .solver_dispatch import _emit_with_split_stage
                     tile_by_op = {oid: (bm, bn, bk) for oid, bm, bn, bk in kplan.op_tile_shapes}
                     mega_dispatches: list[_MetalKernelDispatch] = []
@@ -2152,7 +2155,7 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
 
     def _emit_aot_crossing(
         self, session: Any, crossing: Any, *, op_id: str, isa: LoweringISA, role_tag: str, dtype_str: str,
-        monoid_kind: str, wire_codec: str, tx_buf: MetalBuffer, tx_off: int, dst_buf: MetalBuffer, dst_off: int,
+        monoid_kind: str, wire_codec: CodecExpr, tx_buf: MetalBuffer, tx_off: int, dst_buf: MetalBuffer, dst_off: int,
         local_cached: bool, sharded_tx: bool, chain_pub: bool, emit_kick: bool, emit_await: bool, await_grid_x: int,
         local_in_buf: MetalBuffer | None = None, local_in_off: int = 0, out_basis: str = "id",
         out_scale_buf: MetalBuffer | None = None, out_scale_off: int = 0,
@@ -2245,7 +2248,7 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
         tx_vec_len = int(op_attrs.get("carrier_vec_len", 0) or 0)
         cexec, raw_wc = discharge_transfer_receipt(receipt, op.op_id, world_size=self.world_size)
         dtype_str = "fp32" if edge_torch_dtype(op.in_state) == torch.float32 else "bf16"
-        elem_b = 4 if dtype_str == "fp32" else 2
+        elem_b = edge_torch_dtype(op.in_state).itemsize
         cexec, active_ranks = apply_discharged_transfer_plans(
             cexec, rank=self.rank, world_size=self.world_size,
             total_rows=max(1, int(getattr(edge, "num_rows", 1) or 1)),
@@ -2262,9 +2265,9 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
             or (dx_tr if isinstance(dx_tr, str) else "")
             or ""
         ).strip().lower()
-        dx_wc = str(getattr(dx_tr, "wire_codec", "") or "").strip().lower()
+        dx_wc = getattr(dx_tr, "wire_codec", None)
         dx_force_staged = dx_mode in ("staged", "ring_staged", "staged_publish", "unfused")
-        wire_codec = str(dx_wc or raw_wc or "bf16").strip().lower()
+        wire_codec = dx_wc or raw_wc or ATOM_WIRE_BF16
         if not getattr(cexec, "stages", ()):
             raise RuntimeError(f"CollectiveExecutionPlan for {op.op_id!r} has 0 stages")
         session = self._ensure_direct_ring_session()
@@ -2277,7 +2280,7 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
             sc_nm = op.out_edges[1] if len(op.out_edges) >= 2 else f"{op.out_edges[0]}__row_scale"
             out_sc_b = ctx.edge_binding(sc_nm)
         from .abi_schema import is_compressed_wire_codec
-        def _fwht_exit(wc_s: str, allow: bool) -> tuple[bool, str, bool]:
+        def _fwht_exit(wc_s: CodecExpr, allow: bool) -> tuple[bool, str, bool]:
             is_c = is_compressed_wire_codec(wc_s)
             fi8 = bool(allow and out_is_fwht64_i8 and is_c and out_sc_b is not None)
             fbf = bool(allow and out_is_fwht64_bf16 and is_c)
@@ -2298,8 +2301,8 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
             for st_i, st in enumerate(cexec.stages):
                 st_id, sh_bytes = f"{op.op_id}__s{st.stage_idx}_{st.role}", max(elem_b, int(st.shard_bytes))
                 rx_off_b, tx_off_b = int(st.row_offset) * row_bytes, int(st.tx_row_offset) * row_bytes
-                st_wc = str(dx_wc or getattr(st, "wire_codec", None) or wire_codec or "bf16").strip().lower()
-                st_eff = replace(st, wire_codec=st_wc) if (dx_wc and str(getattr(st, "wire_codec", "") or "").strip().lower() != st_wc) else st
+                st_wc = dx_wc or st.wire_codec or wire_codec
+                st_eff = replace(st, wire_codec=st_wc) if (dx_wc and st.wire_codec != st_wc) else st
                 use_f0 = bool(st_i == 0 and getattr(st_eff, "producer_fused", False) and fused0_id is not None and fused0_id in op_pos and tx_off_b == 0 and sh_bytes == in_b.nbytes)
                 if use_f0 and fused0_id is not None:
                     p_idx0, p_op0 = op_pos[fused0_id]
@@ -2386,8 +2389,8 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
             gx, gy, patch_info = int(dispatches[p_idx].grid[0]), 1, (p_idx, p_op, True)
         else:
             fused_id, gx, gy = None, max(1, int(st0.shard_pages)), 1
-        st0_wc, chain_pub = str(dx_wc or getattr(st0, "wire_codec", None) or wire_codec or "bf16").strip().lower(), op.op_id in self._chain_pub_ops
-        st0_eff = replace(st0, wire_codec=st0_wc) if (dx_wc and str(getattr(st0, "wire_codec", "") or "").strip().lower() != st0_wc) else st0
+        st0_wc, chain_pub = dx_wc or st0.wire_codec or wire_codec, op.op_id in self._chain_pub_ops
+        st0_eff = replace(st0, wire_codec=st0_wc) if (dx_wc and st0.wire_codec != st0_wc) else st0
         crossing = session.register_crossing(op_id=op.op_id, stage_plan=st0_eff, fused_producer_op_id=fused_id, total_elems=total_elems, dtype_str=dtype_str, monoid_kind=mk, grid_x=gx, grid_y=gy, in_bytes=in_b.nbytes, out_bytes=reg_out_bytes, participants=cexec.participants)
         if patch_info is not None:
             self._patch_producer_publish(dispatches, patch_info[0], patch_info[1], ctx, session, crossing, is_chained=patch_info[2])

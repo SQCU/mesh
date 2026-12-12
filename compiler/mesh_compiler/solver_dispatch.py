@@ -3,6 +3,10 @@
 
 from __future__ import annotations
 
+from .codec_types import ExecCodomain, ExecutionMode
+
+from .codec_algebra import ATOM_WIRE_BF16
+
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 import inspect
@@ -83,7 +87,7 @@ class LoweredDispatchArtifact:
 
 EmitterFn = Callable[[TileMonoidProgram, ParetoTilePlan, NodeArch], LoweredDispatchArtifact]
 _NAX_ATOM_STR = {TensorAtom.BF16: "bf16", TensorAtom.INT8_SYM: "i8", TensorAtom.INT4_SYM: "i4"}
-_ACT_CODOMAIN_STR = {TensorAtom.FP8_E4M3: "fp8", TensorAtom.INT8_SYM: "i8", TensorAtom.NVFP4_E2M1: "nvfp4"}
+
 _COPROCESSOR_TABLE: dict[LoweringISA, tuple[str, str, str, dict[str, tuple[str, str, str]]]] = {
     LoweringISA.APPLE_ANE: ("apple_ane", "libmesh-as4-ane.dylib", "create_symbol", {"i4": ("mesh_as4_ane_create_w4a8", "mesh_as4_ane_exec_w8a8", "w4a8"), "i8": ("mesh_as4_ane_create_w8a8", "mesh_as4_ane_exec_w8a8", "w8a8"), "bf16": ("mesh_as4_ane_create_fp16", "mesh_as4_ane_exec_fp16", "fp16")}),
     LoweringISA.APPLE_SME2: ("apple_sme2", "libmesh-sme2.dylib", "pack_symbol", {"i4": ("mesh_sme2_pack_w_i4", "mesh_sme2_gemm_i8_bf16", "i4_bf16"), "i8": ("mesh_sme2_pack_w_i8", "mesh_sme2_gemm_i8_bf16", "i8_bf16"), "bf16": ("mesh_sme2_pack_w_bf16", "mesh_sme2_gemm_bf16", "bf16")}),
@@ -154,7 +158,7 @@ def _emit_apple_nax_contract(prog: TileMonoidProgram, plan: ParetoTilePlan, node
     sp_n_stride = int(meta.get("sparse_n_stride", int(prog.n))) if is_sparse_moe else None
     bm, bn, nsg, splits = int(plan.bm), int(plan.bn), int(plan.num_subgroups), max(1, int(plan.split_factor))
     sram_b, pub_mode = int(node.primary_cu.usable_sram_bytes), bool(meta.get("direct_ring_publish", False))
-    pwc, ep_spec = str(meta.get("publish_wire_codec", "bf16") or "bf16").strip().lower(), _extract_epilogue_spec(prog)
+    pwc, ep_spec = meta.get("publish_wire_codec") or ATOM_WIRE_BF16, _extract_epilogue_spec(prog)
     p_sax = str(meta.get("publish_strip_axis", "row") or "row").strip().lower()
     sfx, smb = _ep_suffix(ep_spec, pub_mode), int(getattr(plan, "skip_mask_block", 0))
     sp_kw: dict[str, Any] = {"sparse_tiles": is_sparse_moe, "sparse_gather_a": False, "sparse_n_stride": sp_n_stride, "publish_strip_axis": p_sax}
@@ -185,7 +189,7 @@ def _emit_apple_nax_contract(prog: TileMonoidProgram, plan: ParetoTilePlan, node
     lsfx = ("_" + "_".join(lay_tag_parts)) if lay_tag_parts else ""
     tsfx = f"_t{int(ta)}{int(tb)}" if (ta or not tb) else ""
     tsfx = f"{tsfx}{lsfx}"
-    skip_fwht, exec_cd = bool(meta.get("skip_fwht", False)), str(plan.exec_codomain).strip().lower()
+    skip_fwht, exec_cd = bool(meta.get("skip_fwht", False)), plan.exec_codomain
     coh_out = bool(meta.get("coherent_out", False))
     coh_out_vol = bool(meta.get("coherent_out_volatile", True))
     sk_sfx = f"_sk{splits}" if splits > 1 else ""
@@ -209,7 +213,7 @@ def _emit_apple_nax_contract(prog: TileMonoidProgram, plan: ParetoTilePlan, node
         trav_kw["quotient_m_extents"] = tuple(int(e) for e in meta_d["quotient_m_extents"])
     if meta_d.get("quotient_n_extents"):
         trav_kw["quotient_n_extents"] = tuple(int(e) for e in meta_d["quotient_n_extents"])
-    if plan.exec_mode == "per_stratum_nax":
+    if plan.exec_mode == ExecutionMode.PER_STRATUM_NAX:
         spec = mb.emit_nax_composed_gemm(
             f"air_nax_strata_{prog.name}_{bm}x{bn}_sg{nsg}{sk_sfx}{sfx}",
             K=int(prog.k), N=int(prog.n), BM=bm, BN=bn, M_exact=int(prog.m),
@@ -219,12 +223,12 @@ def _emit_apple_nax_contract(prog: TileMonoidProgram, plan: ParetoTilePlan, node
             split_k=splits, **lay_kw, **trav_kw,
         )
         extra_md = (("dyn_args", tuple(spec.dyn_args)), ("packed_weight_streams", spec.packed_weight_streams)) + extra_md
-    elif (not is_sparse_moe) and str(plan.exec_mode) == "codebook_space" and cb_s > 0:
+    elif (not is_sparse_moe) and plan.exec_mode == ExecutionMode.CODEBOOK_SPACE and cb_s > 0:
         if splits > 1:
             raise ValueError(f"APPLE_NAX codebook_space does not support split_factor={splits}")
         spec = mb.emit_nax_composed_gemm(f"air_nax_cb{cb_s}g{cb_g}_{prog.name}_{bm}x{bn}_sg{nsg}{f'_sm{smb}' if smb > 0 else ''}{sfx}", K=int(prog.k), N=int(prog.n), BM=bm, BN=bn, nsg=nsg, M_exact=int(prog.m), skip_mask_block=smb, epilogue_spec=ep_spec, plan=plan, sram_budget_bytes=sram_b, codebook_cfg=(cb_s, cb_g), coherent_out=coh_out, coherent_out_volatile=coh_out_vol, **trav_kw)
         extra_md = (("dyn_args", tuple(spec.dyn_args)), ("fast_mma_image", f"codebook_space:S={cb_s}:G={cb_g}")) + extra_md
-    elif (not is_sparse_moe) and tspec.ozaki_spec is not None and exec_cd in ("i8", "int8", "mpp_i8"):
+    elif (not is_sparse_moe) and tspec.ozaki_spec is not None and exec_cd == ExecCodomain.I8:
         oz = tspec.ozaki_spec
         spec = mb.emit_nax_composed_gemm(
             f"air_nax_oz3_p{oz.phase_bits}_m{len(oz.moduli)}_{'u' if oz.unsigned_intra_block else 's'}_{prog.name}_{bm}x{bn}_sg{nsg}{sk_sfx}{sfx}",
@@ -234,7 +238,7 @@ def _emit_apple_nax_contract(prog: TileMonoidProgram, plan: ParetoTilePlan, node
             coherent_out=coh_out, coherent_out_volatile=coh_out_vol, split_k=splits, **trav_kw,
         )
         extra_md = (("dyn_args", tuple(spec.dyn_args)), ("fast_mma_image", f"ozaki3:p{oz.phase_bits}:m{len(oz.moduli)}")) + extra_md
-    elif exec_cd in ("i8", "int8", "mpp_i8") and "i8" in tspec.legal_codomains:
+    elif exec_cd == ExecCodomain.I8 and ExecCodomain.I8 in tspec.legal_codomains:
         k_hi, mr = int(tspec.k_hi), tspec.radix_spec
         is_direct_hw = (mr is not None) or tspec.direct_hw_i8 or tspec.direct_hw_i4
         lo_base_idx = len(tspec.hi_strata)
@@ -264,7 +268,7 @@ def _emit_apple_nax_contract(prog: TileMonoidProgram, plan: ParetoTilePlan, node
             atom_a="i8", atom_b=("i4" if tspec.direct_hw_i4 else "i8"),
             strata=nax_st, k_hi=k_hi, nsg=nsg,
             bk_step=(None if is_direct_hw else int(plan.bk)),
-            pack_mode=(mr.pack_mode if mr is not None else "1x1"),
+            pack_mode=(mr.packing if mr is not None else (1, 1)),
             base_a=(mr.base_a if mr is not None else 1),
             base_w=(mr.base_w if mr is not None else 64),
             K_win=(mr.proven_k_window() if mr is not None else None),
@@ -290,7 +294,7 @@ def _emit_apple_nax_contract(prog: TileMonoidProgram, plan: ParetoTilePlan, node
         if is_sparse_moe or coh_out or splits > 1:
             extra_md = (("dyn_args", tuple(spec.dyn_args)),) + extra_md
     else:
-        if tspec.ozaki_spec is not None or tspec.radix_spec is not None or "bf16" not in tspec.legal_codomains:
+        if tspec.ozaki_spec is not None or tspec.radix_spec is not None or ExecCodomain.BF16 not in tspec.legal_codomains:
             raise ValueError(f"APPLE_NAX({prog.name!r}): illegal exec_codomain={exec_cd!r} for codec {eff_wc.label()!r} (legal={tspec.legal_codomains!r}); BF16 fallback forbidden")
         nax_st = (
             tuple((s.k_start, s.k_len, s.micro, s.stream_prefix or f"w_s{si}_") for si, s in enumerate(tspec.strata))
@@ -474,7 +478,7 @@ def _emit_apple_coprocessor(isa: LoweringISA, prog: TileMonoidProgram, plan: Par
     a_atom, b_atom = prog.inputs[0].primary_atom, prog.inputs[1].primary_atom
     if prog.weight_codec is not None:
         ts = lower_codec_to_transducer(prog.weight_codec, int(prog.k), node, skip_fwht=bool(dict(prog.metadata).get("skip_fwht", False)))
-        key = "i4" if ts.direct_hw_i4 else "i8" if plan.exec_codomain == "i8" else "bf16"
+        key = "i4" if ts.direct_hw_i4 else "i8" if plan.exec_codomain == ExecCodomain.I8 else "bf16"
     else:
         key = "i4" if b_atom is TensorAtom.INT4_SYM else "bf16"
     engine, aot_lib, aux_key, sym_table = _COPROCESSOR_TABLE[isa]
@@ -493,11 +497,10 @@ def _emit_sm120_tc(prog: TileMonoidProgram, plan: ParetoTilePlan, node: NodeArch
     from .tile_monoid_ir import reject_dense_int8_materialization
     reject_dense_int8_materialization(prog)
     meta = dict(prog.metadata)
-    act_cd_ov = str(meta.get("act_codomain", "")).strip().lower()
-    act_cd = act_cd_ov or (_ACT_CODOMAIN_STR.get(prog.inputs[0].primary_atom, "bf16") if prog.inputs else "bf16")
-    skip_fwht, exec_cd = bool(meta.get("skip_fwht", False)), str(plan.exec_codomain).strip().lower()
-    is_fp8 = prog.weight_codec is None and exec_cd in ("fp8", "fp8_e4m3", "mxfp8")
-    is_nvfp4 = prog.weight_codec is None and exec_cd in ("fp4", "nvfp4", "nvfp4_e2m1")
+    act_cd = meta.get("act_codomain")
+    skip_fwht, exec_cd = bool(meta.get("skip_fwht", False)), plan.exec_codomain
+    is_fp8 = prog.weight_codec is None and exec_cd == ExecCodomain.FP8
+    is_nvfp4 = prog.weight_codec is None and exec_cd == ExecCodomain.FP4
     b, m, n, k, splits = max(1, int(prog.batch)), max(1, int(prog.m)), max(1, int(prog.n)), max(1, int(prog.k)), max(1, int(plan.split_factor))
     cdiv = lambda a, d: (int(a) + int(d) - 1) // max(1, int(d))
     srcs: Sequence[Any]

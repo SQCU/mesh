@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from .codec_types import ScaleGranularity, Direction, ExecCodomain
+
 import hashlib
 import math
 import threading
@@ -329,9 +331,9 @@ def _step_params(prog: TileMonoidProgram) -> tuple[MapCoordNode | None, dict[str
     return nd, (dict(nd.params) if nd is not None else {})
 
 
-def _emit_blk64_quant_store(quant_mode: str, *, cols_var: str, need_sc_idx: bool = True) -> list[str]:
+def _emit_blk64_quant_store(quant_mode: ExecCodomain, *, cols_var: str, need_sc_idx: bool = True) -> list[str]:
     """Emit shared block-64 INT8 or OCP MXFP8 (block-32 UE8M0) quantization + tail scale write."""
-    if quant_mode == "fp8":
+    if quant_mode == ExecCodomain.FP8:
         return [
             "        float m32 = fmaxf(fabsf(v0), fabsf(v1)); m32 = fmaxf(m32, __shfl_xor_sync(0xFFFFFFFFU, m32, 8)); m32 = fmaxf(m32, __shfl_xor_sync(0xFFFFFFFFU, m32, 4)); m32 = fmaxf(m32, __shfl_xor_sync(0xFFFFFFFFU, m32, 2)); m32 = fmaxf(m32, __shfl_xor_sync(0xFFFFFFFFU, m32, 1));",
             "        const uint32_t sc_u = __float_as_uint(fmaxf(m32 * (1.0f / 448.0f), 1.17549435e-38f));",
@@ -870,30 +872,25 @@ def _emit_indirect_ragged_ep_kernel(
     )
 
 
-def _norm_repr_codomain(raw: str) -> str:
-    k = str(raw).strip().lower()
-    return "f32" if k in ("f32", "fp32", "float32") else ("i8" if k in ("i8", "int8", "mpp_i8", "had_int8") else ("fp8" if k in ("fp8", "fp8_e4m3", "mxfp8", "had_fp8") else ("nvfp4" if k in ("nvfp4", "fp4", "fp4_e2m1", "nvfp4_e2m1", "had_fp4", "had_nvfp4") else "bf16")))
-
-
 def _resolve_row_output_repr(
     prog: TileMonoidProgram, ep_ops: tuple[EpilogueOp, ...], *, out_atom: TensorAtom, emitter: str,
-) -> tuple[str, tuple[int, int], int, int, bool, str]:
+) -> tuple[ScaleGranularity, tuple[int, int], int, int, bool, ExecCodomain | None]:
     """Parse explicit output representation metadata (scale_mode, radix_pack, q_a_max, outlier_split_k, fwht64, quant_mode)."""
     del emitter
     meta = dict(prog.metadata)
-    scale_mode = str(meta.get("scale_mode", "") or "").strip().lower()
+    scale_mode = meta.get("scale_mode", ScaleGranularity.NONE)
     raw_rp = meta.get("radix_pack", (1, 1))
     ra, ba = (int(raw_rp[0]), int(raw_rp[1])) if (isinstance(raw_rp, (tuple, list)) and len(raw_rp) == 2) else (1, 1)
     qa = max(1, min(127, int(meta.get("q_a_max", 127) or 127)))
     k_hi = max(0, int(meta.get("outlier_split_k", 0) or 0))
     has_fwht = any(op.kind in ("fwht64", "ifwht64") for op in ep_ops)
     quant_mode = (
-        "i8" if (any(op.kind == "quant_i8" for op in ep_ops) or out_atom is TensorAtom.INT8_SYM or ra > 1 or qa < 127 or k_hi > 0 or scale_mode == "per_row")
-        else ("fp8" if (any(op.kind == "quant_fp8" for op in ep_ops) or out_atom is TensorAtom.FP8_E4M3)
-        else ("nvfp4" if (any(op.kind == "quant_fp4" for op in ep_ops) or out_atom is TensorAtom.NVFP4_E2M1) else "none"))
+        ExecCodomain.I8 if (any(op.kind == "quant_i8" for op in ep_ops) or out_atom is TensorAtom.INT8_SYM or ra > 1 or qa < 127 or k_hi > 0 or scale_mode == ScaleGranularity.PER_ROW)
+        else (ExecCodomain.FP8 if (any(op.kind == "quant_fp8" for op in ep_ops) or out_atom is TensorAtom.FP8_E4M3)
+        else (ExecCodomain.FP4 if (any(op.kind == "quant_fp4" for op in ep_ops) or out_atom is TensorAtom.NVFP4_E2M1) else None))
     )
-    if (ra > 1 or k_hi > 0) and scale_mode != "per_row":
-        scale_mode = "per_row"
+    if (ra > 1 or k_hi > 0) and scale_mode != ScaleGranularity.PER_ROW:
+        scale_mode = ScaleGranularity.PER_ROW
     return scale_mode, (ra, ba), qa, k_hi, has_fwht, quant_mode
 
 
@@ -909,8 +906,8 @@ def _emit_row_transform_kernel(
     in_params: Sequence[tuple[str, str, str]] | None = None,
     in_ptr_bindings: Sequence[tuple[str, str, str]] | None = None,
     dim_param: str = "cols",
-    src_cod: str | None = None,
-    dst_cod: str | None = None,
+    src_cod: ExecCodomain | None = None,
+    dst_cod: ExecCodomain | None = None,
     eval_val_expr: Callable[[str, str], str] | None = None,
     is_rms: bool = False,
     rms_x_expr: Callable[[str, str], str] | None = None,
@@ -926,33 +923,26 @@ def _emit_row_transform_kernel(
     n_warps = _plan_num_warps(plan)
     meta, (_, st_pd) = dict(prog.metadata), _step_params(prog)
     rows_total = max(1, int(prog.batch * prog.m))
-    ty_map = {"f32": "float", "bf16": "uint16_t", "i8": "int8_t", "fp8": "uint8_t", "nvfp4": "uint8_t"}
+    ty_map = {ExecCodomain.F32: "float", ExecCodomain.BF16: "uint16_t", ExecCodomain.I8: "int8_t", ExecCodomain.FP8: "uint8_t", ExecCodomain.FP4: "uint8_t"}
     is_rc = in_params is None
     src_basis = str(meta.get("src_basis", st_pd.get("src_basis", "identity"))).strip().lower()
     dst_basis = str(meta.get("dst_basis", st_pd.get("dst_basis", "identity"))).strip().lower()
-    eff_src_cod = _norm_repr_codomain(src_cod if src_cod is not None else meta.get("src_codomain", st_pd.get("src_codomain", "bf16")))
+    eff_src_cod = src_cod or meta.get("src_codomain", st_pd.get("src_codomain", ExecCodomain.BF16))
     out_atom = prog.epilogue.out_type.primary_atom if prog.epilogue.out_type else (prog.inputs[0].primary_atom if prog.inputs else TensorAtom.BF16)
-    default_dst = _norm_repr_codomain(meta.get("dst_codomain", st_pd.get("dst_codomain", "bf16"))) if is_rc else ("i8" if out_atom is TensorAtom.INT8_SYM else ("fp8" if out_atom is TensorAtom.FP8_E4M3 else ("nvfp4" if out_atom is TensorAtom.NVFP4_E2M1 else ("bf16" if _atom_is_bf16(out_atom) else "f32"))))
-    eff_dst_cod = _norm_repr_codomain(dst_cod) if dst_cod is not None else default_dst
+    default_dst = meta.get("dst_codomain", st_pd.get("dst_codomain", ExecCodomain.BF16)) if is_rc else (ExecCodomain.I8 if out_atom is TensorAtom.INT8_SYM else (ExecCodomain.FP8 if out_atom is TensorAtom.FP8_E4M3 else (ExecCodomain.FP4 if out_atom is TensorAtom.NVFP4_E2M1 else (ExecCodomain.BF16 if _atom_is_bf16(out_atom) else ExecCodomain.F32))))
+    eff_dst_cod = dst_cod or default_dst
     scale_mode, (ra, ba), q_a_max, k_hi, ep_fwht, quant_mode = _resolve_row_output_repr(
-        prog, ep_ops, out_atom=(TensorAtom.INT8_SYM if eff_dst_cod == "i8" else (TensorAtom.FP8_E4M3 if eff_dst_cod == "fp8" else (TensorAtom.NVFP4_E2M1 if eff_dst_cod == "nvfp4" else out_atom))),
+        prog, ep_ops, out_atom=(TensorAtom.INT8_SYM if eff_dst_cod == ExecCodomain.I8 else (TensorAtom.FP8_E4M3 if eff_dst_cod == ExecCodomain.FP8 else (TensorAtom.NVFP4_E2M1 if eff_dst_cod == ExecCodomain.FP4 else out_atom))),
         emitter="_emit_row_transform_kernel",
     )
-    if not is_rc:
-        if quant_mode in ("i8", "fp8", "nvfp4"):
-            eff_dst_cod = quant_mode
+    if not is_rc and quant_mode is not None:
+        eff_dst_cod = quant_mode
     has_fwht = bool(ep_fwht or (is_rc and (bool(meta.get("emit_fwht64", False)) or ((src_basis != dst_basis) and ("fwht" in src_basis or "fwht" in dst_basis)))))
     scalar_eps = tuple(op for op in ep_ops if op.kind not in ("fwht64", "ifwht64", "quant_i8", "quant_fp8", "quant_fp4"))
     rad_mask = int(meta.get("rad_sign_mask", st_pd.get("rad_sign_mask", resolve_canonical_epilogue(prog).rad_sign_mask)) or resolve_canonical_epilogue(prog).rad_sign_mask) & ((1 << 64) - 1)
-    src_scale_mode = str(meta.get("src_scale_mode", st_pd.get("src_scale_mode", "")) or "").strip().lower() if is_rc else ""
-    src_pr_i8 = is_rc and eff_src_cod == "i8" and src_scale_mode == "per_row"
+    src_scale_mode = meta.get("src_scale_mode", st_pd.get("src_scale_mode", ScaleGranularity.NONE)) if is_rc else ScaleGranularity.NONE
+    src_pr_i8 = is_rc and eff_src_cod == ExecCodomain.I8 and src_scale_mode == ScaleGranularity.PER_ROW
     oz_layout = meta.get("ozaki_layout")
-    out_mode = (
-        "ozaki_crt" if (eff_dst_cod == "i8" and oz_layout is not None)
-        else ("per_row_i8" if (eff_dst_cod == "i8" and scale_mode == "per_row")
-        else ("blk64" if eff_dst_cod in ("i8", "fp8")
-        else ("nvfp4" if eff_dst_cod == "nvfp4" else "dense")))
-    )
     eff_features = list(features) if features else [f"repr_convert:{src_basis}_{eff_src_cod}_to_{dst_basis}_{eff_dst_cod}"]
     al = tail_scale_offset_bytes(1, elem_bytes=1, align=TAIL_SCALE_ALIGN_BYTES)
     if is_rc:
@@ -968,15 +958,15 @@ def _emit_row_transform_kernel(
         nv4_off_e = emit_tail_scale_offset_c_expr(f"((static_cast<int64_t>(rows) * {dim_param}) >> 1)", elem_bytes=1, align=al)
         if src_pr_i8:
             eff_eval: Callable[[str, str], str] = lambda ro, c: f"(static_cast<float>(X[{ro} + {c}]) * SX_IN[row])"
-        elif eff_src_cod == "i8":
+        elif eff_src_cod == ExecCodomain.I8:
             eff_eval = lambda ro, c: f"(static_cast<float>(X[{ro} + {c}]) * reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(X) + ({sc_off_e}))[({ro} + {c}) >> 6])"
-        elif eff_src_cod == "fp8":
+        elif eff_src_cod == ExecCodomain.FP8:
             eff_eval = lambda ro, c: f"(fp8_e4m3_to_f32(X[{ro} + {c}]) * __uint_as_float(static_cast<uint32_t>((reinterpret_cast<const uint8_t*>(X) + ({sc_off_e}))[({ro} + {c}) >> 5]) << 23U))"
-        elif eff_src_cod == "nvfp4":
+        elif eff_src_cod == ExecCodomain.FP4:
             eff_eval = lambda ro, c: f"(fp4_e2m1_to_f32((X[({ro} + {c}) >> 1] >> ((({ro} + {c}) & 1) << 2)) & 0x0FU) * ue4m3_to_f32_u((reinterpret_cast<const uint8_t*>(X) + ({nv4_off_e}))[({ro} + {c}) >> 4]))"
         else:
-            eff_eval = lambda ro, c: _load_expr(f"X[{ro} + {c}]", eff_src_cod == "bf16")
-        eff_in_bf16 = eff_src_cod == "bf16"
+            eff_eval = lambda ro, c: _load_expr(f"X[{ro} + {c}]", eff_src_cod == ExecCodomain.BF16)
+        eff_in_bf16 = eff_src_cod == ExecCodomain.BF16
     else:
         assert in_params is not None and in_ptr_bindings is not None
         eff_in_params = list(in_params)
@@ -1005,7 +995,7 @@ def _emit_row_transform_kernel(
     rad_flip_pre = rad_flip if (rad_flip and not is_inv_fwht) else ""
     rad_flip_post = rad_flip if (rad_flip and is_inv_fwht) else ""
 
-    if out_mode == "ozaki_crt":
+    if eff_dst_cod == ExecCodomain.I8 and oz_layout is not None:
         from .ozaki_cyclotomic import build_ozaki_modulus_plans
         oz_mods, oz_p = oz_layout.moduli, oz_layout.phase_bits
         c_p, cols_eff, eff_bk = oz_layout.channels, oz_layout.width, oz_layout.block
@@ -1105,7 +1095,7 @@ def _emit_row_transform_kernel(
             launch_grid=(rows_total, 1, 1), ptr_bindings=pbinds_oz,
         )
 
-    if out_mode == "per_row_i8":
+    if eff_dst_cod == ExecCodomain.I8 and scale_mode == ScaleGranularity.PER_ROW:
         is_tern = q_a_max == 1
         use_rms_q = (not is_tern) and (2 <= q_a_max <= 15)
         rms_alpha = 2.4 if q_a_max <= 3 else (2.9 if q_a_max <= 5 else (3.1 if q_a_max <= 7 else 3.5))
@@ -1254,8 +1244,8 @@ def _emit_row_transform_kernel(
 
     # Single-pass block-64 / NVFP4 / dense row transform (for repr_convert, rms_norm forward, and row-mode pointwise)
     grid_y_blk = is_rc if use_grid_y_blk_stride is None else bool(use_grid_y_blk_stride)
-    o_bf16 = eff_dst_cod == "bf16"
-    src_q, dst_q, src_nv4, dst_nv4 = (is_rc and eff_src_cod in ("i8", "fp8")), (out_mode == "blk64"), (is_rc and eff_src_cod == "nvfp4"), (out_mode == "nvfp4")
+    o_bf16 = eff_dst_cod == ExecCodomain.BF16
+    src_q, dst_q, src_nv4, dst_nv4 = (is_rc and eff_src_cod in (ExecCodomain.I8, ExecCodomain.FP8)), (eff_dst_cod in (ExecCodomain.I8, ExecCodomain.FP8)), (is_rc and eff_src_cod == ExecCodomain.FP4), (eff_dst_cod == ExecCodomain.FP4)
     is_id = bool(is_rc and (not has_fwht) and (eff_src_cod == eff_dst_cod) and ra == 1 and q_a_max == 127 and k_hi == 0 and scale_mode == src_scale_mode and not scalar_eps)
     row_expr = "static_cast<int32_t>(blockIdx.y) * static_cast<int32_t>(gridDim.x) + static_cast<int32_t>(blockIdx.x)" if (is_rms and not grid_y_blk) else "static_cast<int32_t>(blockIdx.x)"
     body = [
@@ -1273,7 +1263,7 @@ def _emit_row_transform_kernel(
             f"    if (warp == 0) {{ float tot = warp_reduce_sum((lane < {n_warps}) ? sm_ss[lane] : 0.0f); if (lane == 0) sm_rstd = rsqrtf(tot / static_cast<float>({dim_param}) + {_fmt_f32(rms_eps)}); }}",
             "    __syncthreads(); const float rstd = sm_rstd;",
         ])
-    if is_rms and out_mode == "dense" and not has_fwht:
+    if is_rms and not dst_q and not dst_nv4 and not has_fwht:
         assert rms_x_expr is not None and rms_w_expr is not None
         ep_stmts, ep_params, ep_feats = _emit_scalar_epilogue_stmts("val", scalar_eps, col_expr="c", out_idx_expr="out_idx", res_is_bf16=o_bf16, indent="        ")
         body.extend([
@@ -1287,8 +1277,8 @@ def _emit_row_transform_kernel(
         body.append(
             f"    const int32_t n_blk64 = ({dim_param} + 63) >> 6, blk_start = {'static_cast<int32_t>(blockIdx.y) * num_warps + warp' if grid_y_blk else 'warp'}, blk_stride = {'static_cast<int32_t>(gridDim.y) * num_warps' if grid_y_blk else 'num_warps'};"
         )
-        src_fp8_mx, dst_fp8_mx = (is_rc and eff_src_cod == "fp8"), (out_mode == "blk64" and eff_dst_cod == "fp8")
-        src_i8_b64, dst_i8_b64 = (is_rc and eff_src_cod == "i8" and not src_pr_i8), (out_mode == "blk64" and eff_dst_cod == "i8")
+        src_fp8_mx, dst_fp8_mx = (is_rc and eff_src_cod == ExecCodomain.FP8), (eff_dst_cod == ExecCodomain.FP8)
+        src_i8_b64, dst_i8_b64 = (is_rc and eff_src_cod == ExecCodomain.I8 and not src_pr_i8), (eff_dst_cod == ExecCodomain.I8)
         if src_i8_b64 or dst_i8_b64 or src_fp8_mx or dst_fp8_mx:
             body.append(f"    const int64_t scale_byte_off = {emit_tail_scale_offset_c_expr('total_elems', elem_bytes=1, align=al)}, total_scale_blks = total_elems >> 6;")
         if src_nv4 or dst_nv4:
@@ -1336,7 +1326,7 @@ def _emit_row_transform_kernel(
                     sc_stmt,
                     f"        float v0 = (c0 < {dim_param}) ? (static_cast<float>(X[row_off + c0]) * in_sc) : 0.0f, v1 = (c1 < {dim_param}) ? (static_cast<float>(X[row_off + c1]) * in_sc) : 0.0f;",
                 ])
-            elif eff_src_cod == "bf16":
+            elif eff_src_cod == ExecCodomain.BF16:
                 body.append(f"        float v0 = 0.0f, v1 = 0.0f; if (c1 < {dim_param} && ((row_off & 1) == 0)) {{ uint32_t p32 = *reinterpret_cast<const uint32_t*>(X + row_off + c0); v0 = bf16_to_f32(static_cast<uint16_t>(p32 & 0xFFFFU)); v1 = bf16_to_f32(static_cast<uint16_t>(p32 >> 16U)); }} else {{ if (c0 < {dim_param}) v0 = bf16_to_f32(X[row_off + c0]); if (c1 < {dim_param}) v1 = bf16_to_f32(X[row_off + c1]); }}")
             else:
                 body.append(f"        float v0 = (c0 < {dim_param}) ? X[row_off + c0] : 0.0f, v1 = (c1 < {dim_param}) ? X[row_off + c1] : 0.0f;")
@@ -1457,7 +1447,7 @@ def _emit_pointwise_kernel(
     out_atom = prog.epilogue.out_type.primary_atom if prog.epilogue.out_type else in_atom
     scale_mode, _, _, _, has_fwht64, quant_mode = _resolve_row_output_repr(prog, ep_ops, out_atom=out_atom, emitter="_emit_pointwise_kernel")
     scalar_eps = tuple(op for op in ep_ops if op.kind not in ("fwht64", "ifwht64", "quant_i8", "quant_fp8", "quant_fp4"))
-    in_bf16, o_bf16 = _atom_is_bf16(in_atom), (quant_mode == "none") and _atom_is_bf16(out_atom)
+    in_bf16, o_bf16 = _atom_is_bf16(in_atom), (quant_mode is None) and _atom_is_bf16(out_atom)
     in_ty, o_ty = _c_elem_type(in_bf16), _c_elem_type(o_bf16)
     y_mod = max(0, int(pw_op.broadcast_mod or meta.get("y_mod", 0)))
     cuda_expr = _emit_scalar_expr_cuda(pw_op.expr, {in_vars[i]: in_locals[i] for i in range(n_in)})
@@ -1472,7 +1462,7 @@ def _emit_pointwise_kernel(
         )
         return f"([&](){{ {loads} return {cuda_expr}; }}())"
 
-    if has_fwht64 or quant_mode != "none" or (scale_mode == "per_row") or "ozaki_layout" in meta:
+    if has_fwht64 or quant_mode is not None or (scale_mode == ScaleGranularity.PER_ROW) or "ozaki_layout" in meta:
         return _emit_row_transform_kernel(
             prog, ep_ops, kernel_name, transfer_mode, plan=plan,
             stage_role="pointwise", features=[f"pointwise:{pw_lbl}"],
@@ -1827,8 +1817,8 @@ def lower_tile_monoid_to_sm120_cuda(
         mon_enum = parse_monoid_kind(mon_kind)
     except Exception:
         mon_enum = MonoidKind.C1_ONLINE_LSE if prog.monoid.alg_class == ALG_C1_LIFTED else (MonoidKind.C2_AFFINE_SCAN if prog.monoid.alg_class == ALG_C2_INTERVAL else MonoidKind.C0_ADD)
-    weight_micro = lower_codec_expr(weight_codec, direction="decode", skip_fwht=eff_skip_fwht) if weight_codec is not None else None
-    kv_micro = lower_codec_expr(kv_codec, direction="decode", skip_fwht=eff_skip_fwht) if kv_codec is not None else None
+    weight_micro = lower_codec_expr(weight_codec, direction=Direction.DECODE, skip_fwht=eff_skip_fwht) if weight_codec is not None else None
+    kv_micro = lower_codec_expr(kv_codec, direction=Direction.DECODE, skip_fwht=eff_skip_fwht) if kv_codec is not None else None
 
     ep_sig = "_".join(op.kind for op in eff_eps) if eff_eps else "id"
     _meta = parse_tile_monoid_metadata(prog.metadata)
@@ -1959,14 +1949,14 @@ def get_default_sm120_jit_cache() -> Sm120JitCache:
         return _GLOBAL_JIT_CACHE
 
 
-def emit_sm120_wire_codec_kernels(wire_codec: str | CodecExpr, *, page_bytes: int = 4096, skip_fwht: bool = False) -> tuple[Sm120JitKernelSource, Sm120JitKernelSource]:
+def emit_sm120_wire_codec_kernels(wire_codec: CodecExpr, *, page_bytes: int = 4096, skip_fwht: bool = False) -> tuple[Sm120JitKernelSource, Sm120JitKernelSource]:
     """Emit SM120 CUDA wire-page pack & unpack kernels purely from ``CodecMicroIR`` + ``codec_page_layout``."""
-    from .codec_algebra import CodecExpr as _CE, codec_expr_tag, parse_codec_expr
+    from .codec_algebra import codec_expr_tag
     from .codec_micro_ir import _C_DTYPE, codec_page_layout, emit_codec_page_pack_cuda, emit_codec_page_unpack_cuda, lower_codec_expr
-    expr = wire_codec if isinstance(wire_codec, _CE) else parse_codec_expr(str(wire_codec))
+    expr = wire_codec
     wname = _sanitize_ident(codec_expr_tag(expr))
-    enc_micro = lower_codec_expr(expr, direction="encode", skip_fwht=skip_fwht, wire_page_mode=True)
-    dec_micro = lower_codec_expr(expr, direction="decode", skip_fwht=skip_fwht, wire_page_mode=True)
+    enc_micro = lower_codec_expr(expr, direction=Direction.ENCODE, skip_fwht=skip_fwht, wire_page_mode=True)
+    dec_micro = lower_codec_expr(expr, direction=Direction.DECODE, skip_fwht=skip_fwht, wire_page_mode=True)
     playout = codec_page_layout(enc_micro, page_bytes=page_bytes)
     bpp = int(playout.blocks_per_page)
     smap = playout.stream_map()

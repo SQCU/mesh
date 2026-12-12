@@ -176,6 +176,9 @@ def run_metal_dist_worker(
         compile_mesh0_aot_collective_metallib,
     )
     from mesh_compiler.metal_solved_exec import MetalDevice
+    from mesh_compiler.codec_algebra import parse_codec_expr
+    from mesh_compiler.abi_schema import is_compressed_wire_codec
+    wire_expr = parse_codec_expr(wire_codec)
 
     ws, my_r = int(world_size), int(rank)
     relays = tuple(sorted({int(r) for r in relay_ranks if 0 <= int(r) < ws}))
@@ -279,7 +282,7 @@ def run_metal_dist_worker(
                 collective_kind=ck,
                 in_bytes=in_b_n,
                 out_bytes=out_b_n,
-                wire_codec=wire_codec,
+                wire_codec=wire_expr,
                 rank_shard_rows=plan_sh_rows,
                 relay_ranks=relays,
             )
@@ -343,7 +346,7 @@ def run_metal_dist_worker(
                 local_cached=loc_cached,
                 sharded_tx=bool(cr.sharded_tx),
                 chain_pub=do_chain,
-                wire_codec=str(st.wire_codec or wire_codec),
+                wire_codec=st.wire_codec or wire_expr,
                 sync_contract=cr.sync_contract,
             )
             psos = dev.compile_metallib_pipelines(mtlib, (k_name, f_name))
@@ -369,7 +372,7 @@ def run_metal_dist_worker(
                     patched.append(tuple(nb))
                 f_gen = tuple(patched)
             aw_gx = cr.total_gather_pages if (cr.await_mode == "gather" and cr.total_gather_pages > 0) else cr.pages_per_frame
-            tg = (256 if cr.wire_codec not in ("bf16", "fp32") else 32, 1, 1)
+            tg = (256 if is_compressed_wire_codec(cr.wire_codec) else 32, 1, 1)
             if emit_kick:
                 stage_exec_ops.append(MetalCollectiveStage(
                     psos[k_name], (max(1, cr.tx_pages), 1, 1), tg, k_gen,

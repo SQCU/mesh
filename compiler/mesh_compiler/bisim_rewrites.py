@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from .codec_types import ExecCodomain
+
 import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, is_dataclass, replace
@@ -20,7 +22,7 @@ from .basis_gauge_types import (
     OrthoBasisPayload, WitnessTier, check_monoid_fold, parse_enode_payload,
 )
 from .codec_algebra import (
-    ATOM_WIRE_BF16, RAD_FWHT64_BASIS, CodecExpr, DiagonalGauge, EquivalenceWitness,
+    ATOM_FP4_E2M1, ATOM_INT8, ATOM_WIRE_BF16, RAD_FWHT64_BASIS, CodecExpr, DiagonalGauge, EquivalenceWitness,
     OrthoWrap, can_absorb_ortho_into_weight, codec_expr_structure, effective_bpe,
     evaluate_operator_moments, is_homomorphic_for_monoid, is_ortho_invariant_op,
 )
@@ -222,15 +224,12 @@ class FabricCodecCostModel:
 
     def resolve_codec_expr(self, nd: ENode, child_nodes: Sequence[ENode] = ()) -> tuple[CodecExpr | None, bool]:
         pd = _payload_to_dict(nd.payload)
-        if pd.get("codec_expr") is not None and not isinstance(pd["codec_expr"], str): return (pd["codec_expr"], False)
-        for k in (pd.get("codec"), pd.get("wire_codec"), nd.op, "nvfp4" if nd.op == "quant_nvfp4" else None):
-            if isinstance(k, str) and k in self.codec_exprs: return (self.codec_exprs[k], False)
-        for k in (pd.get("codec"), pd.get("wire_codec")):
-            if isinstance(k, str) and k.strip():
-                from .abi_schema import is_compressed_wire_codec
-                if is_compressed_wire_codec(k.strip().lower()):
-                    from .codec_algebra import parse_codec_expr
-                    return (parse_codec_expr(k.strip().lower()), False)
+        for codec in (pd.get("codec_expr"), pd.get("wire_codec_expr"), pd.get("codec"), pd.get("wire_codec")):
+            if isinstance(codec, CodecExpr):
+                return codec, False
+        for k in (nd.op, "nvfp4" if nd.op == "quant_nvfp4" else None):
+            if k in self.codec_exprs:
+                return self.codec_exprs[k], False
         if nd.op in _COLLECTIVE_OPS:
             for cnd in child_nodes:
                 if cnd.op in _QUANT_CODEC_OPS and (ce := self.resolve_codec_expr(cnd)[0]) is not None: return (ce, True)
@@ -269,14 +268,9 @@ class FabricCodecCostModel:
         dram_2x = lu + (2.0 * n_b / dram_bytes_per_us)
         skip_fwht = bool(pd.get("skip_fwht", False)) or any(c.op in _FWHT_OPS for c in child_nodes)
         no_enc = bpe >= raw_bpe or inh
-        wire_tag = ""
-        if ce is not None:
-            from .codec_algebra import codec_expr_tag
-            wire_tag = codec_expr_tag(ce)
-        elif isinstance(pd.get("codec"), str):
-            wire_tag = str(pd["codec"]).strip().lower()
         from .abi_schema import is_compressed_wire_codec
-        is_comp_wire = bool(wire_tag and is_compressed_wire_codec(wire_tag))
+        wire_tag = ce or ATOM_WIRE_BF16
+        is_comp_wire = is_compressed_wire_codec(wire_tag)
         codec_alu_us = 0.0
         if not no_enc:
             if ce is not None and eff_node is not None and not is_comp_wire:
@@ -786,13 +780,12 @@ def mesh_ir_to_egraph(
                 or op_kind_s in ("quant", "quant_nvfp4")
                 or int(getattr(nd, "kind", -1)) == 92
             ):
-                dst_cd = str(op.dst_codomain or "").lower()
-                en_op = "quant_nvfp4" if (op_kind_s == "quant_nvfp4" or "nvfp4" in dst_cd or "fp4" in dst_cd) else "quant"
+                en_op = "quant_nvfp4" if (op_kind_s == "quant_nvfp4" or op.dst_codomain is ExecCodomain.FP4) else "quant"
                 qp_d: dict[str, Any] = {"bpe": float(ad.get("bpe", 4.5 if en_op == "quant_nvfp4" else 8.0))}
                 if nb > 0:
                     qp_d["logical_bytes"] = nb
-                if isinstance(ad.get("codec"), str):
-                    qp_d["codec"] = str(ad["codec"])
+                if isinstance(ce := ad.get("codec_expr") or ad.get("codec"), CodecExpr):
+                    qp_d["codec_expr"] = ce
                 pay = tuple(sorted(qp_d.items()))
             else:
                 en_op = "frame_cast"
@@ -864,16 +857,16 @@ def mesh_ir_to_egraph(
             pay_d["elem_bytes"] = 4 if in_dt in (2, 3, 4) else 2
             if "top_k" in ad:
                 pay_d["top_k"] = int(ad["top_k"])
-            if isinstance(ad.get("wire_codec"), str) and ad["wire_codec"]:
-                pay_d["wire_codec"] = str(ad["wire_codec"])
+            if isinstance(wire := ad.get("wire_codec_expr") or ad.get("wire_codec"), CodecExpr):
+                pay_d["wire_codec"] = wire
             eid = _add_enode(en_op, ch, tuple(sorted(pay_d.items())), op)
         elif op_kind_s in ("quant", "quant_nvfp4") or int(getattr(nd, "kind", -1)) == 92:
-            q_op = "quant_nvfp4" if (op_kind_s == "quant_nvfp4" or "nvfp4" in str(ad.get("codec", ad.get("wire_codec", ""))).lower()) else "quant"
+            q_op = "quant_nvfp4" if op_kind_s == "quant_nvfp4" or ad.get("codec_expr") == ATOM_FP4_E2M1 else "quant"
             q_pay: dict[str, Any] = {"bpe": float(ad.get("bpe", 4.5 if q_op == "quant_nvfp4" else 8.0))}
             if nb > 0:
                 q_pay["logical_bytes"] = nb
-            if isinstance(ad.get("codec"), str):
-                q_pay["codec"] = str(ad["codec"])
+            if isinstance(ce := ad.get("codec_expr") or ad.get("codec"), CodecExpr):
+                q_pay["codec_expr"] = ce
             eid = _add_enode(q_op, (ch[0],), tuple(sorted(q_pay.items())), op)
         elif _is_softcap_pointwise(op, nd, ad) and len(ch) == 1:
             sc_pay: dict[str, Any] = {"softcap": float(ad.get("softcap", 30.0))}
@@ -938,7 +931,7 @@ def extracted_expr_to_mesh_ir(
     - ``cut_vs_replicate`` (``replicated_subgraph`` vs ``allreduce_sum(sharded_subgraph)``)
     """
     from . import numerics_ir as nir
-    from .algebra import ALG_C0_COMM, RMS_SQ_SUM_COMBINE_IR, ScalarBinary, ScalarConst, ScalarUnary, ScalarVar
+    from .algebra import ALG_C0_COMM
 
     orig_nodes = list(getattr(template_graph, "nodes", ()) or ())
     orig_values: dict[str, Any] = {
@@ -1248,7 +1241,7 @@ def extracted_expr_to_mesh_ir(
                 "tp_size": eff_ws,
                 **({"op_kind": "ep_dispatch"} if expr.op == "ep_dispatch" else {}),
                 **({"top_k": int(pd["top_k"])} if "top_k" in pd else {}),
-                **({"wire_codec": str(pd["wire_codec"])} if "wire_codec" in pd else {}),
+                **({"wire_codec": pd["wire_codec"], "wire_codec_expr": pd["wire_codec"]} if "wire_codec" in pd else {}),
             }
             new_nodes.append(
                 nir.IRNode(
@@ -1287,7 +1280,7 @@ def extracted_expr_to_mesh_ir(
             applied_rewrites.append("commute_softcap")
         elif expr.op in ("quant", "quant_nvfp4"):
             _ensure_val(out_nm, in0_sh, in0_dt, in0_v)
-            q_codec = str(pd.get("codec", "nvfp4" if expr.op == "quant_nvfp4" else "int8"))
+            q_codec = pd.get("codec_expr") or (ATOM_FP4_E2M1 if expr.op == "quant_nvfp4" else ATOM_INT8)
             new_nodes.append(
                 nir.IRNode(
                     kind=nir.MG_OP_QUANT_MATERIALIZE,
@@ -1295,11 +1288,11 @@ def extracted_expr_to_mesh_ir(
                     inputs=[child_names[0]],
                     outputs=[out_nm],
                     u=[int(math.prod(in0_sh)), 0, 0, 0, 0, 0, 0, 0],
-                    attrs={"node_id": f"eg_{expr.op}_{len(new_nodes)}", "op_kind": expr.op, "codec": q_codec, "bpe": float(pd.get("bpe", 4.5 if expr.op == "quant_nvfp4" else 8.0))},
+                    attrs={"node_id": f"eg_{expr.op}_{len(new_nodes)}", "op_kind": expr.op, "codec_expr": q_codec, "bpe": float(pd.get("bpe", 4.5 if expr.op == "quant_nvfp4" else 8.0))},
                     effects=_remap_effects(orig_nd, (child_names[0],), (out_nm,)),
                     numerics=_merge_node_numerics(base_num, nir.NumericsContract.TRUTH_RELATIVE_REFINEMENT, nir),
                     cert=base_cert,
-                    op=FrameCastOp(src_codomain="bf16", dst_codomain="fp4" if expr.op == "quant_nvfp4" else "i8"),
+                    op=FrameCastOp(src_codomain=ExecCodomain.BF16, dst_codomain=ExecCodomain.FP4 if expr.op == "quant_nvfp4" else ExecCodomain.I8),
                 )
             )
             applied_rewrites.append("commute_quant")
@@ -1582,7 +1575,7 @@ def extracted_expr_to_mesh_ir(
         )
 
     orig_meta["egraph_extracted_rewrites"] = list(dict.fromkeys(applied_rewrites))
-    orig_meta["egraph_error_certificate"] = {"kl_divergence": err_cert.kl_divergence, "rel_rmse_bound": err_cert.rel_rmse_bound, "witness_tier": err_cert.witness_tier.value, "sources": list(err_cert.sources)}
+    orig_meta["egraph_error_certificate"] = {"kl_divergence": err_cert.kl_divergence, "rel_rmse_bound": err_cert.rel_rmse_bound, "witness_tier": err_cert.witness_tier.value, "sources": [s if isinstance(s, str) else (s[0], s[1].label()) for s in err_cert.sources]}
     orig_pass_log.append(f"extracted_expr_to_mesh_ir(nodes={len(new_nodes)},rewrites={len(applied_rewrites)})")
     return template_graph.derive(
         nodes=new_nodes,

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from .codec_types import ExecCodomain, StratumKind
+
 from functools import cache
 from typing import TYPE_CHECKING, Any
 
@@ -129,13 +131,13 @@ def reconstruction_op_counts(radix: RadixSpec | None, moduli: tuple[int, ...]) -
     return len(body.lines) - float_ops, float_ops
 
 
-def stratum_accumulator_layout(ts: CodecTransducerSpec) -> tuple[str, tuple[bool, ...]]:
+def stratum_accumulator_layout(ts: CodecTransducerSpec) -> tuple[ExecCodomain, tuple[bool, ...]]:
     owners = []
-    folds = {"bf16": 0, "f16": 0, "i8": 0}
+    folds = dict.fromkeys((ExecCodomain.BF16, ExecCodomain.F16, ExecCodomain.I8), 0)
     for product in ts.products:
         ast, wst = ts.strata[product.a_stratum], ts.strata[product.w_stratum]
         rad = product.radix_spec
-        owner = {"bf16": "bf16", "fp16": "f16"}.get(ast.stratum_kind, "i8")
+        owner = {StratumKind.BF16: ExecCodomain.BF16, StratumKind.FP16: ExecCodomain.F16}.get(ast.stratum_kind, ExecCodomain.I8)
         if rad and (rad.row_pack, rad.col_pack) != (1, 1):
             owner = None
         owners.append(owner)
@@ -157,7 +159,7 @@ def residual_product_basis(ts):
     if (p.w_stratum, q.a_stratum, r.a_stratum, r.w_stratum) != (base, base, residual, base):
         return False
     a, b = ts.strata[base], ts.strata[residual]
-    return (b.residual_of == base and a.stratum_kind == b.stratum_kind == "direct_i8"
+    return (b.residual_of == base and a.stratum_kind == b.stratum_kind == StratumKind.DIRECT_I8
             and (a.k_start, a.k_len, a.scale_block_k) == (b.k_start, b.k_len, b.scale_block_k)
             and not (a.gain_stream or b.gain_stream or a.ozaki_spec or b.ozaki_spec)
             and all(not (p.radix_spec or p.a_coarse or p.w_coarse) for p in ts.products))
@@ -170,7 +172,7 @@ def stratum_scale_workspace(ts, exchanges, bm, bn, sram_bytes):
     for product, exchange in zip(ts.products, exchanges):
         a, w = ts.strata[product.a_stratum], ts.strata[product.w_stratum]
         exchange_words = bm * bn if exchange else 0
-        planes = (0 if a.stratum_kind in ("bf16", "fp16") and not a.scale_fmt else 3 if a.ozaki_spec and a.ozaki_spec.unsigned_intra_block
+        planes = (0 if a.stratum_kind in (StratumKind.BF16, StratumKind.FP16) and not a.scale_fmt else 3 if a.ozaki_spec and a.ozaki_spec.unsigned_intra_block
                   else 2 if product.radix_spec and product.radix_spec.unsigned_intra_block
                   and product.a_stratum == product.w_stratum else 1)
         block = a.scale_block_k or w.scale_block_k or a.k_len
@@ -216,7 +218,7 @@ def emit_stratum_gemm(
     if simd_width is None or simd_width <= 0:
         raise ValueError("Per-stratum contraction requires the target SIMD width")
     kinds = {st.stratum_kind for st in ts.strata}
-    if unsupported := kinds - {"bf16", "fp16", "direct_i8", "mr", "ozaki"}:
+    if unsupported := kinds - {StratumKind.BF16, StratumKind.FP16, StratumKind.DIRECT_I8, StratumKind.MR, StratumKind.OZAKI}:
         raise ValueError(f"No packed NAX operands for strata {sorted(unsupported)}")
     b = _Body()
     wg = simd_width * nsg
@@ -248,10 +250,10 @@ def emit_stratum_gemm(
             step = min(block, stratum_radix_window(product.radix_spec)) if product.radix_spec else block
             owner_widths.add(step if a.k_len % step == 0 and block % step == 0 else _BK_FULL)
     owner_k = next(iter(owner_widths)) if len(owner_widths) == 1 else _BK_FULL
-    if owner != "i8" or not native_k or owner_k % native_k:
+    if owner != ExecCodomain.I8 or not native_k or owner_k % native_k:
         owner_k = _BK_FULL
-    acc_ct = _CtCfg(bm, bn, owner_k, dc[owner], dc[owner], dc["f32" if owner != "i8" else "i32"],
-                    mode=int(owner != "i8"))
+    acc_ct = _CtCfg(bm, bn, owner_k, dc[owner.value], dc[owner.value], dc["f32" if owner != ExecCodomain.I8 else "i32"],
+                    mode=int(owner != ExecCodomain.I8))
     batches, words = stratum_scale_workspace(ts, exchanges, bm, bn, sram_bytes)
     if sram_bytes is not None and 4 * words > sram_bytes:
         raise ValueError("Per-stratum accumulator and scales exceed solved threadgroup memory")
@@ -295,11 +297,11 @@ def emit_stratum_gemm(
     b.emit(_ct_setup(acc_ct, "%acc_raw", "%acc_desc", acc_desc, "%nt", "%acc_base", "%acc_ne", "acc"))
     acc_count = b.value("zext i16 %acc_ne to i32")
 
-    if owner == "i8":
+    if owner == ExecCodomain.I8:
         b.emit(f"  %acc_values = alloca float, i32 {acc_count}, align 4")
 
     def acc_ptr(tag, i16):
-        if owner == "i8":
+        if owner == ExecCodomain.I8:
             idx = b.value(f"zext i16 {i16} to i32")
             return b.value(f"getelementptr inbounds float, float* %acc_values, i32 {idx}")
         ptr = f"%{tag}_acc_el"
@@ -345,14 +347,14 @@ def emit_stratum_gemm(
         ra, rw = (rad.row_pack, rad.col_pack) if rad else (1, 1)
         if bm % ra or bn % rw:
             raise ValueError("Selected tile does not contain integral packed cells")
-        atom = {"bf16": "bf16", "fp16": "f16"}.get(ast.stratum_kind, "i8")
-        ty, result = ({"bf16": "bfloat", "f16": "half"}[atom], "float") if atom != "i8" else ("i8", "i32")
-        ct = _CtCfg(bm // ra, bn // rw, _BK_FULL if exchanges[pi] else owner_k, dc[atom], dc[atom], dc["f32" if atom != "i8" else "i32"])
+        atom = {StratumKind.BF16: ExecCodomain.BF16, StratumKind.FP16: ExecCodomain.F16}.get(ast.stratum_kind, ExecCodomain.I8)
+        ty, result = ({"bf16": "bfloat", "f16": "half"}[atom.value], "float") if atom != ExecCodomain.I8 else ("i8", "i32")
+        ct = _CtCfg(bm // ra, bn // rw, _BK_FULL if exchanges[pi] else owner_k, dc[atom.value], dc[atom.value], dc["f32" if atom != ExecCodomain.I8 else "i32"])
         tag = f"p{pi}"
         desc, raw, base = f"%{tag}_desc", f"%{tag}_raw", f"%{tag}_base"
         global_desc, szfn = f"@{name}_{tag}_desc", f"@{name}_{tag}_size"
         same_owner = not exchanges[pi]
-        has_scales = atom == "i8" or ast.scale_fmt is not None
+        has_scales = atom == ExecCodomain.I8 or ast.scale_fmt is not None
         native_accumulate = not has_scales and same_owner and not wst.gain_stream
         if native_accumulate:
             desc, raw, base = "%acc_desc", "%acc_raw", "%acc_base"
@@ -397,7 +399,7 @@ def emit_stratum_gemm(
                 if has_scales:
                     scale_ty = (
                         "half"
-                        if side == "w" and st.scale_fmt is not None and INT8_SCALE_LAYOUTS[st.scale_fmt][1] == "f16" and not coarse
+                        if side == "w" and st.scale_fmt is not None and INT8_SCALE_LAYOUTS[st.scale_fmt][1] is ExecCodomain.F16 and not coarse
                         else "float"
                     )
                     if side == "a":
@@ -530,13 +532,13 @@ def emit_stratum_gemm(
 
             for mi, (craw, cbase) in enumerate(tiles):
                 term_index, modulus_index = divmod(mi, len(moduli))
-                run = _NAX_OP_RUN[(atom, atom)]
+                run = _NAX_OP_RUN[(atom.value, atom.value)]
                 for key, tag_ab in zip(term_keys[term_index], ("A", "B")):
                     side = key[0]
                     data, _, _, row0, extent = operands[key]
                     if key in unpacked:
-                        b.emit(_emit_tensor_init_2d(tag_ab, unpacked[key], width, extent, 1, width, tc[atom], space="local"))
-                        run = _NAX_TG_DV_RUN[(atom, atom)] if side == "a" else _NAX_TG_RUN_I8
+                        b.emit(_emit_tensor_init_2d(tag_ab, unpacked[key], width, extent, 1, width, tc[atom.value], space="local"))
+                        run = _NAX_TG_DV_RUN[(atom.value, atom.value)] if side == "a" else _NAX_TG_RUN_I8
                         continue
                     pack = ra if side == "a" else rw
                     dim = axes[side][3]
@@ -556,11 +558,11 @@ def emit_stratum_gemm(
                     ptr = b.value(f"getelementptr inbounds {ty}, {ty} addrspace(1)* {data}, i64 {off}")
                     if ty != "i8":
                         ptr = b.value(f"bitcast {ty} addrspace(1)* {ptr} to i8 addrspace(1)*")
-                    b.emit(_emit_tensor_init_2d(tag_ab, ptr, width, extent, 1, stride, tc[atom]))
+                    b.emit(_emit_tensor_init_2d(tag_ab, ptr, width, extent, 1, stride, tc[atom.value]))
                 if native_accumulate:
                     b.emit(
                         _ct_run(
-                            _NAX_OP_RUN[(atom, atom)], "%acc_desc", "%tA_raw", "%tB_raw", "%acc_base", "%nt"
+                            _NAX_OP_RUN[(atom.value, atom.value)], "%acc_desc", "%tA_raw", "%tB_raw", "%acc_base", "%nt"
                         )
                     )
                     return width
@@ -610,7 +612,7 @@ def emit_stratum_gemm(
                                 contribution = b.value(f"fmul float {integer_dot}, {scaled}")
                                 val = contribution if j == 0 else b.value(f"fadd float {val}, {contribution}")
                         elif has_scales:
-                            if atom == "i8" and not oz:
+                            if atom == ExecCodomain.I8 and not oz:
                                 val = b.value(f"sitofp i32 {digits.get((u, v), dot)} to float")
                             for plane in range(planes):
                                 sa, sw = sc(term_keys[0][0], lr, bm, plane), sc(term_keys[0][1], lc, bn, plane)

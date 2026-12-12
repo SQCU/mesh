@@ -9,6 +9,8 @@ cooperative persistent grid loop with grid barriers and SLC input/output rings.
 
 from __future__ import annotations
 
+from .codec_types import KernelExecutionMode
+
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import re
@@ -1000,9 +1002,9 @@ def compile_persistent_megakernel(
     """
     if not dispatches:
         return None
-    if kernel_plan.execution_mode not in ("single_domain", "die_partitioned", "multi_dispatch_domain"):
+    if kernel_plan.execution_mode not in (KernelExecutionMode.SINGLE_DOMAIN, KernelExecutionMode.DIE_PARTITIONED, KernelExecutionMode.MULTI_DISPATCH_DOMAIN):
         return None
-    is_multi_disp = kernel_plan.execution_mode == "multi_dispatch_domain"
+    is_multi_disp = kernel_plan.execution_mode == KernelExecutionMode.MULTI_DISPATCH_DOMAIN
     coh_vol = bool(kernel_plan.coherent_access_volatile)
     cap: AirCapability = air_capability_for_node(node)
     df = node.die_fabric

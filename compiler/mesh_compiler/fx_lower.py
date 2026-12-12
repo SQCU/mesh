@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from .codec_types import ScaleGranularity, ExecCodomain
+
 import math
 import operator
 from collections.abc import Callable, Mapping, Sequence
@@ -998,6 +1000,15 @@ _TRANSFER_ALIASES = {k: v[0] for k, v in _COLLECTIVE_ALIASES.items()}
 _MG_WIRE_NAMES = {_a.MG_WIRE_BF16: "bf16", _a.MG_WIRE_F32: "fp32", _a.MG_WIRE_GATHER: "bf16", _a.MG_WIRE_HAD8: "had8", _a.MG_WIRE_HAD8_GATHER: "had8", _a.MG_WIRE_AUTO: "had6_pk", _a.MG_WIRE_HAD6_PK: "had6_pk"}
 _WIRE_ALIASES = {"had6_pk": "had6_pk", "had_int6_pk": "had6_pk", "had6": "had6_pk", "had_int6_wire_v1": "had6_pk", "had_int8": "had8", "had8": "had8", "had8_gather": "had8", "had_int8_wire_v1": "had8", "nvfp4_pk": "nvfp4_pk", "nvfp4": "nvfp4_pk", "fp4": "nvfp4_pk", "bf16": "bf16", "fp16": "bf16", "f16": "bf16"}
 _INDIRECT_KEYS = ("indirect_grid_edge", "indirect_offset_bytes", "indirect_max_grid", "predicate_edge", "ragged_offsets_edge")
+def _ingest_codomain(value: str | ExecCodomain) -> ExecCodomain:
+    if isinstance(value, ExecCodomain):
+        return value
+    aliases = {"fp32": "f32", "fp16": "f16", "fp8_e4m3": "fp8", "nvfp4": "fp4",
+               "int4": "i4", "int6": "i6", "int8": "i8", "mpp_i8": "i8"}
+    key = value.strip().lower()
+    return ExecCodomain(aliases.get(key, key))
+
+
 _CODEC_SOLVER_TAG_KEYS = ("weight_codec", "kv_codec", "wire_codec_expr", "wire_codec", "codec_expr", "b_domain", "direct_ring_publish", "skip_fwht", "act_codomain", "solver_plan", "selected_plan")
 _PRESERVED_TILE_META_KEYS = ("tile_plan", "coded_in_rep", "coded_weight_rep", "coded_out_rep", "unfolded_diag", "residual_rank", "egraph_shared_gauge_group", "kv_view_mode", "crossing_plan", "comm_cut_left", "comm_cut_right")
 
@@ -1074,16 +1085,24 @@ def _preserve_node_annotations(prog: TileMonoidProgram, attrs: Mapping[str, Any]
     if extra := tuple((k, attrs[k]) for k in _PRESERVED_TILE_META_KEYS if k not in ex_keys and attrs.get(k) is not None): upd["metadata"] = prog.metadata + extra
     return replace(prog, **upd) if upd else prog
 
+def _ingest_wire_codec(attrs: Mapping[str, Any]) -> CodecExpr | None:
+    raw = attrs.get("wire_codec_expr")
+    if raw is None:
+        raw = attrs.get("wire_codec", attrs.get("wire_mode"))
+    if isinstance(raw, CodecExpr):
+        return raw
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        raw = _MG_WIRE_NAMES[raw]
+    if isinstance(raw, str) and (key := raw.strip().lower()):
+        return parse_codec_expr(_WIRE_ALIASES.get(key, key))
+    return None
+
+
 def _lift_transfer_tile(node: Any, attrs: Mapping[str, Any], vals: Mapping[str, Any], op: TransferOp, dt: int, in0: str | None, out0: str | None) -> TileMonoidProgram:
     ck = _TRANSFER_ALIASES.get(str(op.collective_kind or "").strip().lower(), "p2p")
-    rwc, raw_wce = attrs.get("wire_codec", attrs.get("wire_mode")), attrs.get("wire_codec_expr")
-    if not isinstance(raw_wce, CodecExpr) and isinstance(rwc, CodecExpr): raw_wce = rwc
-    explicit_wc = isinstance(raw_wce, CodecExpr) or (isinstance(rwc, int) and not isinstance(rwc, bool)) or (isinstance(rwc, str) and bool(rwc.strip()))
-    if isinstance(raw_wce, CodecExpr): wc, bt, _, _ = project_codec_expr(raw_wce); wce: CodecExpr = raw_wce
-    elif explicit_wc:
-        wc = _MG_WIRE_NAMES.get(rwc, "bf16") if (isinstance(rwc, int) and not isinstance(rwc, bool)) else _WIRE_ALIASES.get(rwc.strip().lower(), rwc.strip().lower())
-        bt = "fwht64" if "had" in wc else "id"; wce = parse_codec_expr(wc, -1.0, bt)
-    else: wc, bt, wce = "bf16", "id", ATOM_WIRE_BF16
+    explicit = attrs.get("wire_codec_expr")
+    wce = explicit or ATOM_WIRE_BF16
+    _, bt, _, _ = project_codec_expr(wce)
     ws = max(1, int(attrs.get("world_size", attrs.get("tp_size", 2 if ck in ("all_reduce", "all_to_all", "reduce_scatter") else 1)) or 1))
     is_red, sh = ck in ("all_reduce", "reduce_scatter"), _vsh(in0, vals) or _vsh(out0, vals)
     R, C = max(1, (math.prod(sh[:-1]) if len(sh) >= 2 else (_nu(node, 1) or _nu(node, 0) or 1))), max(1, (sh[-1] if sh else (_nu(node, 2) or _nu(node, 1) or 1)))
@@ -1099,8 +1118,8 @@ def _lift_transfer_tile(node: Any, attrs: Mapping[str, Any], vals: Mapping[str, 
     prog = lift_transfer_to_tile_ir(
         ck, R, C, ws,
         in_atom=ia, out_atom=oa, in_basis=bt, out_basis=bt,
-        wire_codec=wc if explicit_wc else None,
-        wire_codec_expr=wce if explicit_wc else None,
+        wire_codec=explicit,
+        wire_codec_expr=explicit,
         is_linear_homomorphic=is_lin,
         collective_spec=coll_spec,
         extra_meta=extra_meta,
@@ -1115,6 +1134,13 @@ def _attach_attention_codecs(prog: TileMonoidProgram, attrs: Mapping[str, Any], 
 
 def lift_ir_node_to_tile_program(node: Any, values: Mapping[str, Any]) -> tuple[str, TileMonoidProgram | None]:
     attrs: dict[str, Any] = raw if isinstance(raw := getattr(node, "attrs", None), dict) else {}
+    if (wire := _ingest_wire_codec(attrs)) is not None:
+        attrs["wire_codec"] = attrs["wire_codec_expr"] = wire
+    for key in ("scale_mode", "src_scale_mode"):
+        if isinstance(value := attrs.get(key), str):
+            attrs[key] = ScaleGranularity(value.strip().lower() or "none")
+    if attrs.get("act_codomain"):
+        attrs["act_codomain"] = _ingest_codomain(attrs["act_codomain"])
     inps, outs = tuple(getattr(node, "inputs", ()) or ()), tuple(getattr(node, "outputs", ()) or ())
     in0, in1, in2, out0 = (inps[0] if len(inps) > 0 else None), (inps[1] if len(inps) > 1 else None), (inps[2] if len(inps) > 2 else None), (outs[0] if outs else None)
     if isinstance(ex := attrs.get("tile_program"), TileMonoidProgram):
@@ -1219,7 +1245,7 @@ def lift_ir_node_to_tile_program(node: Any, values: Mapping[str, Any]) -> tuple[
             hd = int(attrs.get("head_dim", 0)) or (xs[-1] if len(xs) >= 3 else (_nu(node, 2) or 64))
             nh = int(attrs.get("num_heads", attrs.get("num_q_heads", 0))) or (xs[-2] if len(xs) >= 3 else (max(1, xs[1] // max(1, hd)) if len(xs) == 2 else (_nu(node, 1) or 1)))
             return ("rope", _preserve_node_annotations(lift_rope_to_tile_ir(rows, nh, hd, inverse=bool(attrs.get("inverse", attrs.get("rope_inverse", op.rope_inverse))), atom=_vatom(in0, values, dt)), attrs))
-        return ("repr_convert", _preserve_node_annotations(lift_repr_convert_to_tile_ir(int(attrs.get("rows", _nu(node, 0) or (math.prod(xs[:-1]) if len(xs) >= 2 else 1))), int(attrs.get("cols", _nu(node, 1) or (xs[-1] if xs else 1))), src_basis=str(attrs.get("src_basis", op.src_basis)), dst_basis=str(attrs.get("dst_basis", op.dst_basis)), src_codomain=str(attrs.get("src_codomain", op.src_codomain)), dst_codomain=str(attrs.get("dst_codomain", op.dst_codomain)), src_gauge=str(attrs.get("src_gauge", op.src_gauge)), dst_gauge=str(attrs.get("dst_gauge", op.dst_gauge))), attrs))
+        return ("repr_convert", _preserve_node_annotations(lift_repr_convert_to_tile_ir(int(attrs.get("rows", _nu(node, 0) or (math.prod(xs[:-1]) if len(xs) >= 2 else 1))), int(attrs.get("cols", _nu(node, 1) or (xs[-1] if xs else 1))), src_basis=str(attrs.get("src_basis", op.src_basis)), dst_basis=str(attrs.get("dst_basis", op.dst_basis)), src_codomain=_ingest_codomain(attrs.get("src_codomain", op.src_codomain)), dst_codomain=_ingest_codomain(attrs.get("dst_codomain", op.dst_codomain)), src_gauge=str(attrs.get("src_gauge", op.src_gauge)), dst_gauge=str(attrs.get("dst_gauge", op.dst_gauge))), attrs))
     if isinstance(op, PointwiseOp):
         xs = _vsh(in0, values)
         raw_ok = str(attrs.get("op_kind", "")).strip().lower()
@@ -1275,7 +1301,10 @@ def annotate_mesh_ir_with_tile_programs(ir_graph: Any) -> Any:
             if fam == "transfer":
                 tm = dict(prog.metadata)
                 for mk in ("collective_kind", "wire_codec", "wire_codec_expr", "world_size", "is_linear_homomorphic"):
-                    if mk in tm: na.setdefault(mk, tm[mk])
+                    if mk in tm:
+                        na[mk] = tm[mk]
+                        if mk in ("wire_codec", "wire_codec_expr"):
+                            attrs[mk] = tm[mk]
             if isinstance(raw_a, dict):
                 raw_a["tile_program"] = prog; raw_a.setdefault("tile_op_family", fam)
                 for ck in ("weight_codec", "kv_codec", "b_domain"):
