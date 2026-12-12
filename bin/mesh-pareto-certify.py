@@ -1533,6 +1533,7 @@ def _certify_single_program(
     from mesh_compiler.basis_gauge_types import IdentityBasis, UnitGauge
     from mesh_compiler.eager_guard import allow_compiler_frontend
     from mesh_compiler.tile_monoid_ir import LoweringISA
+    from mesh_compiler.abi_schema import MG_DTYPE_BF16
 
     EdgeStateCls = getattr(_dp, "PhysicalEdgeRepr", None) or getattr(_dp, "EdgeReprState")
     compile_to_solved_tile_graph = _dp.compile_to_solved_tile_graph
@@ -1561,11 +1562,24 @@ def _certify_single_program(
         )
         t_compile_0 = time.perf_counter()
         if spec.max_rel_rmse is not None and node.supports_isa(LoweringISA.APPLE_NAX):
+            from mesh_compiler.algebra import ContractOp
             from mesh_compiler.codec_optimizer import measure_nax_contraction_moments
 
+            operands = {"x": x_cpu, **params_cpu}
+            moments_by_node = {}
             with allow_compiler_frontend("mesh_pareto_measure_contraction"):
-                moments = measure_nax_contraction_moments(x_cpu, params_cpu["w0"], node, reference=ref_outputs["y"])
-            ir_graph = ir_graph.derive(metadata={**ir_graph.metadata, "contraction_moments": {"lin0": moments}})
+                for contraction in ir_graph.nodes:
+                    if not isinstance(contraction.op, ContractOp):
+                        continue
+                    a_edge, w_edge = contraction.inputs[:2]
+                    out_edge, = contraction.outputs
+                    a, w = operands[a_edge], operands[w_edge]
+                    y = ref_outputs.get(out_edge)
+                    if y is None:
+                        y = a.float() @ w.float().T
+                    operands[out_edge] = y.bfloat16() if ir_graph.values[out_edge].mg_dtype == MG_DTYPE_BF16 else y
+                    moments_by_node[contraction.attrs["node_id"]] = measure_nax_contraction_moments(a, w, node, reference=y)
+            ir_graph = ir_graph.derive(metadata={**ir_graph.metadata, "contraction_moments": moments_by_node})
 
         solved = compile_to_solved_tile_graph(
             ir_graph,

@@ -9,8 +9,9 @@ transfers is a recursive ``CodecExpr`` lowering to a factorized 32-bit
 from __future__ import annotations
 
 import math
+from functools import cache
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from itertools import groupby
 from typing import Any, TypeVar
@@ -416,91 +417,91 @@ class RadixSpec:
     def sorted_product_weights(self) -> tuple[int, ...]:
         return tuple(sorted(int(self.base_a) ** u * int(self.base_w) ** v for u in range(int(self.row_pack)) for v in range(int(self.col_pack))))
 
-    def min_radix_ratio(self) -> float:
-        ws = self.sorted_product_weights()
-        return math.inf if len(ws) <= 1 else min(float(ws[i + 1]) / max(1.0, float(ws[i])) for i in range(len(ws) - 1))
+    def max_proven_k_window(self, *, centered: bool = False) -> int:
+        """Bound both packed accumulation and recovery of each lower polynomial sum."""
+        weights = self.sorted_product_weights()
+        product = self.q_a_max * self.q_w_max
+        factor = 1 if self.unsigned_intra_block and not centered else 2
+        if (min(self.q_a_max, self.q_w_max) < 1 or not weights or weights[0] != 1
+                or len(set(weights)) != len(weights)):
+            return 0
+        for bits, pack, base, limit in (
+            (self.hw_a_bits, self.row_pack, self.base_a, self.q_a_max),
+            (self.hw_w_bits, self.col_pack, self.base_w, self.q_w_max),
+        ):
+            if (pack < 1 or base < 1 or (pack > 1 and base <= factor * limit)
+                    or limit * sum(base**i for i in range(pack)) > (1 << (bits - 1)) - 1):
+                return 0
+        window = ((1 << (self.acc_bits - 1)) - 1) // (product * sum(weights))
+        lower = weights[0]
+        for place in weights[1:]:
+            window = min(window, (place - 1) // (factor * product * lower))
+            lower += place
+        return window
 
-    def overflow_prob(self, *, peak_to_rms2: float = 1.0) -> float:
-        qa, qw, kw = int(self.q_a_max), int(self.q_w_max), max(1, int(self.k_window))
-        gap = 0.5 * self.min_radix_ratio()
-        dense_peak = float(kw * qa * qw)
-        if dense_peak < gap: return 0.0
-        pr2 = max(1.0, float(peak_to_rms2))
-        va = float(qa * qa) / pr2
-        vw = float(qw * qw) / pr2
-        var_win = max(1e-6, float(kw) * max(1e-3, float(self.active_fraction)) * va * vw)
-        return min(1.0, var_win / max(1e-12, gap * gap))
-
-
-def _legal_radix_bases(q_max: int, pack: int, q_hw_max: int, min_base: int, *, unsigned_intra_block: bool = False) -> tuple[int, ...]:
-    if pack <= 1: return (max(1, min_base),)
-    lo = max(2, int(min_base), (int(q_max) + 1) if unsigned_intra_block else (2 * int(q_max) + 1))
-    max_b = 0
-    for b in range(lo, int(q_hw_max) + 1):
-        if int(q_max) * sum(b ** i for i in range(pack)) <= int(q_hw_max):
-            max_b = b
-        else:
-            break
-    if max_b < lo: return ()
-    if max_b - lo <= 16:
-        return tuple(range(lo, max_b + 1))
-    cands: list[int] = list(range(lo, min(max_b, lo + 5) + 1))
-    cands.append(max_b)
-    sq_b = math.isqrt(max(1, int(q_hw_max) // max(1, int(q_max))))
-    if lo <= sq_b <= max_b:
-        cands.append(sq_b)
-    ratio = float(max_b) / float(max(1, lo))
-    for j in range(1, 8):
-        gb = int(round(float(lo) * (ratio ** (float(j) / 8.0))))
-        if lo <= gb <= max_b:
-            cands.append(gb)
-    p2 = 1
-    while p2 <= max_b:
-        if p2 >= lo: cands.append(p2)
-        p2 <<= 1
-    return tuple(sorted(set(cands)))
+    def proven_k_window(self, *, centered: bool = True) -> int:
+        window = self.max_proven_k_window(centered=centered)
+        if window < 1:
+            raise ValueError(f"Packed product has no carry-free reduction window: {self}")
+        return min(window, self.k_window) if self.k_window else window
 
 
-def _max_signed_pack(q_max: int, q_hw_max: int, *, unsigned_intra_block: bool = False) -> int:
-    b_min, p = max(2, (int(q_max) + 1) if unsigned_intra_block else (2 * int(q_max) + 1)), 1
-    while int(q_max) * sum(b_min ** i for i in range(p + 1)) <= int(q_hw_max):
-        p += 1
-    return p
+def _radix_operands(bits: int, q_max: int | None, pack: int | None, factor: int):
+    capacity = (1 << (bits - 1)) - 1
+    for digit in (range(1, capacity + 1) if q_max is None else (q_max,)):
+        if not 1 <= digit <= capacity:
+            continue
+        if pack in (None, 1):
+            yield 1, 1, digit
+        minimum = factor * digit + 1
+        count = 2
+        while digit * sum(minimum**lane for lane in range(count)) <= capacity:
+            if pack is None or count == pack:
+                for base in range(minimum, capacity // digit):
+                    if digit * sum(base**lane for lane in range(count)) > capacity:
+                        break
+                    yield count, base, digit
+            count += 1
 
 
 def synthesize_radix_configs(
-    *, q_a_max: int = 1, q_w_max: int = 1, hw_a_bits: int = 8, hw_w_bits: int = 8,
+    *, q_a_max: int | None = None, q_w_max: int | None = None, hw_a_bits: int = 8, hw_w_bits: int = 8,
     acc_bits: int = 32, k_windows: Sequence[int] = (16, 32, 64), active_fraction: float = 1.0,
-    unsigned_intra_block: bool = False, phase_bits: int = 1,
+    unsigned_intra_block: bool = False, phase_bits: int = 1, pack: tuple[int, int] | None = None,
 ) -> tuple[RadixSpec, ...]:
-    out: list[RadixSpec] = []; seen: set[tuple[int, int, int, int, int, int, int, bool, int]] = set()
-    q_hw_a, q_hw_w = (1 << (int(hw_a_bits) - 1)) - 1, (1 << (int(hw_w_bits) - 1)) - 1
-    max_ra = min(5, _max_signed_pack(q_a_max, q_hw_a, unsigned_intra_block=unsigned_intra_block))
-    max_rw = min(5, _max_signed_pack(q_w_max, q_hw_w, unsigned_intra_block=unsigned_intra_block))
-    for ra in range(1, max_ra + 1):
-        for rw in range(1, max_rw + 1):
-            if ra == 1 and rw == 1: continue
-            ba_list = (1,) if ra == 1 else _legal_radix_bases(q_a_max, ra, q_hw_a, 2, unsigned_intra_block=unsigned_intra_block)
-            for ba in ba_list:
-                min_bw = (ba ** ra) if ra > 1 else 2
-                bw_list = (1,) if rw == 1 else _legal_radix_bases(q_w_max, rw, q_hw_w, min_bw, unsigned_intra_block=unsigned_intra_block)
-                for bw in bw_list:
-                    for kw in k_windows:
-                        sp = RadixSpec(ra, rw, ba, bw, q_a_max, q_w_max, int(kw), hw_a_bits, hw_w_bits, acc_bits, active_fraction, unsigned_intra_block, int(phase_bits))
-                        key = (ra, rw, ba, bw, int(q_a_max), int(q_w_max), int(kw), bool(unsigned_intra_block), int(phase_bits))
-                        if len(set(sp.sorted_product_weights())) == ra * rw and key not in seen:
-                            seen.add(key); out.append(sp)
+    return _synthesize_radix_configs(q_a_max, q_w_max, hw_a_bits, hw_w_bits, acc_bits,
+                                     tuple(k_windows), active_fraction, unsigned_intra_block, phase_bits, pack)
+
+
+@cache
+def _synthesize_radix_configs(q_a_max, q_w_max, hw_a_bits, hw_w_bits, acc_bits, k_windows,
+                              active_fraction, unsigned_intra_block, phase_bits, pack):
+    factor = 1 if unsigned_intra_block else 2
+    ra_req, rw_req = pack or (None, None)
+    ws = tuple(_radix_operands(hw_w_bits, q_w_max, rw_req, factor))
+    out: list[RadixSpec] = []
+    for ra, ba, qa in _radix_operands(hw_a_bits, q_a_max, ra_req, factor):
+        for rw, bw, qw in ws:
+            if ra * rw == 1 or min((ba if ra > 1 else bw), (bw if rw > 1 else ba)) <= factor * qa * qw:
+                continue
+            spec = RadixSpec(ra, rw, ba, bw, qa, qw, 0, hw_a_bits, hw_w_bits, acc_bits,
+                             active_fraction, unsigned_intra_block, phase_bits)
+            limit = spec.max_proven_k_window()
+            if limit:
+                out.extend(replace(spec, k_window=window) for window in
+                           sorted({min(kw, limit) for kw in k_windows if kw > 0}))
+    if not out:
+        raise ValueError(f"No carry-free radix configuration for packing {pack}, digits {(q_a_max, q_w_max)} "
+                         f"and hardware widths {(hw_a_bits, hw_w_bits, acc_bits)}")
     return tuple(out)
 
 
-def _signed_binary_radix(k_window: int, acc_bits: int = 32) -> RadixSpec:
-    bits = ATOM_SPEC_BY_NAME[AtomKind.INT8.value].bitwidth
-    return max(
-        (cfg for cfg in synthesize_radix_configs(
-            q_a_max=5, q_w_max=1, hw_a_bits=bits, hw_w_bits=bits,
-            acc_bits=acc_bits, k_windows=(k_window,),
-        ) if (cfg.row_pack, cfg.col_pack) == (1, 2)),
-        key=lambda cfg: cfg.base_w,
+def _radix_codec(inner: CodecExpr, spec: RadixSpec) -> MixedRadixPack:
+    return MixedRadixPack(
+        inner, spec.row_pack, spec.col_pack, spec.base_a, spec.base_w, spec.k_window,
+        spec.active_fraction, q_a_max=spec.q_a_max, q_w_max=spec.q_w_max, hw_a_bits=spec.hw_a_bits,
+        hw_w_bits=spec.hw_w_bits, acc_bits=spec.acc_bits, unsigned_intra_block=spec.unsigned_intra_block,
+        phase_bits=spec.phase_bits,
     )
 
 
@@ -601,7 +602,7 @@ class MixedRadixPack(_MicroIRMixin):
         return (b_eff,) * int(self.col_pack)
     @property
     def radix_spec(self) -> RadixSpec:
-        return RadixSpec(self.row_pack, self.col_pack, self.base_a, self.base_w, self.q_a_max, self.q_w_max, max(1, self.k_window), self.hw_a_bits, self.hw_w_bits, self.acc_bits, self.active_fraction, self.unsigned_intra_block, self.phase_bits)
+        return RadixSpec(self.row_pack, self.col_pack, self.base_a, self.base_w, self.q_a_max, self.q_w_max, self.k_window, self.hw_a_bits, self.hw_w_bits, self.acc_bits, self.active_fraction, self.unsigned_intra_block, self.phase_bits)
     @property
     def digit_bits(self) -> float:
         rads = self.effective_radices
@@ -611,7 +612,7 @@ class MixedRadixPack(_MicroIRMixin):
     @property
     def pack_mode(self) -> str: return f"{int(self.row_pack)}x{int(self.col_pack)}"
     @property
-    def acc_guard_k(self) -> int: return int(self.k_window) if self.carry_free_mma else 0
+    def acc_guard_k(self) -> int: return self.radix_spec.proven_k_window() if self.carry_free_mma else 0
     def label(self) -> str:
         if not self.carry_free_mma:
             rtag = "x".join(str(r) for r in self.lane_radices) if self.lane_radices else f"B{self.base_w}^{self.col_pack}"
@@ -620,7 +621,7 @@ class MixedRadixPack(_MicroIRMixin):
         ph_s = f",p{self.phase_bits}" if int(self.phase_bits) > 1 else ""
         pfx = "UMixedRadix" if self.unsigned_intra_block else "MixedRadix"
         scale = f",bk={INT8_SCALE_LAYOUTS[self.scale_fmt][0]}" if self.scale_fmt == ScaleFmt.BLK64_FP32 else ""
-        return f"{pfx}[{self.row_pack}x{self.col_pack},b=({self.base_a},{self.base_w}),kw={self.k_window}{af_s}{ph_s}{scale}]{'^T' if self.is_adjoint else ''}({self.inner.label()})"
+        return f"{pfx}[{self.row_pack}x{self.col_pack},b=({self.base_a},{self.base_w}),q=({self.q_a_max},{self.q_w_max}),kw={self.k_window}{af_s}{ph_s}{scale}]{'^T' if self.is_adjoint else ''}({self.inner.label()})"
 
 
 @dataclass(frozen=True)
@@ -799,6 +800,25 @@ class TensorMoments:
     measured_contraction_mse: tuple[tuple[str, float], ...] = ()
     measured_contraction_block_mse: tuple[tuple[str, tuple[float, ...]], ...] = ()
     bf16_output_mse: float | None = None
+    measured_bf16_contraction_mse: tuple[tuple[str, float], ...] = ()
+    measured_fp32_output_mse: float = 0.0
+    measured_reference_mse: float = 0.0
+    unrepresentable_scale_codecs: tuple[str, ...] = ()
+    measure_contraction_split: Callable[[tuple[tuple[int, int, CodecExpr], ...], bool], float] | None = field(
+        default=None, repr=False, compare=False,
+    )
+
+    def covers_contraction(self, codec: CodecExpr) -> bool:
+        core = unwrap_codec_transforms(codec).core
+        if isinstance(core, BlockSplitSum):
+            width = len(self.channel_product_energy)
+            measured = dict(self.measured_contraction_block_mse)
+            intervals = resolve_k_axis_block_split_strata(codec, width)
+            return core.k_permutation(width) == self.contraction_permutation and bool(intervals) and all(
+                start % self.block_size == 0 and (length % self.block_size == 0 or start + length == width)
+                and sub.label() in measured for start, length, sub in intervals
+            )
+        return codec.label() in dict(self.measured_contraction_mse)
 
     @property
     def has_block_mse(self) -> bool:
@@ -1093,11 +1113,6 @@ def _leaf_moments(expr: CodecExpr, *, tensor_moments: TensorMoments | None = Non
         else:
             q_lvl = max(1.0, float(expr.q_w_max))
             eps = min(1.0, _tm(inside_basis, inside_sparse_k) / (4.0 * q_lvl * q_lvl))
-        if expr.carry_free_mma:
-            pr2_ov = tensor_moments.lookup(rotated=inside_basis, k_outliers=inside_sparse_k)[0] if tensor_moments is not None else 1.0
-            p_ov = expr.radix_spec.overflow_prob(peak_to_rms2=pr2_ov)
-            if p_ov > 0.0:
-                eps = min(1.0, eps + 4.0 * p_ov)
         return (0.0, eps, 0.0, 0.0)
     if isinstance(expr, DiagonalGauge):
         unw_in = unwrap_codec_transforms(expr.inner)
@@ -1239,29 +1254,42 @@ def _leaf_moments(expr: CodecExpr, *, tensor_moments: TensorMoments | None = Non
         return (hf * bh + (1.0 - hf) * bc * sc, hf * eh + (1.0 - hf) * ec, min(0.05, hf * rh + (1.0 - hf) * rc * 0.5), hf * lh + (1.0 - hf) * lc * sc)
     raise TypeError(f"Unsupported CodecExpr: {type(expr)}")
 
-def evaluate_operator_moments(expr: CodecExpr, *, channel_energies: Sequence[float] | None = None, tensor_moments: TensorMoments | None = None, partner_bases: Sequence[OrthoBasis] | None = None, k_dim: int | None = None, bf16_output: bool = False) -> OperatorMoments:
+def evaluate_operator_moments(expr: CodecExpr, *, channel_energies: Sequence[float] | None = None, tensor_moments: TensorMoments | None = None, partner_bases: Sequence[OrthoBasis] | None = None, k_dim: int | None = None, bf16_output: bool = False, measure_split: bool = True) -> OperatorMoments:
     core = unwrap_codec_transforms(expr).core
     tm = tensor_moments
     if tm is not None and tm.measured_contraction_mse:
+        if not tm.covers_contraction(expr):
+            raise ValueError(f"Missing compatible contraction calibration for {expr.label()}")
         if isinstance(core, BlockSplitSum):
             width = len(tm.channel_product_energy)
-            if core.k_permutation(width) != tm.contraction_permutation:
-                raise ValueError("Contraction moments are calibrated for a different K permutation")
             intervals = resolve_k_axis_block_split_strata(expr, width)
-            measured = dict(tm.measured_contraction_block_mse)
-            mse = math.fsum(
-                math.fsum(measured[codec.label()][start // tm.block_size : math.ceil((start + length) / tm.block_size)])
-                for start, length, codec in intervals
-            )
+            if measure_split and tm.measure_contraction_split is not None:
+                mse = tm.measure_contraction_split(tuple(intervals), bf16_output)
+            else:
+                measured = dict(tm.measured_contraction_block_mse)
+                # Unknown cross-block covariance can align every block error.
+                norm = math.fsum(
+                    math.sqrt(err)
+                    for start, length, codec in intervals
+                    for err in measured[codec.label()][start // tm.block_size : math.ceil((start + length) / tm.block_size)]
+                )
+                # Compare round-to-nearest at each stage to the rounded reference.
+                norm = 2 * (norm + math.sqrt(tm.measured_reference_mse)) + math.sqrt(tm.measured_fp32_output_mse)
+                if bf16_output:
+                    if tm.bf16_output_mse is None:
+                        raise ValueError("BF16 output requires measured rounding moments")
+                    norm = 2 * norm + math.sqrt(tm.bf16_output_mse)
+                mse = norm**2
         else:
+            bf16 = dict(tm.measured_bf16_contraction_mse)
             mse = dict(tm.measured_contraction_mse)[expr.label()]
-        if bf16_output:
-            if tm.bf16_output_mse is None:
-                raise ValueError("BF16 output requires measured rounding moments")
-            # Round-to-nearest moves a perturbed output by at most its distance
-            # to the rounded reference. Apply the triangle inequality twice so
-            # eligibility does not assume rounding and contraction errors are independent.
-            mse = (math.sqrt(tm.bf16_output_mse) + 2 * math.sqrt(mse)) ** 2
+            if bf16_output:
+                if expr.label() in bf16:
+                    mse = bf16[expr.label()]
+                elif tm.bf16_output_mse is not None:
+                    mse = (math.sqrt(tm.bf16_output_mse) + 2 * math.sqrt(mse)) ** 2
+                else:
+                    raise ValueError("BF16 output requires measured rounding moments")
         return OperatorMoments(effective_bpe(expr, k_dim=k_dim), 0.0, mse, 0.0, 0.0,
                                -10.0 * math.log10(max(mse, 1e-30)))
 
@@ -1518,19 +1546,6 @@ def evaluate_codec_expr(
         t_us = node.launch_alpha_us + (hf * tot_e * 2.0 / ((hbw or eff_bw) * 1e9) + (1.0 - hf) * tot_e * 2.0 / ((cbw or eff_bw) * 1e9)) * 1e6
     else:
         t_us = derive_local_linear_cost(node, _structure_for_node(expr, node), m, n, k, basis_hoisted=basis_hoisted, write_output=write_output).time_us
-        unw_c = unwrap_codec_transforms(expr)
-        mr_core: MixedRadixPack | None = unw_c.core if isinstance(unw_c.core, MixedRadixPack) else None
-        sp_ko = 0
-        if isinstance(unw_c.core, SparseOutlierSplit):
-            sp_ko = int(unw_c.core.k_outliers)
-            bu = unwrap_codec_transforms(unw_c.core.bulk)
-            if isinstance(bu.core, MixedRadixPack):
-                mr_core = bu.core
-        if mr_core is not None and mr_core.carry_free_mma:
-            in_rot = any(b != IDENTITY_BASIS for b in unw_c.ortho_bases)
-            pr2 = tensor_moments.lookup(rotated=in_rot, k_outliers=sp_ko)[0] if tensor_moments is not None else 1.0
-            p_ov = mr_core.radix_spec.overflow_prob(peak_to_rms2=pr2)
-            t_us = node.launch_alpha_us + max(0.0, t_us - node.launch_alpha_us) * (1.0 + 1.5 * p_ov)
     return (round(mom.bpe, 3), round(mom.snr_db, 2), kl_val, round(t_us, 3))
 
 
@@ -1744,41 +1759,19 @@ def parse_codec_expr(name: str, bits_per_elem: float = -1.0, basis: str = "") ->
             if kw_tok[2:].isdigit() and int(kw_tok[2:]) > 0:
                 kw_override = int(kw_tok[2:])
                 mr_tail = mr_tail_rest
-        best_rsp: RadixSpec | None = None
-        symmetric = sorted((ra_i, rw_i)) == [1, 2]
-        qw_qa_sched = ((1, 5), (1, 7), (2, 3), (1, 3), (1, 1)) if symmetric else ((1, 3), (1, 1))
-        if symmetric and not is_umr:
-            declared = kw_override or INT8_SCALE_LAYOUTS[ScaleFmt.BLK64_FP16][0]
-            best_rsp = _signed_binary_radix(declared)
-            if rw_i == 1:
-                best_rsp = best_rsp.transpose()
-        else:
-            if symmetric and rw_i == 1:
-                qw_qa_sched = tuple((qa, qw) for qw, qa in qw_qa_sched)
-            kw_pool = (kw_override,) if kw_override is not None else (32, 64, 128, 256, 512, 16)
-            for qw_cand, qa_cand in qw_qa_sched:
-                cands_r = [
-                    sp for sp in synthesize_radix_configs(q_a_max=qa_cand, q_w_max=qw_cand, hw_a_bits=8, hw_w_bits=8, k_windows=kw_pool, unsigned_intra_block=is_umr)
-                    if sp.row_pack == ra_i and sp.col_pack == rw_i and (kw_override is not None or sp.k_window >= 32 or not symmetric)
-                ]
-                if cands_r:
-                    ok_r = [sp for sp in cands_r if sp.overflow_prob(peak_to_rms2=9.0) <= 0.005]
-                    if ok_r:
-                        ok_r.sort(key=lambda sp: (-sp.k_window, sp.overflow_prob(peak_to_rms2=9.0), -sp.base_w, -sp.base_a))
-                        best_rsp = ok_r[0]
-                        break
-                    cands_r.sort(key=lambda sp: (sp.overflow_prob(peak_to_rms2=9.0), -sp.k_window, -sp.base_w, -sp.base_a))
-                    if best_rsp is None or cands_r[0].overflow_prob(peak_to_rms2=9.0) < best_rsp.overflow_prob(peak_to_rms2=9.0):
-                        best_rsp = cands_r[0]
-        inner_c = parse_codec_expr(mr_tail, -1.0, "id")
-        if best_rsp is not None:
-            core = MixedRadixPack(
-                inner_c, row_pack=best_rsp.row_pack, col_pack=best_rsp.col_pack,
-                base_a=best_rsp.base_a, base_w=best_rsp.base_w, k_window=(kw_override if kw_override is not None else best_rsp.k_window),
-                q_a_max=best_rsp.q_a_max, q_w_max=best_rsp.q_w_max, unsigned_intra_block=is_umr,
-            )
-        else:
-            core = MixedRadixPack(inner_c, row_pack=ra_i, col_pack=rw_i, k_window=(kw_override or 64), unsigned_intra_block=is_umr)
+        # The signed binary aliases preserve their declared digit alphabet.
+        qa, qw = {(1, 2): (5, 1), (2, 1): (1, 5)}.get((ra_i, rw_i), (None, None)) if not is_umr else (None, None)
+        configs = synthesize_radix_configs(
+            q_a_max=qa, q_w_max=qw, pack=(ra_i, rw_i), unsigned_intra_block=is_umr,
+            k_windows=(kw_override or INT8_SCALE_LAYOUTS[ScaleFmt.BLK64_FP16][0],),
+        )
+        centered = (replace(rad, k_window=rad.proven_k_window()) for rad in configs
+                    if rad.max_proven_k_window(centered=True))
+        best = max(centered, key=lambda r: (r.k_window, r.q_a_max * r.q_w_max, r.base_w, r.base_a),
+                   default=None)
+        if best is None:
+            raise ValueError(f"No proven centered radix configuration for {name!r}")
+        core = _radix_codec(parse_codec_expr(mr_tail, -1.0, "id"), best)
     elif "int4" in key or "had4" in key or key == "i4": core = ATOM_INT4
     elif "int6" in key or "had6" in key or key == "i6": core = ATOM_INT6
     elif "int8" in key or "had8" in key or "raw_u8" in key or key == "i8": core = ATOM_INT8
@@ -1808,6 +1801,46 @@ class BilinearTermExpr:
     first_order_residuals: tuple[tuple[int, int], ...] = ()
     @property
     def is_multi_stratum(self) -> bool: return sum(1 for t in self.terms if t.support_kind == "interval") > 1
+
+@dataclass(frozen=True)
+class BilinearProduct:
+    a_idx: int
+    w_idx: int
+    a_coarse: bool
+    w_coarse: bool
+    k_support: tuple[int, ...]
+    radix_spec: RadixSpec | None
+
+
+def enumerate_bilinear_products(
+    a_terms: Sequence[BilinearTerm], w_terms: Sequence[BilinearTerm], *,
+    a_residuals: Sequence[tuple[int, int]] = (), w_residuals: Sequence[tuple[int, int]] = (),
+    matched_stages: bool = False,
+) -> tuple[BilinearProduct, ...]:
+    def supports(terms):
+        return tuple(frozenset(term.source_indices or range(term.k_start, term.k_start + term.width))
+                     for term in terms)
+
+    a_support, w_support = supports(a_terms), supports(w_terms)
+    a_res = {res for _, res in a_residuals}
+    w_res = {res for _, res in w_residuals}
+    products = []
+    for i, a in enumerate(a_terms):
+        for j, w in enumerate(w_terms):
+            residual_a, residual_w = i in a_res, j in w_res
+            if residual_a and residual_w:
+                continue
+            if matched_stages and not (residual_a or residual_w) and a.stage_idx != w.stage_idx:
+                continue
+            overlap = a_support[i] & w_support[j]
+            if not overlap:
+                continue
+            a_coarse = residual_w and w.radix_spec is not None
+            w_coarse = residual_a and a.radix_spec is not None
+            radix = a.radix_spec.transpose() if w_coarse else w.radix_spec
+            products.append(BilinearProduct(i, j, a_coarse, w_coarse, tuple(sorted(overlap)), radix))
+    return tuple(products)
+
 
 @dataclass(frozen=True)
 class BilinearPairSpec:
@@ -1871,7 +1904,7 @@ def to_bilinear_terms(expr: CodecExpr, *, total_width: int | None = None, channe
             bb_m, eb_m, _, _ = _leaf_moments(core.base, inside_basis=any(b.is_hadamard for b in nb), k_dim=w if core.is_bilinear_i8 else None)
             if core.is_bilinear_i8:
                 res_idx = len(out)
-                _emit(core.residual, _tag(name, f"res{stage+1}"), "full_plane", w, e_off, e_frac * (eb_m + bb_m**2), nb, nga, ngf, stage + 1, cols)
+                _emit(core.bilinear_residual_codec, _tag(name, f"res{stage+1}"), "full_plane", w, e_off, e_frac * (eb_m + bb_m**2), nb, nga, ngf, stage + 1, cols)
                 first_order_residuals.append((base_idx, res_idx))
             else:
                 res_ef = e_frac * min(0.25, max(1e-7, eb_m + bb_m * bb_m))
@@ -1973,27 +2006,35 @@ def evaluate_bilinear_pair(
 ) -> BilinearPairSpec:
     node = resolve_target_node(node_arch)
     ta, tw = to_bilinear_terms(a_expr, total_width=k, channel_energies=channel_energies), to_bilinear_terms(w_expr, total_width=k, channel_energies=channel_energies)
-    a_iv = [i for i, t in enumerate(ta.terms) if t.support_kind == "interval"]
-    diag_only = len(a_iv) > 1 and len(a_iv) == sum(1 for t in tw.terms if t.support_kind == "interval")
-    active_pairs, coupled_mse, tot_us, basis_all_cancel, best_op = [], 0.0, 0.0, True, HwOperand.BF16
-    for i, at in enumerate(ta.terms):
-        am = evaluate_operator_moments(OrthoWrap(at.ortho_bases[0], at.codec) if at.is_hadamard else at.codec, tensor_moments=tensor_moments_a)
-        eps_a = am.variance_eps + am.bias_rms * am.bias_rms
-        for j, wt in enumerate(tw.terms):
-            if diag_only and at.support_kind == "interval" and wt.support_kind == "interval" and i != j: continue
-            if trunc_stage is not None and (at.stage_idx + wt.stage_idx) > int(trunc_stage):
-                coupled_mse += at.energy_frac * wt.energy_frac; continue
-            active_pairs.append((i, j))
-            w_ex = OrthoWrap(wt.ortho_bases[0], wt.codec) if wt.is_hadamard else wt.codec
-            wm = evaluate_operator_moments(w_ex, tensor_moments=tensor_moments_w, partner_bases=at.ortho_bases or None)
-            eps_w = wm.variance_eps + wm.bias_rms * wm.bias_rms
-            pair_e = min(at.energy_frac, wt.energy_frac) if diag_only else at.energy_frac * wt.energy_frac
-            rho = verify_antithetic_pair_correlation(wt.ortho_bases[0], at.ortho_bases) if (at.is_hadamard and wt.is_hadamard) else 0.0
-            coupled_mse += pair_e * (eps_a + eps_w + eps_a * eps_w + 2.0 * rho * math.sqrt(max(0.0, eps_a * eps_w)))
-            b_cancel = (at.ortho_bases == wt.ortho_bases) or (not at.is_hadamard and not wt.is_hadamard)
-            basis_all_cancel = basis_all_cancel and b_cancel
-            if (c_op := best_hw_operand_for_codec(w_ex, node)) in (HwOperand.FP4, HwOperand.I8, HwOperand.FP8): best_op = c_op
-            tot_us += derive_local_linear_cost(node, codec_expr_structure(w_ex), m, n, max(1, min(at.width, wt.width) if diag_only else k), basis_hoisted=b_cancel).time_us
+    products = enumerate_bilinear_products(ta.terms, tw.terms, a_residuals=ta.first_order_residuals,
+                                           w_residuals=tw.first_order_residuals, matched_stages=a_expr == w_expr)
+    energies = tuple(channel_energies) if channel_energies is not None else ()
+    total_energy = math.fsum(energies)
+    active_pairs, error_norms, tot_us, basis_all_cancel, best_op = [], [], 0.0, True, HwOperand.BF16
+    for product in products:
+        i, j = product.a_idx, product.w_idx
+        at, wt = ta.terms[i], tw.terms[j]
+        overlap = product.k_support
+        if total_energy:
+            support_norm = math.fsum(math.sqrt(energies[c] / total_energy) for c in overlap)
+        else:
+            support_norm = math.sqrt(len(overlap) / k) if not energies else 0.0
+        if trunc_stage is not None and at.stage_idx + wt.stage_idx > int(trunc_stage):
+            error_norms.append(support_norm)
+            continue
+        active_pairs.append((i, j))
+        a_ex = OrthoWrap(at.ortho_bases[0], at.codec) if at.is_hadamard else at.codec
+        w_ex = OrthoWrap(wt.ortho_bases[0], wt.codec) if wt.is_hadamard else wt.codec
+        am = evaluate_operator_moments(a_ex, tensor_moments=tensor_moments_a, k_dim=at.width)
+        wm = evaluate_operator_moments(w_ex, tensor_moments=tensor_moments_w, partner_bases=at.ortho_bases or None, k_dim=wt.width)
+        eps_a, eps_w = math.sqrt(am.rel_mse()), math.sqrt(wm.rel_mse())
+        error_norms.append(support_norm * (eps_a + eps_w + eps_a * eps_w))
+        b_cancel = (at.ortho_bases == wt.ortho_bases) or (not at.is_hadamard and not wt.is_hadamard)
+        basis_all_cancel = basis_all_cancel and b_cancel
+        if (c_op := best_hw_operand_for_codec(w_ex, node)) in (HwOperand.FP4, HwOperand.I8, HwOperand.FP8):
+            best_op = c_op
+        tot_us += derive_local_linear_cost(node, codec_expr_structure(w_ex), m, n, len(overlap), basis_hoisted=b_cancel).time_us
+    coupled_mse = math.fsum(error_norms) ** 2
     return BilinearPairSpec(a_expr, w_expr, tuple(active_pairs), coupled_mse, round(10.0 * math.log10(1.0 / max(coupled_mse, 1e-30)), 2), coupled_mse, round(tot_us, 3), round(effective_bpe(a_expr) + effective_bpe(w_expr), 3), best_op, basis_all_cancel)
 
 
@@ -2480,34 +2521,23 @@ def _enumerate_single_stratum_polycodecs(
         l0_atoms.extend(synthesize_dense_radix_configs(container_bits=(8, 16, 32), max_lanes=8, include_heterogeneous=True))
     if not is_link and arch.supports_mma(HwOperand.I8):
         i8_mma = arch.primary_cu.mma_for(HwOperand.I8)
-        min_kw = max(16, int(i8_mma.tile_k)) if i8_mma is not None else 16
-        kw_set = tuple(kw for kw in (16, 32, 64, 128, 256, 512) if kw >= min_kw) or (min_kw,)
-        af_meas = float(tensor_moments.act_active_fraction) if tensor_moments is not None else 1.0
-        af_set = (1.0, af_meas) if af_meas < 0.95 else (1.0,)
-        pr2_rot = tensor_moments.lookup(rotated=True, k_outliers=0)[0] if tensor_moments is not None else 1.0
-        pr2_post_sp = tensor_moments.lookup(rotated=True, k_outliers=2)[0] if tensor_moments is not None else 1.0
-        best_mr_cfg: dict[tuple[int, int, int, float, bool], MixedRadixPack] = {}
-        for af_v in af_set:
-            for u_blk in (False, True):
-                for qa, qw in ((1, 1), (3, 1), (3, 2), (7, 1), (7, 2), (7, 3), (15, 1), (15, 4)):
-                    for rsp in synthesize_radix_configs(q_a_max=qa, q_w_max=qw, hw_a_bits=8, hw_w_bits=8, k_windows=kw_set, active_fraction=af_v, unsigned_intra_block=u_blk):
-                        if nt > 0 and (nt % max(1, int(rsp.col_pack))) != 0:
-                            continue
-                        mr_ex = MixedRadixPack(ATOM_INT8, rsp.row_pack, rsp.col_pack, rsp.base_a, rsp.base_w, rsp.k_window, rsp.active_fraction, q_a_max=rsp.q_a_max, q_w_max=rsp.q_w_max, carry_free_mma=True, unsigned_intra_block=u_blk)
-                        ck = (mr_ex.row_pack, mr_ex.col_pack, int(mr_ex.q_w_max), round(af_v, 2), u_blk)
-                        sc_new = (-mr_ex.radix_spec.overflow_prob(peak_to_rms2=pr2_rot), -mr_ex.radix_spec.overflow_prob(peak_to_rms2=pr2_post_sp), mr_ex.k_window)
-                        if ck not in best_mr_cfg:
-                            best_mr_cfg[ck] = mr_ex
-                        else:
-                            cur = best_mr_cfg[ck]
-                            sc_cur = (-cur.radix_spec.overflow_prob(peak_to_rms2=pr2_rot), -cur.radix_spec.overflow_prob(peak_to_rms2=pr2_post_sp), cur.k_window)
-                            if sc_new > sc_cur:
-                                best_mr_cfg[ck] = mr_ex
-        l0_atoms.extend(best_mr_cfg.values())
+        bits = ATOM_SPEC_BY_NAME[AtomKind.INT8.value].bitwidth
+        best_mr_cfg: dict[tuple[int, int, int, bool], RadixSpec] = {}
+        for unsigned in (False, True):
+            for rad in synthesize_radix_configs(hw_a_bits=bits, hw_w_bits=bits, acc_bits=i8_mma.acc_bits,
+                                                k_windows=(kt,), unsigned_intra_block=unsigned):
+                proven = rad.max_proven_k_window(centered=True)
+                if nt % rad.col_pack or not proven:
+                    continue
+                rad = replace(rad, k_window=min(rad.k_window, proven))
+                key = (rad.row_pack, rad.col_pack, rad.q_w_max, unsigned)
+                current = best_mr_cfg.get(key)
+                if current is None or (rad.k_window, rad.q_a_max) > (current.k_window, current.q_a_max):
+                    best_mr_cfg[key] = rad
+        l0_atoms.extend(_radix_codec(ATOM_INT8, rad) for rad in best_mr_cfg.values())
 
     outliers = (ATOM_FP8_E4M3, ATOM_WIRE_BF16) if arch.supports_mma(HwOperand.FP8) else (ATOM_WIRE_BF16, ATOM_FP8_E4M3)
     hp_stratum: CodecExpr = _g_unfold(outliers[0].with_rounding(rm), norm_cands[0]) if has_norm_gauge else _g(outliers[0].with_rounding(rm))
-    pr2_post_sp = tensor_moments.lookup(rotated=True, k_outliers=2)[0] if tensor_moments is not None else 1.0
 
     # Combinator 1: Basis/Gauge lifting + Combinator 2: SparseOutlierSplit + Combinator 3: Full-rank ResidualCode
     cands: list[CodecExpr] = []
@@ -2558,7 +2588,7 @@ def _enumerate_single_stratum_polycodecs(
             cands.append(_g(ResidualCode(lv, ATOM_INT8, 0, nt, kt, not is_link)))
         elif isinstance(lv, MixedRadixPack) and not lv.carry_free_mma and lv_bpe <= 5.75:
             cands.append(_g(OrthoWrap(basis, ResidualCode(lv, lut2_g64, 0, nt, kt, True))))
-        elif isinstance(lv, MixedRadixPack) and lv.carry_free_mma and lv.radix_spec.overflow_prob(peak_to_rms2=pr2_post_sp) < 0.85:
+        elif isinstance(lv, MixedRadixPack) and lv.carry_free_mma:
             mr_res = _g(OrthoWrap(basis, ResidualCode(lv, lv, 0, nt, kt, True)))
             mr_carry = _g(OrthoWrap(basis, RecurrentCarryCodec(lv, lv, True, 64)))
             cands.extend((mr_res, mr_carry))
@@ -2574,7 +2604,7 @@ def _enumerate_single_stratum_polycodecs(
                 (isinstance(lv, CodecAtom) and lv.kind in (AtomKind.INT4, AtomKind.INT4_ASYM, AtomKind.LUT4_16, AtomKind.INT6))
                 or (lv == rvq2_2b)
                 or (isinstance(lv, MixedRadixPack) and not lv.carry_free_mma and 2.5 <= lv_bpe <= 6.8)
-                or (isinstance(lv, MixedRadixPack) and lv.carry_free_mma and lv.radix_spec.overflow_prob(peak_to_rms2=pr2_post_sp) < 0.85)
+                or (isinstance(lv, MixedRadixPack) and lv.carry_free_mma)
             ):
                 wrapped_bases.append(_g(OrthoWrap(basis, lv)))
 
@@ -2803,7 +2833,6 @@ def solve_operand_tuple_dp(
 
 
 def native_nax_codec_pool(node: NodeArch, k: int) -> tuple[CodecExpr, ...]:
-    from .air_stratum_gemm import stratum_radix_window
     from .hardware_model import air_capability_for_node
 
     if not node.supports_isa("apple_nax"):
@@ -2812,12 +2841,27 @@ def native_nax_codec_pool(node: NodeArch, k: int) -> tuple[CodecExpr, ...]:
     if mma is None:
         return (ATOM_WIRE_BF16,)
     i8 = ATOM_SPEC_BY_NAME[AtomKind.INT8.value]
-    base, wide = (replace(ATOM_INT8, scale_fmt=fmt) for fmt in (ScaleFmt.BLK64_FP16, ScaleFmt.BLK128_FP16))
+    base, wide, base_f32, wide_f32 = (
+        replace(ATOM_INT8, scale_fmt=fmt) for fmt in
+        (ScaleFmt.BLK64_FP16, ScaleFmt.BLK128_FP16, ScaleFmt.BLK64_FP32, ScaleFmt.BLK128_FP32)
+    )
     block = INT8_SCALE_LAYOUTS[base.scale_fmt][0]
-    radix = _signed_binary_radix(block, mma.acc_bits)
-    mr = MixedRadixPack(ATOM_INT8, radix.row_pack, radix.col_pack, radix.base_a, radix.base_w, radix.k_window,
-                       q_a_max=radix.q_a_max, q_w_max=radix.q_w_max,
-                       hw_a_bits=radix.hw_a_bits, hw_w_bits=radix.hw_w_bits, acc_bits=radix.acc_bits)
+    configs = synthesize_radix_configs(hw_a_bits=i8.bitwidth, hw_w_bits=i8.bitwidth,
+                                       acc_bits=mma.acc_bits, k_windows=(block,), pack=(1, 2))
+    # Keep the best window for each digit alphabet, which fixes quantization distortion.
+    by_digits: dict[tuple[int, int], RadixSpec] = {}
+    for rad in configs:
+        key = (rad.q_a_max, rad.q_w_max)
+        current = by_digits.get(key)
+        if current is None or (rad.k_window, rad.base_w) > (current.k_window, current.base_w):
+            by_digits[key] = rad
+    # Sum the two relative half-step bounds for symmetric uniform quantization.
+    def step_bound(rad: RadixSpec) -> float:
+        return 1 / rad.q_a_max + 1 / rad.q_w_max
+
+    mrs = [_radix_codec(ATOM_INT8, rad) for rad in pareto_nondominated(
+        tuple(by_digits.values()), lambda r: (-r.k_window, step_bound(r)), eps=0.0,
+    )]
     crt_block = ozaki_effective_block_size(k, max(air_capability_for_node(node).nax_matrix_extents))
     ozaki = []
     for count in (2, 3, 4):
@@ -2828,11 +2872,11 @@ def native_nax_codec_pool(node: NodeArch, k: int) -> tuple[CodecExpr, ...]:
         safe_q = math.isqrt((math.prod(moduli) - 1) // (2 * crt_block))
         mantissa_bits = (safe_q + 1).bit_length() - 1
         ozaki.append(OzakiCrtCode(moduli=moduli, mantissa_bits=mantissa_bits, block_size=crt_block))
-    pool: list[CodecExpr] = [ATOM_WIRE_BF16, base, wide, ResidualCode(base, mr, mmse_gauge=False),
-            ResidualCode(base, base, mmse_gauge=False), *ozaki]
+    pool: list[CodecExpr] = [ATOM_WIRE_BF16, base, wide, base_f32, wide_f32,
+                            ResidualCode(base, base, mmse_gauge=False), *ozaki]
+    pool.extend(ResidualCode(base, mr, mmse_gauge=False) for mr in mrs)
     if k % i8.scale_block_elems == 0:
-        exact_mr = replace(mr, k_window=stratum_radix_window(radix))
-        pool.extend((exact_mr, replace(exact_mr, scale_fmt=ScaleFmt.BLK64_FP32)))
+        pool.extend(replace(mr, scale_fmt=ScaleFmt.BLK64_FP32) for mr in mrs)
     if k % RAD_FWHT64_BASIS.block_size == 0:
         pool.append(OrthoWrap(RAD_FWHT64_BASIS, ATOM_LUT4_16))
     return tuple(pool)
@@ -2852,16 +2896,20 @@ def _solve_nax_contraction_frontier(
 
     points: list[CodecFrontierPoint] = []
 
-    def score(codec: CodecExpr) -> None:
-        moments = evaluate_operator_moments(codec, tensor_moments=tm, k_dim=k, bf16_output=bf16_output)
+    def score(codec: CodecExpr, *, measure_split: bool = True, time_us: float | None = None) -> bool:
+        moments = evaluate_operator_moments(codec, tensor_moments=tm, k_dim=k, bf16_output=bf16_output,
+                                            measure_split=measure_split)
         mse = moments.rel_mse()
         kl = calibrate_kl_from_mse(mse, temperature=temperature)
         if mse <= max_rel_rmse ** 2 and kl <= max_kl:
-            points.append(CodecFrontierPoint(codec, moments.bpe, moments.snr_db, kl, cost(codec),
-                                             0.0, bulk_bpe_of(codec)))
+            points.append(CodecFrontierPoint(codec, moments.bpe, moments.snr_db, kl,
+                                             cost(codec) if time_us is None else time_us, 0.0, bulk_bpe_of(codec)))
+            return True
+        return False
 
     for codec in pool:
-        score(codec)
+        if tm.covers_contraction(codec):
+            score(codec)
 
     block = tm.block_size
     blk_mse = dict(tm.measured_contraction_block_mse)
@@ -2894,6 +2942,7 @@ def _solve_nax_contraction_frontier(
         for lo in range(len(strata)):
             if resources[lo] < resources[hi]:
                 runs_set.update(((hi, cut), (lo, len(distortion) - cut)) for cut in range(1, len(distortion)))
+    unresolved = []
     for runs in sorted(runs_set):
         if len(runs) < 2:
             continue
@@ -2907,7 +2956,19 @@ def _solve_nax_contraction_frontier(
             split.append(BlockStratum(name, end - start, strata[ci]))
             start = end
         if start == k:
-            score(BlockSplitSum(tuple(split), tm.contraction_permutation, k))
+            codec = BlockSplitSum(tuple(split), tm.contraction_permutation, k)
+            time_us = cost(codec)
+            if not score(codec, measure_split=False, time_us=time_us):
+                unresolved.append((time_us, codec))
+    if tm.measure_contraction_split is not None:
+        # Resolve the fastest feasible split even when the norm bound is loose.
+        # Keep the other certified points for the storage/latency trade-off.
+        fastest = min((point.time_us for point in points), default=math.inf)
+        for time_us, codec in sorted(unresolved, key=lambda candidate: candidate[0]):
+            if time_us > fastest:
+                break
+            if score(codec, time_us=time_us):
+                fastest = time_us
     return tuple(pareto_nondominated(points, _default_codec_cost_vector, eps=0.0))
 
 

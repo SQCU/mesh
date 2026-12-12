@@ -576,6 +576,7 @@ def _emit_mma_inner_loop(
     *, tm: int, tn: int, k_per_stage: int, row_v4: int, swz_fn: str, mma_fn: str, mma_k_v4: int = 2,
     is_nvfp4_sf: bool = False, is_s8: bool = False, kk_expr: str | None = None, indent: str = "        ",
     sa_sym: str = "sA", sb_sym: str = "sB", ssfa_sym: str = "sSFA", ssfb_sym: str = "sSFB", acc_sym: str = "acc",
+    s8_k_span: tuple[int, int] | None = None,
 ) -> list[str]:
     sf_a = ", sfa[mi]" if is_nvfp4_sf else ""
     in_b = f"{indent}    " if kk_expr is None else indent
@@ -584,12 +585,22 @@ def _emit_mma_inner_loop(
         d = f"{acc_sym}[{mi_e}][{ni_e}]"
         c_tail = f", {d}[0], {d}[1], {d}[2], {d}[3]" if is_s8 else ""
         return f"{mma_fn}({d}[0], {d}[1], {d}[2], {d}[3], ra[{mi_e}][0], ra[{mi_e}][1], ra[{mi_e}][2], ra[{mi_e}][3], {b0_e}, {b1_e}{sf_a}{sfb_e}{c_tail});"
+    a_masks = []
+    if s8_k_span is not None:
+        lo, hi = s8_k_span
+        for reg in range(4):
+            byte_masks = []
+            for byte in range(4):
+                k_byte = f"(lane & 3) * 4 + {reg // 2 * 16 + byte}"
+                byte_masks.append(f"(({lo} <= {k_byte} && {k_byte} < {hi}) ? 0x{255 << (8 * byte):08x}u : 0u)")
+            a_masks.append(f"{in_b}    ra[mi][{reg}] &= " + " | ".join(byte_masks) + ";")
     lines: list[str] = [f"{indent}#pragma unroll\n{indent}for (int kk = 0; kk < {k_per_stage}; ++kk) {{"] if kk_expr is None else []
     lines.extend([
         f"{in_b}uint32_t ra[{tm}][4];" + (f" uint32_t sfa[{tm}];" if is_nvfp4_sf else ""),
         f"{in_b}#pragma unroll\n{in_b}for (int mi = 0; mi < {tm}; ++mi) {{",
         f"{in_b}    int ar = wm_id * {tm * 16} + mi * 16 + (lane & 15), ac16 = {kk_v} * {mma_k_v4} + ((lane >> 4) & 1);",
         f"{in_b}    ldmatrix_x4(ra[mi][0], ra[mi][1], ra[mi][2], ra[mi][3], {sa_sym} + ar * {row_v4} + {swz_fn}(ar, ac16));",
+        *a_masks,
         *([f"{in_b}    sfa[mi] = {ssfa_sym}[(wm_id * {tm * 16} + mi * 16 + gid + (tid4 & 1) * 8) * {k_per_stage} + {kk_v}];"] if is_nvfp4_sf else []),
         f"{in_b}}}",
     ])
@@ -659,40 +670,26 @@ def _emit_stratum_pipeline(
 # ---- 2. Single Unified Parametric SM120 C1 TC Contraction Transducer ----
 
 
-def _int_barrett_round_div(val_expr: str, base_b: int) -> tuple[str, str]:
-    b = max(2, int(base_b))
-    if (b & (b - 1)) == 0:
-        sh = b.bit_length() - 1
-        return f"(({val_expr} + {1 << (sh - 1)}) >> {sh})", f"* {b}"
-    m_bar = ((1 << 32) + (b >> 1)) // b
-    return f"static_cast<int32_t>((static_cast<int64_t>({val_expr}) * {m_bar}LL + 2147483648LL) >> 32)", f"* {b}"
-
-
 def _emit_mr_radix_flush(indent: str, *, ra: int, rw: int, tm: int, tn: int, ba_s: int, bw_s: int, dst_acc: str) -> list[str]:
-    qw_expr, bw_mul = _int_barrett_round_div("iv", bw_s)
-    if ra == 1 and rw == 2:
-        return [
-            f"{indent}#pragma unroll\n{indent}for (int mi = 0; mi < {tm}; ++mi) for (int ni = 0; ni < {tn}; ++ni) for (int e = 0; e < 4; ++e) {{",
-            f"{indent}    const int32_t iv = i_acc[mi][ni][e], q1 = {qw_expr}, r0 = iv - (q1 {bw_mul});",
-            f"{indent}    {dst_acc}[0][0][mi][ni][e] += static_cast<float>(r0); {dst_acc}[0][1][mi][ni][e] += static_cast<float>(q1); i_acc[mi][ni][e] = 0;",
-            f"{indent}}}",
-        ]
-    qw_cur, bw_m2 = _int_barrett_round_div("cur_w", bw_s)
-    qa_cur, ba_m2 = _int_barrett_round_div("cur_a", ba_s)
-    return [
-        f"{indent}#pragma unroll\n{indent}for (int mi = 0; mi < {tm}; ++mi) for (int ni = 0; ni < {tn}; ++ni) for (int e = 0; e < 4; ++e) {{",
-        f"{indent}    int32_t cur_w = i_acc[mi][ni][e]; i_acc[mi][ni][e] = 0;",
-        f"{indent}    #pragma unroll\n{indent}    for (int v = 0; v < {rw}; ++v) {{",
-        f"{indent}        const int32_t qw = (v + 1 < {rw}) ? {qw_cur} : 0;",
-        f"{indent}        int32_t cur_a = (v + 1 < {rw}) ? (cur_w - (qw {bw_m2})) : cur_w; cur_w = qw;",
-        f"{indent}        #pragma unroll\n{indent}        for (int u = 0; u < {ra}; ++u) {{",
-        f"{indent}            const int32_t qa = (u + 1 < {ra}) ? {qa_cur} : 0;",
-        f"{indent}            const int32_t dig = (u + 1 < {ra}) ? (cur_a - (qa {ba_m2})) : cur_a; cur_a = qa;",
-        f"{indent}            {dst_acc}[u][v][mi][ni][e] += static_cast<float>(dig);",
-        f"{indent}        }}",
-        f"{indent}    }}",
-        f"{indent}}}",
+    places = sorted((ba_s**u * bw_s**v, u, v) for u in range(ra) for v in range(rw))
+    lines = [
+        f"{indent}#pragma unroll",
+        f"{indent}for (int mi = 0; mi < {tm}; ++mi) for (int ni = 0; ni < {tn}; ++ni) for (int e = 0; e < 4; ++e) {{",
+        f"{indent}    int32_t rest = i_acc[mi][ni][e]; i_acc[mi][ni][e] = 0;",
     ]
+    for place, u, v in reversed(places):
+        if place == 1:
+            lines.append(f"{indent}    {dst_acc}[{u}][{v}][mi][ni][e] += static_cast<float>(rest);")
+        else:
+            tag = f"_{u}_{v}"
+            lines.extend((
+                f"{indent}    const int32_t rem{tag} = rest % {place};",
+                f"{indent}    const int32_t adj{tag} = (rem{tag} > {place // 2}) - (rem{tag} < {-(place // 2)});",
+                f"{indent}    const int32_t q{tag} = rest / {place} + adj{tag};",
+                f"{indent}    {dst_acc}[{u}][{v}][mi][ni][e] += static_cast<float>(q{tag});",
+                f"{indent}    rest = rem{tag} - adj{tag} * {place};",
+            ))
+    return [*lines, f"{indent}}}"]
 
 
 def _emit_unified_tc_gemm(
@@ -960,10 +957,7 @@ def _emit_unified_tc_gemm(
         ra, rw, ba, bw = max(1, int(mr0.row_pack)), max(1, int(mr0.col_pack)), max(1, int(mr0.base_a)), max(2, int(mr0.base_w))
         if any(int(mc.row_pack) != ra or int(mc.col_pack) != rw for _, _, mc in mr_entries):
             raise ValueError(f"Multi-stratum SM120 MR composition requires uniform (row_pack, col_pack), got {[(int(mc.row_pack), int(mc.col_pack)) for _, _, mc in mr_entries]}")
-        raw_kw = int(mr0.k_window)
-        if raw_kw <= 0:
-            raise ValueError(f"MixedRadixPack.k_window must be > 0 for SM120 lowering, got {raw_kw}")
-        kw = max(32, ((raw_kw + 31) // 32) * 32)
+        kw = mr0.radix_spec.proven_k_window()
         non_mr = [(si, st) for si, st in enumerate(tspec.strata) if si not in mr_sis]
         eff_khi, hi_stream = 0, ""
         aux_strata: list[tuple[int, int, str, str]] = []
@@ -1029,15 +1023,31 @@ def _emit_unified_tc_gemm(
         acc_dst = "s_acc" if multi_mr else "f_acc"
         for si, (sk0, skl, smr, wsym, swsym, _ws, _sws, s_gs) in enumerate(eff_mr_strata):
             s_ba, s_bw = max(1, int(smr.base_a)), max(2, int(smr.base_w))
-            s_kw = max(32, ((max(1, int(smr.k_window)) + 31) // 32) * 32)
+            s_kw = smr.radix_spec.proven_k_window()
             s_spk, klen_e = max(1, s_kw // eff_bk), ("k_lo" if skl is None else str(skl))
             if s_kw < eff_bk:
-                s_fek = max(1, s_kw // 32)
+                mma_k = 32
+                s_fek = max(1, s_kw // mma_k)
                 s_mma: list[str] = []
+                flush = _emit_mr_radix_flush("            ", ra=ra, rw=rw, tm=tm, tn=tn,
+                                            ba_s=s_ba, bw_s=s_bw, dst_acc=acc_dst)
                 for kk_i in range(k_per_stage):
-                    s_mma.extend(["            {", *_emit_mma_inner_loop(tm=tm, tn=tn, k_per_stage=1, row_v4=row_v4, swz_fn="tc_mr_swz", mma_fn="mma_s8_m16n8k32", is_s8=True, kk_expr=str(kk_i), indent="                ", acc_sym="i_acc"), "            }"])
-                    if (kk_i + 1) % s_fek == 0:
-                        s_mma.extend(_emit_mr_radix_flush("            ", ra=ra, rw=rw, tm=tm, tn=tn, ba_s=s_ba, bw_s=s_bw, dst_acc=acc_dst))
+                    if s_kw < mma_k:
+                        # A fragment mask zero-pads each proven subwindow to the native MMA K.
+                        for start in range(0, mma_k, s_kw):
+                            s_mma.extend(["            {", *_emit_mma_inner_loop(
+                                tm=tm, tn=tn, k_per_stage=1, row_v4=row_v4, swz_fn="tc_mr_swz",
+                                mma_fn="mma_s8_m16n8k32", is_s8=True, kk_expr=str(kk_i),
+                                indent="                ", acc_sym="i_acc", s8_k_span=(start, min(mma_k, start + s_kw)),
+                            ), "            }", *flush])
+                    else:
+                        s_mma.extend(["            {", *_emit_mma_inner_loop(
+                            tm=tm, tn=tn, k_per_stage=1, row_v4=row_v4, swz_fn="tc_mr_swz",
+                            mma_fn="mma_s8_m16n8k32", is_s8=True, kk_expr=str(kk_i),
+                            indent="                ", acc_sym="i_acc",
+                        ), "            }"])
+                        if (kk_i + 1) % s_fek == 0 or kk_i + 1 == k_per_stage:
+                            s_mma.extend(flush)
             else:
                 mma_all = _emit_mma_inner_loop(tm=tm, tn=tn, k_per_stage=k_per_stage, row_v4=row_v4, swz_fn="tc_mr_swz", mma_fn="mma_s8_m16n8k32", is_s8=True, indent="            ", acc_sym="i_acc")
                 flush_l = _emit_mr_radix_flush("            " if s_spk == 1 else "                ", ra=ra, rw=rw, tm=tm, tn=tn, ba_s=s_ba, bw_s=s_bw, dst_acc=acc_dst)
@@ -1145,7 +1155,7 @@ def _emit_unified_tc_gemm(
             params=params, body_stmts=body, program_kind="tc_gemm_splitk_s1" if eff_sk > 1 else "tc_mixed_radix_s8_gemm", monoid_kind="sum",
             tile_config=(("bm", eff_bm), ("bn", eff_bn), ("bk", eff_bk), ("stages", eff_stages), ("split_k", eff_sk), ("row_pack", ra), ("col_pack", rw), ("base_a", ba), ("base_w", bw), ("k_window", kw), *([("mr_strata", len(eff_mr_strata))] if multi_mr else []), *([("aux_strata", len(aux_strata))] if aux_strata else []), *([("k_hi", eff_khi)] if eff_khi > 0 else [])),
             epilogue_ops=eff_eps, threads=threads, smem_bytes=smem_bytes,
-            features=["cp.async.s8_pipelined", "ldmatrix.m8n8.x4", swz_tag, "mma.sync.m16n8k32.s8", "int_barrett_radix_extract", f"mixed_radix_{ra}x{rw}", f"base_a={ba}", f"base_w={bw}", f"k_window={kw}", *([f"mr_strata={len(eff_mr_strata)}"] if multi_mr else []), *([f"aux_strata={len(aux_strata)}"] if aux_strata else []), *(["mma.sync.m16n8k16.bf16"] if has_aux_bf16 else []), *(["mma.sync.m16n8k64.nvfp4", "cp.async.nvfp4_2stage"] if has_aux_nv4 else []), *ep_feats],
+            features=["cp.async.s8_pipelined", "ldmatrix.m8n8.x4", swz_tag, "mma.sync.m16n8k32.s8", "centered_radix_extract", f"mixed_radix_{ra}x{rw}", f"base_a={ba}", f"base_w={bw}", f"k_window={kw}", *([f"mr_strata={len(eff_mr_strata)}"] if multi_mr else []), *([f"aux_strata={len(aux_strata)}"] if aux_strata else []), *(["mma.sync.m16n8k16.bf16"] if has_aux_bf16 else []), *(["mma.sync.m16n8k64.nvfp4", "cp.async.nvfp4_2stage"] if has_aux_nv4 else []), *ep_feats],
             stage_role="tc_splitk_s1" if eff_sk > 1 else "tc_mixed_radix_s8_gemm", output_param_names=("O",), weight_param_names=w_pnames_mr,
             launch_bounds=threads, launch_grid=lgrid,
             ptr_bindings=(("A", "in_edge", "0"), ("SA", "act_sideband", "row_scale"), *aux_binds, *w_binds, o_bind_mr, *ep_ptr_binds),

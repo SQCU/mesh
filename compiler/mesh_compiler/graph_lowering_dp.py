@@ -2392,8 +2392,11 @@ def solve_graph_lowering_plan(
         max_rmse_u = float(rmse_caps.get(u, float(error_budget.max_rel_rmse))) if (budget_active_u and error_budget is not None) else float("inf")
         _we_u, tm_a_u, tm_w_u, ch_e_u = _extract_contract_telemetry(sp, ir_graph) if budget_active_u else (None, None, None, None)
         joint_moments = _nax_contraction_moments(sp, ir_graph, node) if budget_active_u else None
-        measured_labels = dict(joint_moments.measured_contraction_mse) if joint_moments else {}
         for wc_cand in w_cands_by_node[u]:
+            if joint_moments and wc_cand is not None and wc_cand.label() in joint_moments.unrepresentable_scale_codecs:
+                if len(w_cands_by_node[u]) == 1:
+                    raise ValueError(f"Unrepresentable block scales for {sp.node_id}:{wc_cand.label()} on calibration operands")
+                continue
             sp_w = _spec_with_weight_codec(sp, wc_cand, node)
             try:
                 in_sts = _node_legal_input_states(sp_w, cand_tuple, node, pinned_in=p_in)
@@ -2401,12 +2404,7 @@ def solve_graph_lowering_plan(
                 if len(w_cands_by_node[u]) > 1:
                     continue
                 raise
-            calibrated = joint_moments is not None and wc_cand is not None and (
-                wc_cand.label() in measured_labels or (
-                    isinstance(wc_cand, BlockSplitSum) and wc_cand.perm_indices == joint_moments.contraction_permutation
-                )
-            )
-            if calibrated:
+            if joint_moments is not None and wc_cand is not None and joint_moments.covers_contraction(wc_cand):
                 for s_in in in_sts:
                     dense = (s_in.is_f32 if sp.in_is_f32 else s_in.is_bf16) and (
                         s_in.is_fwht64 if wc_cand.has_hadamard_basis else s_in.is_identity_basis

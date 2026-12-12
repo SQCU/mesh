@@ -4041,7 +4041,7 @@ def lower_codec_to_transducer(
         IDENTITY_BASIS, BlockSplitSum, BlockStratum, DiagonalGauge,
         MixedRadixPack, OrthoKind, OrthoWrap, RecurrentCarryCodec, ResidualCode, SparseOutlierSplit,
         StreamLutCode, SubspaceSplitSum, codec_roofline_factors, effective_bpe,
-        resolve_k_axis_block_split_strata, to_bilinear_terms,
+        BilinearTerm, enumerate_bilinear_products, resolve_k_axis_block_split_strata, to_bilinear_terms,
     )
 
     def _unwrap(ex: CodecExpr) -> CodecExpr:
@@ -4233,17 +4233,25 @@ def lower_codec_to_transducer(
     elif isinstance(core, (SubspaceSplitSum, ResidualCode)) and int(core.rank_r) > 0:
         cb_s, cb_g = int(core.rank_r), 1
 
-    products: list[TransducerProduct] = []
-    for i, stratum in enumerate(strata_list):
-        base = stratum.residual_of
-        if base is None:
-            products.append(TransducerProduct(i, i, stratum.radix_spec))
-        else:
-            rad = stratum.radix_spec
-            products.extend((
-                TransducerProduct(base, i, rad, a_coarse=rad is not None),
-                TransducerProduct(i, base, stratum.activation_radix_spec, w_coarse=rad is not None),
-            ))
+    def product_term(st: TransducerStratum) -> BilinearTerm:
+        width = st.k_len or (1 if k_dim == 0 else 0)
+        support = list(range(max(1, int(k_dim)))) if st.permutations else []
+        for perm in st.permutations:
+            start = perm.k_start
+            support[start:start + len(perm.indices)] = [support[start + i] for i in perm.indices]
+        return BilinearTerm(
+            st.stratum_name, "interval", width, int(k_dim), st.codec,
+            radix_spec=st.radix_spec, stage_idx=st.stage_idx, k_start=st.k_start,
+            source_indices=tuple(support[st.k_start:st.k_start + width]),
+        )
+
+    terms = tuple(map(product_term, strata_list))
+    residuals = tuple((st.residual_of, i) for i, st in enumerate(strata_list) if st.residual_of is not None)
+    products = tuple(
+        TransducerProduct(p.a_idx, p.w_idx, p.radix_spec, p.a_coarse, p.w_coarse)
+        for p in enumerate_bilinear_products(terms, terms, a_residuals=residuals,
+                                            w_residuals=residuals, matched_stages=True)
+    )
     split = unw_top.core if isinstance(unw_top.core, BlockSplitSum) else None
     return CodecTransducerSpec(
         codec=codec, k_dim=int(k_dim), strata=tuple(strata_list),

@@ -6,6 +6,7 @@ from __future__ import annotations
 import heapq, math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
+from functools import cache, lru_cache
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -657,6 +658,28 @@ def quantize_nvfp4_ldlq_2d(weight: torch.Tensor, hessian_64: torch.Tensor, *, da
         if j + 1 < 64: work[:, :, j + 1 :] -= (col - lut[nib.to(torch.int64)] * sf_v[:, :, sub]).unsqueeze(-1) * fb[:, j, j + 1 :].unsqueeze(0)
     return _pack_nib4(nibs, n, k // 2), sf_e4.view(torch.uint8).contiguous(), torch.tensor([rsc], dtype=torch.float32, device=wf.device)
 
+class ScaleRepresentabilityError(ValueError):
+    pass
+
+
+def _quantize_symmetric_digits(
+    values: torch.Tensor, qmax: float, *, scale_dtype: torch.dtype = torch.float32, zero_point: float = 0.0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize the last axis with absmax/qmax, preserving an exact zero block."""
+    peak = values.abs().amax(dim=-1)
+    scale = peak / qmax
+    limits = torch.finfo(scale_dtype)
+    minimum = limits.tiny if scale_dtype == torch.float16 else 0.0
+    valid = (peak == 0) | ((scale > 0) & (scale >= minimum) & (scale <= limits.max))
+    if not bool(valid.all()):
+        raise ScaleRepresentabilityError(f"absmax/{qmax} is outside the usable {scale_dtype} scale range")
+    stored = scale.to(scale_dtype)
+    step = stored.float().unsqueeze(-1)
+    normalized = values / torch.where(step == 0, 1.0, step)
+    digits = (normalized + zero_point).round().clamp(zero_point - qmax, zero_point + qmax)
+    return digits, stored
+
+
 def _quantize_atom_2d(
     wf: torch.Tensor, atom_id: AtomId, *, scale_fmt: ScaleFmt | None = None,
     hessian_64: torch.Tensor | None = None, codebook: Sequence[float] = SYM_UNIFORM_16,
@@ -673,10 +696,11 @@ def _quantize_atom_2d(
         nblocks = (k + block_k - 1) // block_k
         blocks = torch.nn.functional.pad(wf, (0, nblocks * block_k - k)).reshape(n, nblocks, block_k)
         qmax = ca.ATOM_SPECS[atom_id].quant_max_level
-        scales = (blocks.abs().amax(dim=-1) / qmax).to(torch.float16 if dtype == "f16" else torch.float32)
+        digits, scales = _quantize_symmetric_digits(
+            blocks, qmax, scale_dtype=torch.float16 if dtype == "f16" else torch.float32,
+        )
         scale_f32 = scales.float().unsqueeze(-1)
-        divisor = torch.where(scale_f32 == 0, 1.0, scale_f32)
-        data = (blocks / divisor).round().clamp(-qmax, qmax).to(torch.int8)
+        data = digits.to(torch.int8)
         if emit_streams:
             streams["data"] = data.reshape(n, -1)[:, :k].contiguous()
             streams["rscale" if scale_fmt == ScaleFmt.PER_ROW_FP32 else "scale"] = (
@@ -808,16 +832,10 @@ def _quantize_stream_lut_2d(
 
 def _quantize_mixed_radix_lane_2d(wl: torch.Tensor, bv: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Canonical single-base blk64 mixed-radix quantizer returning ``(u_int64, scale_fp16, recon_f32)``."""
-    hv = 0.5 * float(bv - 1)
-    if bv <= 5:
-        sc0 = (wl.pow(2).mean(dim=-1, keepdim=True).sqrt() * (1.8 / max(hv, 0.5))).clamp_min(1e-7)
-        q0 = torch.round(wl / sc0 + hv).clamp(0.0, float(bv - 1)) - hv
-        sc = ((wl * q0).sum(dim=-1, keepdim=True) / (q0 * q0).sum(dim=-1, keepdim=True).clamp_min(1.0)).clamp_min(1e-7).to(torch.float16)
-    else:
-        sc = (wl.abs().amax(dim=-1, keepdim=True) / max(hv, 0.5)).clamp_min(1e-7).to(torch.float16)
-    scf = sc.to(torch.float32)
-    uv = torch.round(wl / scf + hv).clamp(0.0, float(bv - 1)).to(torch.int64)
-    return uv, sc, (uv.float() - hv) * scf
+    midpoint = 0.5 * (bv - 1)
+    digits, scale = _quantize_symmetric_digits(wl, midpoint, scale_dtype=torch.float16, zero_point=midpoint)
+    scale = scale.unsqueeze(-1)
+    return digits.to(torch.int64), scale, (digits - midpoint) * scale.float()
 
 
 def _quantize_carry_free_mr_2d(w_mr: torch.Tensor, qmax: int, *, unsigned_intra_block: bool = False) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -832,19 +850,8 @@ def _quantize_carry_free_mr_2d(w_mr: torch.Tensor, qmax: int, *, unsigned_intra_
     else:
         bias = torch.zeros((w_mr.shape[0],), dtype=torch.float32, device=w_mr.device)
         wc = w_mr
-    if qm == 1:
-        thr = wc.abs().mean(dim=-1).clamp_min(1e-7)
-        q = torch.round(wc / thr.unsqueeze(-1)).clamp(-1, 1).to(torch.int32)
-        qf = q.float()
-        sc = ((wc * qf).sum(dim=-1) / qf.abs().sum(dim=-1).clamp_min(1.0)).clamp_min(1e-7)
-    else:
-        sc = (wc.pow(2).mean(dim=-1).sqrt() * (2.5 / float(qm))).clamp_min(1e-7)
-        for _ in range(2):
-            q = torch.round(wc / sc.unsqueeze(-1)).clamp(-qm, qm).to(torch.int32)
-            qf = q.float()
-            sc = ((wc * qf).sum(dim=-1) / (qf * qf).sum(dim=-1).clamp_min(1.0)).clamp_min(1e-7)
-        q = torch.round(wc / sc.unsqueeze(-1)).clamp(-qm, qm).to(torch.int32)
-    return q, sc, bias
+    digits, scale = _quantize_symmetric_digits(wc, qm)
+    return digits.to(torch.int32), scale, bias
 
 
 def _quantize_block_mr(
@@ -1873,38 +1880,36 @@ def measure_2d_operand_moments(
 def measure_nax_contraction_moments(
     activation: torch.Tensor, weight: torch.Tensor, node: Any, *, reference: torch.Tensor | None = None,
 ) -> TensorMoments:
-    """Calibrate contraction error from measured channel second moments of the emitted products.
+    """Measure reconstructed products, retaining norms for arbitrary K-block assignments."""
+    from .eager_guard import allow_compiler_frontend
 
-    The K-axis reduction treats distinct channels as uncorrelated. Within a
-    channel the product error includes all covariances, including the omitted
-    residual-residual term and changes from requantizing the base operands.
-    """
     a, w = activation.detach().float(), weight.detach().float()
     k = w.shape[-1]
     a = a.reshape(-1, k)
-    if reference is None:
-        from .eager_guard import allow_compiler_frontend
+    with allow_compiler_frontend("codec_optimizer.measure_nax_contraction_moments"):
+        baseline = a.double() @ w.double().T
+    y = baseline if reference is None else reference.detach().double().reshape(a.shape[0], w.shape[0])
+    y_energy = float(y.square().sum())
 
-        with allow_compiler_frontend("codec_optimizer.measure_nax_contraction_moments"):
-            reference = a @ w.T
-    y = reference.detach().float()
-    y_energy = y.double().square().sum()
-    rounding = (y - y.bfloat16().float()).double().square().sum()
-    output_mse = float(rounding / y_energy) if float(y_energy) else 0.0
+    def rel_mse(error):
+        energy = float(error.square().sum())
+        return energy / y_energy if y_energy else (math.inf if energy else 0.0)
 
+    output_mse = rel_mse(y - y.float().bfloat16().double())
     pool = ca.native_nax_codec_pool(node, k)
     i8 = node.primary_cu.mma_for(ca.HwOperand.I8)
     blocks = [layout[0] for layout in ca.INT8_SCALE_LAYOUTS.values() if layout[0]]
     block = math.lcm(i8.tile_k, math.gcd(*blocks)) if i8 else node.primary_cu.mma_for(ca.HwOperand.BF16).tile_k
-    energy = a.square().mean(dim=0).double() * w.square().mean(dim=0).double()
+    energy = a.double().square().mean(dim=0) * w.double().square().mean(dim=0)
     perm = energy.argsort(descending=True, stable=True)
     a_perm, w_perm = a.index_select(-1, perm), w.index_select(-1, perm)
 
-    def error_channels(a_in, w_in, codec):
+    def error_factors(a_in, w_in, codec):
         if isinstance(codec, ca.ResidualCode):
             a0, ac, ra = bilinear_i8_operand_components(a_in, codec)
             w0, wc, rw = bilinear_i8_operand_components(w_in, codec)
-            da, dw = a_in - a0, w_in - w0
+            a0, ac, ra, w0, wc, rw = (x.double() for x in (a0, ac, ra, w0, wc, rw))
+            da, dw = a_in.double() - a0, w_in.double() - w0
             terms = ((a0, dw - rw), (da - ra, w0), (da, dw), (a0 - ac, rw), (ra, w0 - wc))
         else:
             if isinstance(codec, ca.OzakiCrtCode):
@@ -1925,30 +1930,63 @@ def measure_nax_contraction_moments(
             else:
                 aq, wq = (_quantize_atom_2d(x, ca._ATOM_KIND_TO_ID[codec.kind], scale_fmt=codec.scale_fmt,
                                             emit_streams=False)[0] for x in (a_in, w_in))
+            a_in, w_in, aq, wq = (x.double() for x in (a_in, w_in, aq, wq))
             terms = ((a_in - aq, w_in), (aq, w_in - wq))
-        mse = sum(
-            (l_a * r_a).mean(dim=0).double() * (l_w * r_w).mean(dim=0).double() * (1 if i == j else 2)
-            for i, (l_a, l_w) in enumerate(terms) for j, (r_a, r_w) in enumerate(terms[:i + 1])
-        )
-        return mse.clamp_min(0)
+        return terms
 
-    # Normalize by the observed contraction energy, preserving the units of
-    # each block's contribution when waterfilling reassigns that block.
-    normalization = float(y_energy) / (a.shape[0] * w.shape[0])
-    normalization = normalization or 1.0
-    measured, measured_blocks = [], []
-    for codec in pool:
-        mse = error_channels(a, w, codec)
-        measured.append((codec.label(), float(mse.sum()) / normalization))
-        if not isinstance(codec, ca.OrthoWrap) and (
-            not isinstance(codec, ca.MixedRadixPack) or codec.scale_fmt == ScaleFmt.BLK64_FP32
-        ):
-            ordered = error_channels(a_perm, w_perm, codec)
-            measured_blocks.append((codec.label(), tuple(float(chunk.sum()) / normalization for chunk in ordered.split(block))))
+    def contract_error(terms, start=0, end=k):
+        return sum(left[:, start:end] @ right[:, start:end].T for left, right in terms)
+
+    measured, measured_bf16, measured_blocks, unrepresentable = [], [], [], []
+    with allow_compiler_frontend("codec_optimizer.measure_nax_contraction_moments"):
+        for codec in pool:
+            try:
+                terms = error_factors(a, w, codec)
+            except ScaleRepresentabilityError:
+                unrepresentable.append(codec.label())
+                continue
+            reconstruction = (baseline - contract_error(terms)).float()
+            measured.append((codec.label(), rel_mse(y - reconstruction.double())))
+            measured_bf16.append((codec.label(), rel_mse(y - reconstruction.bfloat16().double())))
+            if isinstance(codec, ca.OrthoWrap) or (
+                isinstance(codec, ca.MixedRadixPack) and codec.scale_fmt != ScaleFmt.BLK64_FP32
+            ):
+                continue
+            try:
+                ordered = error_factors(a_perm, w_perm, codec)
+            except ScaleRepresentabilityError:
+                continue
+            measured_blocks.append((codec.label(), tuple(
+                rel_mse(contract_error(ordered, start, start + block)) for start in range(0, k, block)
+            )))
+    block_errors = dict(measured_blocks)
+
+    @lru_cache(maxsize=2)
+    def split_factors(codec):
+        return error_factors(a_perm, w_perm, codec)
+
+    @cache
+    def measure_split(intervals, bf16_output):
+        with allow_compiler_frontend("codec_optimizer.measure_nax_contraction_split"):
+            error = torch.zeros_like(y)
+            for start, length, codec in intervals:
+                label = codec.label()
+                blocks = block_errors[label][start // block:(start + length + block - 1) // block]
+                if not any(blocks):
+                    continue
+                error += contract_error(split_factors(codec), start, start + length)
+            reconstruction = (baseline - error).float()
+            if bf16_output:
+                reconstruction = reconstruction.bfloat16()
+            return rel_mse(y - reconstruction.double())
+
     return TensorMoments(
         is_measured=True, block_size=block, channel_product_energy=tuple(energy.tolist()),
         contraction_permutation=tuple(perm.tolist()), measured_contraction_mse=tuple(measured),
         measured_contraction_block_mse=tuple(measured_blocks), bf16_output_mse=output_mse,
+        measured_bf16_contraction_mse=tuple(measured_bf16), measured_fp32_output_mse=rel_mse(y - y.float()),
+        measured_reference_mse=rel_mse(y - baseline), unrepresentable_scale_codecs=tuple(unrepresentable),
+        measure_contraction_split=measure_split,
     )
 
 

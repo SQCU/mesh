@@ -248,7 +248,7 @@ def _emit_apple_nax_contract(prog: TileMonoidProgram, plan: ParetoTilePlan, node
                     int(st.k_start), int(st.k_len),
                     f"{st.stream_prefix}data", f"{st.stream_prefix}rscale",
                     int(st.radix_spec.base_a), int(st.radix_spec.base_w),
-                    int(st.radix_spec.k_window), str(st.gain_stream),
+                    st.radix_spec.proven_k_window(), str(st.gain_stream),
                 )
                 for st in tspec.mr_strata
             )
@@ -267,7 +267,8 @@ def _emit_apple_nax_contract(prog: TileMonoidProgram, plan: ParetoTilePlan, node
             pack_mode=(mr.pack_mode if mr is not None else "1x1"),
             base_a=(mr.base_a if mr is not None else 1),
             base_w=(mr.base_w if mr is not None else 64),
-            K_win=(mr.k_window if mr is not None else None),
+            K_win=(mr.proven_k_window() if mr is not None else None),
+            mr_radix=mr, mr_stratum_radices=tuple(st.radix_spec for st in tspec.mr_strata) if mr_strata_arg else (),
             M_exact=int(prog.m), trans_a=ta, trans_b=tb, epilogue_spec=ep_spec, pub_mode=pub_mode, publish_wire_codec=pwc,
             plan=plan, sram_budget_bytes=sram_b, spec_kind="air_dyn",
             buf_names=({"A_hi": "A_hi", "W_hi": "W_hi", "A_lo": "X", "W_data": "W_pk", "sA": "SX", "sW": "SW", "O": "Y"} if mr is not None else None),

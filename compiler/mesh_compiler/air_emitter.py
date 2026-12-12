@@ -11,11 +11,14 @@ import re
 import struct
 import subprocess
 import tempfile
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from .abi_schema import RAD_SIGN_MASK64 as _RAD_SIGN64_BASE
 from .hardware_model import AirCapability, AirToolchain, find_air_toolchain
 from .artifact_cache import ArtifactCache, ArtifactKey, sha256_hex
+
+if TYPE_CHECKING:
+    from .codec_algebra import RadixSpec
 
 _BK_FULL = 2147483647
 _AIR_CACHE = ArtifactCache(namespace="air")
@@ -1101,56 +1104,31 @@ def _emit_radix_extract_ir(ci_var: str, pack_mode: str, base_a: int, base_w: int
     def _rdiv_rem(src: str, base: int, q_var: str, r_var: str, tag: str) -> str:
         b = int(base)
         half = b // 2
-        if b > 0 and (b & (b - 1)) == 0:
-            sh = _log2_exact(b)
-            return (
-                f"  %{tag}_b = add nsw i32 {src}, {half}\n"
-                f"  {q_var} = ashr i32 %{tag}_b, {sh}\n"
-                f"  %{tag}_s = shl nsw i32 {q_var}, {sh}\n"
-                f"  {r_var} = sub nsw i32 {src}, %{tag}_s\n"
-            )
-        if 3 <= b <= 255:
-            m_bar = ((1 << 32) + b - 1) // b
-            d_err = m_bar * b - (1 << 32)
-            max_u = ((1 << 32) - 1) // max(1, d_err) if d_err > 0 else (1 << 31)
-            b_bias = min((1 << 24), (max_u // 2) // b)
-            c_bias = b_bias * b + half
-            return (
-                f"  %{tag}_u = add i32 {src}, {c_bias}\n"
-                f"  %{tag}_qu = tail call i32 @air.mul_hi.u.i32(i32 %{tag}_u, i32 {m_bar}) #11\n"
-                f"  {q_var} = sub nsw i32 %{tag}_qu, {b_bias}\n"
-                f"  %{tag}_s = mul nsw i32 {q_var}, {b}\n"
-                f"  {r_var} = sub nsw i32 {src}, %{tag}_s\n"
-            )
         return (
-            f"  %{tag}_neg = icmp slt i32 {src}, 0\n"
-            f"  %{tag}_adj = select i1 %{tag}_neg, i32 -{half}, i32 {half}\n"
-            f"  %{tag}_b = add nsw i32 {src}, %{tag}_adj\n"
-            f"  {q_var} = sdiv i32 %{tag}_b, {b}\n"
-            f"  %{tag}_s = mul nsw i32 {q_var}, {b}\n"
-            f"  {r_var} = sub nsw i32 {src}, %{tag}_s\n"
+            f"  %{tag}_q = sdiv i32 {src}, {b}\n"
+            f"  %{tag}_rem = srem i32 {src}, {b}\n"
+            f"  %{tag}_up = icmp sgt i32 %{tag}_rem, {half}\n"
+            f"  %{tag}_down = icmp slt i32 %{tag}_rem, {-half}\n"
+            f"  %{tag}_inc = zext i1 %{tag}_up to i32\n"
+            f"  %{tag}_dec = sext i1 %{tag}_down to i32\n"
+            f"  %{tag}_adj = add i32 %{tag}_inc, %{tag}_dec\n"
+            f"  {q_var} = add i32 %{tag}_q, %{tag}_adj\n"
+            f"  %{tag}_s = mul i32 %{tag}_adj, {b}\n"
+            f"  {r_var} = sub i32 %{tag}_rem, %{tag}_s\n"
         )
-    parts = pack_mode.split("x")
-    ra, rw = (int(parts[0]), int(parts[1])) if len(parts) == 2 else (1, 2)
+    ra, rw = map(int, pack_mode.split("x"))
+    places = sorted((base_a**u * base_w**v, u, v) for u in range(ra) for v in range(rw))
     lines: List[str] = []
     cur = ci_var
-    w_slices: List[str] = []
-    for v in range(rw - 1):
-        nxt_q, rem_v = f"%{pfx}wq{v}", f"%{pfx}wr{v}"
-        lines.append(_rdiv_rem(cur, int(base_w), nxt_q, rem_v, f"{pfx}w{v}"))
-        w_slices.append(rem_v)
-        cur = nxt_q
-    w_slices.append(cur)
-    for v, wv in enumerate(w_slices):
-        if ra == 1:
-            lines.append(f"  %{pfx}s{v} = add nsw i32 {wv}, 0\n")
+    for place, u, v in reversed(places):
+        digit = f"%{pfx}s{u if ra > 1 else ''}{v}"
+        if place == 1:
+            lines.append(f"  {digit} = add nsw i32 {cur}, 0\n")
         else:
-            acur = wv
-            for u in range(ra - 1):
-                aq, ar = f"%{pfx}aq{u}_{v}", f"%{pfx}s{u}{v}"
-                lines.append(_rdiv_rem(acur, int(base_a), aq, ar, f"{pfx}a{u}_{v}"))
-                acur = aq
-            lines.append(f"  %{pfx}s{ra - 1}{v} = add nsw i32 {acur}, 0\n")
+            tag = f"{pfx}radix{u}_{v}"
+            rem = f"%{tag}_r"
+            lines.append(_rdiv_rem(cur, place, digit, rem, tag))
+            cur = rem
     return "".join(lines)
 
 
@@ -1479,7 +1457,8 @@ class AirModuleBuilder:
         codebook_cfg: Optional[Tuple[int, int]] = None,
         ozaki_cfg: Optional[Tuple[Any, ...]] = None,
         transducer_spec: Any = None, simd_width: Optional[int] = None, output_float: bool = False,
-        mr_unsigned: bool = False,
+        mr_unsigned: bool = False, mr_radix: RadixSpec | None = None,
+        mr_stratum_radices: Sequence[RadixSpec] = (),
         out_radix_pack: Tuple[int, int] = (1, 1),
         coherent_out: bool = False,
         coherent_out_volatile: bool = True,
@@ -2050,6 +2029,18 @@ class AirModuleBuilder:
         has_tg_micro = (weight_micro is not None) or (strata is not None and len(strata) > 0)
         is_mr = (row_pack > 1) or (col_pack > 1)
         eff_mr_strata: Tuple[Tuple[int, int, str, str, int, int, Optional[int], str], ...] = tuple(mr_strata) if mr_strata else ()
+        if is_mr:
+            if mr_radix is None or (mr_radix.pack_mode, mr_radix.base_a, mr_radix.base_w) != (pack_mode, base_a, base_w):
+                raise ValueError("Mixed-radix AIR needs the operand digit limits for its packing geometry")
+            K_win = min(K_win or K, mr_radix.proven_k_window())
+            bounded = []
+            for (start, length, data, scale, ba, bw, window, gain), rad in zip(
+                eff_mr_strata, mr_stratum_radices, strict=True,
+            ):
+                if (rad.pack_mode, rad.base_a, rad.base_w) != (pack_mode, ba, bw):
+                    raise ValueError("Mixed-radix stratum geometry differs from its carry proof")
+                bounded.append((start, length, data, scale, ba, bw, min(window or length, rad.proven_k_window()), gain))
+            eff_mr_strata = tuple(bounded)
         multi_mr = is_mr and len(eff_mr_strata) > 1
         LM, LN, max_wg = BM * row_pack, BN * col_pack, nsg * 32
         k_hi_i, k_lo = int(k_hi), int(K) - int(k_hi)
@@ -2119,7 +2110,7 @@ class AirModuleBuilder:
         a_elem_b = 2 if is_bf16 else 1
         eff_kwin_pre = k_lo if (K_win is None or int(K_win) <= 0) else int(K_win)
         if is_mr and smb > 0:
-            eff_kwin_pre = min(eff_kwin_pre, smb)
+            eff_kwin_pre = math.gcd(eff_kwin_pre, smb)
         if sparse_gather_a and is_mr:
             eff_kwin_pre = min(eff_kwin_pre, 64)
         a_bk = eff_bk if has_tg_micro else (eff_kwin_pre if is_mr else (smb if smb > 0 else min(64, k_lo)))
@@ -2467,8 +2458,6 @@ class AirModuleBuilder:
                             raise ValueError(f"multi_mr skip_mask_block={smb} requires sk0={sk0} and skl_s={skl_s} divisible by skip_mask_block")
                         if s_eff_kw > smb or (smb % s_eff_kw) != 0:
                             s_eff_kw = math.gcd(s_eff_kw, smb)
-                            if s_eff_kw < 16:
-                                raise ValueError(f"multi_mr skip_mask_block={smb} incompatible with k_window={s_kw}")
                     s_single = (s_eff_kw >= skl_s and smb == 0 and not sparse_gather_a)
                     s_pfx = f"ms{si}"
                     g_ld = f"  %{s_pfx}_g = load float, float addrspace(1)* %{s_ga}, align 4\n" if s_ga else ""

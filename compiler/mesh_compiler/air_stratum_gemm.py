@@ -39,22 +39,7 @@ def _radix_places(rad: RadixSpec) -> list[tuple[int, int, int]]:
 
 
 def stratum_radix_window(rad: RadixSpec) -> int:
-    """Largest declared window with unique signed coefficient recovery."""
-    bound = rad.q_a_max * rad.q_w_max
-    places = _radix_places(rad)
-    if len({place for place, _, _ in places}) != len(places):
-        raise ValueError("Packed bilinear coefficients share a place weight")
-    limit = ((1 << (rad.acc_bits - 1)) - 1) // (bound * sum(p for p, _, _ in places))
-    if rad.k_window:
-        limit = min(limit, rad.k_window)
-    lower = 0
-    for place, _, _ in places:
-        if lower:
-            limit = min(limit, (place - 1) // (2 * bound * lower))
-        lower += place
-    if limit < 1:
-        raise ValueError("Packed product has no carry-free reduction window")
-    return limit
+    return rad.proven_k_window()
 
 
 class _Body:
