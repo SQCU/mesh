@@ -2191,6 +2191,7 @@ def _weight_codec_candidates_for_node(
     op_kl_cap: float | None = None,
     net_seed_codec: CodecExpr | None = None,
     output_codec: CodecExpr | None = None,
+    fixed_boundaries: bool = False,
 ) -> tuple[tuple[CodecExpr | None, ...], tuple[CodecExpr, ...]]:
     if not isinstance(sp.op, ContractOp) or sp.w_is_zero:
         return (sp.eff_weight_codec,), ()
@@ -2211,7 +2212,7 @@ def _weight_codec_candidates_for_node(
         pts = solve_compositional_codec_dp(
             node, tensor_moments=moments, m=sp.m, n=sp.n, k=sp.k,
             max_rel_rmse=max_rmse_op, max_kl=max_kl_op, output_codec=output_codec or (ATOM_FP32 if sp.out_is_f32 else ATOM_WIRE_BF16),
-            temperature=error_budget.temperature,
+            temperature=error_budget.temperature, fastest_split=fixed_boundaries,
         )
         return tuple(pt.expr for pt in pts), ()
     if error_budget.max_rel_rmse <= 0.0 or sp.k < 64 or (sp.k % 64) != 0:
@@ -2293,6 +2294,10 @@ def solve_graph_lowering_plan(
             sp, ir_graph, node, error_budget=error_budget, edge_codec_constraints=edge_codec_constraints,
             n_contracts=n_contracts, op_rmse_cap=rmse_caps.get(sp.idx), op_kl_cap=kl_caps.get(sp.idx),
             net_seed_codec=net_seeds.get(sp.idx), output_codec=output_codec,
+            fixed_boundaries=(len(specs) == 1 and output_codec is not None and bool(pinned_edge_states)
+                              and bool(ir_graph.nodes[sp.idx].inputs)
+                              and (source := pinned_edge_states.get(ir_graph.nodes[sp.idx].inputs[0])) is not None
+                              and source.is_identity_basis and (source.is_bf16 or source.is_f32)),
         )
         w_cands_by_node[sp.idx] = wc_t
         paired_acts_by_node[sp.idx] = act_t

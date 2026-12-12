@@ -2730,20 +2730,21 @@ def solve_compositional_codec_dp(
     op_chain: Sequence[tuple[TileOp, str]] | None = None, require_measured: bool = False,
     node: str | NodeArch | None = None,
     cost_fn: Callable[[CodecFrontierPoint], Sequence[float]] | None = None,
+    fastest_split: bool = False,
     candidate_filter: Callable[[CodecExpr], bool] | None = None,
     max_rel_rmse: float | None = None, max_kl: float = math.inf, output_codec: CodecExpr | None = None,
 ) -> tuple[CodecFrontierPoint, ...]:
     if tensor_moments is not None and (tensor_moments.measured_contraction_mse or tensor_moments.deferred_contraction_mse):
         max_rel_rmse = math.inf if max_rel_rmse is None else max_rel_rmse
         arch = resolve_target_node(node if node is not None else node_or_link)
-        key = (arch, m, n, k, max_rel_rmse, max_kl, temperature, output_codec,
+        key = (arch, m, n, k, fastest_split, max_rel_rmse, max_kl, temperature, output_codec,
                tensor_moments.measure_contraction_split, tensor_moments.unrepresentable_scale_codecs,
                tensor_moments.output_codec_mse(output_codec) if output_codec is not None else 0.0)
         frontiers = tensor_moments._contraction_frontiers
         if key not in frontiers:
             frontiers[key] = _solve_nax_contraction_frontier(
                 arch, tensor_moments, m=m, n=n, k=k, max_rel_rmse=max_rel_rmse,
-                max_kl=max_kl, temperature=temperature, output_codec=output_codec,
+                max_kl=max_kl, temperature=temperature, output_codec=output_codec, fastest_split=fastest_split,
             )
         return frontiers[key]
     if require_measured and (tensor_moments is None or not tensor_moments.is_measured):
@@ -2972,6 +2973,7 @@ def native_nax_codec_pool(node: NodeArch, k: int) -> tuple[CodecExpr, ...]:
 def _solve_nax_contraction_frontier(
     node: NodeArch, tm: TensorMoments, *, m: int, n: int, k: int,
     max_rel_rmse: float, max_kl: float, temperature: float, output_codec: CodecExpr | None,
+    fastest_split: bool = False,
 ) -> tuple[CodecFrontierPoint, ...]:
     from bisect import bisect_left, bisect_right
     from .codec_micro_ir import lower_codec_to_transducer
@@ -3093,6 +3095,13 @@ def _solve_nax_contraction_frontier(
             time += node.launch_alpha_us + (2*m*k + packed) / bandwidth
         return time
 
+    def split_dominated(t, b, kl):
+        # For an isolated contraction with fixed boundary representations,
+        # the requested split objective is minimum feasible roofline time.
+        if bounded and fastest_split and any(p.time_us < t for p in points):
+            return True
+        return dominated(t, b, kl)
+
     # Seed with exact two-stratum witnesses from the resource hull. A
     # zero side annihilates the cross term for every aligned cut.
     seeded = set()
@@ -3113,13 +3122,13 @@ def _solve_nax_contraction_frontier(
                             continue
                         ht, hb = minimum_work(hi, cut)
                         lt, lb = minimum_work(lo, k-cut)
-                        if dominated(pair_bound(hi, lo, cut, ht + lt), (hb+lb)/k, floor_kl):
+                        if split_dominated(pair_bound(hi, lo, cut, ht + lt), (hb+lb)/k, floor_kl):
                             continue
                         codec = BlockSplitSum((BlockStratum("hi", cut, strata[hi]),
                                                BlockStratum("bulk", k-cut, strata[lo])), tm.contraction_permutation, k)
                         seeded.add((hi, lo, cut))
                         t = cost(codec)
-                        if not dominated(t, (hb+lb)/k, floor_kl):
+                        if not split_dominated(t, (hb+lb)/k, floor_kl):
                             score(codec, time_us=t)
 
     @cache
@@ -3133,7 +3142,7 @@ def _solve_nax_contraction_frontier(
     # Orthogonal output restriction P is contractive. The same rows and
     # columns on both sides give ||H+L|| >= | ||PH|| - ||PL|| |.
     def candidate(hi, lo, width):
-        if bounded and tm.contraction_panel_norm:
+        if bounded and not fastest_split and tm.contraction_panel_norm:
             return not infeasible(abs(projected(hi, 0, width) - projected(lo, width, k-width)))
         return True
 
@@ -3150,7 +3159,7 @@ def _solve_nax_contraction_frontier(
             candidates = {}
             for hi, (ht, hb) in heads.items():
                 for lo, (lt, lb) in tails.items():
-                    if hi != lo and (hi, lo, width) not in seeded and not dominated(pair_bound(hi, lo, width, ht + lt), (hb + lb) / k, floor_kl):
+                    if hi != lo and (hi, lo, width) not in seeded and not split_dominated(pair_bound(hi, lo, width, ht + lt), (hb + lb) / k, floor_kl):
                         if candidate(hi, lo, width):
                             candidates.setdefault(hi, set()).add(lo)
             lows = sorted((norm(i, width, k-width), i) for i in set().union(*candidates.values()))
@@ -3195,7 +3204,7 @@ def _solve_nax_contraction_frontier(
         work, bits = zip(*(minimum_work(ci, st.width) for (ci, _), st in zip(runs, split)))
         lower_time = node.launch_alpha_us + sum(work)
         rate = sum(bits) / k
-        if dominated(lower_time, rate, lower_kl):
+        if split_dominated(lower_time, rate, lower_kl):
             continue
         codec = BlockSplitSum(tuple(split), tm.contraction_permutation, k)
         splits.append((cost(codec), rate, lower_kl, codec, upper_ok))
@@ -3203,7 +3212,7 @@ def _solve_nax_contraction_frontier(
         tm.plan_contraction_splits(codec.strata for _, _, _, codec, upper in splits if not upper or not bounded)
     accepted = []
     for time_us, bpe, lower_kl, codec, upper in sorted(splits, key=lambda split: split[:2]):
-        if dominated(time_us, bpe, lower_kl):
+        if split_dominated(time_us, bpe, lower_kl):
             continue
         if bounded and any(t <= time_us and b <= bpe and (t < time_us or b < bpe) for t, b, _ in accepted):
             continue
@@ -3213,7 +3222,7 @@ def _solve_nax_contraction_frontier(
             score(codec, time_us=time_us)
     # Materialize exact SNR/KL only for surviving certified points.
     for t, b, codec in accepted:
-        if not dominated(t, b, floor_kl):
+        if not split_dominated(t, b, floor_kl):
             score(codec, time_us=t)
     axes = (lambda pt: (pt.time_us, pt.bpe)) if bounded else _default_codec_cost_vector
     return tuple(pareto_nondominated(points, axes, eps=0.0))
