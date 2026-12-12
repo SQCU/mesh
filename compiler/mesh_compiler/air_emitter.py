@@ -130,6 +130,7 @@ class AirKernelSpec:
     strict_ieee: bool = False
     is_persistent: bool = False
     buf_contracts: Tuple[Tuple[str, int, int, bool], ...] = ()
+    packed_weight_streams: tuple[str, ...] = ()
 
 
 # ---------------------------------------------------------------------------

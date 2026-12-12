@@ -98,11 +98,30 @@ def _coarse_streams(
 
 
 def activation_streams(spec: CodecTransducerSpec, rows: int) -> StreamLayouts:
-    return tuple(
+    return activation_layout(spec, rows)[0]
+
+
+def activation_layout(spec: CodecTransducerSpec, rows: int):
+    """Shared encoder and contraction ABI for the same activation image."""
+    from math import prod
+    streams = tuple(
         stream
         for st in spec.strata
         for stream in (*_streams(st, rows, spec), *_coarse_streams(spec, st, rows))
     )
+
+    if 2*len(streams) + 1 <= 31:
+        return streams, ()
+    offset = 0
+    views = []
+    for key, ty, shape in streams:
+        offset = (offset + 15) & -16
+        views.extend((
+            f"  %ptr_{key} = getelementptr inbounds i8, i8 addrspace(1)* %a_packed, i64 {offset}",
+            f"  %{key} = bitcast i8 addrspace(1)* %ptr_{key} to {ty} addrspace(1)*",
+        ))
+        offset += prod(shape) * {"float": 4, "bfloat": 2, "half": 2, "i8": 1}[ty]
+    return (("a_packed", "i8", (offset,)),), tuple(views)
 
 
 def _encoding_stages(spec: CodecTransducerSpec):
@@ -557,6 +576,9 @@ def emit_activation_seam(
 
         em.emit_if(em.i32_cmp("ult", "%row_idx", packed_rows), write_group)
 
+    outputs, views = activation_layout(spec, rows)
+    for line in views:
+        em.emit(line)
     first = 0
     for st in _encoding_stages(spec):
         count = _stage_groups(st, simd_width)
@@ -567,7 +589,7 @@ def emit_activation_seam(
     args = (
         *source_args,
         *(("buf_r", ty, n) for n, ty, _ in permutation_streams(spec)),
-        *(("buf_w", ty, n) for n, ty, _ in activation_streams(spec, rows)),
+        *(("buf_w", ty, n) for n, ty, _ in outputs),
         ("tid", "", "tid"),
         ("group_u2", "", "group"),
     )

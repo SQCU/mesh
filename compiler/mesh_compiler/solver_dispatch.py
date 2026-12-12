@@ -218,7 +218,7 @@ def _emit_apple_nax_contract(prog: TileMonoidProgram, plan: ParetoTilePlan, node
             sram_budget_bytes=int(plan.sram_bytes), coherent_out=coh_out, coherent_out_volatile=coh_out_vol,
             split_k=splits, **lay_kw, **trav_kw,
         )
-        extra_md = (("dyn_args", tuple(spec.dyn_args)),) + extra_md
+        extra_md = (("dyn_args", tuple(spec.dyn_args)), ("packed_weight_streams", spec.packed_weight_streams)) + extra_md
     elif (not is_sparse_moe) and str(plan.exec_mode) == "codebook_space" and cb_s > 0:
         if splits > 1:
             raise ValueError(f"APPLE_NAX codebook_space does not support split_factor={splits}")

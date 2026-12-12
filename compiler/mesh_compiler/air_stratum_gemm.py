@@ -722,6 +722,26 @@ def emit_stratum_gemm(
 
     visit_acc("publish", publish)
     b.emit("  ret void")
+    # AIR has 31 device bindings. Canonical weight streams are views
+    # into one allocation. Block-major layouts can have separate storage.
+    from .nax_activation import activation_layout
+    packed = ()
+    _, activation_views = activation_layout(ts, m)
+    views = list(activation_views)
+    if len(args) + 1 > 31:
+        packed = tuple(key for key in args if key.startswith("w_") and not key.startswith("w_blockmajor_"))
+        for i, key in enumerate(packed):
+            ty = args.pop(key)
+            views.extend((
+                f"  %slot{i} = getelementptr inbounds i64, i64 addrspace(1)* %packed_offsets, i64 {i}",
+                f"  %off{i} = load i64, i64 addrspace(1)* %slot{i}, align 8",
+                f"  %view{i} = getelementptr inbounds i8, i8 addrspace(1)* %packed_weight, i64 %off{i}",
+                f"  %{key} = bitcast i8 addrspace(1)* %view{i} to {ty} addrspace(1)*",
+            ))
+        args.update(packed_weight="i8", packed_offsets="i64")
+    if activation_views:
+        args = {key: ty for key, ty in args.items() if not key.startswith("a_")}
+        args["a_packed"] = "i8"
     args = tuple(("buf_r", ty, key) for key, ty in args.items()) + (
         ("buf_rw" if accum_out else "buf_w", out_ty, "Y"),
         ("tid", "", "tid"),
@@ -733,9 +753,10 @@ def emit_stratum_gemm(
             f"define void @{name}({_format_air_sig(args)}) local_unnamed_addr #0 {{",
             "entry:",
             *allocas,
+            *views,
             *b.lines,
             "}",
             "",
         ]
     )
-    return builder._register(AirKernelSpec(name, "air_dyn", wg, dyn_args=args), ir)
+    return builder._register(AirKernelSpec(name, "air_dyn", wg, dyn_args=args, packed_weight_streams=packed), ir)

@@ -882,6 +882,7 @@ class _DispatchContext:
         self.solved, self.device, self.edge_bindings, self.scratch_bindings = solved, device, edge_bindings, scratch_bindings
         self.owned_extra_bufs, self.cleanup_fns, self.packed_weights = owned_extra_bufs, cleanup_fns, packed_weights
         self.seam_src = {op.out_edges[0]: op.in_edges[0] for op in solved.ops if op.is_inserted_seam and op.in_edges and op.out_edges}
+        self.weight_tables: dict[str, _BufBinding] = {}
         self._block_major_weights: dict[tuple[str, str], _BufBinding] = {}
         self._scratch_by_id = {sp.scratch_id: sp for sp in solved.scratch_specs}
 
@@ -951,6 +952,10 @@ class _DispatchContext:
                     else:
                         raise ValueError(f"Op {op.op_id!r} arg 'K_MASK' missing skip_mask_edge binding")
                 b = self.edge_binding(km_e)
+            elif ak == "buf_r" and anm == "packed_weight":
+                b, in_c = w_edge_b, max(in_c, 2)
+            elif ak == "buf_r" and anm == "packed_offsets":
+                b = self.weight_tables[op.op_id]
             elif ak == "buf_r" and anm.startswith("w_blockmajor_") and w_edge_b is not None:
                 b, in_c = self._block_major_weights[w_edge, anm], max(in_c, 2)
             elif ak == "buf_r" and w_edge_b is not None and (wk := next((k for k in (w_lookup[anm] if anm in w_lookup else ((anm[2:],) if anm.startswith("w_") else ())) if k in w_smap), None)) is not None:
@@ -1291,6 +1296,8 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
                 edge_b[p.in_edge if p.in_edge in edges else p.out_edge] = self._persistent_port_bindings[p.port_id]
         layouts = {}
         whole_weight_reads = set()
+        tables = {}
+        table_ops = {}
         for op, (_, artifact) in zip(solved.ops, self.solver_artifacts):
             weight, stream_map = resolve_weight_stream_map(op, self.packed_weights)
             # A permutation seam reads indices from the packed edge. Only a
@@ -1299,6 +1306,13 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
                                or op.plan and op.plan.exec_mode == "per_stratum_nax")
             whole_weight_reads.update(edge for edge in op.in_edges if edge != weight or not stream_contract)
             if weight and stream_contract:
+                streams = dict(artifact.metadata).get("packed_weight_streams", ())
+                if streams:
+                    offsets = tuple(stream_map[key[2:]][0] for key in streams)
+                    tables.setdefault(weight, {})[offsets] = None
+                    table_ops[op.op_id] = weight, offsets
+                    for key in streams:
+                        layouts.setdefault((weight, key[2:]), set()).add("canonical")
                 for contract in artifact.launch_contracts:
                     for kind, _, arg in contract.arg_schema:
                         if kind != "buf_r" or not arg.startswith("w_"):
@@ -1314,8 +1328,15 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
         for nm in (*solved.weight_edges, *self.param_tensors.keys()):
             if nm not in edge_b and nm in self.param_tensors and nm in edges:
                 sz = resolve_edge_bytes(nm, edges, self.param_tensors, packed_weights=self.packed_weights, min_bytes=16)
-                wb = self._alloc_owned(sz)
+                end = sz
+                for offsets in tables.get(nm, ()):
+                    start = (end + ARENA_ALIGN_BYTES - 1) // ARENA_ALIGN_BYTES * ARENA_ALIGN_BYTES
+                    tables[nm][offsets] = start
+                    end = start + len(offsets)*8
+                wb = self._alloc_owned(end)
                 wb.copy_from_tensor(self.param_tensors[nm])
+                for offsets, start in tables.get(nm, {}).items():
+                    wb.copy_from_bytes(struct.pack(f"<{len(offsets)}Q", *offsets), start)
                 edge_b[nm] = _BufBinding(wb, 0, sz)
                 self._resident_weight_bytes += wb.nbytes
                 entry = getattr(self.packed_weights, "entries", {}).get(nm)
@@ -1383,6 +1404,8 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
         verify_solved_sync_edges(solved.sync_edges, [op.op_id for op in solved.ops])
         ctx = _DispatchContext(solved, self.device, edge_b, scratch_b, self._owned_bufs, self._cleanup_fns, packed_weights=self.packed_weights)
         ctx._block_major_weights = transformed
+        for oid, (weight, offsets) in table_ops.items():
+            ctx.weight_tables[oid] = _BufBinding(edge_b[weight].buf, tables[weight][offsets], len(offsets)*8)
         dispatches, xfers = list[_MetalKernelDispatch](), list[TileTransferEdge]()
         op_pos, op_span, op_xfer = dict[str, tuple[int, SolvedTileOp]](), dict[str, tuple[int, int]](), dict[str, bool]()
         with open_execution_receipt(solved, "CompiledMetalSolvedGraph", world_size=self.world_size, acknowledge_single_rank=True) as receipt:
