@@ -2172,6 +2172,10 @@ def _nax_contraction_moments(sp: _NodeSpec, graph: MeshIRGraph, node: NodeArch) 
     return None
 
 
+_unmeasured_pairs = lru_cache(maxsize=16)(solve_operand_tuple_dp)
+_unmeasured_codecs = lru_cache(maxsize=16)(solve_compositional_codec_dp)
+
+
 def _weight_codec_candidates_for_node(
     sp: _NodeSpec, ir_graph: MeshIRGraph, node: NodeArch, *,
     error_budget: ErrorBudget | None,
@@ -2208,12 +2212,15 @@ def _weight_codec_candidates_for_node(
         return (sp.eff_weight_codec,), ()
     min_snr_op = -20.0 * math.log10(max(1e-12, max_rmse_op))
     # Joint bilinear (A ⊗ W) operand-tuple DP (invokes _solve_joint_bilinear_blocksplit when channel_energies is present).
-    pair_choices = solve_operand_tuple_dp(
+    unmeasured = tm_a is None and tm_w is None and ch_e is None
+    solve_pairs = _unmeasured_pairs if unmeasured else solve_operand_tuple_dp
+    solve_codecs = _unmeasured_codecs if unmeasured else solve_compositional_codec_dp
+    pair_choices = solve_pairs(
         node, m=sp.m, n=sp.n, k=sp.k, max_kl=max_kl_op,
         tensor_moments_a=tm_a, tensor_moments_w=tm_w, channel_energies=ch_e,
         depth_L=max(1, n_contracts), temperature=float(error_budget.temperature),
     )
-    pts = solve_compositional_codec_dp(
+    pts = solve_codecs(
         node, channel_energies=ch_e, tensor_moments=tm_w, m=sp.m, n=sp.n, k=sp.k,
         depth_L=max(1, n_contracts), depth_idx=sp.layer_idx, temperature=float(error_budget.temperature),
     )
