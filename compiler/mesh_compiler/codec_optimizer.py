@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 
 from . import codec_algebra as ca
+from .scaled_tiles import ScaledTiles
 from .abi_schema import (
     EDGE_BUFFER_ALIGN_BYTES, FP4_E2M1_LUT as _FP4_LUT, SYM_UNIFORM_16, SYM_UNIFORM_4,
     STREAM_LUT2_I8_DEFAULT, align_up_bytes,
@@ -1440,7 +1441,7 @@ def pack_log_range_1d(w_1d: torch.Tensor, *, bits: int = 8, block_size: int = 64
     has_neg = (xp < 0.0).any(dim=-1, keepdim=True)
     ax = xp.abs()
     nz = ax > 0.0
-    lv = torch.log2(ax.clamp_min(1e-30))
+    lv = torch.log2(torch.where(nz, ax, 1.0))
     lv_hi = torch.where(nz, lv, torch.full_like(lv, -1e9)).amax(dim=-1, keepdim=True)
     lv_lo = torch.where(nz, lv, torch.full_like(lv, 1e9)).amin(dim=-1, keepdim=True)
     lv_lo = torch.where(lv_lo > 1e8, torch.zeros_like(lv_lo), lv_lo)
@@ -1488,28 +1489,43 @@ def _rel_mse_1d(orig: torch.Tensor, rec: torch.Tensor) -> float:
     return float(((of[nz] - rf[nz]) / of[nz]).pow(2).mean().item())
 
 
-def measure_1d_norm_moments(nw: torch.Tensor) -> TensorMoments:
-    """Measure exact dynamic range, log2 span, sign presence, and codec relative MSEs directly from a 1D norm/gauge operand."""
-    wf = nw.detach().to(torch.float32).reshape(-1)
-    n = int(wf.numel())
-    has_neg = bool((wf < 0.0).any().item())
-    ax = wf.abs()
-    nz = ax > 0.0
+def measure_1d_norm_moments(nw: torch.Tensor | ScaledTiles) -> TensorMoments:
+    """Measure scale spans before forming any bounded-range candidate."""
+    if isinstance(nw, ScaledTiles):
+        m, exponent = nw.parts()
+    else:
+        x = nw.detach()
+        m, exponent = torch.frexp(x if x.is_floating_point() else x.float())
+    m, exponent = m.float().reshape(-1), exponent.reshape(-1)
+    n = m.numel()
+    nz = m != 0
     if not bool(nz.any()):
-        return TensorMoments(is_measured=True, norm_dynamic_range=1.0, norm_log2_span_global=0.0, norm_log2_span_blk64=0.0, norm_has_neg=False)
-    ax_nz = ax[nz]
-    dr = float((ax_nz.max() / ax_nz.median().clamp_min(1e-12)).item())
-    lv = torch.log2(ax_nz.clamp_min(1e-30))
-    span_g = float((lv.max() - lv.min()).item())
-    g = 64
-    pad = (g - (n % g)) % g
-    xp = torch.nn.functional.pad(wf, (0, pad)).reshape(-1, g)
-    ap = xp.abs(); nzp = ap > 0.0
-    lvp = torch.log2(ap.clamp_min(1e-30))
-    bhi = torch.where(nzp, lvp, torch.full_like(lvp, -1e9)).amax(dim=-1)
-    blo = torch.where(nzp, lvp, torch.full_like(lvp, 1e9)).amin(dim=-1)
-    valid = (bhi > -1e8) & (blo < 1e8)
-    span_64 = float(((bhi[valid] - blo[valid]).pow(2).mean().sqrt()).item()) if bool(valid.any()) else span_g
+        return TensorMoments(is_measured=True)
+    has_neg = bool((m < 0).any())
+    log_m = torch.log2(torch.where(nz, m.abs(), 1.0))
+    e = exponent[nz]
+    center = e.max()
+    lv = (e - center).float() + log_m[nz]
+    span_g = float(lv.max() - lv.min())
+    dr_log = float(lv.max() - lv.median())
+    dr = math.exp2(dr_log) if dr_log < 1024 else math.inf
+    pad = -n % 64
+    valid = torch.nn.functional.pad(nz, (0, pad)).reshape(-1, 64)
+    eb = torch.nn.functional.pad(exponent, (0, pad)).reshape(-1, 64)
+    anchor = torch.where(valid, eb, -(1 << 30)).amax(1, keepdim=True)
+    logs = (eb - anchor).float() + torch.nn.functional.pad(log_m, (0, pad)).reshape(-1, 64)
+    high = torch.where(valid, logs, -torch.inf).amax(1)
+    low = torch.where(valid, logs, torch.inf).amin(1)
+    span_64 = float((high - low)[valid.any(1)].square().mean().sqrt())
+    summary = TensorMoments(is_measured=True, norm_dynamic_range=dr, norm_log2_span_global=span_g,
+                            norm_log2_span_blk64=span_64, norm_has_neg=has_neg)
+    if int(e.min()) < -148 or int(center) > 128:
+        return summary
+    if isinstance(nw, ScaledTiles):
+        # Split the scale to avoid constructing 2^128 in FP32.
+        wf = torch.ldexp(m * 2, exponent - 1)
+    else:
+        wf = nw.detach().float().reshape(-1)
     measured: list[tuple[str, float]] = []
     for bits, blk in ((4, 64), (6, 64), (8, 0), (8, 64), (10, 0), (10, 64), (12, 0)):
         lc = LogRangeCode(bits, blk, has_neg, 32.0 if blk > 0 else 0.0)
@@ -1518,10 +1534,7 @@ def measure_1d_norm_moments(nw: torch.Tensor) -> TensorMoments:
         measured.append((lc.label(), _rel_mse_1d(wf, rec)))
     e4_rec = wf.cpu().clamp(-448.0, 448.0).to(torch.float8_e4m3fn).float()
     measured.append(("raw:fp8_e4m3", _rel_mse_1d(wf.cpu(), e4_rec)))
-    return TensorMoments(
-        is_measured=True, norm_dynamic_range=dr, norm_log2_span_global=span_g, norm_log2_span_blk64=span_64,
-        norm_has_neg=has_neg, measured_codec_mse=tuple(measured),
-    )
+    return replace(summary, measured_codec_mse=tuple(measured))
 
 
 def _block64_order_moments(w_2d: torch.Tensor) -> tuple[tuple[float, float, float, float], tuple[float, float, float, float]]:
@@ -2229,11 +2242,11 @@ def measure_operand_moments(
     act_rms: torch.Tensor | OnlineActivationStats | None = None, sample_rows: int = 512,
 ) -> tuple[TensorMoments, tuple[float, ...]]:
     """Unified operand-measured moment extractor for ANY 1D/2D/ND tensor (weights, diagonal scales, activations, projections)."""
-    t = tensor.detach().to(torch.float32)
+    t = tensor.detach()
     if t.ndim == 1:
         tm = measure_1d_norm_moments(t)
         return tm, tuple(float(v) for v in t.abs().tolist())
-    t2 = t.reshape(-1, int(t.shape[-1]))
+    t2 = t.float().reshape(-1, int(t.shape[-1]))
     return measure_2d_operand_moments(t2, norm_weight=norm_weight, act_rms=act_rms, sample_rows=sample_rows)
 
 
