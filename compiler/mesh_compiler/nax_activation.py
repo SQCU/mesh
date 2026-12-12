@@ -14,6 +14,8 @@ from .tile_air_lowering import (
     TensorAtom,
     _AirFuncEmitter,
     _emit_row_quant_or_fwht_tail,
+    _emit_va_deref_bf16,
+    _load_bf16_elem_f32_coh,
     _emit_wg_max_f32,
     _emit_wg_sum_f32,
     _f32_llvm_hex,
@@ -202,6 +204,7 @@ def emit_activation_seam(
     simd_width: int,
     eval_col: Expression | None = None,
     source_args: SourceArgs = (("buf_r", "bfloat", "X"),),
+    coherent_in_va: bool = False,
     source_layout: tuple[int, int, int] | None = None,
 ) -> tuple[AirKernelSpec, str]:
     """Map independent scale reductions and copy spans to SIMD groups."""
@@ -211,11 +214,16 @@ def emit_activation_seam(
     lane0 = em.i32_cmp("eq", "%lane", 0)
     if eval_col is None:
         _, src_ty, src_name = source_args[0]
+        if coherent_in_va:
+            _emit_va_deref_bf16(em)
+            source_args = (("buf_r", "i64", src_name),)
 
         def eval_col(builder, row, col):
             idx = activation_source_index(
                 builder, row, col, source_layout or (spec.k_dim, 1, 0)
             )
+            if coherent_in_va:
+                return _load_bf16_elem_f32_coh(builder, "%X_raw", idx, "src")
             ptr = builder.op(
                 "src",
                 f"getelementptr {src_ty}, {src_ty} addrspace(1)* %{src_name}, i64 {idx}",
