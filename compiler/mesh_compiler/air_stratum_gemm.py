@@ -214,18 +214,25 @@ def emit_stratum_gemm(
         ),
         default=0,
     )
-    # A software FP32 sum can occupy the same lane-local four-byte slots
-    # as an INT32 product. Use that exact descriptor unless BF16 MMA
-    # itself needs to write the accumulator.
-    if "bf16" in kinds:
-        acc_ct = _CtCfg(bm, bn, _BK_FULL, dc["bf16"], dc["bf16"], dc["f32"], mode=1)
-    else:
-        acc_ct = _CtCfg(bm, bn, _BK_FULL, dc["i8"], dc["i8"], dc["i32"])
-    needs_exchange = any(
-        ts.strata[p.a_stratum].stratum_kind != "bf16"
-        and ("bf16" in kinds or (p.radix_spec and (p.radix_spec.row_pack, p.radix_spec.col_pack) != (1, 1)))
-        for p in ts.products
-    )
+    bf_ct = _CtCfg(bm, bn, _BK_FULL, dc["bf16"], dc["bf16"], dc["f32"], mode=1)
+    int_ct = _CtCfg(bm, bn, _BK_FULL, dc["i8"], dc["i8"], dc["i32"])
+    owners = []
+    folds = {bf_ct: 0, int_ct: 0}
+    for product in ts.products:
+        ast, wst = ts.strata[product.a_stratum], ts.strata[product.w_stratum]
+        rad = product.radix_spec
+        owner = bf_ct if ast.stratum_kind == "bf16" else int_ct
+        if rad and (rad.row_pack, rad.col_pack) != (1, 1):
+            owner = None
+        owners.append(owner)
+        if owner is not None:
+            block = ast.scale_block_k or wst.scale_block_k or ast.k_len
+            window = min(block, stratum_radix_window(rad)) if rad else block
+            blocks, tail = divmod(ast.k_len, block)
+            folds[owner] += blocks * ((block + window - 1) // window) + (tail + window - 1) // window
+    # Minimize full-tile redistributions across all contraction windows.
+    acc_ct = max(folds, key=folds.get)
+    needs_exchange = any(owner != acc_ct for owner in owners)
     exchange_count = bm * bn if needs_exchange else 0
     exchange = scratch("exchange", exchange_count) if needs_exchange else None
     if sram_bytes is not None and 4 * (exchange_count + max_planes * (bm + bn)) > sram_bytes:
@@ -270,7 +277,13 @@ def emit_stratum_gemm(
     b.emit(_ct_setup(acc_ct, "%acc_raw", "%acc_desc", acc_desc, "%nt", "%acc_base", "%acc_ne", "acc"))
     acc_count = b.value("zext i16 %acc_ne to i32")
 
+    if acc_ct == int_ct:
+        b.emit(f"  %acc_values = alloca float, i32 {acc_count}, align 4")
+
     def acc_ptr(tag, i16):
+        if acc_ct == int_ct:
+            idx = b.value(f"zext i16 {i16} to i32")
+            return b.value(f"getelementptr inbounds float, float* %acc_values, i32 {idx}")
         ptr = f"%{tag}_acc_el"
         b.emit(acc_ct.ptr(ptr, "%acc_raw", i16))
         return b.value(f"bitcast i8* {ptr} to float*")
@@ -320,7 +333,9 @@ def emit_stratum_gemm(
         tag = f"p{pi}"
         desc, raw, base = f"%{tag}_desc", f"%{tag}_raw", f"%{tag}_base"
         global_desc, szfn = f"@{name}_{tag}_desc", f"@{name}_{tag}_size"
-        if atom == "bf16" and not wst.gain_stream:
+        same_owner = owners[pi] == acc_ct
+        native_accumulate = atom == "bf16" and same_owner and not wst.gain_stream
+        if native_accumulate:
             desc, raw, base = "%acc_desc", "%acc_raw", "%acc_base"
         else:
             defs.extend((ct.desc_const(global_desc), ct.sz_fn(szfn, _log2_exact(nsg))))
@@ -433,7 +448,7 @@ def emit_stratum_gemm(
                     if ty != "i8":
                         ptr = b.value(f"bitcast {ty} addrspace(1)* {ptr} to i8 addrspace(1)*")
                     b.emit(_emit_tensor_init_2d(tag_ab, ptr, width, extent, 1, k, tc[atom]))
-                if atom == "bf16" and gain is None:
+                if native_accumulate:
                     b.emit(
                         _ct_run(
                             _NAX_OP_RUN[(atom, atom)], "%acc_desc", "%tA_raw", "%tB_raw", "%acc_base", "%nt"
@@ -467,12 +482,13 @@ def emit_stratum_gemm(
                         lr = b.value(f"add nuw i32 {lr}, {u}")
                         lc = b.value(f"mul nuw i32 {col}, {rw}")
                         lc = b.value(f"add nuw i32 {lc}, {v}")
-                        in_m = b.value(f"icmp ult i32 {lr}, {axes['a'][1]}")
-                        in_n = b.value(f"icmp ult i32 {lc}, {axes['w'][1]}")
-                        ok = b.value(f"and i1 {in_m}, {in_n}")
-                        lbl = f"{tag}_uv{u}_{v}"
-                        b.emit(f"  br i1 {ok}, label %{lbl}, label %{lbl}_end")
-                        b.label(lbl)
+                        if m % bm or n % bn:
+                            in_m = b.value(f"icmp ult i32 {lr}, {axes['a'][1]}")
+                            in_n = b.value(f"icmp ult i32 {lc}, {axes['w'][1]}")
+                            ok = b.value(f"and i1 {in_m}, {in_n}")
+                            lbl = f"{tag}_uv{u}_{v}"
+                            b.emit(f"  br i1 {ok}, label %{lbl}, label %{lbl}_end")
+                            b.label(lbl)
                         val = dot
                         if atom != "bf16":
                             if not oz:
@@ -487,7 +503,7 @@ def emit_stratum_gemm(
                                 val = b.value(f"{op} float {val}, {pair}")
                         if gain is not None:
                             val = b.value(f"fmul float {val}, {gain}")
-                        if atom == "bf16" or ct == acc_ct:
+                        if same_owner:
                             ptr = acc_ptr(tag + "_gain", i)
                             prev = b.value(f"load float, float* {ptr}, align 4")
                             total = b.value(f"fadd float {prev}, {val}")
@@ -497,8 +513,9 @@ def emit_stratum_gemm(
                             pos = b.value(f"add nuw i32 {pos}, {lc}")
                             p = b.ptr("float", 3, exchange, pos)
                             b.emit(f"  store float {val}, float addrspace(3)* {p}")
-                        b.jump(lbl + "_end")
-                        b.label(lbl + "_end")
+                        if m % bm or n % bn:
+                            b.jump(lbl + "_end")
+                            b.label(lbl + "_end")
 
             def valid_fold(i):
                 valid = f"%{tag}_ok"
@@ -510,7 +527,7 @@ def emit_stratum_gemm(
                 b.label(tag + "_skip")
 
             b.loop(tag + "_el", 0, f"%{tag}_nel32", 1, lambda i: valid_fold(b.value(f"trunc i32 {i} to i16")))
-            if atom != "bf16" and ct != acc_ct:
+            if not same_owner:
                 b.barrier()
 
                 def gather(lr, lc, ptr):
@@ -522,11 +539,11 @@ def emit_stratum_gemm(
                     b.emit(f"  store float {total}, float* {ptr}, align 4")
 
                 visit_acc(tag + "_gather", gather)
-            if atom != "bf16":
+            if atom != "bf16" or not same_owner:
                 b.barrier()
             return width
 
-        if atom != "bf16" or gain is not None:
+        if not native_accumulate:
             b.emit(f"  %{tag}_nel32 = zext i16 %{tag}_nel to i32")
         b.loop(tag + "_k", 0, k, None, window)
 
