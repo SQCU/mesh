@@ -400,50 +400,6 @@ def emit_stratum_gemm(
             b.emit(ct.ptr(cbase, craw, -1))
             tiles.append((craw, cbase))
 
-        # The average is a candidate specialization. AIR supplies the actual
-        # lane cardinality and validity, including padding and edge tiles.
-        slots = bm * bn // wg if ct == acc_ct and owner == "i8" and bm * bn % wg == 0 else 0
-        fixed_slots = []
-        if slots:
-            exact = b.value(f"icmp eq i16 %{tag}_nel, {slots}")
-            acc_exact = b.value(f"icmp eq i16 %acc_ne, {slots}")
-            exact = b.value(f"and i1 {exact}, {acc_exact}")
-            allocas.append(f"  %{tag}_sums = alloca [{slots} x float], align 4")
-            b.emit(f"  br i1 {exact}, label %{tag}_slot_init, label %{tag}_slot_ready")
-            b.label(tag + "_slot_init")
-            for i in range(slots):
-                local = f"getelementptr inbounds [{slots} x float], [{slots} x float]* %{tag}_sums, i32 0, i32 {i}"
-                dest = b.value(local)
-                src = acc_ptr(tag + "_import", i)
-                previous = b.value(f"load float, float* {src}, align 4")
-                b.emit(f"  store float {previous}, float* {dest}, align 4")
-            b.jump(tag + "_slot_ready")
-            b.label(tag + "_slot_ready")
-            for i in range(slots):
-                # Keep invalid or absent slots out of both coordinate and
-                # element-pointer queries.
-                pre = b.block
-                q = f"{tag}_slot{i}"
-                b.emit(f"  br i1 {exact}, label %{q}_check, label %{q}_ready")
-                b.label(q + "_check")
-                b.emit(ct.valid(f"%{q}_valid", raw, i, "%nt"))
-                b.emit(f"  br i1 %{q}_valid, label %{q}_coord, label %{q}_ready")
-                b.label(q + "_coord")
-                b.emit(ct.coord(raw, i, "%coord_i8", dc["i32"], "%nt"))
-                col = b.value("load i32, i32* %coord_0")
-                row = b.value("load i32, i32* %coord_1")
-                linear = b.value(f"mul nuw i32 {row}, {bn}")
-                linear = b.value(f"add nuw i32 {linear}, {col}")
-                if m % bm or n % bn:
-                    rm = b.value(f"icmp ult i32 {row}, {axes['a'][1]}")
-                    cn = b.value(f"icmp ult i32 {col}, {axes['w'][1]}")
-                    inside = b.value(f"and i1 {rm}, {cn}")
-                    linear = b.value(f"select i1 {inside}, i32 {linear}, i32 -1")
-                b.jump(q + "_ready")
-                b.label(q + "_ready")
-                pos = b.value(f"phi i32 [ -1, %{pre} ], [ -1, %{q}_check ], [ {linear}, %{q}_coord ]")
-                fixed_slots.append(pos)
-
         def window(offset):
             remaining = b.value(f"sub nuw i32 {k}, {offset}")
             tail = b.value(f"icmp ult i32 {remaining}, {step}")
@@ -535,17 +491,13 @@ def emit_stratum_gemm(
                     return width
                 b.emit(_ct_run(_NAX_OP_RUN[(atom, atom)], desc, "%tA_raw", "%tB_raw", cbase, "%nt"))
 
-            def fold(i, prefix, fixed_pos=None):
-                if fixed_pos is None:
-                    b.emit(ct.coord(raw, i, "%coord_i8", dc["i32"], "%nt"))
-                    col = b.value("load i32, i32* %coord_0")
-                    row = b.value("load i32, i32* %coord_1")
-                else:
-                    row = b.value(f"udiv i32 {fixed_pos}, {bn}")
-                    col = b.value(f"urem i32 {fixed_pos}, {bn}")
+            def fold(i):
+                b.emit(ct.coord(raw, i, "%coord_i8", dc["i32"], "%nt"))
+                col = b.value("load i32, i32* %coord_0")
+                row = b.value("load i32, i32* %coord_1")
                 vals = []
                 for mi, (craw, _) in enumerate(tiles):
-                    ptr = f"%{prefix}_cp{mi}"
+                    ptr = f"%{tag}_cp{mi}"
                     b.emit(ct.ptr(ptr, craw, i))
                     p = b.value(f"bitcast i8* {ptr} to {result}*")
                     vals.append(b.value(f"load {result}, {result}* {p}"))
@@ -566,11 +518,11 @@ def emit_stratum_gemm(
                         lr = b.value(f"add nuw i32 {lr}, {u}")
                         lc = b.value(f"mul nuw i32 {col}, {rw}")
                         lc = b.value(f"add nuw i32 {lc}, {v}")
-                        if fixed_pos is None and (m % bm or n % bn):
+                        if m % bm or n % bn:
                             in_m = b.value(f"icmp ult i32 {lr}, {axes['a'][1]}")
                             in_n = b.value(f"icmp ult i32 {lc}, {axes['w'][1]}")
                             ok = b.value(f"and i1 {in_m}, {in_n}")
-                            lbl = f"{prefix}_uv{u}_{v}"
+                            lbl = f"{tag}_uv{u}_{v}"
                             b.emit(f"  br i1 {ok}, label %{lbl}, label %{lbl}_end")
                             b.label(lbl)
                         val = dot
@@ -588,10 +540,7 @@ def emit_stratum_gemm(
                         if gain is not None:
                             val = b.value(f"fmul float {val}, {gain}")
                         if same_owner:
-                            if fixed_pos is None:
-                                ptr = acc_ptr(tag + "_gain", i)
-                            else:
-                                ptr = b.value(f"getelementptr inbounds [{slots} x float], [{slots} x float]* %{tag}_sums, i32 0, i32 {i}")
+                            ptr = acc_ptr(tag + "_gain", i)
                             prev = b.value(f"load float, float* {ptr}, align 4")
                             total = b.value(f"fadd float {prev}, {val}")
                             b.emit(f"  store float {total}, float* {ptr}, align 4")
@@ -600,7 +549,7 @@ def emit_stratum_gemm(
                             pos = b.value(f"add nuw i32 {pos}, {lc}")
                             p = b.ptr("float", 3, exchange, pos)
                             b.emit(f"  store float {val}, float addrspace(3)* {p}")
-                        if fixed_pos is None and (m % bm or n % bn):
+                        if m % bm or n % bn:
                             b.jump(lbl + "_end")
                             b.label(lbl + "_end")
 
@@ -609,27 +558,11 @@ def emit_stratum_gemm(
                 b.emit(ct.valid(valid, raw, i, "%nt"))
                 b.emit(f"  br i1 {valid}, label %{tag}_valid, label %{tag}_skip")
                 b.label(tag + "_valid")
-                fold(i, tag)
+                fold(i)
                 b.jump(tag + "_skip")
                 b.label(tag + "_skip")
 
-            if slots:
-                b.emit(f"  br i1 {exact}, label %{tag}_fixed, label %{tag}_dynamic")
-                b.label(tag + "_fixed")
-                for i, pos in enumerate(fixed_slots):
-                    prefix = f"{tag}_fixed{i}"
-                    valid = b.value(f"icmp ne i32 {pos}, -1")
-                    b.emit(f"  br i1 {valid}, label %{prefix}_fold, label %{prefix}_end")
-                    b.label(prefix + "_fold")
-                    fold(i, prefix, pos)
-                    b.jump(prefix + "_end")
-                    b.label(prefix + "_end")
-                b.jump(tag + "_fold_done")
-                b.label(tag + "_dynamic")
             b.loop(tag + "_el", 0, f"%{tag}_nel32", 1, lambda i: valid_fold(b.value(f"trunc i32 {i} to i16")))
-            if slots:
-                b.jump(tag + "_fold_done")
-                b.label(tag + "_fold_done")
             if not same_owner:
                 b.barrier()
 
@@ -662,16 +595,6 @@ def emit_stratum_gemm(
         if not native_accumulate:
             b.emit(f"  %{tag}_nel32 = zext i16 %{tag}_nel to i32")
         b.loop(tag + "_k", 0, k, None, window)
-        if slots:
-            b.emit(f"  br i1 {exact}, label %{tag}_slot_export, label %{tag}_slot_end")
-            b.label(tag + "_slot_export")
-            for i in range(slots):
-                src = b.value(f"getelementptr inbounds [{slots} x float], [{slots} x float]* %{tag}_sums, i32 0, i32 {i}")
-                value = b.value(f"load float, float* {src}, align 4")
-                dest = acc_ptr(tag + "_export", i)
-                b.emit(f"  store float {value}, float* {dest}, align 4")
-            b.jump(tag + "_slot_end")
-            b.label(tag + "_slot_end")
 
     for pi, product in enumerate(ts.products):
         emit_product(pi, product)
