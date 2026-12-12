@@ -25,6 +25,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from functools import cache
 import math
 from typing import Any
 
@@ -278,10 +279,102 @@ def _round_integer_ratio(numerator, divisor):
     return quotient + ((twice > divisor) | ((twice == divisor) & (quotient % 2 != 0)))
 
 
-def _ozaki_lattice_reconstruction(data, block, limit, affine):
+@cache
+def _metal_lattice():
     import torch
 
-    if data.dtype != torch.float32 or limit.bit_length() > 23 or not bool(data.isfinite().all()):
+    return torch.mps.compile_shader(r"""
+#include <metal_stdlib>
+using namespace metal;
+
+inline ulong nearest_even(ulong n, ulong d) {
+    ulong q = n / d, r = n - q * d;
+    return q + ulong(r > d-r || (r == d-r && (q & 1)));
+}
+
+inline long lattice(uint bits, int unit) {
+    uint e = (bits >> 23) & 255;
+    uint m = (bits & 0x7fffff) | (e ? 0x800000 : 0);
+    int shift = int(max(e,1u)) - 150 - unit;
+    long x = m ? long(ulong(m >> max(0,-shift)) << max(0,shift)) : 0;
+    return bits >> 31 ? -x : x;
+}
+
+kernel void restore(device uint *out, device const uint *src, device atomic_uint *overflow,
+                    constant int &width, constant int &limit, constant int &scale,
+                    uint tid [[thread_position_in_grid]]) {
+    uint lane = tid % 32, start = tid / 32 * width;
+    int lo = 128, hi = -150;
+    for (uint j=lane; j<uint(width); j+=32) {
+        uint x = src[start+j], e = (x >> 23) & 255;
+        uint m = (x & 0x7fffff) | (e ? 0x800000 : 0);
+        int u = int(max(e,1u))-150;
+        if (m) {
+            lo = min(lo, u + int(ctz(m)));
+            hi = max(hi, u + 31 - int(clz(m)));
+        }
+        if (e == 255) hi = 1024;
+    }
+    lo = simd_min(lo);
+    hi = simd_max(hi);
+    if (hi > 127 || hi-lo+1+32-int(clz(uint(limit)))+
+            (scale == 1 ? 0 : 33-int(clz(uint(width)))) > 61) {
+        for (uint j=lane; j<uint(width); j+=32) out[start+j] = 0;
+        if (!lane) atomic_store_explicit(overflow,1u,memory_order_relaxed);
+        return;
+    }
+    long sum = 0;
+    if (scale != 1) {
+        for (uint j=lane; j<uint(width); j+=32) sum += lattice(src[start+j],lo);
+        sum = long(simd_sum(int(sum >> 42))) * (1L << 42)
+            + (long(simd_sum(uint(sum >> 21)&0x1fffff)) << 21)
+            + simd_sum(uint(sum)&0x1fffff);
+    }
+    ulong peak = 0;
+    for (uint j=lane; j<uint(width); j+=32) {
+        long v = lattice(src[start+j],lo)*scale-sum;
+        peak = max(peak,ulong(abs(v)));
+    }
+    uint top = simd_max(uint(peak >> 32));
+    peak = (ulong(top)<<32) | simd_max(uint(peak>>32)==top ? uint(peak) : 0u);
+    for (uint j=lane; j<uint(width); j+=32) {
+        long v = lattice(src[start+j],lo)*scale-sum;
+        long dq = peak ? long(nearest_even(abs(v)*limit,peak)*peak) : 0;
+        long num = (v<0 ? -dq : dq) + sum*limit;
+        ulong n = abs(num), d = ulong(scale)*limit;
+        uint bits = 0;
+        if (n) {
+            int e = int(clz(d))-int(clz(n));
+            e -= int((n << max(-e,0)) < (d << max(e,0)));
+            int shift = min(23-e,149+lo);
+            uint sig = uint(nearest_even(n << max(shift,0),d << max(-shift,0)));
+            bits = (uint(lo-shift+149)<<23) + sig;
+            bits = min(bits,0x7f800000u) | (num<0 ? 0x80000000u : 0u);
+        }
+        out[start+j] = bits;
+    }
+}
+""")
+
+
+def _ozaki_lattice_reconstruction(data, block, limit, affine, overflow_flag=None):
+    import torch
+
+    if data.dtype != torch.float32 or limit.bit_length() > 23:
+        return None
+    if data.device.type == "mps":
+        if affine and block == 1:
+            return data if data.shape[1] == 1 else None
+        if block * limit >= 1 << 32:
+            return None
+        result = torch.empty_like(data, memory_format=torch.contiguous_format)
+        overflow = overflow_flag
+        if overflow is None:
+            overflow = torch.zeros(1, dtype=torch.int32, device=data.device)
+        _metal_lattice().restore(result, data.contiguous(), overflow, data.shape[1], limit,
+                                 block if affine else 1, threads=data.shape[0] * 32)
+        return None if overflow_flag is None and overflow.item() else result
+    if not bool(data.isfinite().all()):
         return None
     significand, exponent = torch.frexp(data)
     bf16_digits = significand * 256
@@ -314,7 +407,7 @@ def _ozaki_lattice_reconstruction(data, block, limit, affine):
 
 def pack_ozaki_blocks(
     coords: Sequence[Any], moduli: Sequence[int], phase_bits: int, mantissa_bits: int,
-    block: int, affine: bool, *, emit_streams: bool = True,
+    block: int, affine: bool, *, emit_streams: bool = True, overflow_flag=None,
 ) -> tuple[Any, Any, Any]:
     """Quantize dyadic inputs on a common integer lattice per row and block."""
     import torch
@@ -326,13 +419,15 @@ def pack_ozaki_blocks(
     limit = ozaki_safe_mantissa_qmax(product, block, mantissa_bits, cp)
     if not limit:
         raise ValueError("CRT range cannot hold a nonzero digit for this block and channel count")
-    blocks = torch.stack([c.detach().cpu().reshape(rows, -1, block) for c in coords], dim=2)
+    blocks = (coords[0].detach().reshape(rows, -1, 1, block) if cp == 1 else
+              torch.stack([c.detach().reshape(rows, -1, block) for c in coords], dim=2))
     data = blocks.reshape(-1, cp * block)
     if not emit_streams:
-        reconstructed = _ozaki_lattice_reconstruction(data, block, limit, affine)
+        reconstructed = _ozaki_lattice_reconstruction(data, block, limit, affine, overflow_flag)
         if reconstructed is not None:
             hat = reconstructed.reshape(blocks.shape).transpose(1, 2).reshape(rows, cp, k)
             return hat.to(device), None, None
+    data = data.to("cpu")
     narrow = torch.empty(data.shape, dtype=torch.int64) if emit_streams and limit.bit_length() <= 63 else None
     wide: list[list[int]] = []
     # Match the folded FP32 scale constants in the single-word Metal epilogue.

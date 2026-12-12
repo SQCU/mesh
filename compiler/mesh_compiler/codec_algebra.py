@@ -852,6 +852,8 @@ class TensorMoments:
         default=None, repr=False, compare=False,
     )
 
+    plan_contraction_splits: Callable | None = field(default=None, repr=False, compare=False)
+
     def output_codec_mse(self, codec: CodecExpr) -> float:
         atom = unwrap_codec_transforms(codec).core
         if not isinstance(atom, CodecAtom) or not (bits := ATOM_SPEC_BY_NAME[atom.kind.value].mantissa_bits):
@@ -2955,7 +2957,9 @@ def _solve_nax_contraction_frontier(
     node: NodeArch, tm: TensorMoments, *, m: int, n: int, k: int,
     max_rel_rmse: float, max_kl: float, temperature: float, output_codec: CodecExpr | None,
 ) -> tuple[CodecFrontierPoint, ...]:
-    from .tile_monoid_ir import nax_codec_roofline_us
+    from bisect import bisect_left, bisect_right
+    from .codec_micro_ir import lower_codec_to_transducer
+    from .tile_monoid_ir import _nax_products_work, nax_codec_roofline_us
 
     pool = native_nax_codec_pool(node, k)
     output_bytes = effective_bpe(output_codec or ATOM_FP32) / 8
@@ -2991,15 +2995,42 @@ def _solve_nax_contraction_frontier(
         tuple((c, sum(1 for _ in run)) for c, run in groupby(assignment))
         for assignment in _waterfilling_assignments(resources, distortion)
     }
-    for hi in range(len(strata)):
-        for lo in range(len(strata)):
-            if lo != hi:
-                runs_set.update(((hi, cut), (lo, len(distortion) - cut)) for cut in range(1, len(distortion)))
+
+    @cache
+    def norm(ci, start, length):
+        if tm.measure_contraction_split is None:
+            return 0.0
+        return math.sqrt(tm.measure_contraction_split(((start, length, strata[ci]),)))
+
+    @cache
+    def minimum_work(ci, length):
+        codec = strata[ci]
+        ts = lower_codec_to_transducer(codec, length, node)
+        # physical_cells >= M*N; T >= launch + sum(product MMA times).
+        compute = sum(2 * (m*n // (p.row_pack*p.col_pack)) * p.physical_k * p.passes /
+                      (node.mma_tflops(p.operand) * 1e6) for p in _nax_products_work(ts, node, m, n))
+        return compute, length * effective_bpe(codec, k_dim=length)
+
+    def aligned_runs():
+        yield from (runs for runs in sorted(runs_set) if len(runs) > 2)
+        for cut in range(1, len(distortion)):
+            width = cut * block
+            legal = [i for i, alignment in enumerate(alignments) if width % alignment == 0]
+            if len(legal) < 2:
+                continue
+            tails = sorted((norm(i, width, k-width), i) for i in legal)
+            for hi in legal:
+                # ||H+L|| >= | ||H|| - ||L|| |
+                h = norm(hi, 0, width)
+                first = bisect_left(tails, (math.nextafter(h-max_rel_rmse, -math.inf),))
+                last = bisect_right(tails, (math.nextafter(h+max_rel_rmse, math.inf), len(strata)))
+                for _, lo in tails[first:last]:
+                    if hi != lo:
+                        yield ((hi, cut), (lo, len(distortion) - cut))
+
     rounding_mse = tm.output_codec_mse(output_codec) if output_codec is not None and tm.signal_energy > 0 else 0.0
     splits = []
-    for runs in sorted(runs_set):
-        if len(runs) < 2:
-            continue
+    for runs in aligned_runs():
         start = 0
         split = []
         intervals = []
@@ -3015,7 +3046,7 @@ def _solve_nax_contraction_frontier(
             continue
         lower_kl = 0.0
         if tm.measure_contraction_split is not None:
-            norms = [math.sqrt(tm.measure_contraction_split((interval,))) for interval in intervals]
+            norms = [norm(ci, start, length) for (ci, _), (start, length, _) in zip(runs, intervals)]
             largest = max(norms)
             if math.isfinite(largest):
                 lower_norm = max(0.0, 2 * largest - math.fsum(norms))
@@ -3023,10 +3054,18 @@ def _solve_nax_contraction_frontier(
                 lower_kl = calibrate_kl_from_mse(lower_mse, temperature=temperature)
                 if lower_mse > max_rel_rmse**2 or lower_kl > max_kl:
                     continue
+        work, bits = zip(*(minimum_work(ci, st.width) for (ci, _), st in zip(runs, split)))
+        lower_time = node.launch_alpha_us + sum(work)
+        rate = sum(bits) / k
+        if any(pt.time_us < lower_time and pt.bpe <= rate and pt.kl <= lower_kl for pt in points):
+            continue
         codec = BlockSplitSum(tuple(split), tm.contraction_permutation, k)
-        splits.append((cost(codec), effective_bpe(codec, k_dim=k), lower_kl, codec))
+        splits.append((cost(codec), rate, lower_kl, codec))
+    if tm.plan_contraction_splits is not None:
+        tm.plan_contraction_splits(codec.strata for _, _, _, codec in splits)
     for time_us, bpe, lower_kl, codec in sorted(splits, key=lambda split: split[:2]):
-        if any(pt.time_us <= time_us and pt.bpe <= bpe and pt.kl < lower_kl for pt in points):
+        if any(pt.time_us <= time_us and pt.bpe <= bpe and pt.kl <= lower_kl and
+               (pt.time_us < time_us or pt.bpe < bpe or pt.kl < lower_kl) for pt in points):
             continue
         score(codec, time_us=time_us)
     return tuple(pareto_nondominated(points, _default_codec_cost_vector, eps=0.0))
