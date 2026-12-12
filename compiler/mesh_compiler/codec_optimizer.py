@@ -1952,26 +1952,27 @@ def measure_nax_contraction_moments(
         return (delta, reconstructed) if activation else (centered, delta)
 
     def signal_gram():
+        # CPU panels leave the accelerator allocator cold until pricing.
         parts = []
-        for rows in a.split(256):
-            lhs = rows.to(device=device, dtype=torch.float32)
-            for cols in w.split(256):
-                rhs = cols.to(device=device, dtype=torch.float32)
-                parts.append((lhs @ rhs.T).square_().sum())
-                del rhs
-            del lhs
-            release()
-        return math.fsum(torch.stack(parts).tolist())
+        for rows in a.split(512):
+            lhs = rows.float()
+            for cols in w.split(1024):
+                parts.append((lhs @ cols.float().T).square_().sum().item())
+        return math.fsum(parts)
 
-    def covariance(left, right, sorted_k, region=None):
+    @cache
+    def operands(sorted_k):
+        return tuple(x.index_select(1, perm) for x in (a, w)) if sorted_k else (a, w)
+
+    def covariance(left, right, sorted_k, region=None, panel=False):
         if device.type == "mps" and any(isinstance(c, ca.OzakiCrtCode) for c in (left, right)):
             overflow = torch.zeros(1, device=device, dtype=torch.int32)
-            table = gram(left, right, sorted_k, region, overflow)
+            table = gram(left, right, sorted_k, region, overflow, panel)
             if not overflow.item():
                 return table
-        return gram(left, right, sorted_k, region, None)
+        return gram(left, right, sorted_k, region, None, panel)
 
-    def gram(left, right, sorted_k, region, overflow):
+    def gram(left, right, sorted_k, region, overflow, panel):
         if bf16_operands and ca.ATOM_WIRE_BF16 in (left, right):
             return torch.zeros((nb, nb))
         same = left == right
@@ -1986,14 +1987,17 @@ def measure_nax_contraction_moments(
         tile = max(1, min((1 << 21) // widest, math.isqrt((1 << 21) // nb)))
         tile = 1 << (tile.bit_length()-1)
         batch = max(1, (1 << 23) // (tile * row_width))
-        inputs = a, w
+        inputs = operands(sorted_k)
         col_tile = max(tile, min((1 << 21) // widest, (1 << 21) // (tile * nb)))
         col_tile = 1 << (col_tile.bit_length()-1)
+
+        if panel:
+            tile = col_tile = min(128, 1 << (max(1, (1 << 21) // (4 * nb * block)).bit_length() - 1))
 
         def factors(x, start_row, activation):
             def terms(codec, start, end, count):
                 raw = x[start_row:start_row + (tile if activation else col_tile)]
-                raw = raw.index_select(1, perm[start:end]) if sorted_k else raw[:, start:end]
+                raw = raw[:, start:end]
                 raw = raw.contiguous().to(device=device, dtype=torch.float32)
                 if isinstance(codec, ca.OrthoWrap):
                     parts = tuple(torch.cat(group) for group in zip(*(
@@ -2015,6 +2019,11 @@ def measure_nax_contraction_moments(
             def flatten(i):
                 return tuple(side[i].transpose(0, 1).flatten(1) for side in (lhs, rhs))
             return _gram_covariance(flatten(0), flatten(-1), nb, nb).to("cpu")
+        if panel:
+            row = factors(inputs[0], 0, True)[0]
+            col = factors(inputs[1], 0, False)[0]
+            residual = torch.bmm(row, col.mT).flatten(1)
+            return (residual @ residual.T).to("cpu")
         for first in range(0, len(a), tile*batch):
             rows = [factors(inputs[0], i, True) for i in range(first, min(len(a), first+tile*batch), tile)]
             for j in range(0, len(w), col_tile):
@@ -2042,7 +2051,6 @@ def measure_nax_contraction_moments(
         return rows
 
     signal_energy = max(0.0, signal_gram())
-    release()
     tables = {}
     exact = (ca.ATOM_WIRE_BF16,) if bf16_operands else ()
 
@@ -2056,6 +2064,21 @@ def measure_nax_contraction_moments(
             return rel_mse(math.fsum(table.flatten().tolist())), tuple(map(rel_mse, table.diag().tolist()))
         finally:
             release()
+
+    @cache
+    @allow_compiler_frontend("codec_optimizer.contraction_panel")
+    def panel_prefix(codec, sorted_k):
+        try:
+            return prefix(covariance(codec, codec, sorted_k, panel=True))
+        finally:
+            release()
+
+    def panel_norm(codec, start, length, sorted_k):
+        if codec in exact:
+            return 0.0
+        p = panel_prefix(codec, sorted_k and not identity)
+        i, j = start // block, math.ceil((start + length) / block)
+        return math.sqrt(rel_mse(math.ldexp(p[j][j] - p[j][i] - p[i][j] + p[i][i], -149)))
 
     def block_mse(codec):
         return (0.0,) * nb if codec in exact else self_gram(codec, not identity)[1]
@@ -2126,6 +2149,7 @@ def measure_nax_contraction_moments(
         is_measured=True, block_size=block, channel_product_energy=tuple(energy.tolist()),
         contraction_permutation=tuple(perm.tolist()), signal_energy=signal_energy,
         measured_contraction_mse=tuple((c, 0.0) for c in exact),
+        contraction_panel_norm=measurement_snapshot(panel_norm),
         contraction_strata=strata, contraction_blocks=measurement_snapshot(block_mse),
         measure_contraction_split=measurement_snapshot(measure_split),
         plan_contraction_splits=measurement_snapshot(plan_splits), deferred_contraction_mse=deferred,

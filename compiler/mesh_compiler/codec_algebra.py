@@ -860,6 +860,7 @@ class TensorMoments:
     )
 
     contraction_strata: tuple[CodecExpr, ...] = ()
+    contraction_panel_norm: Callable | None = field(default=None, repr=False, compare=False)
     contraction_blocks: Callable[[CodecExpr], tuple[float, ...]] | None = field(default=None, repr=False, compare=False)
 
     def output_codec_mse(self, codec: CodecExpr) -> float:
@@ -3005,6 +3006,10 @@ def _solve_nax_contraction_frontier(
         return any(p.time_us <= t and p.bpe <= b and (bounded or p.kl <= kl)
                    and (p.time_us < t or p.bpe < b or (not bounded and p.kl < kl)) for p in points)
 
+    def infeasible(lower):
+        mse = lower**2 + rounding_mse * (1 + lower)**2
+        return mse > max_rel_rmse**2 or calibrate_kl_from_mse(mse, temperature=temperature) > max_kl
+
     prices = sorted(((cost(c), effective_bpe(c, k_dim=k), c) for c in pool if tm.covers_contraction(c)),
                     key=lambda item: item[:2])
     zero = {c for c, mse in tm.measured_contraction_mse if mse == 0}
@@ -3014,6 +3019,8 @@ def _solve_nax_contraction_frontier(
     for t, b, c in prices:
         if c not in zero and not dominated(t, b, floor_kl):
             try:
+                if bounded and tm.contraction_panel_norm and infeasible(tm.contraction_panel_norm(c, 0, k, False)):
+                    continue
                 score(c, time_us=t)
             except ScaleRepresentabilityError:
                 continue
@@ -3068,6 +3075,24 @@ def _solve_nax_contraction_frontier(
                       (node.mma_tflops(p.operand) * 1e6) for p in products)
         return compute, length * effective_bpe(codec, k_dim=length)
 
+    # Nonidentity permutation requires a separate encoding launch, at
+    # least one read per source element and the packed activation writes.
+    permuted = bool(tm.contraction_permutation) and tm.contraction_permutation != tuple(range(k))
+    bandwidth = node.total_dram_bw_gbs * node.mem_bw_efficiency * 1e3
+
+    @cache
+    def packed_minimum(ci, length):
+        ts = lower_codec_to_transducer(strata[ci], k, node)
+        return sum(math.ceil(m / (st.activation_radix_spec.row_pack if st.activation_radix_spec else 1))
+                   * length * (2 if st.stratum_kind == "bf16" else 1) for st in ts.strata)
+
+    def pair_bound(hi, lo, width, compute):
+        time = node.launch_alpha_us + compute
+        if permuted:
+            packed = packed_minimum(hi, width) + packed_minimum(lo, k-width)
+            time += node.launch_alpha_us + (2*m*k + packed) / bandwidth
+        return time
+
     # Seed with exact two-stratum witnesses from the resource hull. A
     # zero side annihilates the cross term for every aligned cut.
     seeded = set()
@@ -3088,7 +3113,7 @@ def _solve_nax_contraction_frontier(
                             continue
                         ht, hb = minimum_work(hi, cut)
                         lt, lb = minimum_work(lo, k-cut)
-                        if dominated(node.launch_alpha_us + ht + lt, (hb+lb)/k, floor_kl):
+                        if dominated(pair_bound(hi, lo, cut, ht + lt), (hb+lb)/k, floor_kl):
                             continue
                         codec = BlockSplitSum((BlockStratum("hi", cut, strata[hi]),
                                                BlockStratum("bulk", k-cut, strata[lo])), tm.contraction_permutation, k)
@@ -3096,6 +3121,21 @@ def _solve_nax_contraction_frontier(
                         t = cost(codec)
                         if not dominated(t, (hb+lb)/k, floor_kl):
                             score(codec, time_us=t)
+
+    @cache
+    def projected(i, start, length):
+        try:
+            return tm.contraction_panel_norm(strata[i], start, length, True)
+        except ScaleRepresentabilityError:
+            invalid.add(i)
+            return math.inf
+
+    # Orthogonal output restriction P is contractive. The same rows and
+    # columns on both sides give ||H+L|| >= | ||PH|| - ||PL|| |.
+    def candidate(hi, lo, width):
+        if bounded and tm.contraction_panel_norm:
+            return not infeasible(abs(projected(hi, 0, width) - projected(lo, width, k-width)))
+        return True
 
     def aligned_runs():
         yield from (runs for runs in sorted(runs_set) if len(runs) > 2)
@@ -3110,8 +3150,9 @@ def _solve_nax_contraction_frontier(
             candidates = {}
             for hi, (ht, hb) in heads.items():
                 for lo, (lt, lb) in tails.items():
-                    if hi != lo and (hi, lo, width) not in seeded and not dominated(node.launch_alpha_us + (ht + lt), (hb + lb) / k, floor_kl):
-                        candidates.setdefault(hi, set()).add(lo)
+                    if hi != lo and (hi, lo, width) not in seeded and not dominated(pair_bound(hi, lo, width, ht + lt), (hb + lb) / k, floor_kl):
+                        if candidate(hi, lo, width):
+                            candidates.setdefault(hi, set()).add(lo)
             lows = sorted((norm(i, width, k-width), i) for i in set().union(*candidates.values()))
             for hi, allowed in candidates.items():
                 h = norm(hi, 0, width)
