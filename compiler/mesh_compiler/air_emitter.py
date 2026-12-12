@@ -1892,11 +1892,16 @@ class AirModuleBuilder:
                         f"  %byf{t} = call float @air.fma.f32(float %bsa2v, float %bsw2v, float %by1_{t}) #11\n"
                         if (eff_unsigned and t == 0) else f"  %byf{t} = fadd fast float %by0_{t}, 0.000000e+00\n"
                     )
+                    accumulate = (
+                        f"  %bfya{t} = fadd float %bfyo{t}, %byf{t}\n"
+                        if eff_unsigned else
+                        f"  %bfya{t} = call float @air.fma.f32(float %bffr{t}, float %bsc0, float %bfyo{t}) #11\n"
+                    )
                     bf_ch_ir.append(
                         f"{_hi_ptr(f'bfhf{t}', '%bfi', t)}  %bfhi{t} = load float, float* %bfhf{t}, align 4\n"
                         f"{efr_b}  %by0_{t} = fmul float %bffr{t}, %bsc0\n{bias_b}"
                         f"{ct_lo.ptr(f'%bfyp{t}', yacc_names[t], '%bfi')}\n  %bfyf{t} = bitcast i8* %bfyp{t} to float*\n  %bfyo{t} = load float, float* %bfyf{t}, align 4\n"
-                        f"  %bfya{t} = fadd fast float %bfyo{t}, %byf{t}\n  %bfyn{t} = select i1 %b_is0, float %byf{t}, float %bfya{t}\n"
+                        f"{accumulate}  %bfyn{t} = select i1 %b_is0, float %byf{t}, float %bfya{t}\n"
                         f"  store float %bfyn{t}, float* %bfyf{t}, align 4\n"
                     )
                 bf_body = (

@@ -822,6 +822,10 @@ def _emit_unified_tc_gemm(
             f"        #pragma unroll\n        for (int ni = 0; ni < {tn}; ++ni) {{ const int32_t c0 = bn0 + wn_id * {tn * 8} + ni * 8 + g_c, c1 = c0 + 1; sw0[ni][0] = (c0 < N) ? SW[sw_b + c0] : 0.0f; sw0[ni][1] = (c1 < N) ? SW[sw_b + c1] : 0.0f;" + (" sw1[ni][0] = (c0 < N) ? SW[sw_pl + sw_b + c0] : 0.0f; sw1[ni][1] = (c1 < N) ? SW[sw_pl + sw_b + c1] : 0.0f; sw2[ni][0] = (c0 < N) ? SW[2 * sw_pl + sw_b + c0] : 0.0f; sw2[ni][1] = (c1 < N) ? SW[2 * sw_pl + sw_b + c1] : 0.0f;" if eff_unsigned else "") + " }",
         ]
         bias_hoisted = " + fmaf(sa1[mi][er], sw1[ni][ec], sa2[mi][er] * sw2[ni][ec])" if eff_unsigned else ""
+        accumulate = (
+            f"float bv = frac * sc_mn; bv = bv{bias_hoisted}; y_acc[t_i][mi][ni][e] += bv;"
+            if eff_unsigned else "y_acc[t_i][mi][ni][e] = fmaf(frac, sc_mn, y_acc[t_i][mi][ni][e]);"
+        )
         if n_blk > 1:
             body = [
                 "    extern __shared__ u128_t smem[];",
@@ -841,7 +845,7 @@ def _emit_unified_tc_gemm(
                 *sa_hoist,
                 f"        #pragma unroll\n        for (int mi = 0; mi < {tm}; ++mi) for (int ni = 0; ni < {tn}; ++ni) for (int e = 0; e < 4; ++e) {{",
                 "            const int er = e >> 1, ec = e & 1; const float sc_mn = sa0[mi][er] * sw0[ni][ec];",
-                f"            #pragma unroll\n            for (int t_i = 0; t_i < {c_p}; ++t_i) {{ {frac_e} float bv = frac * sc_mn; if (t_i == 0) bv = bv{bias_hoisted}; y_acc[t_i][mi][ni][e] += bv; }} }}",
+                f"            #pragma unroll\n            for (int t_i = 0; t_i < {c_p}; ++t_i) {{ {frac_e} {accumulate} }} }}",
                 "    }",
                 f"    #pragma unroll\n    for (int mi = 0; mi < {tm}; ++mi) for (int ni = 0; ni < {tn}; ++ni) {{",
                 f"        const int32_t mp0 = bm0 + wm_id * {tm * 16} + mi * 16 + g_r, np0 = bn0 + wn_id * {tn * 8} + ni * 8 + g_c;",
