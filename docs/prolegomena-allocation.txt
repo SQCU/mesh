@@ -650,7 +650,17 @@ Preserving block support through selection and execution    2026-12-11
   MAC/MNK counts modeled matrix work. It excludes encoding, scale
   application, scratch traffic and launch time. The 1.25 row misses
   54 dB. The 55.434 dB row misses 1.5 MAC/MNK. None beat BF16 wall time
-  in this run. The four-run logical rate was 12.75 bits per weight,
+  in this run.
+
+  A separate search priced only candidates using entirely INT8 matrix
+  products with at most 1.5 MAC/MNK. At a 42 dB floor it returned 19
+  nondominated points. The highest SNR came from 128 columns with an
+  INT8 residual on an INT8 base plus 384 columns of plain INT8, all at
+  block 64. The model predicted 50.36202 dB and Metal gave 50.36201 dB
+  with 23,552 resident weight bytes. This constrains the generated set.
+  A different basis, support ordering or product law could do better.
+
+  The four-run logical rate was 12.75 bits per weight,
   including the permutation. Actual residency was 13.31 bits per weight.
   Alignment and the stream table explain why rate and allocation size
   must remain distinct in reporting and memory constraints.
