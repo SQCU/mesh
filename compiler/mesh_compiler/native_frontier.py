@@ -37,8 +37,10 @@ def _kernel():
     lib.mesh_l1.restype = size
     lib.mesh_index.argtypes = [ptr, size, size, ptr, ptr, ptr, size]
     lib.mesh_index.restype = size
-    lib.mesh_query.argtypes = [ptr, size, size, ct.c_double, ptr, ptr, ptr, size, size, size, ptr, size]
+    lib.mesh_query.argtypes = [ptr, size, size, ct.c_double, ptr, ptr, ptr, size, size, size, size, ptr, size, size]
     lib.mesh_query.restype = None
+    lib.mesh_unstripe.argtypes = [ptr, size, size, size, ptr]
+    lib.mesh_unstripe.restype = None
     lib.mesh_select.argtypes = [ptr, size, ptr]
     lib.mesh_select.restype = size
     if platform.system() == "Darwin":
@@ -50,10 +52,10 @@ def _kernel():
 
 
 @lru_cache(maxsize=128)
-def _layout(capacity, dims, ranks, gpu, slots):
+def _layout(capacity, dims, ranks, gpu, slots, tile):
     cost_bytes = capacity * dims * ct.sizeof(ct.c_double)
     indices = capacity * ct.sizeof(ct.c_size_t)
-    span = (capacity + 8 * ranks - 1) // (8 * ranks)
+    span = tile * ((capacity + 8 * tile * ranks - 1) // (8 * tile * ranks))
     extra = (BufferLifetime("edges", 2 * indices, 1, 4),
              BufferLifetime("limits", 2 * cost_bytes, 1, 4)) if gpu else ()
     entry = ProgramPageTableEntry("pareto", 0, (
@@ -63,6 +65,7 @@ def _layout(capacity, dims, ranks, gpu, slots):
         BufferLifetime("lower", cost_bytes, 1, 4),
         BufferLifetime("part", span, 2, 3),
         BufferLifetime("mask", span * ranks, 3, 4),
+        BufferLifetime("ordered", span * ranks, 4, 4),
         BufferLifetime("result", indices, 4, 4), *extra,
     ))
     return pack_cooperative_page_table((entry,))
@@ -90,7 +93,9 @@ class FrontierProgram:
         budget = self.lib.mesh_l1() // 2
         limit = min(capacity, budget // (2 * dims * ct.sizeof(ct.c_double)))
         self.slots = (1 << ((limit + 1).bit_length() - 1)) - 1
-        self.plan = _layout(capacity, dims, ranks, device is not None, self.slots)
+        tile_limit = min(64, budget // (8 * dims * ct.sizeof(ct.c_double))) if budget else 64
+        self.tile = 1 << (max(1, tile_limit).bit_length() - 1)
+        self.plan = _layout(capacity, dims, ranks, device is not None, self.slots, self.tile)
         size = self.plan.total_page_table_bytes
         self.storage = device.alloc_buffer(size) if device else ct.create_string_buffer(size)
         base = self.storage.ptr if device else ct.addressof(self.storage)
@@ -107,7 +112,8 @@ class FrontierProgram:
         self.generation += 1
         self.n = n
         self.accelerated = False
-        self.span = (n + 8 * self.ranks - 1) // (8 * self.ranks)
+        stripe = self.tile * 8 * self.ranks
+        self.span = self.tile * ((n + stripe - 1) // stripe)
         p = self.ptr
         ct.memmove(p["cost"], values.buffer_info()[0], len(values) * values.itemsize)
         self.count = self.lib.mesh_index(p["cost"], n, self.dims, p["order"], p["lower"], p["hot"], self.slots)
@@ -119,13 +125,13 @@ class FrontierProgram:
         self.metal_eps = eps
         self.accelerated = True
 
-    def _dispatch(self, first):
+    def _dispatch(self, rank):
         enc = self.device.new_command_encoder()
         enc.set_pipeline(self.pipeline)
         offsets = self.plan.program_buffer_offsets["pareto"]
         for slot, name in enumerate(("cost", "order", "lower", "edges", "limits", "part")):
             enc.set_buffer(self.storage, offsets[name], slot)
-        enc.set_bytes(struct.pack("<5Q", self.count, self.dims, first, min(self.n, first + 8 * self.span), self.span), 6)
+        enc.set_bytes(struct.pack("<7Q", self.count, self.dims, rank, self.n, self.span, self.ranks, self.tile * 8), 6)
         enc.dispatch(((self.span + 31) // 32, 1, 1), (256, 1, 1))
         enc.commit_and_wait()
 
@@ -153,16 +159,23 @@ class FrontierProgram:
                 raise RuntimeError("Costs changed during a distributed frontier generation")
             return self.replay(eps, rank, exchange)
 
+        original = self.tile, self.span
         try:
             digest = hashlib.sha256(struct.pack("<QQd", self.n, self.dims, eps))
             digest.update((ct.c_double * (self.n * self.dims)).from_address(self.ptr["cost"]))
             signature = digest.digest()
-            signatures = ct.create_string_buffer(len(signature) * self.ranks)
-            exchange(signature, signatures, len(signature))
-            if signatures.raw != signature * self.ranks:
+            record = struct.Struct("<32sI")
+            signatures = ct.create_string_buffer(record.size * self.ranks)
+            exchange(record.pack(signature, self.tile), signatures, record.size)
+            records = tuple(record.iter_unpack(signatures.raw))
+            if any(sig != signature for sig, _ in records):
                 raise ValueError("Ranks bound different cost matrices or tolerances")
+            self.tile = min(tile for _, tile in records)
+            stripe = self.tile * 8 * self.ranks
+            self.span = self.tile * ((self.n + stripe - 1) // stripe)
             yield run
         finally:
+            self.tile, self.span = original
             lib.mesh_coord_close(coord)
             coord = None
 
@@ -170,16 +183,16 @@ class FrontierProgram:
         if not self.n or not 0 <= rank < self.ranks:
             raise ValueError("Bind costs and select a rank in the planned range")
         p = self.ptr
-        first = rank * self.span * 8
         if self.accelerated and eps == self.metal_eps:
-            self._dispatch(first)
+            self._dispatch(rank)
         else:
             self.lib.mesh_query(p["cost"], self.count, self.dims, eps, p["order"], p["lower"], p["hot"], self.slots,
-                                first, min(first + self.span * 8, self.n), p["part"], self.span)
+                                rank, self.ranks, self.n, p["part"], self.span, self.tile)
         if self.ranks == 1:
-            return ct.string_at(p["part"], self.span)
+            return ct.string_at(p["part"], (self.n + 7) // 8)
         allgather(p["part"], p["mask"], self.span)
-        return ct.string_at(p["mask"], (self.n + 7) // 8)
+        self.lib.mesh_unstripe(p["mask"], self.ranks, self.span, self.tile, p["ordered"])
+        return ct.string_at(p["ordered"], (self.n + 7) // 8)
 
     def select(self, mask):
         if len(mask) != (self.n + 7) // 8:

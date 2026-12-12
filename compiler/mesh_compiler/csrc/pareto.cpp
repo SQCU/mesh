@@ -15,7 +15,7 @@ template<class F>
 void parallel(Index n, F fn) {
 #ifdef __APPLE__
     if (n > 1) {
-        dispatch_apply_f(n, DISPATCH_APPLY_AUTO, &fn, [](void *p, size_t i) {
+        dispatch_apply_f(n, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), &fn, [](void *p, size_t i) {
             (*static_cast<F *>(p))(i);
         });
         return;
@@ -71,14 +71,15 @@ struct Frontier {
         return strict;
     }
 
-    bool dominated(Index begin, Index end, const double *point, Index slot = 1) const {
-        if (begin == end) return false;
+    const double *witness(Index begin, Index end, const double *point, Index slot = 1) const {
+        if (begin == end) return nullptr;
         const Index mid = begin + (end - begin) / 2;
         const double *bounds = slot <= slots ? hot + (slot - 1) * 2 * dims : lower + mid * dims;
-        if (!dominates(bounds, point)) return false;
-        if (dominates(slot <= slots ? bounds + dims : row(mid), point)) return true;
-        return dominated(begin, mid, point, 2 * slot)
-            || dominated(mid + 1, end, point, 2 * slot + 1);
+        if (!dominates(bounds, point)) return nullptr;
+        const double *candidate = slot <= slots ? bounds + dims : row(mid);
+        if (dominates(candidate, point)) return candidate;
+        if (auto left = witness(begin, mid, point, 2 * slot)) return left;
+        return witness(mid + 1, end, point, 2 * slot + 1);
     }
 };
 }
@@ -109,17 +110,29 @@ extern "C" Index mesh_index(const double *costs, Index n, Index dims,
 }
 
 extern "C" void mesh_query(const double *costs, Index count, Index dims, double eps,
-                           Index *order, double *lower, double *hot, Index slots, Index first, Index end,
-                           unsigned char *keep, Index bytes) {
+                           Index *order, double *lower, double *hot, Index slots, Index rank, Index ranks, Index n,
+                           unsigned char *keep, Index bytes, Index tile) {
     Frontier tree{costs, dims, eps, order, lower, hot, slots};
-    const Index chunk = std::clamp<Index>(slots / 32, 16, 32);
-    parallel((bytes + chunk - 1) / chunk, [&](Index block) {
-        const Index start = block * chunk, stop = std::min(start + chunk, bytes);
-        std::memset(keep + start, 0, stop - start);
-        for (Index i = first + start * 8; i < std::min(end, first + stop * 8); ++i)
-            if (!tree.dominated(0, count, costs + i * dims))
-                keep[(i - first) / 8] |= 1u << ((i - first) % 8);
+    parallel(bytes / tile, [&](Index block) {
+        const Index first = (block * ranks + rank) * tile * 8;
+        const Index end = std::min(first + tile * 8, n);
+        auto out = keep + block * tile;
+        std::memset(out, 0, tile);
+        const double *last = nullptr;
+        for (Index i = first; i < end; ++i) {
+            const double *point = costs + i * dims;
+            if (last && tree.dominates(last, point)) continue;
+            if (const double *found = tree.witness(0, count, point)) last = found;
+            else out[(i - first) / 8] |= 1u << ((i - first) % 8);
+        }
     });
+}
+
+extern "C" void mesh_unstripe(const unsigned char *parts, Index ranks, Index span, Index tile,
+                              unsigned char *out) {
+    for (Index pos = 0; pos < span; pos += tile)
+        for (Index r = 0; r < ranks; ++r)
+            std::memcpy(out + pos * ranks + r * tile, parts + r * span + pos, tile);
 }
 
 extern "C" Index mesh_select(const unsigned char *keep, Index n, Index *rows) {
@@ -177,7 +190,8 @@ kernel void query(device const ulong *cost [[buffer(0)]],
                   device uchar *part [[buffer(5)]],
                   constant ulong *cfg [[buffer(6)]],
                   uint gid [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
-    ulong count = cfg[0], dims = cfg[1], i = cfg[2] + gid;
+    ulong count = cfg[0], dims = cfg[1], width = cfg[6];
+    ulong i = (gid / width * cfg[5] + cfg[2]) * width + gid % width;
     bool keep = i < cfg[3];
     if (keep) {
         device const ulong2 *bounds = limits + i * dims;
