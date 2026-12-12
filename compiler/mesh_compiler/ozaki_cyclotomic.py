@@ -319,7 +319,7 @@ kernel void restore(device uint *out, device const uint *src, device atomic_uint
     hi = simd_max(hi);
     if (hi > 127 || hi-lo+1+32-int(clz(uint(limit)))+
             (scale == 1 ? 0 : 33-int(clz(uint(width)))) > 61) {
-        for (uint j=lane; j<uint(width); j+=32) out[start+j] = 0;
+        for (uint j=lane; j<uint(width); j+=32) out[start+j] = 0x7fc00000u;
         if (!lane) atomic_store_explicit(overflow,1u,memory_order_relaxed);
         return;
     }
@@ -373,7 +373,15 @@ def _ozaki_lattice_reconstruction(data, block, limit, affine, overflow_flag=None
             overflow = torch.zeros(1, dtype=torch.int32, device=data.device)
         _metal_lattice().restore(result, data.contiguous(), overflow, data.shape[1], limit,
                                  block if affine else 1, threads=data.shape[0] * 32)
-        return None if overflow_flag is None and overflow.item() else result
+        if overflow_flag is None and overflow.item():
+            host = result.cpu()
+            wide = host[:, 0].isnan()
+            fixed = _ozaki_lattice_reconstruction(data.cpu()[wide], block, limit, affine)
+            if fixed is None:
+                return None
+            host[wide] = fixed
+            return host.to(data.device)
+        return result
     if not bool(data.isfinite().all()):
         return None
     if not affine:
@@ -385,8 +393,22 @@ def _ozaki_lattice_reconstruction(data, block, limit, affine, overflow_flag=None
     smallest = torch.where(nonzero, exponent, 128).amin(dim=-1, keepdim=True)
     largest = torch.where(nonzero, exponent, -149).amax(dim=-1, keepdim=True)
     growth = block.bit_length() + 1
-    if bool((largest - smallest + precision + growth + limit.bit_length() > 61).any()):
-        return None
+    wide = (largest - smallest + precision + growth + limit.bit_length() > 61).flatten()
+    if bool(wide.any()):
+        restored = torch.empty_like(data)
+        if not bool(wide.all()):
+            restored[~wide] = _ozaki_lattice_reconstruction(data[~wide], block, limit, affine)
+        for idx in wide.nonzero().flatten().tolist():
+            pairs = [v.as_integer_ratio() for v in data[idx].tolist()]
+            denom = max(d for _, d in pairs)
+            values = [n * (denom // d) for n, d in pairs]
+            offset = sum(values)
+            centered = [x * block - offset for x in values]
+            peak = max(map(abs, centered)) or 1
+            restored[idx] = torch.tensor([
+                (_round_integer_ratio(x*limit, peak)*peak + offset*limit) / (denom*block*limit)
+                for x in centered], dtype=data.dtype)
+        return restored
     unit = torch.minimum(smallest, largest) - precision
     lattice = torch.ldexp(significand, torch.where(nonzero, exponent - unit, 0)).to(torch.int64)
     offset = lattice.sum(dim=-1, keepdim=True)

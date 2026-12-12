@@ -3743,11 +3743,22 @@ class TransducerProduct:
     w_coarse: bool = False
 
 
-StratumKind = Literal["bf16", "direct_i8", "mr", "ozaki", "pipe_i8", "pipe_bf16", "fp8", "fp4"]
+StratumKind = Literal["bf16", "fp16", "direct_i8", "mr", "ozaki", "pipe_i8", "pipe_bf16", "fp8", "fp4"]
 
 
 @dataclass(frozen=True)
 class TransducerStratum:
+    @property
+    def residual_bits(self):
+        if self.residual_of is not None and self.stratum_kind == "direct_i8":
+            return ATOM_SPEC_BY_NAME[self.codec.kind.value].bitwidth
+        return 8
+
+    def activation_scale_type(self, spec):
+        compact = self.stratum_kind == "fp16" or self.residual_bits < 8 or any(
+            s.residual_bits < 8 and spec.strata[s.residual_of] is self for s in spec.strata)
+        return "half" if compact and self.scale_fmt and INT8_SCALE_LAYOUTS[self.scale_fmt][1] == "f16" else "float"
+
     k_start: int
     k_len: int
     codec: CodecExpr
@@ -3827,12 +3838,12 @@ class CodecTransducerSpec:
             "i8" in self.legal_codomains
             and len(self.strata) > 1
             and (self.k_dim == 0 or end == self.k_dim)
-            and all(s.stratum_kind in ("bf16", "direct_i8", "mr", "ozaki") for s in self.strata)
+            and all(s.stratum_kind in ("bf16", "fp16", "direct_i8", "mr", "ozaki") for s in self.strata)
         )
 
     def needs_stratum_encoder(self, output_float: bool) -> bool:
         return self.requires_per_stratum_nax or (output_float and all(
-            st.stratum_kind in ("bf16", "direct_i8", "mr", "ozaki") and
+            st.stratum_kind in ("bf16", "fp16", "direct_i8", "mr", "ozaki") and
             (st.ozaki_spec is None or st.ozaki_spec.active_phase_channels == 1)
             for st in self.strata
         ))
@@ -3840,12 +3851,12 @@ class CodecTransducerSpec:
     @property
     def requires_per_stratum_nax(self) -> bool:
         return (
-            any(s.permutations or s.scale_fmt is not None for s in self.strata)
+            any(s.permutations or s.scale_fmt is not None or s.stratum_kind == "fp16" for s in self.strata)
             or (bool(self.perm_indices) and self.perm_indices != tuple(range(len(self.perm_indices))))
             or (bool(self.ozaki_strata) and self.ozaki_spec is None)
             or (bool(self.mr_strata) and self.radix_spec is None)
             or (not self.direct_hw_i8 and any(s.stratum_kind == "direct_i8" for s in self.strata))
-            or (bool(self.hi_strata) and all(s.stratum_kind in ("bf16", "direct_i8", "mr", "ozaki") for s in self.strata))
+            or (bool(self.hi_strata) and all(s.stratum_kind in ("bf16", "fp16", "direct_i8", "mr", "ozaki") for s in self.strata))
         )
 
 
@@ -4115,6 +4126,10 @@ def _transducer(fingerprint, codec, k_dim, skip_fwht, hw_i4_ok, supports_i8_micr
             kind = "ozaki"
             k_eff = (kl + oz_s.active_phase_channels - 1) // oz_s.active_phase_channels
             scale_block_k = ozaki_effective_block_size(k_eff, oz_s.block_size) if kl else oz_s.block_size
+        elif isinstance(sc_u, CodecAtom) and sc_u.kind == AtomKind.FP16:
+            kind, cds, direct_atoms = "fp16", ("f16",), ("f16",)
+        elif isinstance(sc_u, CodecAtom) and sc_u.kind in (AtomKind.INT4, AtomKind.INT2) and residual_of is not None:
+            kind, cds, direct_atoms = "direct_i8", ("i8",), ()
         elif pure_bf16:
             kind = "bf16"
         elif "i8" in direct_atoms:
@@ -4211,7 +4226,7 @@ def _transducer(fingerprint, codec, k_dim, skip_fwht, hw_i4_ok, supports_i8_micr
     hi_strata = tuple(s for s in strata_list if s.k_start < k_hi_cand)
     lo_strata = tuple(s for s in strata_list if s.k_start >= k_hi_cand)
     i8_ok = any("i8" in s.legal_codomains for s in strata_list) and all(
-        "i8" in s.legal_codomains or s.is_pure_bf16 for s in strata_list
+        "i8" in s.legal_codomains or s.is_pure_bf16 or "f16" in s.legal_codomains for s in strata_list
     )
     fp4_ok = all("fp4" in s.legal_codomains or s.sparse_nvfp4 is not None for s in strata_list)
     fp8_ok = all("fp8" in s.legal_codomains for s in strata_list)
@@ -4233,6 +4248,8 @@ def _transducer(fingerprint, codec, k_dim, skip_fwht, hw_i4_ok, supports_i8_micr
     if fp4_ok: legal_cds.append("fp4")
     if fp8_ok: legal_cds.append("fp8")
     if i8_ok: legal_cds.append("i8")
+    if any(s.stratum_kind == "fp16" for s in strata_list) and all(s.stratum_kind in ("bf16", "fp16") for s in strata_list):
+        legal_cds.append("f16")
     if all("f32" in s.legal_codomains for s in strata_list):
         legal_cds.append("f32")
     if all("bf16" in s.legal_codomains for s in strata_list):

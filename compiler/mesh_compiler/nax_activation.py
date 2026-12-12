@@ -38,7 +38,7 @@ def block_major_data(spec, st, rows, cacheline_bytes):
     # worst alignment, a contiguous slab must use strictly fewer lines.
     bk = st.scale_block_k
     line = cacheline_bytes
-    if not (line and bk and st.stratum_kind == "direct_i8"
+    if not (st.residual_bits == 8 and line and bk and st.stratum_kind == "direct_i8"
             and st.k_len >= line + bk and bk < line
             and (rows * bk + 2 * (line - 1)) // line < rows):
         return False
@@ -49,11 +49,15 @@ def block_major_data(spec, st, rows, cacheline_bytes):
     return True
 
 
-def _streams(st: TransducerStratum, rows: int) -> StreamLayouts:
+def _streams(st: TransducerStratum, rows: int, spec: CodecTransducerSpec) -> StreamLayouts:
     prefix = "a_" + st.stream_prefix.removeprefix("w_")
     k = st.k_len
     if st.stratum_kind == "bf16":
         return ((prefix + "data", "bfloat", (rows, k)),)
+    if st.stratum_kind == "fp16" and not st.scale_block_k:
+        return ((prefix + "data", "half", (rows, k)),)
+    if st.stratum_kind == "fp16":
+        return ((prefix + "data", "half", (rows, k)), (prefix + "scale", st.activation_scale_type(spec), (rows, (k+st.scale_block_k-1)//st.scale_block_k)))
     if oz := st.ozaki_spec:
         channels = oz.active_phase_channels
         width = (k + channels - 1) // channels
@@ -70,9 +74,10 @@ def _streams(st: TransducerStratum, rows: int) -> StreamLayouts:
         st.radix_spec and st.radix_spec.unsigned_intra_block and st.residual_of is None
     )
     shape = ((2,) if affine else ()) + (rows,) + (((k + block - 1) // block,) if block else ())
+    lanes = 8 // st.residual_bits
     return (
-        (prefix + "data", "i8", ((rows + pack - 1) // pack, k)),
-        (prefix + ("scale" if block else "rscale"), "float", shape),
+        (prefix + "data", "i8", ((rows + pack - 1) // pack, (k+lanes-1)//lanes)),
+        (prefix + ("scale" if block else "rscale"), st.activation_scale_type(spec), shape),
     )
 
 
@@ -84,7 +89,7 @@ def _coarse_streams(
         return ()
     base = spec.strata[st.residual_of]
     prefix = "a_" + base.stream_prefix.removeprefix("w_") + "coarse_"
-    _, scale = _streams(st, rows)
+    _, scale = _streams(st, rows, spec)
     shape = ((rows + rad.row_pack - 1) // rad.row_pack, st.k_len)
     return (
         (prefix + "data", "i8", shape),
@@ -96,7 +101,7 @@ def activation_streams(spec: CodecTransducerSpec, rows: int) -> StreamLayouts:
     return tuple(
         stream
         for st in spec.strata
-        for stream in (*_streams(st, rows), *_coarse_streams(spec, st, rows))
+        for stream in (*_streams(st, rows, spec), *_coarse_streams(spec, st, rows))
     )
 
 
@@ -109,7 +114,7 @@ def _encoding_stages(spec: CodecTransducerSpec):
 def _stage_groups(st: TransducerStratum, simd_width: int) -> int:
     if st.ozaki_spec:
         return 1
-    width = simd_width if st.stratum_kind == "bf16" else (st.scale_block_k or st.k_len)
+    width = simd_width if st.stratum_kind in ("bf16", "fp16") and not st.scale_block_k else (st.scale_block_k or st.k_len)
     return (st.k_len + width - 1) // width
 
 
@@ -119,7 +124,7 @@ def activation_grid_columns(spec: CodecTransducerSpec, simd_width: int) -> int:
 
 def _lane_block_values(st: TransducerStratum, simd_width: int) -> int:
     block = st.scale_block_k
-    if st.activation_radix_spec or not block or st.k_len % block or block % simd_width:
+    if st.residual_bits < 8 or st.activation_radix_spec or not block or st.k_len % block or block % simd_width:
         return 0
     return block // simd_width
 
@@ -149,6 +154,9 @@ def activation_encode_work(
         )
         if st.stratum_kind == "bf16":
             nreads, work = elements, elements
+        elif st.stratum_kind == "fp16":
+            nreads = elements if _lane_block_values(st, simd_width) else 2 * elements
+            work = 4 * elements + blocks
         elif oz := st.ozaki_spec:
             cp = oz.active_phase_channels
             width = (k + cp - 1) // cp
@@ -171,6 +179,8 @@ def activation_encode_work(
             else:
                 # Quantize/reconstruct base once, subtract it, then quantize both cross-term operands.
                 work += blocks + elements * (2 * quant + 4)
+                if st.residual_bits < 8:
+                    work += elements * (3 + 2 * (st.residual_bits == 2))
                 if rs:
                     work += blocks * 2 + elements * (quant + 2 * digit_pack)
         else:
@@ -266,7 +276,7 @@ def emit_activation_seam(
         )
 
     def encode_stratum(st: TransducerStratum, group: str):
-        streams = _streams(st, rows)
+        streams = _streams(st, rows, spec)
         data, _, _ = streams[0]
         k = st.k_len
 
@@ -282,19 +292,20 @@ def emit_activation_seam(
                 col = em.i32_add(pi, p.k_start) if p.k_start else pi
             return eval_col(em, row, col)
 
-        if st.stratum_kind == "bf16":
+        if len(streams) == 1:
+            ty = streams[0][1]
 
-            def write_bf(i, _):
-                v = em.op("bf", f"fptrunc float {read('%row_idx', i)} to bfloat")
+            def write_float(i, _):
+                v = em.op("bf", f"fptrunc float {read('%row_idx', i)} to {ty}")
                 store(
-                    data, "bfloat", em.linear_offset_i64([("%row_idx", k), (i, 1)]), v
+                    data, ty, em.linear_offset_i64([("%row_idx", k), (i, 1)]), v
                 )
 
             col = em.i32_add(em.i32_mul(group, simd_width), "%lane")
             if k % simd_width:
-                em.emit_if(em.i32_cmp("ult", col, k), lambda: write_bf(col, ()))
+                em.emit_if(em.i32_cmp("ult", col, k), lambda: write_float(col, ()))
             else:
-                write_bf(col, ())
+                write_float(col, ())
             return
 
         scale_name, scale_ty, _ = streams[1]
@@ -341,6 +352,9 @@ def emit_activation_seam(
         pack, base, limit = (
             (rs.row_pack, rs.base_a, rs.q_a_max) if rs else (1, 1, _INT8_QMAX)
         )
+        bits = st.residual_bits
+        if bits < 8:
+            limit = (1 << (bits-1)) - 1
         is_residual = st.residual_of is not None
         coarse_rs = st.radix_spec if is_residual else None
         group_pack = lcm(pack, coarse_rs.row_pack) if coarse_rs else pack
@@ -350,7 +364,7 @@ def emit_activation_seam(
 
         base_st = spec.strata[st.residual_of] if is_residual else st
         if is_residual:
-            base_data, base_scale_stream = _streams(base_st, rows)
+            base_data, base_scale_stream = _streams(base_st, rows, spec)
         if coarse_rs:
             coarse_data, coarse_scale_stream = _coarse_streams(spec, st, rows)
 
@@ -392,7 +406,12 @@ def emit_activation_seam(
                             length, (("max", zero, lambda i: em.air_f32("fast_fabs", x(i))),),
                         )
                     scale = em.f32_div(maximum, _f32_llvm_hex(_INT8_QMAX if is_residual else limit))
+                    if st.stratum_kind == "fp16":
+                        scale = maximum
                     if is_residual:
+                        if base_scale_stream[1] == "half":
+                            stored = em.op("base_half", f"fptrunc float {scale} to half")
+                            scale = em.op("base_f", f"fpext half {stored} to float")
                         base_scale = scale
                         coarse_scale = (
                             em.f32_div(
@@ -403,14 +422,17 @@ def emit_activation_seam(
                             else None
                         )
                         base_fields.append((base_scale, coarse_scale, row))
-                        scale = em.f32_div(scale, _f32_llvm_hex(2 * limit + 1))
+                        scale = em.f32_div(scale, _f32_llvm_hex(8 if bits == 2 else 2 * limit + 1))
+                    if scale_ty == "half":
+                        stored = em.op("scale_half", f"fptrunc float {scale} to half")
+                        scale = em.op("scale_f", f"fpext half {stored} to float")
                     threshold = scale
                     if rs and rs.unsigned_intra_block and not is_residual:
                         (row_sum,) = reduce(length, (("sum", zero, x),))
                     scale_idx = em.linear_offset_i64([(row, blocks), (b, 1)])
 
                     def write_scale():
-                        store(scale_name, scale_ty, scale_idx, scale)
+                        store(scale_name, scale_ty, scale_idx, stored if scale_ty == "half" else scale)
                         if rs and rs.unsigned_intra_block and st.residual_of is None:
                             store(
                                 scale_name,
@@ -423,7 +445,7 @@ def emit_activation_seam(
                                 base_scale_stream[0],
                                 base_scale_stream[1],
                                 scale_idx,
-                                base_scale,
+                                em.op("bs", f"fptrunc float {base_scale} to half") if base_scale_stream[1] == "half" else base_scale,
                             )
                             if coarse_rs:
                                 store(coarse_scale_stream[0], "float", scale_idx, coarse_scale)
@@ -442,6 +464,12 @@ def emit_activation_seam(
                     return em.i32_add(acc, term, flags="")
 
                 def write(i, _):
+                    if st.stratum_kind == "fp16":
+                        load_x, scale, _ = digits[0]
+                        divisor = em.f32_sel(em.f32_cmp("oeq", scale, zero), one, scale)
+                        value = em.f32_div(load_x(i), divisor)
+                        store(data, "half", data_index(st, "%row_idx", i), em.op("half_q", f"fptrunc float {value} to half"))
+                        return
                     packed = ["0"] * (group_pack // pack)
                     coarse_pack = coarse_rs.row_pack if coarse_rs else group_pack
                     coarse_packed = ["0"] * (group_pack // coarse_pack)
@@ -489,7 +517,37 @@ def emit_activation_seam(
                     if coarse_rs:
                         store_groups(coarse_data[0], coarse_packed, coarse_pack)
 
-                if lane_columns:
+                if bits < 8:
+                    lanes = 8 // bits
+                    def pack_byte(j, _):
+                        x, step, _ = digits[0]
+                        scale, _, row = base_fields[0]
+                        byte = "0"
+                        for lane in range(lanes):
+                            i = em.i32_add(em.i32_mul(j, lanes), lane)
+                            def encode(i=i):
+                                value = x(i)
+                                q = quant(value, scale, _INT8_QMAX)
+                                store(base_data[0], "i8", data_index(base_st, row, i),
+                                      em.op("base_q", f"fptosi float {q} to i8"))
+                                delta = em.f32_sub(value, em.f32_mul(scale, q))
+                                if bits == 2:
+                                    divisor = em.f32_sel(em.f32_cmp("oeq", step, zero), one, step)
+                                    mid = em.f32_sub(em.f32_div(delta, divisor), one)
+                                    rounded = em.air_f32("fast_rint", em.f32_mul(mid, _f32_llvm_hex(0.5)))
+                                    result = em.air_fclamp(rounded, _f32_llvm_hex(-2), one)
+                                else:
+                                    result = quant(delta, step, limit)
+                                return em.op("res_q", f"fptosi float {result} to i32")
+                            digit = encode() if k % lanes == 0 else em.emit_if_val(
+                                em.i32_cmp("ult", i, length), encode, "0", ty="i32")
+                            masked = em.op("mask", f"and i32 {digit}, {(1<<bits)-1}")
+                            byte = em.i32_add(byte, em.i32_mul(masked, 1 << (bits*lane)))
+                        idx = em.linear_offset_i64([(row, (k+lanes-1)//lanes), (b, block//lanes), (j, 1)])
+                        store(data, "i8", idx, em.op("packed", f"trunc i32 {byte} to i8"))
+                    count = em.op("bytes", f"udiv i32 {em.i32_add(length, lanes-1)}, {lanes}")
+                    em.emit_for_loop("%lane", count, simd_width, pack_byte)
+                elif lane_columns:
                     for i in lane_columns:
                         write(i, ())
                 else:

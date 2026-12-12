@@ -13,6 +13,7 @@ class TensorAtom(IntEnum):
     """Canonical storage / literal-MMA atom within a uniform or mixed-stratum tensor."""
 
     BF16 = 0
+    FP16 = 1
     FP8_E4M3 = 2
     INT8_SYM = 3
     INT4_SYM = 4
@@ -23,6 +24,7 @@ class TensorAtom(IntEnum):
 
 
 _MMA_FLAVOR_TABLE: dict[tuple[TensorAtom, TensorAtom], str] = {
+    (TensorAtom.FP16, TensorAtom.FP16): "16@16_f16",
     (TensorAtom.BF16, TensorAtom.BF16): "16@16_bf16",
     (TensorAtom.FP8_E4M3, TensorAtom.FP8_E4M3): "8@8_fp8",
     (TensorAtom.INT8_SYM, TensorAtom.INT8_SYM): "8@8_i8",
@@ -33,11 +35,11 @@ _MMA_FLAVOR_TABLE: dict[tuple[TensorAtom, TensorAtom], str] = {
 
 
 def validate_library_compute_atom(atom: Any) -> TensorAtom:
-    """Validate that a compute atom is a canonical library dtype (rejects FP16)."""
+    """Resolve a canonical library compute atom."""
     if isinstance(atom, TensorAtom):
         return atom
     if (isinstance(atom, str) and atom.strip().lower() in ("fp16", "float16", "half", "f16")) or (isinstance(atom, int) and atom == 1):
-        raise ValueError("FP16 is not a canonical mesh_compiler compute dtype; use BF16 or FP8_E4M3")
+        return TensorAtom.FP16
     return TensorAtom(atom)
 
 
@@ -111,13 +113,13 @@ class MixedTensorDomain:
     def to_codec_expr(self) -> Any:
         """Convert this domain losslessly into a canonical ``CodecExpr``."""
         from .codec_algebra import (
-            ATOM_FP4_E2M1, ATOM_FP8_E4M3, ATOM_FP32, ATOM_INT4, ATOM_INT8,
+            ATOM_FP4_E2M1, ATOM_FP8_E4M3, ATOM_FP32, ATOM_FP16, ATOM_INT4, ATOM_INT8,
             ATOM_WIRE_BF16, ATOM_ZERO, RAD_FWHT64_BASIS,
             BlockSplitSum, BlockStratum, CodecExpr, OrthoWrap, StreamLutCode,
         )
 
         atom_map: dict[TensorAtom, CodecExpr] = {
-            TensorAtom.BF16: ATOM_WIRE_BF16, TensorAtom.FP8_E4M3: ATOM_FP8_E4M3,
+            TensorAtom.FP16: ATOM_FP16, TensorAtom.BF16: ATOM_WIRE_BF16, TensorAtom.FP8_E4M3: ATOM_FP8_E4M3,
             TensorAtom.INT8_SYM: ATOM_INT8, TensorAtom.INT4_SYM: ATOM_INT4,
             TensorAtom.NVFP4_E2M1: ATOM_FP4_E2M1, TensorAtom.FP32: ATOM_FP32,
             TensorAtom.ZERO: ATOM_ZERO, TensorAtom.STREAM_LUT_I8: StreamLutCode(bits_per_index=2, codebook_codomain="int8"),
@@ -147,6 +149,7 @@ class MixedTensorDomain:
         )
 
         kind_to_ta = {
+            AtomKind.FP16: TensorAtom.FP16, AtomKind.INT2: TensorAtom.INT8_SYM,
             AtomKind.BF16: TensorAtom.BF16, AtomKind.FP8_E4M3: TensorAtom.FP8_E4M3,
             AtomKind.INT8: TensorAtom.INT8_SYM, AtomKind.INT4: TensorAtom.INT4_SYM,
             AtomKind.INT4_ASYM: TensorAtom.INT4_SYM, AtomKind.FP4_E2M1: TensorAtom.NVFP4_E2M1,

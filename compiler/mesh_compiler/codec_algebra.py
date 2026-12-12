@@ -139,6 +139,7 @@ class RoundingMode(str, Enum):
     RTN, LDLQ_HESSIAN = "rtn", "ldlq_hessian"
 
 class AtomKind(str, Enum):
+    FP16, INT2 = "fp16", "int2"
     INT4, INT4_ASYM, INT6, INT8, FP4_E2M1, FP8_E4M3 = "int4", "int4_asym", "int6", "int8", "fp4_e2m1", "fp8_e4m3"
     LUT4_16, RVQ_27B, BF16, FP32, ZERO, STREAM_LUT_I8 = "lut4_16", "rvq_27b", "bf16", "fp32", "zero", "stream_lut_i8"
 
@@ -160,6 +161,8 @@ class _MicroIRMixin:
         return unwrap_codec_transforms(self)  # type: ignore[arg-type]
 
 _ATOM_STRUCTURES: dict[AtomKind, CodecStructure] = {
+    AtomKind.FP16: CodecStructure(16.0, 1, 10, unpack_ops_by_operand=((HwOperand.F16, 0.0),)),
+    AtomKind.INT2: CodecStructure(2.25, 64, 64, unpack_ops_by_operand=((HwOperand.I8, 2.0),)),
     AtomKind.BF16: CodecStructure(16.0, 1, 8, unpack_ops_by_operand=((HwOperand.BF16, 0.0), (HwOperand.F16, 0.0))),
     AtomKind.FP32: CodecStructure(32.0, 1, 1, unpack_ops_by_operand=((HwOperand.F32, 0.0), (HwOperand.BF16, 1.0))),
     AtomKind.INT4: CodecStructure(4.25, 64, 64, unpack_ops_by_operand=((HwOperand.I8, 2.0), (HwOperand.BF16, 4.0)), pack_ops_per_elem=4.0, supports_had_passthrough=True),
@@ -189,8 +192,8 @@ class CodecAtom(_MicroIRMixin):
     is_orthogonal_friendly: bool = True; rounding: RoundingMode = RoundingMode.RTN; is_adjoint: bool = False
     scale_fmt: ScaleFmt | None = None
     def __post_init__(self) -> None:
-        if self.scale_fmt is not None and (self.kind is not AtomKind.INT8 or self.scale_fmt not in INT8_SCALE_LAYOUTS):
-            raise ValueError("Explicit scale formats on CodecAtom require a supported INT8 layout")
+        if self.scale_fmt is not None and (self.kind not in (AtomKind.INT8, AtomKind.FP16, AtomKind.INT4, AtomKind.INT2) or self.scale_fmt not in INT8_SCALE_LAYOUTS):
+            raise ValueError("Explicit scale formats on CodecAtom require a supported block layout")
     def label(self) -> str:
         scale = self.scale_fmt
         suffix = ""
@@ -213,6 +216,8 @@ def _atom_from_spec(kind: AtomKind) -> CodecAtom:
     sp = ATOM_SPEC_BY_NAME[kind.value]
     return CodecAtom(kind, sp.nominal_bpe, sp.is_orthogonal_friendly)
 
+ATOM_FP16 = _atom_from_spec(AtomKind.FP16)
+ATOM_INT2 = _atom_from_spec(AtomKind.INT2)
 ATOM_WIRE_BF16 = _atom_from_spec(AtomKind.BF16)
 ATOM_FP32 = _atom_from_spec(AtomKind.FP32)
 ATOM_INT8 = _atom_from_spec(AtomKind.INT8)
@@ -358,13 +363,18 @@ class ResidualCode(_MicroIRMixin):
     def is_bilinear_i8(self) -> bool:
         if self.is_bilinear_i8_mr:
             return True
-        return self.rank_r == 0 and all(
-            isinstance(part, CodecAtom) and part.kind is AtomKind.INT8 and part.scale_fmt is not None
+        return self.rank_r == 0 and isinstance(self.base, CodecAtom) and self.base.kind is AtomKind.INT8 and all(
+            isinstance(part, CodecAtom) and part.kind in (AtomKind.INT8, AtomKind.INT4, AtomKind.INT2) and part.scale_fmt is not None
             for part in (self.base, self.residual)
         ) and INT8_SCALE_LAYOUTS[self.base.scale_fmt][0] == INT8_SCALE_LAYOUTS[self.residual.scale_fmt][0]
     @property
+    def packed_residual_bits(self) -> int:
+        if self.is_bilinear_i8 and isinstance(self.residual, CodecAtom):
+            return ATOM_SPEC_BY_NAME[self.residual.kind.value].bitwidth
+        return 8
+    @property
     def bilinear_residual_codec(self) -> CodecExpr:
-        if not self.is_bilinear_i8 or self.is_bilinear_i8_mr:
+        if not self.is_bilinear_i8 or self.is_bilinear_i8_mr or self.residual.kind != AtomKind.INT8:
             return self.residual
         block = INT8_SCALE_LAYOUTS[self.residual.scale_fmt][0]
         scale = next(fmt for fmt, (bk, dtype, _) in INT8_SCALE_LAYOUTS.items() if bk == block and dtype == "f32")
@@ -861,6 +871,7 @@ class TensorMoments:
 
     contraction_source_bytes: int = 2
     contraction_strata: tuple[CodecExpr, ...] = ()
+    rounded_contraction_mse: Callable | None = field(default=None, repr=False, compare=False)
     contraction_norm_interval: Callable | None = field(default=None, repr=False, compare=False)
     contraction_blocks: Callable[[CodecExpr], tuple[float, ...]] | None = field(default=None, repr=False, compare=False)
 
@@ -979,6 +990,7 @@ def _stratum_compact_block_bits(expr: CodecExpr, w_s: int) -> float:
         ak = core.kind
         if ak is AtomKind.ZERO: return 0.0
         if ak is AtomKind.FP32: return float(w_s * 32)
+        if ak in (AtomKind.FP16, AtomKind.INT2): return w_s * _bpe_of(core, False, w_s)
         if ak is AtomKind.BF16: return float(w_s * 16)
         if ak is AtomKind.INT8:
             return float(w_s) * _bpe_of(core, False, w_s) if core.scale_fmt is not None else float(w_s * 8 + 16)
@@ -1003,7 +1015,7 @@ def _bpe_of(expr: CodecExpr, bulk: bool, width: int | None = None, rows: int | N
             return expr.bpe
         block, _, nbytes = INT8_SCALE_LAYOUTS[expr.scale_fmt]
         scale_bpe = (8 * nbytes * math.ceil(width / (block or width)) / width) if width else (8 * nbytes / block if block else 0.0)
-        return 8.0 + scale_bpe
+        return ATOM_SPEC_BY_NAME[expr.kind.value].bitwidth + scale_bpe
     if isinstance(expr, OzakiCrtCode):
         return _stratum_compact_block_bits(expr, width) / width if width else expr.effective_rate_bpe
     if isinstance(expr, (StreamLutCode, LogRangeCode)): return expr.effective_rate_bpe
@@ -1259,7 +1271,7 @@ def _leaf_moments(expr: CodecExpr, *, tensor_moments: TensorMoments | None = Non
             empirical = tensor_moments.lookup_measured_mse(key) if tensor_moments is not None and tensor_moments.is_measured else None
             qmax = ATOM_SPEC_BY_NAME[AtomKind.INT8.value].quant_max_level
             radix = expr.residual.radix_spec if expr.is_bilinear_i8_mr else None
-            residual_qmax = radix.q_w_max if radix else qmax
+            residual_qmax = radix.q_w_max if radix else ATOM_SPEC_BY_NAME[expr.residual.kind.value].quant_max_level
             base_mse = _scaled_int8_mse_bound(
                 expr.base, k_dim, tensor_moments, rotated=inside_basis, k_outliers=inside_sparse_k,
             )
@@ -1608,7 +1620,7 @@ def evaluate_codec_expr(
 # 5. CodecExpr <-> CodecDescriptor Factorized Lowering & Wire Projection (derived from abi_schema.ATOM_SPECS)
 _ATOM_KIND_TO_ID: dict[AtomKind, AtomId] = {ak: ATOM_SPEC_BY_NAME[ak.value].atom_id for ak in AtomKind}
 _ATOM_ID_TO_ATOM: dict[AtomId, CodecAtom] = {
-    AtomId.BF16: ATOM_WIRE_BF16, AtomId.FP16: ATOM_WIRE_BF16, AtomId.FP32: ATOM_FP32,
+    AtomId.BF16: ATOM_WIRE_BF16, AtomId.FP16: ATOM_FP16, AtomId.INT2_SYM: ATOM_INT2, AtomId.FP32: ATOM_FP32,
     AtomId.INT4_SYM: ATOM_INT4, AtomId.INT4_ASYM_ZP: ATOM_INT4_ASYM, AtomId.INT6_SYM: ATOM_INT6,
     AtomId.INT8_SYM: ATOM_INT8, AtomId.LUT4_16: ATOM_LUT4_16, AtomId.FP4_E2M1: ATOM_FP4_E2M1,
     AtomId.FP8_E4M3: ATOM_FP8_E4M3, AtomId.RVQ_27B: ATOM_RVQ_27B, AtomId.ZERO: ATOM_ZERO,
@@ -1757,6 +1769,11 @@ def parse_codec_expr(name: str, bits_per_elem: float = -1.0, basis: str = "") ->
     use_had = bkey in ("fwht64", "had64", "fwht") or ("had" in key) or ("slut" in key) or ("stream_lut" in key)
     use_rot = bkey in ("rht64", "rot", "rotation")
     if key in _DIRECT_I8_NAMES: core: CodecExpr = replace(ATOM_INT8, scale_fmt=_DIRECT_I8_NAMES[key])
+    elif key == "fp16": core = ATOM_FP16
+    elif key.startswith(("fp16_bk", "i4_bk", "i2_bk", "int4_bk", "int2_bk")):
+        atom, suffix = key.split("_", 1)
+        core = replace({"fp16": ATOM_FP16, "i4": ATOM_INT4, "i2": ATOM_INT2,
+                        "int4": ATOM_INT4, "int2": ATOM_INT2}[atom], scale_fmt=_DIRECT_I8_NAMES["i8_"+suffix])
     elif key.startswith("ozaki3"):
         adjoint = key.endswith("^t")
         key = key.removesuffix("^t")
@@ -3002,8 +3019,12 @@ def native_nax_codec_pool(node: NodeArch, k: int) -> tuple[CodecExpr, ...]:
     mrs = [_radix_codec(ATOM_INT8, rad) for rad in pareto_nondominated(
         tuple(by_digits.values()), lambda r: (-r.k_window, step_bound(r)), eps=0.0,
     )]
-    pool: list[CodecExpr] = [ATOM_WIRE_BF16, base, wide, base_f32, wide_f32,
+    pool: list[CodecExpr] = [ATOM_WIRE_BF16, replace(ATOM_INT8, scale_fmt=ScaleFmt.PER_ROW_FP32), base, wide, base_f32, wide_f32,
                             ResidualCode(base, base, mmse_gauge=False), *_integer_crt_candidates(node, k)]
+    if node.supports_mma(HwOperand.F16):
+        pool.extend(replace(ATOM_FP16, scale_fmt=c.scale_fmt) for c in (base, wide, base_f32, wide_f32))
+    pool.extend(ResidualCode(base, replace(c, scale_fmt=base.scale_fmt), mmse_gauge=False)
+                for c in (ATOM_INT4, ATOM_INT2))
     pool.extend(ResidualCode(base, mr, mmse_gauge=False) for mr in mrs)
     if k % i8.scale_block_elems == 0:
         pool.extend(replace(mr, scale_fmt=ScaleFmt.BLK64_FP32) for mr in mrs)
@@ -3129,7 +3150,7 @@ def _solve_nax_contraction_frontier(
     def packed_minimum(ci, length):
         ts = lower_codec_to_transducer(strata[ci], k, node)
         return sum(math.ceil(m / (st.activation_radix_spec.row_pack if st.activation_radix_spec else 1))
-                   * length * (2 if st.stratum_kind == "bf16" else 1) for st in ts.strata)
+                   * math.ceil(length * (16 if st.stratum_kind in ("bf16", "fp16") else st.residual_bits) / 8) for st in ts.strata)
 
     def pair_bound(hi, lo, width, compute):
         traffic = scratch[hi, width] + scratch[lo, k-width]
@@ -3293,7 +3314,7 @@ def lower_to_micro_ir(expr: CodecExpr, *, direction: str = "decode", skip_fwht: 
 
 __all__ = [
     "ALG_C0_COMM", "ATOM_FP32", "ATOM_FP4_E2M1", "ATOM_FP8_E4M3", "ATOM_INT4", "ATOM_INT4_ASYM", "ATOM_INT6",
-    "ATOM_INT8", "ATOM_LUT4_16", "ATOM_RVQ_27B", "ATOM_WIRE_BF16", "ATOM_ZERO", "AtomId",
+    "ATOM_FP16", "ATOM_INT2", "ATOM_INT8", "ATOM_LUT4_16", "ATOM_RVQ_27B", "ATOM_WIRE_BF16", "ATOM_ZERO", "AtomId",
     "AtomKind", "BasisKind", "BilinearPairSpec", "BilinearTerm", "BilinearTermExpr",
     "BlockSplitSum", "BlockStratum",
     "CODEC_DESC_MAGIC", "ChainHomomorphicCost", "CodecAtom", "CodecDescriptor", "CodecExpr", "CodecFrontierPoint",

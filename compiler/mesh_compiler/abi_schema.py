@@ -166,7 +166,7 @@ DYADIC_LUT2_I8: tuple[int, int, int, int] = (-64, 0, 32, 64)
 
 class AtomId(IntEnum):
     BF16 = 0; INT4_SYM = 1; INT6_SYM = 2; INT8_SYM = 3; LUT4_16 = 4; FP4_E2M1 = 5; FP8_E4M3 = 6
-    INT4_ASYM_ZP = 7; RVQ_27B = 8; QJL_1B = 9; FP16 = 10; FP32 = 11; ZERO = 12; STREAM_LUT_I8 = 13
+    INT4_ASYM_ZP = 7; RVQ_27B = 8; QJL_1B = 9; FP16 = 10; FP32 = 11; ZERO = 12; STREAM_LUT_I8 = 13; INT2_SYM = 14
 
 
 class ScaleFmt(IntEnum):
@@ -236,6 +236,7 @@ ATOM_SPECS: dict[AtomId, AtomSpec] = {
     AtomId.BF16: AtomSpec(AtomId.BF16, "bf16", "BF16", 16, "u16", "u16", 128, False, 0, ScaleFmt.NONE, "none", "", 64, 0, "none", False, LutKind.NONE, "bf16", "bf16", 16.00, False, 0, 7, 0.0),
     AtomId.FP16: AtomSpec(AtomId.FP16, "fp16", "FP16", 16, "u16", "u16", 128, False, 0, ScaleFmt.NONE, "none", "", 64, 0, "none", False, LutKind.NONE, "fp16", "fp16", 16.00, False, 0, 10, 0.0),
     AtomId.FP32: AtomSpec(AtomId.FP32, "fp32", "FP32", 32, "u32", "u32", 256, False, 0, ScaleFmt.NONE, "none", "", 64, 0, "none", False, LutKind.NONE, "fp32", "fp32", 32.00, False, 0, 23, 0.0),
+    AtomId.INT2_SYM: AtomSpec(AtomId.INT2_SYM, "int2", "INT2", 2, "packed2", "u8", 16, True, 0, ScaleFmt.BLK64_FP16, "fp16", "f16", 64, 2, "none", False, LutKind.NONE, "int2", "int2", 2.25, False, 64, 0, 1.0),
     AtomId.INT4_SYM: AtomSpec(AtomId.INT4_SYM, "int4", "INT4", 4, "nibble", "u8", 32, True, 0, ScaleFmt.BLK64_FP16, "fp16", "f16", 64, 2, "none", False, LutKind.NONE, "int4", "had4", 4.25, True, 64, 0, 7.0),
     AtomId.INT4_ASYM_ZP: AtomSpec(AtomId.INT4_ASYM_ZP, "int4_asym", "INT4_ASYM", 4, "nibble", "u8", 32, False, 0, ScaleFmt.BLK64_FP16_ZP, "fp16_zp", "f16", 64, 4, "none", False, LutKind.NONE, "asym4", "had_asym4", 4.50, True, 64, 0, 7.5),
     AtomId.INT6_SYM: AtomSpec(AtomId.INT6_SYM, "int6", "INT6", 6, "packed6_3w8l", "u32", 48, False, -31, ScaleFmt.BLK64_FP16, "fp16", "f16", 64, 2, "none", False, LutKind.NONE, "int6", "had6_pk", 6.25, True, 64, 0, 31.0),

@@ -1054,14 +1054,26 @@ def _build_coprocessor(op: SolvedTileOp, art: LoweredDispatchArtifact, prog: Til
     del pipes
     meta, m, n, k = dict(art.metadata), int(prog.m), int(prog.n), int(prog.k)
     x_b, w_b, y_b = ctx.edge_binding(op.in_edges[0]), ctx.edge_binding(op.in_edges[1]), ctx.edge_binding(op.out_edges[0])
+    streams = dict(dict(op.attrs).get("act_sideband_edges", ()))
+    if "a_data" in streams:
+        x_b = ctx.edge_binding(streams["a_data"])
     dtype_tag = str(meta.get("dtype_tag", "fp16" if art.isa is LoweringISA.APPLE_ANE else "bf16"))
     vp, ci, cf = ctypes.c_void_p, ctypes.c_int, ctypes.c_float
     _bvp = lambda b: vp(b.buf.ptr + b.offset)
     p_x, p_w, p_y = _bvp(x_b), _bvp(w_b), _bvp(y_b)
+    scales = ()
+    if dtype_tag not in ("fp16", "bf16"):
+        if "a_rscale" in streams:
+            _, offsets = resolve_weight_stream_map(op, ctx.packed_weights)
+            sw_off, _ = offsets["rscale"]
+            scales = (_bvp(ctx.edge_binding(streams["a_rscale"])), vp(w_b.buf.ptr + w_b.offset + sw_off))
+            p_w = vp(w_b.buf.ptr + w_b.offset + offsets["data"][0])
+        else:
+            scales = tuple(_bvp(ctx.edge_binding(op.in_edges[i])) for i in (2, 3))
     if art.isa is LoweringISA.APPLE_ANE:
         csym, esym = str(meta.get("create_symbol", "mesh_as4_ane_create_fp16")), str(art.aot_symbol or meta.get("exec_symbol", "mesh_as4_ane_exec_fp16"))
         lib = _load_native_lib(art.aot_library or "libmesh-as4-ane.dylib", "mesh_as4_ane_available", (csym, esym, "mesh_as4_ane_destroy"), art.isa)
-        sx, sw = ((), ()) if dtype_tag == "fp16" else ((_bvp(ctx.edge_binding(op.in_edges[2])),), (_bvp(ctx.edge_binding(op.in_edges[3])),))
+        sx, sw = scales[:1], scales[1:]
         destroy_fn = _bind_c(lib, "mesh_as4_ane_destroy", [vp], None)
         plan_ptr = _req(int(_bind_c(lib, csym, [vp, *([vp] if sw else []), ci, ci, ci, ci], vp)(p_w, *sw, m, k, 0, n) or 0), f"APPLE_ANE {csym} returned NULL for {op.op_id!r}")
         exec_fn = _bind_c(lib, esym, [vp, vp, *([vp] if sx else []), vp, ci, ci, cf], ci)
@@ -1081,7 +1093,6 @@ def _build_coprocessor(op: SolvedTileOp, art: LoweredDispatchArtifact, prog: Til
     ctx.owned_extra_bufs.append(wp_buf)
     wp_b = _BufBinding(wp_buf, 0, req_wp)
     _bind_c(lib, psym, [vp, vp, ci, ci, ci], None)(p_w, _bvp(wp_b), 0, n, k)
-    scales: tuple[Any, ...] = () if dtype_tag == "bf16" else tuple(_bvp(ctx.edge_binding(op.in_edges[i])) for i in (2, 3))
     gemm_fn = _bind_c(lib, esym, [vp, vp, *([vp, vp] if scales else []), vp, ci, ci, ci, ci, ci, ci, cf, ci], None)
     s_args: tuple[Any, ...] = (p_x, _bvp(wp_b), *scales, p_y, m, n, 0, n, k, 0, 0.0, 0)
     return [_MetalKernelDispatch(op.op_id, art.isa, None, (1, 1, 1), (1, 1, 1), ((0, x_b.buf, x_b.offset), (1, wp_b.buf, wp_b.offset), (2, y_b.buf, y_b.offset)), host_fn=lambda: gemm_fn(*s_args), label=art.kernel_names[0])]

@@ -1077,7 +1077,7 @@ def pass_elaborate_uniformity_and_lifetimes(prog: TileMonoidProgram, node: NodeA
 
 # 5. Reflective Multi-ISA Pareto Tile Plan Selector
 
-_CODOMAIN_TO_HW_OPERAND = {"fp4": HwOperand.FP4, "fp8": HwOperand.FP8, "i8": HwOperand.I8, "bf16": HwOperand.BF16, "f32": HwOperand.F32}
+_CODOMAIN_TO_HW_OPERAND = {"fp4": HwOperand.FP4, "fp8": HwOperand.FP8, "i8": HwOperand.I8, "bf16": HwOperand.BF16, "f16": HwOperand.F16, "f32": HwOperand.F32}
 
 from .codec_algebra import CodecExpr, INT8_SCALE_LAYOUTS, RadixSpec as MixedRadixSpec
 from .codec_micro_ir import (
@@ -1753,15 +1753,18 @@ def _isa_offload_ok(prog: TileMonoidProgram, tspec: CodecTransducerSpec | None, 
     )
     return (
         c0_ok and ep_c.is_identity
+        and prog.epilogue.out_type is not None and prog.epilogue.out_type.primary_atom == TensorAtom.BF16
         and (
-            (tspec.is_direct_bf16 and len(prog.inputs[0].domain.strata) == 1 and prog.inputs[0].primary_atom in (TensorAtom.BF16, TensorAtom.INT4_SYM))
+            (len(prog.inputs[0].domain.strata) == 1 and prog.inputs[0].primary_atom in (TensorAtom.BF16, TensorAtom.FP32)
+             and (tspec.is_direct_bf16 or (len(tspec.strata) == 1
+                  and tspec.strata[0].stratum_kind == "direct_i8" and not tspec.strata[0].scale_block_k)))
             or (int(tspec.k_hi) == 0 and tspec.radix_spec is None and tspec.direct_hw_i4 and bool(meta.get("skip_fwht", False)))
         )
     )
 
 
 def _nax_scale_planes(st: TransducerStratum) -> int:
-    if st.stratum_kind == "bf16":
+    if st.stratum_kind in ("bf16", "fp16") and not st.scale_fmt:
         return 0
     if st.ozaki_spec and st.ozaki_spec.unsigned_intra_block:
         return 3
@@ -1807,7 +1810,7 @@ def _nax_products_work(ts: CodecTransducerSpec, node: NodeArch, m: int, n: int,
         blocks = math.ceil(st.k_len / (st.scale_block_k or st.k_len))
         cells = base.windows * m * n
         results = (base,
-                   replace(right, barriers=0, scratch_bytes=right.scratch_bytes - 4 * (blocks * m * n_tiles + cells)),
+                   replace(right, barriers=right.windows if ts.strata[ts.products[1].w_stratum].residual_bits < 8 else 0, scratch_bytes=right.scratch_bytes - 4 * (blocks * m * n_tiles + cells)),
                    replace(left, barriers=0, scratch_bytes=left.scratch_bytes - 4 * (blocks * n * m_tiles + cells)))
     return results
 
@@ -1818,18 +1821,19 @@ def _nax_product_work(
     m_tiles: int, n_tiles: int, batch: int, length: int | None = None,
 ) -> _NaxProductWork:
     a, w = ts.strata[product.a_stratum], ts.strata[product.w_stratum]
-    operand = HwOperand.BF16 if a.stratum_kind == "bf16" else HwOperand.I8
+    operand = {"bf16": HwOperand.BF16, "fp16": HwOperand.F16}.get(a.stratum_kind, HwOperand.I8)
     k = a.k_len if length is None else length
     return _product_cost(operand, node.primary_cu.mma_for(operand).tile_k, k,
                          a.scale_block_k or w.scale_block_k or k, product.radix_spec,
                          a.ozaki_spec.moduli if a.ozaki_spec else (), bool(a.ozaki_spec),
                          bool(w.gain_stream), 1 if product.a_stratum != product.w_stratum else _nax_scale_planes(a),
-                         _nax_scale_bytes(w, product.w_coarse), m, n, exchange, m_tiles, n_tiles, batch)
+                         _nax_scale_bytes(w, product.w_coarse), m, n, exchange, m_tiles, n_tiles, batch,
+                         a.residual_bits, w.residual_bits, 2 if a.activation_scale_type(ts) == "half" else 4)
 
 
 @lru_cache(maxsize=8192)
 def _product_cost(operand, tile_k, k, block_k, radix, moduli, ozaki, gain, planes, scale_bytes,
-                  m, n, exchange, m_tiles, n_tiles, batch) -> _NaxProductWork:
+                  m, n, exchange, m_tiles, n_tiles, batch, a_bits, w_bits, a_scale_bytes) -> _NaxProductWork:
     from .air_stratum_gemm import reconstruction_op_counts, stratum_radix_window
 
     rp, cp = (radix.row_pack, radix.col_pack) if radix else (1, 1)
@@ -1845,27 +1849,33 @@ def _product_cost(operand, tile_k, k, block_k, radix, moduli, ozaki, gain, plane
         + math.ceil(tail_step / tile_k)
     )
     passes = len(moduli) if moduli else 1
-    data_bytes = 2 if operand is HwOperand.BF16 else 1
-    a_bytes = math.ceil(m / rp) * k * passes * data_bytes
-    w_bytes = math.ceil(n / cp) * k * passes * data_bytes
-    if operand is HwOperand.BF16:
+    data_bytes = 2 if operand in (HwOperand.BF16, HwOperand.F16) else 1
+    a_bytes = math.ceil(m / rp) * math.ceil(k*a_bits/8) * passes * data_bytes
+    w_bytes = math.ceil(n / cp) * math.ceil(k*w_bits/8) * passes * data_bytes
+    if operand in (HwOperand.BF16, HwOperand.F16) and not planes:
         cells = m * n * windows
         fold_ops = cells * (bool(gain) + bool(exchange or gain))
         return _NaxProductWork(operand, exchange, rp, cp, physical_k, passes, windows,
                                2 * windows * exchange, 0, fold_ops, 8 * cells * exchange, a_bytes, w_bytes)
 
     scale_values = (full_blocks + bool(tail_block)) * planes
-    a_bytes += m * scale_values * 4
+    a_bytes += m * scale_values * a_scale_bytes
     w_bytes += n * scale_values * scale_bytes
     int_fold, float_fold = reconstruction_op_counts(radix, moduli)
     packed_cells = math.ceil(m / rp) * math.ceil(n / cp) * windows
     cells = m * n * windows
-    float_ops = packed_cells * float_fold + cells * (2 * planes + 1 + (not ozaki) + bool(gain))
+    float_ops = packed_cells * float_fold + cells * (2 * planes + 1 + (not ozaki and operand == HwOperand.I8) + bool(gain))
     groups = math.ceil((full_blocks + bool(tail_block)) / batch)
     barriers = groups + (2 * windows if exchange else groups)
     scratch_bytes = 4 * (scale_values * (m * n_tiles + n * m_tiles) + (2 * planes + 2 * exchange) * cells)
+    unpack_ops = 0
+    for bits, rows in ((a_bits, m*n_tiles), (w_bits, n*m_tiles)):
+        if bits < 8:
+            unpack_ops += rows*k*(2 + 2*(bits == 2))
+            scratch_bytes += rows*k*2
+            barriers += windows
     return _NaxProductWork(operand, exchange, rp, cp, physical_k, passes, windows, barriers,
-                           packed_cells * int_fold, float_ops, scratch_bytes, a_bytes, w_bytes)
+                           packed_cells * int_fold + unpack_ops, float_ops, scratch_bytes, a_bytes, w_bytes)
 
 
 def _nax_storage(
@@ -1907,7 +1917,7 @@ def nax_codec_roofline_us(
     dram_bytes_per_us = node.total_dram_bw_gbs * node.mem_bw_efficiency * 1e3
     out_bytes = m * n * output_bytes_per_elem if include_output else 0
     launch = node.launch_alpha_us if include_launch else 0.0
-    if any(st.stratum_kind not in ("bf16", "direct_i8", "mr", "ozaki") for st in ts.strata):
+    if any(st.stratum_kind not in ("bf16", "fp16", "direct_i8", "mr", "ozaki") for st in ts.strata):
         modes = tuple(_CODOMAIN_TO_HW_OPERAND[cd] for cd in ts.legal_codomains
                       if cd in _CODOMAIN_TO_HW_OPERAND and node.supports_mma(_CODOMAIN_TO_HW_OPERAND[cd]))
         def mma_decode_us(op: HwOperand) -> float:
@@ -1989,10 +1999,10 @@ def _gen_apple_nax_cands(prog: TileMonoidProgram, node: NodeArch, tspec: CodecTr
             prog.epilogue.out_type is not None and prog.epilogue.out_type.domain.strata[0].atom is TensorAtom.FP32):
         if prog.batch != 1 or prog.indirect_domain is not None or not isinstance(prog.op, ContractOp):
             return
-        if not all(st.stratum_kind in ("bf16", "direct_i8", "mr", "ozaki") and
+        if not all(st.stratum_kind in ("bf16", "fp16", "direct_i8", "mr", "ozaki") and
                    (not st.ozaki_spec or st.ozaki_spec.active_phase_channels == 1) for st in tspec.strata):
             return
-        cd = "i8" if any(st.stratum_kind != "bf16" for st in tspec.strata) else "bf16"
+        cd = "i8" if "i8" in tspec.legal_codomains else "f16" if "f16" in tspec.legal_codomains else "bf16"
         if cd not in cand_cds:
             return
         bms, bns, groups = _nax_matrix_geometry(tspec, node)
@@ -2124,7 +2134,7 @@ def _gen_apple_ane_cands(prog: TileMonoidProgram, node: NodeArch, tspec: CodecTr
     ane_fits = int(math.ceil(float(prog.k) * float(prog.n) * float(tspec.bpe_bytes))) <= int(node.primary_die.ane_sram_bytes)
     if ane_fits and _apple_ane_tflops(node) > 0.0:
         cds = _isa_contract_codomains(prog, node, tspec, exec_codomain)
-        add(128, 128, 64, 1, 1, False, 1, "mma", LoweringISA.APPLE_ANE, cd=cds[0] if cds else None)
+        add(prog.m, prog.n, prog.k, 1, 1, False, 1, "mma", LoweringISA.APPLE_ANE, cd=cds[0] if cds else None)
 
 
 def _gen_apple_sme2_cands(prog: TileMonoidProgram, node: NodeArch, tspec: CodecTransducerSpec | None, exec_codomain: str | None, add: _AddPlanFn) -> None:
@@ -2134,7 +2144,7 @@ def _gen_apple_sme2_cands(prog: TileMonoidProgram, node: NodeArch, tspec: CodecT
         return
     if _apple_sme2_tflops(node) > 0.0:
         cds = _isa_contract_codomains(prog, node, tspec, exec_codomain)
-        add(32, 32, 64, 1, 1, False, 1, "mma", LoweringISA.APPLE_SME2, cd=cds[0] if cds else None)
+        add(prog.m, prog.n, prog.k, 1, 1, False, 1, "mma", LoweringISA.APPLE_SME2, cd=cds[0] if cds else None)
 
 
 def _gen_sm120_tc_cands(prog: TileMonoidProgram, node: NodeArch, tspec: CodecTransducerSpec | None, exec_codomain: str | None, add: _AddPlanFn) -> None:

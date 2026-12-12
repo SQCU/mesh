@@ -34,7 +34,7 @@ from .basis_gauge_types import (
 )
 from .bisim_rewrites import canonicalize_graph_via_egraph, fuse_epilogue_and_transfer_ops
 from .codec_algebra import (
-    ATOM_FP4_E2M1, ATOM_FP8_E4M3, ATOM_FP32, ATOM_INT4, ATOM_INT6, ATOM_INT8, ATOM_WIRE_BF16, ATOM_ZERO,
+    ATOM_FP4_E2M1, ATOM_FP8_E4M3, ATOM_FP16, ATOM_FP32, ATOM_INT4, ATOM_INT6, ATOM_INT8, ATOM_WIRE_BF16, ATOM_ZERO,
     IDENTITY_BASIS, AtomKind, BilinearPairSpec, BilinearTermExpr, BlockSplitSum, BlockStratum, CodecAtom, CodecExpr, DataDomain, ResidualCode, SubspaceSplitSum,
     DiagonalGauge, KVCacheCodec, MixedRadixPack, OrthoBasis, OrthoKind, OrthoWrap, OzakiCrtCode,
     RAD_FWHT64_BASIS, RadixSpec, RecurrentCarryCodec, ScaleFmt, SparseOutlierSplit,
@@ -84,6 +84,7 @@ from .page_table_ir import (
 
 _ATOM_CODOMAIN_INFO: dict[AtomKind, tuple[int, str, TensorAtom]] = {
     AtomKind.ZERO: (0, "zero", TensorAtom.ZERO), AtomKind.FP32: (2, "f32", TensorAtom.FP32),
+    AtomKind.FP16: (0, "f16", TensorAtom.FP16), AtomKind.INT2: (0, "i8", TensorAtom.INT8_SYM),
     AtomKind.BF16: (0, "bf16", TensorAtom.BF16), AtomKind.FP8_E4M3: (0, "fp8", TensorAtom.FP8_E4M3),
     AtomKind.FP4_E2M1: (0, "fp4", TensorAtom.NVFP4_E2M1), AtomKind.INT6: (0, "i8", TensorAtom.INT8_SYM),
     AtomKind.INT4: (0, "i4", TensorAtom.INT4_SYM), AtomKind.LUT4_16: (0, "i4", TensorAtom.INT4_SYM),
@@ -91,12 +92,13 @@ _ATOM_CODOMAIN_INFO: dict[AtomKind, tuple[int, str, TensorAtom]] = {
     AtomKind.STREAM_LUT_I8: (0, "i8", TensorAtom.STREAM_LUT_I8),
 }
 _TENSOR_ATOM_INFO: dict[TensorAtom, tuple[str, float]] = {
+    TensorAtom.FP16: ("f16", 2.0),
     TensorAtom.ZERO: ("zero", 0.0), TensorAtom.FP32: ("f32", 4.0), TensorAtom.BF16: ("bf16", 2.0),
     TensorAtom.FP8_E4M3: ("fp8", 1.0), TensorAtom.INT8_SYM: ("i8", 1.0), TensorAtom.STREAM_LUT_I8: ("i8", 1.0),
     TensorAtom.INT4_SYM: ("i4", 0.5), TensorAtom.NVFP4_E2M1: ("fp4", 0.5),
 }
 _CODOMAIN_TO_HW_OPERAND: dict[str, HwOperand] = {
-    "bf16": HwOperand.BF16, "f32": HwOperand.F32, "fp8": HwOperand.FP8,
+    "f16": HwOperand.F16, "bf16": HwOperand.BF16, "f32": HwOperand.F32, "fp8": HwOperand.FP8,
     "i8": HwOperand.I8, "fp4": HwOperand.FP4,
 }
 _INDEX_DTYPES = frozenset({"i32", "u32", "i64"})
@@ -480,7 +482,7 @@ class PhysicalEdgeRepr:
 STD_F32_STATE = PhysicalEdgeRepr.from_codec(ATOM_FP32)
 STD_I32_STATE = PhysicalEdgeRepr.from_codec(ATOM_FP32, index_dtype="i32")
 STD_BF16_STATE = PhysicalEdgeRepr.from_codec(ATOM_WIRE_BF16)
-_NAX_F16_STATE = PhysicalEdgeRepr.from_codec(ATOM_WIRE_BF16, streams=(PhysicalStreamSpec("data", TensorAtom.BF16, storage_dtype="f16"),))
+_NAX_F16_STATE = PhysicalEdgeRepr.from_codec(ATOM_FP16, streams=(PhysicalStreamSpec("data", TensorAtom.FP16, storage_dtype="f16"),))
 _NAX_I8_STATE = PhysicalEdgeRepr.from_codec(ATOM_INT8, streams=(PhysicalStreamSpec("data", TensorAtom.INT8_SYM, storage_dtype="i8"),))
 HAD64_BF16_STATE = PhysicalEdgeRepr.from_codec(OrthoWrap(RAD_FWHT64_BASIS, ATOM_WIRE_BF16))
 STD_I6_STATE = PhysicalEdgeRepr.from_codec(ATOM_INT6, row_scaled=True, q_max=31)
@@ -1884,7 +1886,9 @@ def _evaluate_node_choices(
             pair = None
             if isinstance(op, ContractOp) and isinstance(w_ce, CodecExpr) and not spec.w_is_zero:
                 act_codec = in_state.codec
-                if tile.exec_mode == "per_stratum_nax":
+                if tile.exec_mode == "per_stratum_nax" or (
+                    eid != "gpu" and (in_state.is_f32 or tile.exec_codomain == "i8")
+                ):
                     if encoding is None:
                         ts = lower_codec_to_transducer(w_ce, prog.k, node,
                                                        skip_fwht=bool(dict(prog.metadata).get("skip_fwht", False)))
@@ -1897,7 +1901,7 @@ def _evaluate_node_choices(
                 if act_codec not in pairs:
                     pairs[act_codec] = evaluate_bilinear_pair(act_codec, w_ce, node_arch=node, m=spec.m, n=spec.n, k=spec.k)
                 pair = pairs[act_codec]
-            duration = round(max(node.launch_alpha_us, tile.est_us + extra + ep_us) + ant_tie_us, 4)
+            duration = round(max(node.engine_spec(eid).launch_alpha_us, tile.est_us + extra + ep_us) + ant_tie_us, 4)
             out.append((OpNodeLoweringChoice(spec.node_id, spec.op_kind, in_state, out_state, tile,
                         tile.lowering_isa, duration, fused_pack, prog, weight_codec=w_ce, bilinear_pair=pair,
                         activation=activation, epilogue=eff_dp_ep), ep_r))
@@ -2329,7 +2333,14 @@ def _weight_codec_candidates_for_node(
             max_rel_rmse=max_rmse_op, max_kl=max_kl_op, output_codec=output_codec or (ATOM_FP32 if sp.out_is_f32 else None),
             temperature=error_budget.temperature,
         )
-        return tuple(pt.expr for pt in pts), ()
+        # The GPU frontier cannot dominate a different engine's schedule.
+        options = dict.fromkeys(pt.expr for pt in pts)
+        if any(node.engine_spec(e) for e in ("ane", "sme2")):
+            for codec, _ in (*moments.measured_contraction_mse, *moments.deferred_contraction_mse):
+                if isinstance(codec, CodecAtom) and (codec.kind == AtomKind.BF16 or
+                        (codec.kind == AtomKind.INT8 and codec.scale_fmt == ScaleFmt.PER_ROW_FP32)):
+                    options[codec] = None
+        return tuple(options), ()
     if error_budget.max_rel_rmse <= 0.0 or sp.k < 64 or (sp.k % 64) != 0:
         return (sp.eff_weight_codec,), ()
     min_snr_op = -20.0 * math.log10(max(1e-12, max_rmse_op))
@@ -2597,6 +2608,10 @@ def solve_graph_lowering_plan(
                         mm = evaluate_operator_moments(wc_cand, tensor_moments=joint_moments,
                                                        k_dim=sp.k, output_codec=s_out.codec)
                         mse = mm.rel_mse()
+                        if joint_moments.rounded_contraction_mse is not None:
+                            rounded = joint_moments.rounded_contraction_mse(wc_cand, s_out.codec)
+                            if rounded is not None:
+                                mse = rounded
                         kl = calibrate_kl_from_mse(mse, temperature=error_budget.temperature)
                         if mse > max_rmse_u ** 2 or kl > error_budget.max_total_kl:
                             continue
@@ -2605,9 +2620,9 @@ def solve_graph_lowering_plan(
                             transport_profile=etp_g, link_bw_hint_gbs=elink, op_chain=u_chain,
                         )
                         for choice, ep in choices:
-                            if choice.isa != LoweringISA.APPLE_NAX or choice.bilinear_pair is None:
-                                continue
-                            bpair = dc_replace(choice.bilinear_pair, coupled_mse=mse, coupled_snr_db=mm.snr_db,
+                            pair = choice.bilinear_pair or evaluate_bilinear_pair(
+                                s_in.codec, wc_cand, node_arch=node, m=sp.m, n=sp.n, k=sp.k)
+                            bpair = dc_replace(pair, coupled_mse=mse, coupled_snr_db=-10*math.log10(max(mse, 1e-30)),
                                                coupled_kl=kl, measured_contraction=True)
                             opts_u.append((dc_replace(choice, bilinear_pair=bpair), ep))
                 continue

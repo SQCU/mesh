@@ -474,7 +474,7 @@ def _emit_apple_coprocessor(isa: LoweringISA, prog: TileMonoidProgram, plan: Par
     a_atom, b_atom = prog.inputs[0].primary_atom, prog.inputs[1].primary_atom
     if prog.weight_codec is not None:
         ts = lower_codec_to_transducer(prog.weight_codec, int(prog.k), node, skip_fwht=bool(dict(prog.metadata).get("skip_fwht", False)))
-        key = "i4" if ts.direct_hw_i4 else "bf16"
+        key = "i4" if ts.direct_hw_i4 else "i8" if plan.exec_codomain == "i8" else "bf16"
     else:
         key = "i4" if b_atom is TensorAtom.INT4_SYM else "bf16"
     engine, aot_lib, aux_key, sym_table = _COPROCESSOR_TABLE[isa]
