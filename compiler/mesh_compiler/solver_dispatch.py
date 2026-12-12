@@ -429,7 +429,7 @@ def _emit_apple_simt(prog: TileMonoidProgram, plan: ParetoTilePlan, node: NodeAr
     metadata = dict(prog.metadata)
     if (transducer := metadata.get("nax_activation_transducer")) is not None:
         from .air_emitter import AirModuleBuilder, compile_air_metallib
-        from .nax_activation import emit_activation_seam
+        from .nax_activation import activation_grid_columns, emit_activation_seam
         builder = AirModuleBuilder(cap)
         name = f"air_tm_seam_strata_{prog.name}"
         source_dtype = metadata["nax_activation_source_dtype"]
@@ -448,7 +448,7 @@ def _emit_apple_simt(prog: TileMonoidProgram, plan: ParetoTilePlan, node: NodeAr
         seam = builder._register(seam, ir)
         launch = KernelLaunchContract(
             seam.name, (seam.max_wg_size, 1, 1), 0,
-            launch_grid=(prog.m, 1, 1), arg_schema=seam.dyn_args,
+            launch_grid=(prog.m, activation_grid_columns(transducer, node.primary_cu.warp_size), 1), arg_schema=seam.dyn_args,
         )
         return _air_artifact(LoweringISA.APPLE_SIMT, prog, plan, node,
                              compile_air_metallib(builder.build_ir(), cap), specs=(seam,), contracts=(launch,))

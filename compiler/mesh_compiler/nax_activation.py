@@ -98,6 +98,17 @@ def _encoding_stages(spec: CodecTransducerSpec):
     return (st for index, st in enumerate(spec.strata) if index not in fused_bases)
 
 
+def _stage_groups(st: TransducerStratum, simd_width: int) -> int:
+    if st.ozaki_spec:
+        return 1
+    width = simd_width if st.stratum_kind == "bf16" else (st.scale_block_k or st.k_len)
+    return (st.k_len + width - 1) // width
+
+
+def activation_grid_columns(spec: CodecTransducerSpec, simd_width: int) -> int:
+    return sum(_stage_groups(st, simd_width) for st in _encoding_stages(spec))
+
+
 def activation_encode_work(
     spec: CodecTransducerSpec, rows: int
 ) -> tuple[int, int, int]:
@@ -186,9 +197,9 @@ def emit_activation_seam(
     source_args: SourceArgs = (("buf_r", "bfloat", "X"),),
     source_layout: tuple[int, int, int] | None = None,
 ) -> tuple[AirKernelSpec, str]:
-    """One SIMD group per row. A producer may supply a scalar expression over source buffers."""
+    """Map independent scale reductions and copy spans to SIMD groups."""
     em = _AirFuncEmitter(name, strict_ieee=True)
-    ret = em.extract_group_and_guard(2, (("row_idx", rows), ("batch_idx", 1)))
+    ret = em.extract_group_and_guard(2, (("row_idx", rows), ("group_col", None)))
     zero, one = _f32_llvm_hex(0), _f32_llvm_hex(1)
     lane0 = em.i32_cmp("eq", "%lane", 0)
     if eval_col is None:
@@ -240,7 +251,7 @@ def emit_activation_seam(
             for v, (op, _, _) in zip(vals, terms)
         )
 
-    def encode_stratum(st: TransducerStratum):
+    def encode_stratum(st: TransducerStratum, group: str):
         streams = _streams(st, rows)
         data, _, _ = streams[0]
         k = st.k_len
@@ -265,7 +276,11 @@ def emit_activation_seam(
                     data, "bfloat", em.linear_offset_i64([("%row_idx", k), (i, 1)]), v
                 )
 
-            em.emit_for_loop("%lane", k, simd_width, write_bf)
+            col = em.i32_add(em.i32_mul(group, simd_width), "%lane")
+            if k % simd_width:
+                em.emit_if(em.i32_cmp("ult", col, k), lambda: write_bf(col, ()))
+            else:
+                write_bf(col, ())
             return
 
         scale_name, scale_ty, _ = streams[1]
@@ -512,12 +527,16 @@ def emit_activation_seam(
 
                 em.emit_for_loop("%lane", length, simd_width, write)
 
-            em.emit_for_loop(0, blocks, 1, encode_block)
+            encode_block(group, ())
 
         em.emit_if(em.i32_cmp("ult", "%row_idx", packed_rows), write_group)
 
+    first = 0
     for st in _encoding_stages(spec):
-        encode_stratum(st)
+        count = _stage_groups(st, simd_width)
+        group = em.i32_sub("%group_col", first, flags="") if first else "%group_col"
+        em.emit_if(em.i32_cmp("ult", group, count), lambda: encode_stratum(st, group))
+        first += count
     em.br(ret)
     args = (
         *source_args,
