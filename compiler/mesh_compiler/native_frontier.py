@@ -26,8 +26,10 @@ def _kernel():
     if not lib.exists():
         with tempfile.TemporaryDirectory(dir=root) as tmp:
             out = Path(tmp) / lib.name
+            flags = ["-x", "objective-c++", "-fobjc-arc", "-framework", "Metal",
+                     "-framework", "Foundation"] if platform.system() == "Darwin" else []
             subprocess.run([os.environ.get("CXX", "c++"), "-std=c++17", "-O3", "-shared",
-                            "-fPIC", str(src), "-o", str(out)], check=True)
+                            "-fPIC", *flags, str(src), "-o", str(out)], check=True)
             out.replace(lib)
     lib = ct.CDLL(str(lib))
     ptr, size = ct.c_void_p, ct.c_size_t
@@ -37,23 +39,41 @@ def _kernel():
     lib.mesh_query.restype = None
     lib.mesh_select.argtypes = [ptr, size, ptr]
     lib.mesh_select.restype = size
+    if platform.system() == "Darwin":
+        lib.mesh_query_pipeline.argtypes = [ptr]
+        lib.mesh_query_pipeline.restype = ptr
+        lib.mesh_limits.argtypes = [ptr, size, size, size, ct.c_double, ptr, ptr]
+        lib.mesh_limits.restype = None
     return lib
 
 
 @lru_cache(maxsize=128)
-def _layout(capacity, dims, ranks):
+def _layout(capacity, dims, ranks, gpu):
     cost_bytes = capacity * dims * ct.sizeof(ct.c_double)
     indices = capacity * ct.sizeof(ct.c_size_t)
     span = (capacity + 8 * ranks - 1) // (8 * ranks)
+    extra = (BufferLifetime("edges", 2 * indices, 1, 4),
+             BufferLifetime("limits", 2 * cost_bytes, 1, 4)) if gpu else ()
     entry = ProgramPageTableEntry("pareto", 0, (
         BufferLifetime("cost", cost_bytes, 0, 4),
         BufferLifetime("order", indices, 1, 4),
         BufferLifetime("lower", cost_bytes, 1, 4),
         BufferLifetime("part", span, 2, 3),
         BufferLifetime("mask", span * ranks, 3, 4),
-        BufferLifetime("result", indices, 4, 4),
+        BufferLifetime("result", indices, 4, 4), *extra,
     ))
     return pack_cooperative_page_table((entry,))
+
+
+@lru_cache(maxsize=4)
+def _pipeline(device, handle):
+    from .metal_solved_exec import MetalPipeline
+    with device._rt.autorelease_pool():
+        p = _kernel().mesh_query_pipeline(handle)
+        if not p:
+            raise RuntimeError("Metal frontier pipeline compilation failed")
+        return MetalPipeline(p, "query", device._rt.u(p, b"maxTotalThreadsPerThreadgroup"),
+                             device._rt.u(p, b"threadExecutionWidth"))
 
 
 class FrontierProgram:
@@ -63,7 +83,7 @@ class FrontierProgram:
         if min(capacity, dims, ranks) < 1:
             raise ValueError("Expected positive capacity, dimension and rank count")
         self.capacity, self.dims, self.ranks = capacity, dims, ranks
-        self.plan = _layout(capacity, dims, ranks)
+        self.plan = _layout(capacity, dims, ranks, device is not None)
         self.lib = _kernel()
         size = self.plan.total_page_table_bytes
         self.storage = device.alloc_buffer(size) if device else ct.create_string_buffer(size)
@@ -72,6 +92,7 @@ class FrontierProgram:
         self.n = 0
         self.device = device
         self.generation = 0
+        self.accelerated = False
 
     def bind(self, values):
         n, rem = divmod(len(values), self.dims)
@@ -79,10 +100,28 @@ class FrontierProgram:
             raise ValueError("Expected a complete matrix of host costs within the planned capacity")
         self.generation += 1
         self.n = n
+        self.accelerated = False
         self.span = (n + 8 * self.ranks - 1) // (8 * self.ranks)
         p = self.ptr
         ct.memmove(p["cost"], values.buffer_info()[0], len(values) * values.itemsize)
         self.count = self.lib.mesh_index(p["cost"], n, self.dims, p["order"], p["lower"])
+
+    def prepare_metal(self, eps):
+        self.pipeline = _pipeline(self.device, self.device.device_handle)
+        p = self.ptr
+        self.lib.mesh_limits(p["cost"], self.n, self.dims, self.count, eps, p["edges"], p["limits"])
+        self.metal_eps = eps
+        self.accelerated = True
+
+    def _dispatch(self, first):
+        enc = self.device.new_command_encoder()
+        enc.set_pipeline(self.pipeline)
+        offsets = self.plan.program_buffer_offsets["pareto"]
+        for slot, name in enumerate(("cost", "order", "lower", "edges", "limits", "part")):
+            enc.set_buffer(self.storage, offsets[name], slot)
+        enc.set_bytes(struct.pack("<5Q", self.count, self.dims, first, min(self.n, first + 8 * self.span), self.span), 6)
+        enc.dispatch(((self.span + 31) // 32, 1, 1), (256, 1, 1))
+        enc.commit_and_wait()
 
     @contextmanager
     def distributed(self, rank, comm_id, eps, timeout_ms=15000):
@@ -126,8 +165,11 @@ class FrontierProgram:
             raise ValueError("Bind costs and select a rank in the planned range")
         p = self.ptr
         first = rank * self.span * 8
-        self.lib.mesh_query(p["cost"], self.count, self.dims, eps, p["order"], p["lower"],
-                            first, min(first + self.span * 8, self.n), p["part"], self.span)
+        if self.accelerated and eps == self.metal_eps:
+            self._dispatch(first)
+        else:
+            self.lib.mesh_query(p["cost"], self.count, self.dims, eps, p["order"], p["lower"],
+                                first, min(first + self.span * 8, self.n), p["part"], self.span)
         if self.ranks == 1:
             return ct.string_at(p["part"], self.span)
         allgather(p["part"], p["mask"], self.span)
