@@ -1897,7 +1897,8 @@ def measure_nax_contraction_moments(
     blocks = [layout[0] for layout in ca.INT8_SCALE_LAYOUTS.values() if layout[0]]
     block = math.lcm(i8.tile_k, math.gcd(*blocks)) if i8 else node.primary_cu.mma_for(ca.HwOperand.BF16).tile_k
     energy = a.square().mean(dim=0).double() * w.square().mean(dim=0).double()
-    perm = energy.argsort(descending=True, stable=True)
+    ranked = energy.argsort(descending=True, stable=True)
+    perm = torch.cat([indices.sort().values for indices in ranked.split(block)])
     a_perm, w_perm = a.index_select(-1, perm), w.index_select(-1, perm)
 
     def error_channels(a_in, w_in, codec):
