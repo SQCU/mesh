@@ -1144,6 +1144,12 @@ def _pack_streams_recursive(wf: torch.Tensor, expr: CodecExpr, pfx: str, out: di
             block_k, _, _ = ca.INT8_SCALE_LAYOUTS[expr.base.scale_fmt]
             base_scale = out[f"{pfx}base_{'scale' if block_k else 'rscale'}"].float().reshape(n, -1)
             mr = expr.residual
+            qmax = ca.ATOM_SPECS[AtomId.INT8_SYM].quant_max_level
+            coarse_scale = base_scale * qmax / mr.q_w_max
+            coarse_step = coarse_scale.repeat_interleave(block_k or k, dim=-1)[:, :k]
+            coarse = (b_hat / torch.where(coarse_step == 0, 1.0, coarse_step)).round().to(torch.int32)
+            out[f"{pfx}base_coarse_data"] = _pack_mr_digits(coarse, mr.col_pack, mr.base_w)
+            out[f"{pfx}base_coarse_{'scale' if block_k else 'rscale'}"] = coarse_scale if block_k else coarse_scale[:, 0]
             radix = 2 * mr.q_w_max + 1
             # s_res = s_base / (2q_max + 1).
             res_scale = base_scale / radix

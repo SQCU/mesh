@@ -1,0 +1,569 @@
+"""AIR lowering of a packed per-stratum bilinear contraction."""
+
+from __future__ import annotations
+
+from functools import cache
+from math import prod
+from typing import TYPE_CHECKING, Any
+
+from .air_emitter import (
+    _BK_FULL,
+    _DESC_TY,
+    _NAX_OP_RUN,
+    AirKernelSpec,
+    _ct_run,
+    _ct_setup,
+    _CtCfg,
+    _emit_coord_ptrs,
+    _emit_nax_epilogue_f32,
+    _emit_strided_allocas,
+    _emit_tensor_init_2d,
+    _emit_tensor_meta_setup,
+    _extract_air_layout_2d,
+    _f32_llvm_hex,
+    _format_air_sig,
+    _log2_exact,
+)
+from .codec_algebra import INT8_SCALE_LAYOUTS, RadixSpec
+
+if TYPE_CHECKING:
+    from .air_emitter import AirModuleBuilder
+    from .codec_micro_ir import CodecTransducerSpec
+    from .tile_morphism_ir import CtaTraversalSpec
+
+
+def _radix_places(rad: RadixSpec) -> list[tuple[int, int, int]]:
+    return sorted(
+        (rad.base_a**u * rad.base_w**v, u, v) for u in range(rad.row_pack) for v in range(rad.col_pack)
+    )
+
+
+def stratum_radix_window(rad: RadixSpec) -> int:
+    """Largest declared window with unique signed coefficient recovery."""
+    bound = rad.q_a_max * rad.q_w_max
+    places = _radix_places(rad)
+    if len({place for place, _, _ in places}) != len(places):
+        raise ValueError("Packed bilinear coefficients share a place weight")
+    limit = ((1 << (rad.acc_bits - 1)) - 1) // (bound * sum(p for p, _, _ in places))
+    if rad.k_window:
+        limit = min(limit, rad.k_window)
+    lower = 0
+    for place, _, _ in places:
+        if lower:
+            limit = min(limit, (place - 1) // (2 * bound * lower))
+        lower += place
+    if limit < 1:
+        raise ValueError("Packed product has no carry-free reduction window")
+    return limit
+
+
+class _Body:
+    def __init__(self):
+        self.lines = []
+        self.serial = 0
+        self.block = "entry"
+
+    def emit(self, ir):
+        self.lines.append(ir)
+
+    def value(self, ir):
+        self.serial += 1
+        v = f"%v{self.serial}"
+        self.emit(f"  {v} = {ir}")
+        return v
+
+    def label(self, name):
+        self.block = name
+        self.emit(f"{name}:")
+
+    def jump(self, name):
+        self.emit(f"  br label %{name}")
+
+    def loop(self, tag, start, limit, step, body):
+        pred = self.block
+        self.jump(tag)
+        self.label(tag)
+        i = self.value(f"phi i32 [ {start}, %{pred} ], [ %{tag}_next, %{tag}_latch ]")
+        ok = self.value(f"icmp ult i32 {i}, {limit}")
+        self.emit(f"  br i1 {ok}, label %{tag}_body, label %{tag}_end")
+        self.label(f"{tag}_body")
+        advance = body(i)
+        self.jump(f"{tag}_latch")
+        self.label(f"{tag}_latch")
+        self.emit(f"  %{tag}_next = add nuw i32 {i}, {advance if step is None else step}")
+        self.jump(tag)
+        self.label(f"{tag}_end")
+
+    def ptr(self, ty, space, base, index):
+        return self.value(f"getelementptr inbounds {ty}, {ty} addrspace({space})* {base}, i32 {index}")
+
+    def load(self, ty, space, ptr):
+        return self.value(f"load {ty}, {ty} addrspace({space})* {ptr}")
+
+    def barrier(self):
+        self.emit("  call void @air.wg.barrier(i32 2, i32 1) #15")
+
+
+def _crt_fraction(b, vals, moduli):
+    """Return the exact centered Garner integer divided by the modulus product."""
+    product = 1
+    x = "0"
+    for val, modulus in zip(vals, moduli):
+        residue = b.value(f"srem i32 {val}, {modulus}")
+        prev = b.value(f"urem i32 {x}, {modulus}")
+        delta = b.value(f"sub i32 {residue}, {prev}")
+        delta = b.value(f"add i32 {delta}, {2 * modulus}")
+        digit = b.value(f"mul nuw i32 {delta}, {pow(product, -1, modulus)}")
+        digit = b.value(f"urem i32 {digit}, {modulus}")
+        scaled = b.value(f"mul nuw i32 {digit}, {product}")
+        x = b.value(f"add nuw i32 {x}, {scaled}")
+        product *= modulus
+    high = b.value(f"icmp ugt i32 {x}, {product // 2}")
+    minus = b.value(f"sub i32 {x}, {product}")
+    centered = b.value(f"select i1 {high}, i32 {minus}, i32 {x}")
+    dot = b.value(f"sitofp i32 {centered} to float")
+    return b.value(f"fmul float {dot}, {_f32_llvm_hex(1 / product)}")
+
+
+def _radix_digits(b, remainder, rad):
+    digits = {}
+    for place, u, v in reversed(_radix_places(rad)):
+        if place == 1:
+            digits[u, v] = remainder
+            continue
+        quotient = b.value(f"sdiv i32 {remainder}, {place}")
+        rem = b.value(f"srem i32 {remainder}, {place}")
+        up = b.value(f"icmp sgt i32 {rem}, {place // 2}")
+        down = b.value(f"icmp slt i32 {rem}, {-(place // 2)}")
+        inc = b.value(f"zext i1 {up} to i32")
+        dec = b.value(f"sext i1 {down} to i32")
+        adjustment = b.value(f"add i32 {inc}, {dec}")
+        digits[u, v] = b.value(f"add i32 {quotient}, {adjustment}")
+        adjust_place = b.value(f"mul i32 {adjustment}, {place}")
+        remainder = b.value(f"sub i32 {rem}, {adjust_place}")
+    return digits
+
+
+@cache
+def reconstruction_op_counts(radix: RadixSpec | None, moduli: tuple[int, ...]) -> tuple[int, int]:
+    body = _Body()
+    if radix is not None:
+        _radix_digits(body, "%dot", radix)
+    elif moduli:
+        _crt_fraction(body, tuple(f"%r{i}" for i in range(len(moduli))), moduli)
+    float_ops = sum(line.partition(" = ")[2].startswith(("fmul ", "sitofp ")) for line in body.lines)
+    return len(body.lines) - float_ops, float_ops
+
+
+def emit_stratum_gemm(
+    builder: AirModuleBuilder,
+    name: str,
+    ts: CodecTransducerSpec,
+    m: int | None,
+    n: int,
+    bm: int,
+    bn: int,
+    nsg: int,
+    epilogue: Any,
+    sram_bytes: int | None,
+    simd_width: int | None,
+    accum_out: bool = False,
+    scale_const: float | None = None,
+    layout_o: Any = None,
+    coherent_out: bool = False,
+    coherent_out_volatile: bool = True,
+    cta_traversal: CtaTraversalSpec | None = None,
+) -> AirKernelSpec:
+    if m is None or not ts.products:
+        raise ValueError("Per-stratum contraction requires solved extents and bilinear products")
+    if simd_width is None or simd_width <= 0:
+        raise ValueError("Per-stratum contraction requires the target SIMD width")
+    kinds = {st.stratum_kind for st in ts.strata}
+    if unsupported := kinds - {"bf16", "direct_i8", "mr", "ozaki"}:
+        raise ValueError(f"No packed NAX operands for strata {sorted(unsupported)}")
+    b = _Body()
+    wg = simd_width * nsg
+    dc, tc = builder.cap.dtype_codes, builder.cap.tensor_dtype_codes
+    args = {}
+    defs = []
+    allocas = []
+
+    def stream(key, ty):
+        if key in args and args[key] != ty:
+            raise ValueError(f"Incompatible packed stream {key}")
+        args[key] = ty
+        return "%" + key
+
+    def scratch(key, count):
+        sym = f"@{name}_{key}"
+        defs.append(f"{sym} = internal addrspace(3) global [{count} x float] undef, align 16")
+        return (
+            f"getelementptr inbounds ([{count} x float], [{count} x float] addrspace(3)* {sym}, i32 0, i32 0)"
+        )
+
+    max_planes = max(
+        (
+            3
+            if st.ozaki_spec and st.ozaki_spec.unsigned_intra_block
+            else 2
+            if st.radix_spec and st.radix_spec.unsigned_intra_block
+            else 1
+            for st in ts.strata
+            if st.stratum_kind != "bf16"
+        ),
+        default=0,
+    )
+    exchange = scratch("exchange", bm * bn) if max_planes else None
+    if max_planes and sram_bytes is not None and 4 * (bm * bn + max_planes * (bm + bn)) > sram_bytes:
+        raise ValueError("Per-stratum accumulator and scales exceed solved threadgroup memory")
+    scales = {side: scratch(side, size * max_planes) for side, size in (("a", bm), ("w", bn)) if max_planes}
+    b.emit("  %tsz = call i64 @mesh_tensor_size() #11")
+    for tag in ("A", "B"):
+        b.emit(f"  %t{tag}_raw = alloca i8, i64 %tsz, align 8")
+        b.emit(_emit_strided_allocas(tag))
+        b.emit(_emit_tensor_meta_setup(tag, None, None))
+    b.emit("  %coord = alloca [2 x i32], align 4")
+    b.emit(_emit_coord_ptrs())
+    b.emit("  %sgsz = call i32 @air.get_simdgroup_size.i32() #11")
+    b.emit(f"  %nt = mul nuw i32 %sgsz, {nsg}")
+    axes = {}
+    gx, gy = (b.value(f"extractelement <2 x i32> %group, i32 {axis}") for axis in range(2))
+    gm, gn = (m + bm - 1) // bm, (n + bn - 1) // bn
+    if cta_traversal is not None and (cta_traversal.m_tiles, cta_traversal.n_tiles) == (gm, gn):
+        pos = b.value(f"mul nuw i32 {gy}, {gm}")
+        pos = b.value(f"add nuw i32 {pos}, {gx}")
+        b.emit(cta_traversal.emit_air_invert_sigma(pos, tm_out="%gx", tn_out="%gy", pfx="stratum_sw"))
+        gx, gy = "%gx", "%gy"
+    for g, side, tile, dim in ((gx, "a", bm, m), (gy, "w", bn, n)):
+        origin = b.value(f"mul nuw i32 {g}, {tile}")
+        ext = tile
+        if dim % tile:
+            rem = b.value(f"sub nuw i32 {dim}, {origin}")
+            short = b.value(f"icmp ult i32 {rem}, {tile}")
+            ext = b.value(f"select i1 {short}, i32 {rem}, i32 {tile}")
+        axes[side] = (origin, ext, tile, dim)
+
+    acc_ct = _CtCfg(bm, bn, _BK_FULL, dc["bf16"], dc["bf16"], dc["f32"], mode=1)
+    acc_desc = f"@{name}_acc_desc"
+    acc_size = f"@{name}_acc_size"
+    defs.extend((acc_ct.desc_const(acc_desc), acc_ct.sz_fn(acc_size, _log2_exact(nsg))))
+    allocas.extend(
+        (
+            f"  %acc_desc = alloca {_DESC_TY}, align 4",
+            f"  %acc_size = call i64 {acc_size}() #11",
+            "  %acc_raw = alloca i8, i64 %acc_size, align 4",
+        )
+    )
+    b.emit(_ct_setup(acc_ct, "%acc_raw", "%acc_desc", acc_desc, "%nt", "%acc_base", "%acc_ne", "acc"))
+    acc_count = b.value("zext i16 %acc_ne to i32")
+
+    def acc_ptr(tag, i16):
+        ptr = f"%{tag}_acc_el"
+        b.emit(acc_ct.ptr(ptr, "%acc_raw", i16))
+        return b.value(f"bitcast i8* {ptr} to float*")
+
+    def init_acc(i):
+        ptr = acc_ptr("zero", b.value(f"trunc i32 {i} to i16"))
+        b.emit(f"  store float 0.0, float* {ptr}, align 4")
+
+    def visit_acc(tag, action):
+        def element(i):
+            i16 = b.value(f"trunc i32 {i} to i16")
+            valid = f"%{tag}_valid"
+            b.emit(acc_ct.valid(valid, "%acc_raw", i16, "%nt"))
+            b.emit(f"  br i1 {valid}, label %{tag}_coord, label %{tag}_skip")
+            b.label(tag + "_coord")
+            b.emit(acc_ct.coord("%acc_raw", i16, "%coord_i8", dc["i32"], "%nt"))
+            col = b.value("load i32, i32* %coord_0")
+            row = b.value("load i32, i32* %coord_1")
+            rm = b.value(f"icmp ult i32 {row}, {axes['a'][1]}")
+            cn = b.value(f"icmp ult i32 {col}, {axes['w'][1]}")
+            inside = b.value(f"and i1 {rm}, {cn}")
+            b.emit(f"  br i1 {inside}, label %{tag}_inside, label %{tag}_skip")
+            b.label(tag + "_inside")
+            action(row, col, acc_ptr(tag, i16))
+            b.jump(tag + "_skip")
+            b.label(tag + "_skip")
+
+        b.loop(tag + "_el", 0, acc_count, 1, element)
+
+    b.loop("init", 0, acc_count, 1, init_acc)
+
+    def emit_product(pi, product):
+        ast, wst = ts.strata[product.a_stratum], ts.strata[product.w_stratum]
+        rad = ast.radix_spec or wst.radix_spec
+        oz = ast.ozaki_spec
+        if oz and oz.active_phase_channels != 1:
+            raise ValueError("Scalar-output stratum requires real Ozaki channels")
+        k = ast.k_len
+        if k != wst.k_len or ast.k_start != wst.k_start:
+            raise ValueError("Bilinear operand supports differ")
+        ra, rw = (rad.row_pack, rad.col_pack) if rad else (1, 1)
+        if bm % ra or bn % rw:
+            raise ValueError("Selected tile does not contain integral packed cells")
+        atom = "bf16" if ast.stratum_kind == "bf16" else "i8"
+        ty, result = ("bfloat", "float") if atom == "bf16" else ("i8", "i32")
+        ct = _CtCfg(bm // ra, bn // rw, _BK_FULL, dc[atom], dc[atom], dc["f32" if atom == "bf16" else "i32"])
+        tag = f"p{pi}"
+        desc, raw, base = f"%{tag}_desc", f"%{tag}_raw", f"%{tag}_base"
+        global_desc, szfn = f"@{name}_{tag}_desc", f"@{name}_{tag}_size"
+        if atom == "bf16" and not wst.gain_stream:
+            desc, raw, base = "%acc_desc", "%acc_raw", "%acc_base"
+        else:
+            defs.extend((ct.desc_const(global_desc), ct.sz_fn(szfn, _log2_exact(nsg))))
+            allocas.append(f"  {desc} = alloca {_DESC_TY}, align 4")
+            size = f"%{tag}_size"
+            allocas.append(f"  {size} = call i64 {szfn}() #11")
+            allocas.append(f"  {raw} = alloca i8, i64 {size}, align 4")
+            b.emit(_ct_setup(ct, raw, desc, global_desc, "%nt", base, f"%{tag}_nel", tag))
+        parts = {}
+        cross = product.a_stratum != product.w_stratum
+        block = ast.scale_block_k or wst.scale_block_k or k
+        step = min(block, stratum_radix_window(rad)) if rad else block
+        gain = b.load("float", 1, stream(wst.gain_stream, "float")) if wst.gain_stream else None
+        blocks = (k + block - 1) // block
+        planes = (
+            3 if oz and oz.unsigned_intra_block else 2 if rad and rad.unsigned_intra_block and not cross else 1
+        )
+        for side, st, pack in (("a", ast, ra), ("w", wst, rw)):
+            prefix = side + "_" + st.stream_prefix.removeprefix("w_")
+            if cross and st.residual_of is None:
+                prefix += "coarse_"
+            data = stream(prefix + "data", ty)
+            scale = scale_ty = None
+            if atom != "bf16":
+                scale_ty = (
+                    "half"
+                    if st.scale_fmt is not None and INT8_SCALE_LAYOUTS[st.scale_fmt][1] == "f16" and not cross
+                    else "float"
+                )
+                scale = stream(prefix + ("scale" if st.scale_block_k and not oz else "rscale"), scale_ty)
+            origin, ext, _, _ = axes[side]
+            physical_origin = b.value(f"udiv i32 {origin}, {pack}")
+            rounded = b.value(f"add nuw i32 {ext}, {pack - 1}")
+            physical_ext = b.value(f"udiv i32 {rounded}, {pack}")
+            parts[side] = (data, scale, scale_ty, physical_origin, physical_ext)
+
+        moduli = oz.moduli if oz else (None,)
+        if oz and prod(moduli) > (1 << 32):
+            raise ValueError("Ozaki CRT reconstruction exceeds 32 bits")
+        tiles = [(raw, base)]
+        for mi in range(1, len(moduli)):
+            craw = f"%{tag}_raw{mi}"
+            allocas.append(f"  {craw} = alloca i8, i64 {size}, align 4")
+            b.emit(ct.init(craw, "%nt"))
+            cbase = f"%{tag}_base{mi}"
+            b.emit(ct.ptr(cbase, craw, -1))
+            tiles.append((craw, cbase))
+
+        def window(offset):
+            remaining = b.value(f"sub nuw i32 {k}, {offset}")
+            tail = b.value(f"icmp ult i32 {remaining}, {step}")
+            width = b.value(f"select i1 {tail}, i32 {remaining}, i32 {step}")
+            if step != block:
+                within = b.value(f"urem i32 {offset}, {block}")
+                until_boundary = b.value(f"sub nuw i32 {block}, {within}")
+                cut = b.value(f"icmp ult i32 {until_boundary}, {width}")
+                width = b.value(f"select i1 {cut}, i32 {until_boundary}, i32 {width}")
+            if k % step == 0 and block % step == 0:
+                width = step
+            bi = b.value(f"udiv i32 {offset}, {block}")
+
+            def preload_side(side):
+                _, scale, sty, _, _ = parts[side]
+                origin, ext, tile, dim = axes[side]
+
+                def preload(i):
+                    row = b.value(f"add nuw i32 {origin}, {i}")
+                    for plane in range(planes):
+                        if oz:
+                            off = b.value(f"add nuw i32 {bi}, {plane * blocks}")
+                            idx = b.value(f"mul nuw i32 {off}, {dim}")
+                            idx = b.value(f"add nuw i32 {idx}, {row}")
+                        else:
+                            idx = b.value(f"mul nuw i32 {row}, {blocks}")
+                            idx = b.value(f"add nuw i32 {idx}, {bi}")
+                            idx = b.value(f"add nuw i32 {idx}, {plane * blocks * dim}")
+                        value = b.load(sty, 1, b.ptr(sty, 1, scale, idx))
+                        if sty == "half":
+                            value = b.value(f"fpext half {value} to float")
+                        pos = b.value(f"add nuw i32 {i}, {plane * tile}")
+                        p = b.ptr("float", 3, scales[side], pos)
+                        b.emit(f"  store float {value}, float addrspace(3)* {p}")
+
+                b.loop(f"{tag}_{side}_sc", "%tid", ext, wg, preload)
+
+            if atom != "bf16":
+                if step < block:
+                    within = b.value(f"urem i32 {offset}, {block}")
+                    boundary = b.value(f"icmp eq i32 {within}, 0")
+                    b.emit(f"  br i1 {boundary}, label %{tag}_sc_load, label %{tag}_sc_ready")
+                    b.label(tag + "_sc_load")
+                preload_side("a")
+                preload_side("w")
+                b.barrier()
+                if step < block:
+                    b.jump(tag + "_sc_ready")
+                    b.label(tag + "_sc_ready")
+
+            for mi, (craw, cbase) in enumerate(tiles):
+                for side, tag_ab in (("a", "A"), ("w", "B")):
+                    data, _, _, row0, extent = parts[side]
+                    pack = ra if side == "a" else rw
+                    dim = axes[side][3]
+                    row64 = b.value(f"zext i32 {row0} to i64")
+                    r = b.value(f"add nuw i64 {row64}, {mi * ((dim + pack - 1) // pack)}")
+                    off = b.value(f"mul nuw i64 {r}, {k}")
+                    offset64 = b.value(f"zext i32 {offset} to i64")
+                    off = b.value(f"add nuw i64 {off}, {offset64}")
+                    ptr = b.value(f"getelementptr inbounds {ty}, {ty} addrspace(1)* {data}, i64 {off}")
+                    if ty != "i8":
+                        ptr = b.value(f"bitcast {ty} addrspace(1)* {ptr} to i8 addrspace(1)*")
+                    b.emit(_emit_tensor_init_2d(tag_ab, ptr, width, extent, 1, k, tc[atom]))
+                if atom == "bf16" and gain is None:
+                    b.emit(
+                        _ct_run(
+                            _NAX_OP_RUN[(atom, atom)], "%acc_desc", "%tA_raw", "%tB_raw", "%acc_base", "%nt"
+                        )
+                    )
+                    return width
+                b.emit(_ct_run(_NAX_OP_RUN[(atom, atom)], desc, "%tA_raw", "%tB_raw", cbase, "%nt"))
+
+            def fold(i):
+                b.emit(ct.coord(raw, i, "%coord_i8", dc["i32"], "%nt"))
+                col = b.value("load i32, i32* %coord_0")
+                row = b.value("load i32, i32* %coord_1")
+                vals = []
+                for mi, (craw, _) in enumerate(tiles):
+                    ptr = f"%{tag}_cp{mi}"
+                    b.emit(ct.ptr(ptr, craw, i))
+                    p = b.value(f"bitcast i8* {ptr} to {result}*")
+                    vals.append(b.value(f"load {result}, {result}* {p}"))
+                dot = vals[0]
+                if oz:
+                    dot = _crt_fraction(b, vals, moduli)
+                digits = _radix_digits(b, dot, rad) if rad else {}
+
+                def sc(side, coord, tile, plane):
+                    idx = b.value(f"add nuw i32 {coord}, {plane * tile}")
+                    return b.load("float", 3, b.ptr("float", 3, scales[side], idx))
+
+                for u in range(ra):
+                    for v in range(rw):
+                        lr = b.value(f"mul nuw i32 {row}, {ra}")
+                        lr = b.value(f"add nuw i32 {lr}, {u}")
+                        lc = b.value(f"mul nuw i32 {col}, {rw}")
+                        lc = b.value(f"add nuw i32 {lc}, {v}")
+                        in_m = b.value(f"icmp ult i32 {lr}, {axes['a'][1]}")
+                        in_n = b.value(f"icmp ult i32 {lc}, {axes['w'][1]}")
+                        ok = b.value(f"and i1 {in_m}, {in_n}")
+                        lbl = f"{tag}_uv{u}_{v}"
+                        b.emit(f"  br i1 {ok}, label %{lbl}, label %{lbl}_end")
+                        b.label(lbl)
+                        val = dot
+                        if atom != "bf16":
+                            if not oz:
+                                val = b.value(f"sitofp i32 {digits.get((u, v), dot)} to float")
+                            for plane in range(planes):
+                                sa, sw = sc("a", lr, bm, plane), sc("w", lc, bn, plane)
+                                pair = b.value(f"fmul float {sa}, {sw}")
+                                if plane and rad:
+                                    first = b.value(f"icmp eq i32 {offset}, 0")
+                                    pair = b.value(f"select i1 {first}, float {pair}, float 0.0")
+                                op = "fadd" if plane else "fmul"
+                                val = b.value(f"{op} float {val}, {pair}")
+                        if gain is not None:
+                            val = b.value(f"fmul float {val}, {gain}")
+                        if atom == "bf16":
+                            ptr = acc_ptr(tag + "_gain", i)
+                            prev = b.value(f"load float, float* {ptr}, align 4")
+                            total = b.value(f"fadd float {prev}, {val}")
+                            b.emit(f"  store float {total}, float* {ptr}, align 4")
+                        else:
+                            pos = b.value(f"mul nuw i32 {lr}, {bn}")
+                            pos = b.value(f"add nuw i32 {pos}, {lc}")
+                            p = b.ptr("float", 3, exchange, pos)
+                            b.emit(f"  store float {val}, float addrspace(3)* {p}")
+                        b.jump(lbl + "_end")
+                        b.label(lbl + "_end")
+
+            def valid_fold(i):
+                valid = f"%{tag}_ok"
+                b.emit(ct.valid(valid, raw, i, "%nt"))
+                b.emit(f"  br i1 {valid}, label %{tag}_valid, label %{tag}_skip")
+                b.label(tag + "_valid")
+                fold(i)
+                b.jump(tag + "_skip")
+                b.label(tag + "_skip")
+
+            b.loop(tag + "_el", 0, f"%{tag}_nel32", 1, lambda i: valid_fold(b.value(f"trunc i32 {i} to i16")))
+            if atom != "bf16":
+                b.barrier()
+
+                def gather(lr, lc, ptr):
+                    pos = b.value(f"mul nuw i32 {lr}, {bn}")
+                    pos = b.value(f"add nuw i32 {pos}, {lc}")
+                    val = b.load("float", 3, b.ptr("float", 3, exchange, pos))
+                    prev = b.value(f"load float, float* {ptr}, align 4")
+                    total = b.value(f"fadd float {prev}, {val}")
+                    b.emit(f"  store float {total}, float* {ptr}, align 4")
+
+                visit_acc(tag + "_gather", gather)
+                b.barrier()
+            return width
+
+        if atom != "bf16" or gain is not None:
+            b.emit(f"  %{tag}_nel32 = zext i16 %{tag}_nel to i32")
+        b.loop(tag + "_k", 0, k, None, window)
+
+    for pi, product in enumerate(ts.products):
+        emit_product(pi, product)
+
+    def publish(lr, lc, acc_el):
+        r = b.value(f"add nuw i32 {lr}, {axes['a'][0]}")
+        c = b.value(f"add nuw i32 {lc}, {axes['w'][0]}")
+        val = b.value(f"load float, float* {acc_el}, align 4")
+        sr, sc, offset = _extract_air_layout_2d(layout_o, def_sr=n)
+        r64 = b.value(f"zext i32 {r} to i64")
+        c64 = b.value(f"zext i32 {c} to i64")
+        row_off = b.value(f"mul i64 {r64}, {sr}")
+        col_off = b.value(f"mul i64 {c64}, {sc}")
+        idx = b.value(f"add i64 {row_off}, {col_off}")
+        idx = b.value(f"add i64 {idx}, {offset}")
+        ptr = b.value(f"getelementptr inbounds bfloat, bfloat addrspace(1)* %Y, i64 {idx}")
+        if accum_out:
+            old = b.load("bfloat", 1, ptr)
+            old = b.value(f"fpext bfloat {old} to float")
+            val = b.value(f"fadd float {val}, {old}")
+        if scale_const is not None:
+            val = b.value(f"fmul float {val}, {_f32_llvm_hex(scale_const)}")
+        b.emit(_emit_nax_epilogue_f32(val, False, epilogue, "final", "%final_value"))
+        y = b.value("fptrunc float %final_value to bfloat")
+        if coherent_out:
+            bits = b.value(f"bitcast bfloat {y} to i16")
+            dest = b.value(f"bitcast bfloat addrspace(1)* {ptr} to i16 addrspace(1)*")
+            op = "system_coherent.volatile" if coherent_out_volatile else "system_coherent"
+            attr = 9 if coherent_out_volatile else 14
+            b.emit(f"  call void @air.store.{op}.i16.p1i16(i16 {bits}, i16 addrspace(1)* {dest}) #{attr}")
+        else:
+            b.emit(f"  store bfloat {y}, bfloat addrspace(1)* {ptr}")
+
+    visit_acc("publish", publish)
+    b.emit("  ret void")
+    args = tuple(("buf_r", ty, key) for key, ty in args.items()) + (
+        ("buf_rw" if accum_out else "buf_w", "bfloat", "Y"),
+        ("tid", "", "tid"),
+        ("group_u2", "", "group"),
+    )
+    ir = "\n".join(
+        [
+            *defs,
+            f"define void @{name}({_format_air_sig(args)}) local_unnamed_addr #0 {{",
+            "entry:",
+            *allocas,
+            *b.lines,
+            "}",
+            "",
+        ]
+    )
+    return builder._register(AirKernelSpec(name, "air_dyn", wg, dyn_args=args), ir)

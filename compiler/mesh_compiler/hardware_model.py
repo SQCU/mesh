@@ -508,6 +508,7 @@ class AirCapability:
     air_version: tuple[int, int, int]; metal_language_version: tuple[int, int, int]; sdk_version: tuple[int, int]
     target_triple: str; datalayout: str; dtype_codes: dict[str, int]; tensor_dtype_codes: dict[str, int]
     features: dict[str, bool]; sme_units: int = 2; ane_cores: int = 16
+    nax_matrix_extents: tuple[int, ...] = (); nax_simdgroups: tuple[int, ...] = ()
     def has_feature(self, name: str) -> bool: return bool(self.features.get(name, False))
 
 def _cmd_out(cmd: list[str], *, timeout: float = 2.0, env: dict[str, str] | None = None) -> str:
@@ -524,7 +525,8 @@ def query_host_wired_headroom_bytes(resident_weight_bytes: int, *, mesh0_arena_b
 def load_capabilities_db(path: Path | None = None) -> dict[str, Any]:
     with open(path or DEFAULT_CAPABILITIES_PATH, "r", encoding="utf-8") as f: return json.load(f)
 
-def _build_air_capability(key: str, rec: dict[str, Any], *, gpu_cores: int | None = None, sme_units: int | None = None, ane_cores: int | None = None) -> AirCapability:
+def _build_air_capability(key: str, rec: dict[str, Any], *, gpu_cores: int | None = None, sme_units: int | None = None, ane_cores: int | None = None, nax_geometry: Mapping[str, Sequence[int]] | None = None) -> AirCapability:
+    geometry = nax_geometry or {}
     abi, av, mv, sv = rec["tensorops_abi"], rec["air_version"], rec["metal_language_version"], rec["sdk_version"]
     return AirCapability(
         key, str(rec["os_product_version"]), str(rec["os_build_version"]), str(rec["apple_silicon_capability"]), str(rec["gpu_arch"]),
@@ -533,6 +535,7 @@ def _build_air_capability(key: str, rec: dict[str, Any], *, gpu_cores: int | Non
         str(rec["target_triple"]), str(rec["datalayout"]), {str(k): int(v) for k, v in abi["dtype_codes"].items()},
         {str(k): int(v) for k, v in abi["tensor_dtype_codes"].items()}, {str(k): bool(v) for k, v in abi["features"].items()},
         int(sme_units) if sme_units is not None else int(rec.get("sme_units", 2)), int(ane_cores) if ane_cores is not None else int(rec.get("ane_cores", 16)),
+        tuple(geometry.get("matrix_extents", ())), tuple(geometry.get("simdgroups", ())),
     )
 
 def air_capability_for_node(node: NodeArch, *, config_path: Path | None = None) -> AirCapability:
@@ -545,7 +548,7 @@ def air_capability_for_node(node: NodeArch, *, config_path: Path | None = None) 
     match = next(((ck, r) for ck, r in caps.items() if (cs := str(r.get("apple_silicon_capability", "")).strip().lower()) in cands or cs.removeprefix("apple_") in cands), None) or next(((ck, r) for ck, r in caps.items() if sil_gen and str(r.get("apple_silicon_capability", "")).strip().lower().removeprefix("apple_").split("_")[0] == sil_gen), None)
     if match is None: raise ValueError(f"No AirCapability entry for Apple Silicon NodeArch sku_id={node.sku_id!r}")
     mk, mr, nc = match[0], match[1], max(1, int(node.total_cus))
-    return _build_air_capability(mk if nc == int(mr.get("gpu_cores", 0)) else f"{mk}@{norm_sku}:{nc}cu", mr, gpu_cores=nc)
+    return _build_air_capability(mk if nc == int(mr.get("gpu_cores", 0)) else f"{mk}@{norm_sku}:{nc}cu", mr, gpu_cores=nc, nax_geometry=db["nax_geometry"])
 
 @lru_cache(maxsize=4)
 def find_air_toolchain(developer_dir: str | None = None) -> AirToolchain | None:

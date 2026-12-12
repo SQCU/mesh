@@ -1478,6 +1478,7 @@ class AirModuleBuilder:
         mr_strata: Optional[Sequence[Tuple[int, int, str, str, int, int, Optional[int], str]]] = None,
         codebook_cfg: Optional[Tuple[int, int]] = None,
         ozaki_cfg: Optional[Tuple[Any, ...]] = None,
+        transducer_spec: Any = None, simd_width: Optional[int] = None,
         mr_unsigned: bool = False,
         out_radix_pack: Tuple[int, int] = (1, 1),
         coherent_out: bool = False,
@@ -1496,6 +1497,13 @@ class AirModuleBuilder:
     ) -> AirKernelSpec:
         """Single parametric NAX GEMM transducer (direct HW MMA, CodecMicroIR TG, MR, codebook-space, & Ozaki CRT)."""
         from .codec_micro_ir import ScaleApplyOp, _micro_needs_i8_blk_scale, compute_apple_nax_sram_layout
+
+        if transducer_spec is not None:
+            from .air_stratum_gemm import emit_stratum_gemm
+            _check_plan_tile("emit_stratum_gemm", plan, BM, BN, nsg, split=1)
+            return emit_stratum_gemm(self, name, transducer_spec, M_exact, N, BM, BN, nsg,
+                                     epilogue_spec, sram_budget_bytes, simd_width, accum_out, scale_const,
+                                     layout_o, coherent_out, coherent_out_volatile, cta_traversal)
 
         sk = max(1, int(split_k))
         is_sk = sk > 1
@@ -1661,23 +1669,9 @@ class AirModuleBuilder:
             fast_fhi = (c_p == 1) and (len(moduli) <= 4)
             gm = (m_stride + BM - 1) // BM
             gn = (int(N) + BN - 1) // BN
-            use_slc_swiz = (not is_sk) and (not pred) and (gm >= 4) and (gn >= 4) and (int(self.cap.gpu_cores) >= 16)
-            if use_slc_swiz:
-                from .tile_morphism_ir import CtaTraversalSpec, solve_cta_swizzle_traversal
-                oz_slc_b = max(4 * 1024 * 1024, int(getattr(self.cap, "slc_bytes", 32 * 1024 * 1024) or (32 * 1024 * 1024)))
-                oz_trav = (
-                    cta_traversal
-                    if isinstance(cta_traversal, CtaTraversalSpec) and cta_traversal.m_tiles == gm and cta_traversal.n_tiles == gn
-                    else solve_cta_swizzle_traversal(
-                        gm, gn, bm=BM, bn=BN, k_dim=max(1, k_eff), l2_bytes=oz_slc_b,
-                        elem_bytes_a=1.0, elem_bytes_b=1.0,
-                        quotient_gm=max(1, int(quotient_gm)), quotient_gn=max(1, int(quotient_gn)),
-                        fission_epochs=max(1, int(fission_epochs)),
-                        fission_m_bounds=tuple((int(a), int(b)) for a, b in fission_m_bounds) if fission_m_bounds else (),
-                        quotient_m_extents=tuple(int(e) for e in quotient_m_extents) if quotient_m_extents else (),
-                        quotient_n_extents=tuple(int(e) for e in quotient_n_extents) if quotient_n_extents else (),
-                    )
-                )
+            from .tile_morphism_ir import CtaTraversalSpec
+            if not is_sk and isinstance(cta_traversal, CtaTraversalSpec) and (cta_traversal.m_tiles, cta_traversal.n_tiles) == (gm, gn):
+                oz_trav = cta_traversal
                 swiz_ir = (
                     f"  %gx0 = extractelement <2 x i32> %group, i64 0\n  %gy0 = extractelement <2 x i32> %group, i64 1\n"
                     f"  %sw_l0 = mul nuw i32 %gy0, {gm}\n  %sw_lin = add nuw i32 %sw_l0, %gx0\n"
@@ -1721,6 +1715,14 @@ class AirModuleBuilder:
             yacc_allocas = "".join(f"  {yn} = alloca i8, i64 %csz, align 4\n" for yn in yacc_names) if n_blk > 1 else ""
             yacc_inits = "".join(f"{ct_lo.init(yn, '%nt')}\n" for yn in yacc_names) if n_blk > 1 else ""
 
+            def _hi_ptr(tag: str, index: str, channel: int) -> str:
+                if fast_fhi:
+                    return f"  %{tag} = getelementptr inbounds float, float* %crt_hi, i16 {index}\n"
+                return (f"{ct_lo.ptr('%' + tag + '_raw', fhi_names[channel], index)}\n"
+                        f"  %{tag} = bitcast i8* %{tag}_raw to float*\n")
+
+            if fast_fhi:
+                fhi_inits = f"  %crt_hi = bitcast i8* {fhi_names[0]} to float*\n"
             def _emit_zero_crt(lbl_pfx: str, pred_lbl: str, done_lbl: str) -> str:
                 if fast_fhi:
                     return f"  br label %{done_lbl}\n"
@@ -1780,11 +1782,15 @@ class AirModuleBuilder:
                             f"  %{fpfx}_anz = icmp ne i32 %{fpfx}_ara, 0\n  %{fpfx}_amr = sub nuw i32 {mi}, %{fpfx}_ara\n  %{fpfx}_afl = and i1 %{fpfx}_ng, %{fpfx}_anz\n  %{fpfx}_ps = select i1 %{fpfx}_afl, i32 %{fpfx}_amr, i32 %{fpfx}_ara\n"
                         )
                     if fast_fhi:
-                        acc_fhi = (
-                            f"{ct_lo.ptr(f'%{fpfx}_hp', fhi_names[0], f'%{fpfx}_i')}\n  %{fpfx}_hf = bitcast i8* %{fpfx}_hp to float*\n  store float %{fpfx}_trm, float* %{fpfx}_hf, align 4\n"
-                            if m_idx == 0 else
-                            f"{ct_lo.ptr(f'%{fpfx}_hp', fhi_names[0], f'%{fpfx}_i')}\n  %{fpfx}_hf = bitcast i8* %{fpfx}_hp to float*\n  %{fpfx}_hi = load float, float* %{fpfx}_hf, align 4\n  %{fpfx}_s = fadd float %{fpfx}_hi, %{fpfx}_trm\n  store float %{fpfx}_s, float* %{fpfx}_hf, align 4\n"
-                        )
+                        hi = f"%{fpfx}_trm"
+                        acc_fhi = _hi_ptr(fpfx + "_hf", f"%{fpfx}_i", 0)
+                        if m_idx:
+                            hi = f"%{fpfx}_s"
+                            acc_fhi += (
+                                f"  %{fpfx}_hi = load float, float* %{fpfx}_hf, align 4\n"
+                                f"  {hi} = fadd float %{fpfx}_hi, %{fpfx}_trm\n"
+                            )
+                        acc_fhi += f"  store float {hi}, float* %{fpfx}_hf, align 4\n"
                         fold_body = (
                             f"{ct_lo.ptr(f'%{fpfx}_cp', '%c_raw', f'%{fpfx}_i')}\n  %{fpfx}_ci = bitcast i8* %{fpfx}_cp to i32*\n  %{fpfx}_cv = load i32, i32* %{fpfx}_ci, align 4\n"
                             f"{bar_r}  %{fpfx}_mu = mul nuw i32 %{fpfx}_ps, {imi}\n  %{fpfx}_muf = uitofp i32 %{fpfx}_mu to float\n"
@@ -1883,7 +1889,7 @@ class AirModuleBuilder:
                         if (eff_unsigned and t == 0) else f"  %byf{t} = fadd fast float %by0_{t}, 0.000000e+00\n"
                     )
                     bf_ch_ir.append(
-                        f"{ct_lo.ptr(f'%bfhp{t}', fhi_names[t], '%bfi')}\n  %bfhf{t} = bitcast i8* %bfhp{t} to float*\n  %bfhi{t} = load float, float* %bfhf{t}, align 4\n"
+                        f"{_hi_ptr(f'bfhf{t}', '%bfi', t)}  %bfhi{t} = load float, float* %bfhf{t}, align 4\n"
                         f"{efr_b}  %by0_{t} = fmul fast float %bffr{t}, %bsc0\n{bias_b}"
                         f"{ct_lo.ptr(f'%bfyp{t}', yacc_names[t], '%bfi')}\n  %bfyf{t} = bitcast i8* %bfyp{t} to float*\n  %bfyo{t} = load float, float* %bfyf{t}, align 4\n"
                         f"  %bfya{t} = fadd fast float %bfyo{t}, %byf{t}\n  %bfyn{t} = select i1 %b_is0, float %byf{t}, float %bfya{t}\n"
@@ -1978,7 +1984,7 @@ class AirModuleBuilder:
                         f"  %yp_{t} = getelementptr inbounds bfloat, bfloat addrspace(1)* %Y, i64 %yi_{t}\n  store bfloat %ybf_{t}, bfloat addrspace(1)* %yp_{t}, align 2\n"
                     )
                     epi_ch.append(
-                        f"{ct_lo.ptr(f'%ehp{t}', fhi_names[t], '%ei')}\n  %ehf{t} = bitcast i8* %ehp{t} to float*\n  %ehi{t} = load float, float* %ehf{t}, align 4\n"
+                        f"{_hi_ptr(f'ehf{t}', '%ei', t)}  %ehi{t} = load float, float* %ehf{t}, align 4\n"
                         f"{efr_ir}  %yv_c{t} = fmul fast float %efr{t}, %sc0\n{b_ir}{ep_ir_t}"
                         f"  %ybf_{t} = fptrunc float %yv_{t} to bfloat\n{idx_st}{oz_st_ir}"
                     )

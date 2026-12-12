@@ -1,0 +1,504 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Activation stream ABI and AIR encoder for per-stratum NAX contractions."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+
+from .abi_schema import ATOM_SPECS, AtomId
+from .air_emitter import AirKernelSpec
+from .codec_algebra import INT8_SCALE_LAYOUTS
+from .codec_micro_ir import CodecTransducerSpec, TransducerStratum
+from .tile_air_lowering import (
+    TensorAtom,
+    _AirFuncEmitter,
+    _emit_row_quant_or_fwht_tail,
+    _emit_wg_max_f32,
+    _emit_wg_sum_f32,
+    _f32_llvm_hex,
+)
+
+StreamLayout = tuple[str, str, tuple[int, ...]]
+StreamLayouts = tuple[StreamLayout, ...]
+SourceArgs = tuple[tuple[str, str, str], ...]
+Expression = Callable[[_AirFuncEmitter, str, str], str]
+
+_INT8_QMAX = int(ATOM_SPECS[AtomId.INT8_SYM].quant_max_level)
+
+
+def permutation_streams(spec: CodecTransducerSpec) -> StreamLayouts:
+    streams = {p.stream: len(p.indices) for st in spec.strata for p in st.permutations}
+    return tuple((name, "i32", (length,)) for name, length in streams.items())
+
+
+def _streams(st: TransducerStratum, rows: int) -> StreamLayouts:
+    prefix = "a_" + st.stream_prefix.removeprefix("w_")
+    k = st.k_len
+    if st.stratum_kind == "bf16":
+        return ((prefix + "data", "bfloat", (rows, k)),)
+    if oz := st.ozaki_spec:
+        channels = oz.active_phase_channels
+        width = (k + channels - 1) // channels
+        blocks = width // st.scale_block_k
+        planes = 3 if oz.unsigned_intra_block and channels == 1 else 1
+        return (
+            (prefix + "data", "i8", (len(oz.moduli) * channels, rows, width)),
+            (prefix + "rscale", "float", (planes, blocks, rows)),
+        )
+    pack = st.radix_spec.row_pack if st.radix_spec else 1
+    block = st.scale_block_k
+    dtype = (
+        "half"
+        if st.scale_fmt and INT8_SCALE_LAYOUTS[st.scale_fmt][1] == "f16"
+        else "float"
+    )
+    affine = (
+        st.radix_spec and st.radix_spec.unsigned_intra_block and st.residual_of is None
+    )
+    shape = (
+        (rows, (k + block - 1) // block)
+        if block
+        else ((2, rows) if affine else (rows,))
+    )
+    return (
+        (prefix + "data", "i8", ((rows + pack - 1) // pack, k)),
+        (prefix + ("scale" if block else "rscale"), dtype, shape),
+    )
+
+
+def _coarse_streams(
+    spec: CodecTransducerSpec, st: TransducerStratum, rows: int
+) -> StreamLayouts:
+    if st.residual_of is None:
+        return ()
+    base = spec.strata[st.residual_of]
+    prefix = "a_" + base.stream_prefix.removeprefix("w_") + "coarse_"
+    data, scale = _streams(st, rows)
+    return (
+        (prefix + "data", "i8", data[2]),
+        (prefix + ("scale" if st.scale_block_k else "rscale"), "float", scale[2]),
+    )
+
+
+def activation_streams(spec: CodecTransducerSpec, rows: int) -> StreamLayouts:
+    return tuple(
+        stream
+        for st in spec.strata
+        for stream in (*_streams(st, rows), *_coarse_streams(spec, st, rows))
+    )
+
+
+def _encoding_stages(spec: CodecTransducerSpec):
+    # The residual encoder owns the base output as well as both packed cross terms.
+    fused_bases = {st.residual_of for st in spec.strata if st.residual_of is not None}
+    return (st for index, st in enumerate(spec.strata) if index not in fused_bases)
+
+
+def activation_encode_work(
+    spec: CodecTransducerSpec, rows: int
+) -> tuple[int, int, int]:
+    """Count logical source gathers, permutation loads and scalar arithmetic in the encoding passes.
+
+    Arithmetic counts one reciprocal/divide, round, clamp or conversion per scalar
+    instruction. Row reductions count their binary combines. Subexpressions shared
+    by the numerator and denominator of a least-squares update are counted once.
+    """
+    reads = perm_reads = ops = 0
+    for st in _encoding_stages(spec):
+        k = st.k_len
+        pack = st.radix_spec.row_pack if st.radix_spec else 1
+        physical_rows = (rows + pack - 1) // pack * pack
+        elements = physical_rows * k
+        bk = st.scale_block_k or k
+        blocks = physical_rows * ((k + bk - 1) // bk)
+        quant = 3  # divide, round-to-nearest-even, clamp
+        digit_pack = (
+            3  # convert to integer, multiply by radix power, add to packed byte
+        )
+        if st.stratum_kind == "bf16":
+            nreads, work = elements, elements
+        elif oz := st.ozaki_spec:
+            cp = oz.active_phase_channels
+            width = (k + cp - 1) // cp
+            blocks = rows * (width // bk)
+            nreads = 2 * elements
+            centered = int(oz.unsigned_intra_block and cp == 1)
+            # Abs/max or extrema and sum; scale; quantization; centered modular reduction.
+            reduction = (3 if centered else 2) * elements
+            scale = (8 if centered else 3) * blocks
+            to_int = (3 + centered) * elements
+            residue_count = rows * width * cp * len(oz.moduli)
+            barrett = 9  # bias, mul_hi, multiply, subtract, two compares/subtracts/selects minus shared subtract
+            ntt = (2 * cp - 1) if cp > 1 else 0
+            work = reduction + scale + to_int + residue_count * (barrett + ntt)
+        elif st.residual_of is not None or st.radix_spec is None:
+            nreads = 2 * elements
+            base = spec.strata[st.residual_of] if st.residual_of is not None else st
+            half = bool(
+                base.scale_fmt and INT8_SCALE_LAYOUTS[base.scale_fmt][1] == "f16"
+            )
+            work = elements * 2 + blocks * (
+                1 + 2 * half
+            )  # abs, max and represented scale
+            if st.residual_of is None:
+                work += elements * (quant + 1)
+            else:
+                # Quantize/reconstruct base once, subtract it, then quantize both cross-term operands.
+                work += blocks * 3 + elements * (quant + 3 + 2 * (quant + digit_pack))
+        else:
+            rs = st.radix_spec
+            ternary = rs.q_a_max == 1
+            updates = 1 if ternary else 2
+            affine = int(rs.unsigned_intra_block)
+            nreads = elements * (2 + updates + affine)
+            work = elements * (2 + affine) + blocks * (2 if ternary else 4)
+            # Each fit computes q, x*q, q*q and reduces the two sums.
+            work += updates * (elements * (quant + 4) + blocks * 3)
+            work += elements * (quant + digit_pack)
+        reads += nreads
+        perm_reads += nreads * len(st.permutations)
+        ops += work
+    return reads, perm_reads, ops
+
+
+def activation_source_index(em, row, col, layout):
+    row_stride, col_stride, offset = layout
+    idx = em.linear_offset_i64([(row, row_stride), (col, col_stride)])
+    return em.i64_add_const(idx, offset) if offset else idx
+
+
+def emit_activation_seam(
+    name: str,
+    spec: CodecTransducerSpec,
+    rows: int,
+    *,
+    simd_width: int,
+    eval_col: Expression | None = None,
+    source_args: SourceArgs = (("buf_r", "bfloat", "X"),),
+    source_layout: tuple[int, int, int] | None = None,
+) -> tuple[AirKernelSpec, str]:
+    """One SIMD group per row. A producer may supply a scalar expression over source buffers."""
+    em = _AirFuncEmitter(name, strict_ieee=True)
+    ret = em.extract_group_and_guard(2, (("row_idx", rows), ("batch_idx", 1)))
+    zero, one = _f32_llvm_hex(0), _f32_llvm_hex(1)
+    lane0 = em.i32_cmp("eq", "%lane", 0)
+    if eval_col is None:
+        _, src_ty, src_name = source_args[0]
+
+        def eval_col(builder, row, col):
+            idx = activation_source_index(
+                builder, row, col, source_layout or (spec.k_dim, 1, 0)
+            )
+            ptr = builder.op(
+                "src",
+                f"getelementptr {src_ty}, {src_ty} addrspace(1)* %{src_name}, i64 {idx}",
+            )
+            value = builder.op("value", f"load {src_ty}, {src_ty} addrspace(1)* {ptr}")
+            return (
+                value
+                if src_ty == "float"
+                else builder.op("x", f"fpext {src_ty} {value} to float")
+            )
+
+    def store(name, ty, idx, value):
+        ptr = em.op("dst", f"getelementptr {ty}, {ty} addrspace(1)* %{name}, i64 {idx}")
+        em.emit(f"  store {ty} {value}, {ty} addrspace(1)* {ptr}")
+
+    def quant(x, scale, limit):
+        divisor = em.f32_sel(em.f32_cmp("oeq", scale, zero), one, scale)
+        rounded = em.air_f32("fast_rint", em.f32_div(x, divisor))
+        return em.air_fclamp(rounded, _f32_llvm_hex(-limit), _f32_llvm_hex(limit))
+
+    def reduce(length, terms):
+        # terms are (SIMD operation, initial value, local element expression)
+        def accumulate(i, accs):
+            return tuple(
+                (em.f32_add if op == "sum" else em.air_fmax)(a, value(i))
+                for a, (op, _, value) in zip(accs, terms)
+            )
+
+        vals = em.emit_for_loop(
+            "%lane",
+            length,
+            simd_width,
+            accumulate,
+            carried=tuple(
+                (f"r{i}", "float", init) for i, (_, init, _) in enumerate(terms)
+            ),
+        )
+        return tuple(
+            (_emit_wg_sum_f32 if op == "sum" else _emit_wg_max_f32)(em, v, 1, "", "red")
+            for v, (op, _, _) in zip(vals, terms)
+        )
+
+    def encode_stratum(st: TransducerStratum):
+        streams = _streams(st, rows)
+        data, _, _ = streams[0]
+        k = st.k_len
+
+        def read(row, local):
+            col = em.i32_add(local, st.k_start) if st.k_start else local
+            for p in reversed(st.permutations):
+                pi = em.i32_sub(col, p.k_start) if p.k_start else col
+                ptr = em.op(
+                    "perm_ptr",
+                    f"getelementptr i32, i32 addrspace(1)* %{p.stream}, i32 {pi}",
+                )
+                pi = em.op("perm", f"load i32, i32 addrspace(1)* {ptr}")
+                col = em.i32_add(pi, p.k_start) if p.k_start else pi
+            return eval_col(em, row, col)
+
+        if st.stratum_kind == "bf16":
+
+            def write_bf(i, _):
+                v = em.op("bf", f"fptrunc float {read('%row_idx', i)} to bfloat")
+                store(
+                    data, "bfloat", em.linear_offset_i64([("%row_idx", k), (i, 1)]), v
+                )
+
+            em.emit_for_loop("%lane", k, simd_width, write_bf)
+            return
+
+        scale_name, scale_ty, _ = streams[1]
+        if oz := st.ozaki_spec:
+            channels = oz.active_phase_channels
+            padded = ((k + channels - 1) // channels) * channels
+            done = em.lbl("ozaki_done")
+
+            def oz_read(i, tag):
+                if padded == k:
+                    return read("%row_idx", i)
+                return em.emit_if_val(
+                    em.i32_cmp("ult", i, k), lambda: read("%row_idx", i), zero
+                )
+
+            _emit_row_quant_or_fwht_tail(
+                em,
+                cols=padded,
+                nsg=1,
+                rbase=em.linear_offset_i64([("%row_idx", padded)]),
+                out_buf="%" + data,
+                scale_buf="%" + scale_name,
+                scale_idx=em.zext32("%row_idx"),
+                sbase=None,
+                out_atom=TensorAtom.INT8_SYM,
+                do_fwht=False,
+                do_qi8=True,
+                scale_mode="per_row",
+                q_a_max=_INT8_QMAX,
+                outlier_split_k=0,
+                rad_hoist_mask=None,
+                use_tg_cache=False,
+                eval_col=oz_read,
+                eval_pair_vec=None,
+                ret_blk=done,
+                tg_pfx=data,
+                ozaki_cfg=(
+                    oz.moduli,
+                    channels,
+                    oz.mantissa_bits,
+                    rows,
+                    oz.unsigned_intra_block,
+                    oz.block_size,
+                    oz.phase_bits,
+                ),
+            )
+            em.label(done)
+            return
+
+        rs = st.radix_spec
+        pack, base, limit = (
+            (rs.row_pack, rs.base_a, rs.q_a_max) if rs else (1, 1, _INT8_QMAX)
+        )
+        block = st.scale_block_k or k
+        blocks = (k + block - 1) // block
+        packed_rows = (rows + pack - 1) // pack
+
+        base_st = spec.strata[st.residual_of] if st.residual_of is not None else st
+        if st.residual_of is not None:
+            base_data, base_scale_stream = _streams(base_st, rows)
+            coarse_data, coarse_scale_stream = _coarse_streams(spec, st, rows)
+
+        def write_group():
+            def encode_block(b, _):
+                start = em.i32_mul(b, block)
+                remaining = em.i32_sub(str(k), start)
+                length = em.i32_sel(
+                    em.i32_cmp("ult", remaining, block), remaining, block
+                )
+                length_f = em.op("length", f"uitofp i32 {length} to float")
+                digits = []
+                base_fields = []
+
+                def prepare_digit(digit):
+                    row = em.i32_add(em.i32_mul("%row_idx", pack), digit)
+                    valid = em.i32_cmp("ult", row, rows)
+                    safe_row = em.i32_sel(valid, row, 0)
+                    x = lambda i, r=safe_row: read(r, em.i32_add(start, i))
+                    row_sum = zero
+                    if st.residual_of is not None or rs is None:
+                        (maximum,) = reduce(
+                            length,
+                            (("max", zero, lambda i: em.air_f32("fast_fabs", x(i))),),
+                        )
+                        scale = em.f32_div(maximum, _f32_llvm_hex(_INT8_QMAX))
+                        if (
+                            base_st.scale_fmt
+                            and INT8_SCALE_LAYOUTS[base_st.scale_fmt][1] == "f16"
+                        ):
+                            half = em.op("halfscale", f"fptrunc float {scale} to half")
+                            scale = em.op("scale", f"fpext half {half} to float")
+                        if st.residual_of is not None:
+                            base_scale = scale
+                            coarse_scale = em.f32_div(
+                                em.f32_mul(scale, _f32_llvm_hex(_INT8_QMAX)),
+                                _f32_llvm_hex(limit),
+                            )
+                            base_fields.append((base_scale, coarse_scale, row))
+                            scale = em.f32_div(scale, _f32_llvm_hex(2 * limit + 1))
+                        threshold = scale
+                    else:
+                        if rs.unsigned_intra_block:
+                            (row_sum,) = reduce(length, (("sum", zero, x),))
+                        floor = _f32_llvm_hex(1e-7)
+                        if limit == 1:
+                            (norm,) = reduce(
+                                length,
+                                (
+                                    (
+                                        "sum",
+                                        zero,
+                                        lambda i: em.air_f32("fast_fabs", x(i)),
+                                    ),
+                                ),
+                            )
+                            scale = em.air_fmax(em.f32_div(norm, length_f), floor)
+                        else:
+                            (norm,) = reduce(
+                                length,
+                                (("sum", zero, lambda i: em.f32_mul(x(i), x(i))),),
+                            )
+                            rms = em.air_f32("fast_sqrt", em.f32_div(norm, length_f))
+                            scale = em.air_fmax(
+                                em.f32_mul(rms, _f32_llvm_hex(2.5 / limit)), floor
+                            )
+
+                        def fit_scale(threshold):
+                            q = lambda i: quant(x(i), threshold, limit)
+                            num, den = reduce(
+                                length,
+                                (
+                                    ("sum", zero, lambda i: em.f32_mul(x(i), q(i))),
+                                    ("sum", zero, lambda i: em.f32_mul(q(i), q(i))),
+                                ),
+                            )
+                            return em.air_fmax(
+                                em.f32_div(num, em.air_fmax(den, one)), floor
+                            )
+
+                        for _ in range(1 if limit == 1 else 2):
+                            threshold = scale
+                            scale = fit_scale(threshold)
+                        if limit != 1:
+                            threshold = scale
+                    scale_idx = em.linear_offset_i64([(row, blocks), (b, 1)])
+
+                    def write_scale():
+                        v = (
+                            em.op("h", f"fptrunc float {scale} to half")
+                            if scale_ty == "half"
+                            else scale
+                        )
+                        store(scale_name, scale_ty, scale_idx, v)
+                        if rs and rs.unsigned_intra_block and st.residual_of is None:
+                            store(
+                                scale_name,
+                                "float",
+                                em.i64_add_const(scale_idx, rows),
+                                row_sum,
+                            )
+                        if st.residual_of is not None:
+                            stored_base = (
+                                half if base_scale_stream[1] == "half" else base_scale
+                            )
+                            store(
+                                base_scale_stream[0],
+                                base_scale_stream[1],
+                                scale_idx,
+                                stored_base,
+                            )
+                            store(
+                                coarse_scale_stream[0], "float", scale_idx, coarse_scale
+                            )
+
+                    em.emit_if(em.i1_and(valid, lane0), write_scale)
+                    digits.append((x, threshold, valid, base**digit))
+
+                for digit in range(pack):
+                    prepare_digit(digit)
+
+                def fold_digit(acc, value, threshold, valid, multiplier):
+                    q = em.op(
+                        "q", f"fptosi float {quant(value, threshold, limit)} to i32"
+                    )
+                    term = em.i32_mul(em.i32_sel(valid, q, 0), multiplier, flags="")
+                    return em.i32_add(acc, term, flags="")
+
+                def write(i, _):
+                    packed, coarse_packed = "0", "0"
+                    for digit, (load_x, threshold, valid, multiplier) in enumerate(
+                        digits
+                    ):
+                        value = load_x(i)
+                        if base_fields:
+                            base_scale, coarse_scale, row = base_fields[digit]
+                            q_base = quant(value, base_scale, _INT8_QMAX)
+                            base_value = em.f32_mul(base_scale, q_base)
+                            base_idx = em.linear_offset_i64(
+                                [(row, k), (start, 1), (i, 1)]
+                            )
+                            em.emit_if(
+                                valid,
+                                lambda idx=base_idx, q=q_base: store(
+                                    base_data[0],
+                                    "i8",
+                                    idx,
+                                    em.op("base_q", f"fptosi float {q} to i8"),
+                                ),
+                            )
+                            value = em.f32_sub(value, base_value)
+                            coarse_packed = fold_digit(
+                                coarse_packed,
+                                base_value,
+                                coarse_scale,
+                                valid,
+                                multiplier,
+                            )
+                        packed = fold_digit(packed, value, threshold, valid, multiplier)
+                    idx = em.linear_offset_i64([("%row_idx", k), (start, 1), (i, 1)])
+                    store(data, "i8", idx, em.op("packed", f"trunc i32 {packed} to i8"))
+                    if base_fields:
+                        store(
+                            coarse_data[0],
+                            "i8",
+                            idx,
+                            em.op("coarse", f"trunc i32 {coarse_packed} to i8"),
+                        )
+
+                em.emit_for_loop("%lane", length, simd_width, write)
+
+            em.emit_for_loop(0, blocks, 1, encode_block)
+
+        em.emit_if(em.i32_cmp("ult", "%row_idx", packed_rows), write_group)
+
+    for st in _encoding_stages(spec):
+        encode_stratum(st)
+    em.br(ret)
+    args = (
+        *source_args,
+        *(("buf_r", ty, n) for n, ty, _ in permutation_streams(spec)),
+        *(("buf_w", ty, n) for n, ty, _ in activation_streams(spec, rows)),
+        ("lane", "", "lane"),
+        ("group_u2", "", "group"),
+    )
+    return em.finish_kernel(args, ret, max_wg=simd_width)

@@ -24,7 +24,7 @@ from .abi_schema import (
 from .algebra import (
     RED_SUM_F32, REGISTRY as ALGEBRA_REGISTRY, ContractOp, FrameCastOp, IndexMapOp,
     PointwiseOp, RowFoldOp, ScalarBinary, ScalarVar, ScanOp, Stream2COp, TileOp, TransferOp,
-    tile_op_is_rematerializable, tile_op_label,
+    scalar_expr_op_counts, tile_op_is_rematerializable, tile_op_label,
 )
 from .basis_gauge_types import (
     FWHT64_BASIS_TYPE, IDENTITY_BASIS_TYPE, UNIT_GAUGE_TYPE, AlgebraicFrame, BasisGaugeTypeError,
@@ -226,6 +226,7 @@ class PhysicalStreamSpec:
     granularity: str = "elem"
     q_max: int = 127
     extent_k: int = 0
+    storage_dtype: str = ""
 
     def __post_init__(self) -> None:
         q = int(self.q_max)
@@ -422,10 +423,12 @@ class PhysicalEdgeRepr:
 
     @property
     def exec_codomain(self) -> str:
-        return self.index_dtype if self.index_dtype else _TENSOR_ATOM_INFO[self.data_stream.atom][0]
+        return self.index_dtype or self.data_stream.storage_dtype or _TENSOR_ATOM_INFO[self.data_stream.atom][0]
 
     @property
     def bytes_per_elem(self) -> float:
+        if self.data_stream.storage_dtype == "f16": return 2.0
+        if self.data_stream.storage_dtype == "i8": return 1.0
         if self.index_dtype == "i64": return 8.0
         if self.index_dtype in ("i32", "u32"): return 4.0
         if self.radix_pack[0] > 1: return 1.0 / float(self.radix_pack[0])
@@ -477,6 +480,8 @@ class PhysicalEdgeRepr:
 STD_F32_STATE = PhysicalEdgeRepr.from_codec(ATOM_FP32)
 STD_I32_STATE = PhysicalEdgeRepr.from_codec(ATOM_FP32, index_dtype="i32")
 STD_BF16_STATE = PhysicalEdgeRepr.from_codec(ATOM_WIRE_BF16)
+_NAX_F16_STATE = PhysicalEdgeRepr.from_codec(ATOM_WIRE_BF16, streams=(PhysicalStreamSpec("data", TensorAtom.BF16, storage_dtype="f16"),))
+_NAX_I8_STATE = PhysicalEdgeRepr.from_codec(ATOM_INT8, streams=(PhysicalStreamSpec("data", TensorAtom.INT8_SYM, storage_dtype="i8"),))
 HAD64_BF16_STATE = PhysicalEdgeRepr.from_codec(OrthoWrap(RAD_FWHT64_BASIS, ATOM_WIRE_BF16))
 STD_I6_STATE = PhysicalEdgeRepr.from_codec(ATOM_INT6, row_scaled=True, q_max=31)
 HAD64_I6_STATE = PhysicalEdgeRepr.from_codec(OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT6), row_scaled=True, q_max=31)
@@ -559,6 +564,31 @@ class GraphLoweringPlan:
 
 def _eff_dram_bytes_per_us(node: NodeArch) -> float:
     return max(1e-6, float(node.total_dram_bw_gbs) * float(node.mem_bw_efficiency) * 1e3)
+
+
+def _nax_activation_seam_us(
+    ts: CodecTransducerSpec, rows: int, source: PhysicalEdgeRepr, node: NodeArch, *,
+    producer: TileMonoidProgram | None = None, producer_input_bytes: float = 0.0,
+) -> float:
+    from .nax_activation import activation_encode_work, activation_streams
+
+    reads, index_reads, scalar_ops = activation_encode_work(ts, rows)
+    input_bytes = source.bytes_per_elem
+    sfu_ops = 0.0
+    if producer is not None:
+        repeated_alu, repeated_sfu = scalar_expr_op_counts(producer.op.expr)
+        scalar_ops += reads * (repeated_alu + (2 if source.is_bf16 else 0))
+        sfu_ops = reads * repeated_sfu
+        input_bytes = producer_input_bytes
+    source_bytes = reads * input_bytes + index_reads * 4
+    packed_bytes = sum(math.prod(shape) * {"i8": 1, "half": 2, "bfloat": 2, "float": 4}[dtype]
+                       for _, dtype, shape in activation_streams(ts, rows))
+    compute_us = scalar_ops / (node.alu_f32_tflops * 1e6)
+    if sfu_ops:
+        sfu_tops = sum(d.cus_per_die * d.cu.sfu_ops_per_cycle * d.clock_ghz * 1e-3 for d in node.dies)
+        compute_us += sfu_ops / (sfu_tops * 1e6)
+    return float(node.launch_alpha_us) + max((source_bytes + packed_bytes) / _eff_dram_bytes_per_us(node),
+                                            compute_us)
 
 
 def _supports_stream_ext(op: TileOp) -> bool:
@@ -1112,7 +1142,7 @@ def _infer_node_spec(idx: int, ir_node: IRNode, values: Mapping[str, IRValue], *
                 if d_k > 0 and hid >= d_k and hid % d_k == 0: batch, d_v = max(batch, hid // d_k), d_k
                 else: d_k = d_v = hid
             kv_len, n_dim, k_dim = kv_len or m_dim or 512, d_v, kv_len or m_dim or 512
-        elif isinstance(op, ContractOp) and not op.trans_b:
+        elif isinstance(op, ContractOp) and (op.trans_a or not op.trans_b):
             if len(ir_node.u) >= 3 and min(int(ir_node.u[0]), int(ir_node.u[1]), int(ir_node.u[2])) > 0: m_dim, n_dim, k_dim = int(ir_node.u[0]), int(ir_node.u[1]), int(ir_node.u[2])
             elif op.trans_a:
                 if len(osh) >= 2: m_dim, n_dim = m_dim or int(osh[-2]), n_dim or int(osh[-1])
@@ -1389,7 +1419,7 @@ def _build_tile_program_for_node(spec: _NodeSpec, in_state: PhysicalEdgeRepr, ou
     ad = spec.ir_node.attrs if spec.ir_node is not None else {}
     if isinstance(op, ContractOp):
         a_dom, o_dom = MixedTensorDomain.uniform(spec.k, ia, basis="fwht64" if in_state.is_fwht64 else "id"), MixedTensorDomain.uniform(spec.n, oa, basis="fwht64" if out_state.is_fwht64 else "id")
-        ta, tb = (op.trans_a, op.trans_b) if not op.trans_b else ((bool(spec.attached_contract.trans_a), bool(spec.attached_contract.trans_b)) if spec.attached_contract is not None else (False, True))
+        ta, tb = (op.trans_a, op.trans_b) if spec.attached_contract is None or not op.trans_b else (bool(spec.attached_contract.trans_a), bool(spec.attached_contract.trans_b))
         a_sh = ((spec.batch, spec.k, spec.m) if ta else (spec.batch, spec.m, spec.k)) if spec.batch > 1 else ((spec.k, spec.m) if ta else (spec.m, spec.k))
         b_sh = ((spec.batch, spec.n, spec.k) if tb else (spec.batch, spec.k, spec.n)) if spec.batch > 1 else ((spec.n, spec.k) if tb else (spec.k, spec.n))
         w_row = (int(in_state.basis.walsh_row) & 63) if isinstance(in_state.basis, Fwht64Basis) else (int(spec.layer_idx) & 63)
@@ -1523,9 +1553,11 @@ def _linear_port_codomain(spec: _NodeSpec, in_state: PhysicalEdgeRepr, node: Nod
     if not isinstance(spec.op, ContractOp) or spec.w_is_zero:
         return None
     cd = in_state.exec_codomain
-    if cd == "bf16" and isinstance(spec.eff_weight_codec, CodecExpr):
+    if cd in ("bf16", "f32") and isinstance(spec.eff_weight_codec, CodecExpr):
         tspec = lower_codec_to_transducer(spec.eff_weight_codec, spec.k, node, skip_fwht=(spec.w_is_had or _is_had_act_act_ta(spec.op, spec.eff_weight_codec)))
-        if any(
+        if tspec.requires_per_stratum_nax and node.supports_isa(LoweringISA.APPLE_NAX):
+            return None
+        if cd == "bf16" and any(
             (ms := node.primary_cu.mma_for(hw_op)) is not None and ms.supports_online_input_quant
             for c in tspec.legal_codomains
             if (hw_op := _CODOMAIN_TO_HW_OPERAND.get(c)) is not None
@@ -1729,7 +1761,12 @@ def _evaluate_node_choices(
     )
     bpair: BilinearPairSpec | None = None
     if isinstance(op, ContractOp) and w_ce is not None and not spec.w_is_zero:
-        bpair = evaluate_bilinear_pair(in_state.codec, w_ce, node_arch=node, m=spec.m, n=spec.n, k=spec.k)
+        act_codec = in_state.codec
+        if plan.exec_mode == "per_stratum_nax":
+            ts = lower_codec_to_transducer(w_ce, spec.k, node, skip_fwht=bool(dict(solved_prog.metadata).get("skip_fwht", False)))
+            delta_us += _nax_activation_seam_us(ts, spec.m, in_state, node)
+            act_codec = w_ce
+        bpair = evaluate_bilinear_pair(act_codec, w_ce, node_arch=node, m=spec.m, n=spec.n, k=spec.k)
     ant_tie_us = (
         -0.0001
         if (isinstance(op, ContractOp) and spec.w_is_had and int(spec.layer_idx) > 0 and isinstance(in_state.basis, Fwht64Basis) and (int(in_state.basis.walsh_row) & 63) == (int(spec.layer_idx) & 63))
@@ -1775,6 +1812,10 @@ def _node_legal_input_states(spec: _NodeSpec, cand_tuple: tuple[PhysicalEdgeRepr
         oz_w_spec: OzakiCrtCode | None = None
         if isinstance(eff_wc_l, CodecExpr):
             tspec = lower_codec_to_transducer(eff_wc_l, spec.k, node, skip_fwht=spec.w_is_had)
+            if tspec.requires_per_stratum_nax and node.supports_isa(LoweringISA.APPLE_NAX):
+                dense = [s for s in legal if (s.is_bf16 or s.is_f32) and not (s.has_row_scale or s.has_blk64_scale) and (s.is_fwht64 if spec.w_is_had else s.is_identity_basis)]
+                if dense:
+                    return [pinned_in] if pinned_in in dense else dense
             oz_w_spec = tspec.ozaki_spec if isinstance(tspec.ozaki_spec, OzakiCrtCode) else None
             legal_cds = {cd for cd in tspec.legal_codomains if cd in _CODOMAIN_TO_HW_OPERAND and node.supports_mma(_CODOMAIN_TO_HW_OPERAND[cd])}
             if spec.in_is_f32 or spec.w_is_f32:
@@ -2320,14 +2361,20 @@ def solve_graph_lowering_plan(
                     continue
                 raise
             w_rmse = 0.0
+            activation_codec = None
+            if budget_active_u and isinstance(wc_cand, CodecExpr) and node.supports_isa(LoweringISA.APPLE_NAX):
+                ts = lower_codec_to_transducer(wc_cand, sp.k, node, skip_fwht=sp_w.w_is_had)
+                if ts.requires_per_stratum_nax:
+                    activation_codec = wc_cand
             if budget_active_u and isinstance(wc_cand, CodecExpr) and _is_lossy_codec_expr(wc_cand):
                 wm_u = evaluate_operator_moments(wc_cand, channel_energies=ch_e_u, tensor_moments=tm_w_u)
                 w_rmse = 0.0 if float(wm_u.snr_db) >= 140.0 else max(0.0, 10.0 ** (-float(wm_u.snr_db) / 20.0))
             for s_in in in_sts:
                 if budget_active_u:
                     a_rmse = 0.0
-                    if _is_lossy_codec_expr(s_in.codec):
-                        am_u = evaluate_operator_moments(s_in.codec, channel_energies=ch_e_u, tensor_moments=tm_a_u)
+                    act_codec = activation_codec if activation_codec is not None else s_in.codec
+                    if _is_lossy_codec_expr(act_codec):
+                        am_u = evaluate_operator_moments(act_codec, channel_energies=ch_e_u, tensor_moments=tm_a_u)
                         a_rmse = 0.0 if float(am_u.snr_db) >= 140.0 else max(0.0, 10.0 ** (-float(am_u.snr_db) / 20.0))
                     if (a_rmse + w_rmse) > max_rmse_u + 1e-12:
                         continue
@@ -2498,6 +2545,7 @@ def _align_up_256(nb: int) -> int:
 def _compute_edge_nbytes(num_elems: int, state: PhysicalEdgeRepr) -> int:
     n = max(0, int(num_elems))
     if n == 0 or state.is_zero or state.bytes_per_elem <= 0.0: return 0
+    if state.data_stream.storage_dtype: return int(n * state.bytes_per_elem)
     if state.index_dtype == "i64": return n * 8
     if state.index_dtype in ("i32", "u32"): return n * 4
     if state.is_radix_packed: return _align_up_256(n)
@@ -4671,9 +4719,19 @@ def _aggregate_error_certificate(
         h_tr = max(1e-6, float(h_map.get(name, getattr(rep, "hessian_trace", 1.0) if rep is not None else 1.0)))
         kl_cal = calibrate_kl_from_mse(mse, temperature=temperature, hessian_trace=h_tr, depth_L=1)
         cert = cert.compose(ErrorCertificate(kl_divergence=kl_cal, rel_rmse_bound=0.0 if snr_db >= 140.0 else max(0.0, 10.0 ** (-snr_db / 20.0)), witness_tier=WitnessTier.RATE_DISTORTION, min_acc_bits=32, sources=(f"{name}:{lbl}",), walsh_rows=w_rows))
+    activation_images = {
+        edge
+        for op in final_ops if "nax_activation_transducer" in dict(op.attrs)
+        for edge in op.out_edges
+    }
     for ename, edge in final_edges.items():
-        if not edge.state.is_index and not edge.state.is_zero: _add_codec(ename, edge.state.codec)
+        if ename not in activation_images and not edge.state.is_index and not edge.state.is_zero:
+            _add_codec(ename, edge.state.codec)
     for op in final_ops:
+        if op.plan is not None and op.plan.exec_mode == "per_stratum_nax" and op.bilinear_pair is not None:
+            image = next((edge for _, edge in (dict(op.attrs).get("act_sideband_edges") or ()) if edge in activation_images), None)
+            if image is not None:
+                _add_codec(image, op.bilinear_pair.a_expr)
         if op.tile_program is not None:
             if isinstance(wc := op.tile_program.weight_codec, CodecExpr): _add_codec(next((e for e in op.in_edges[1:] if e in final_edges and final_edges[e].is_weight), f"{op.op_id}:weight"), wc)
             if isinstance(kvc := op.tile_program.kv_codec, CodecExpr): _add_codec(f"{op.op_id}:kv", kvc)
@@ -4916,6 +4974,82 @@ def compile_to_solved_tile_graph(
         _reg_edge(ce, pk_sh, pk_el, tgt_st, cid, sus)
         return ce
 
+    activation_seams: dict[tuple[str, CodecTransducerSpec, int, tuple[int, int, int]], tuple[tuple[str, str], ...]] = {}
+    activation_uses: dict[str, int] = {}
+    for nd in mg.nodes:
+        for ie in nd.inputs:
+            if ie is not None:
+                activation_uses[ie] = activation_uses.get(ie, 0) + 1
+    retained_edges = set(input_names or ()) | set(output_names or ()) | set(eff_pinned or ())
+    retained_edges.update(e for pair in state_pairs for e in pair)
+    retained_edges.update(e for port in persistent_ports for e in (port.in_edge, port.out_edge))
+
+    def _emit_nax_activation_seam(
+        inp: str, weight: str, ts: CodecTransducerSpec, rows: int, layout: tuple[int, int, int],
+    ) -> tuple[tuple[str, str], ...]:
+        from .nax_activation import activation_streams, permutation_streams
+
+        nonlocal seam_ctr
+        weight_arg = weight if permutation_streams(ts) else None
+        key = (inp, ts, rows, layout)
+        if key in activation_seams:
+            return activation_seams[key]
+
+        source = estate[inp]
+        dtype = "float" if source.is_f32 else "bfloat"
+        cid = f"nax_activation_{seam_ctr}"
+        seam_ctr += 1
+        prog = lift_repr_convert_to_tile_ir(rows, ts.k_dim, src_basis=_basis_str(source), dst_basis=_basis_str(source),
+                                           src_codomain=source.exec_codomain, dst_codomain=source.exec_codomain, name=cid)
+        est_us = _nax_activation_seam_us(ts, rows, source, node)
+        src_edges = (inp,)
+        metadata = [("nax_activation_transducer", ts), ("nax_activation_source_dtype", dtype),
+                    ("nax_activation_source_layout", layout)]
+        if weight_arg is not None:
+            metadata.append(("permutation_weight_edge", weight_arg))
+        if activation_uses.get(inp) == 1 and inp not in retained_edges:
+            for idx, prior in enumerate(final_ops):
+                producer = prior.tile_program
+                if prior.out_edges != (inp,) or producer is None or not isinstance(producer.op, PointwiseOp):
+                    continue
+                if (prior.orig_ir_node is None or prior.orig_ir_node.effects.mutates
+                    or prior.orig_ir_node.effects.collective is not None
+                    or prior.orig_ir_node.effects.fence_scope != "NONE"
+                    or prior.fused_epilogue_ops or not source.is_identity_basis
+                    or layout != (ts.k_dim, 1, 0)
+                    or not prior.in_state.is_identity_basis or not (prior.in_state.is_bf16 or prior.in_state.is_f32)
+                    or prior.in_state.has_row_scale or prior.in_state.has_blk64_scale
+                    or any(q.orig_ir_node is not None and q.orig_ir_node.effects.mutates for q in final_ops[idx + 1:])
+                    or producer.op.broadcast_mod or int(producer.batch) * int(producer.m) * int(producer.n) != rows * ts.k_dim
+                    or len(prior.in_edges) != len(producer.op.input_vars)
+                    or any(eelems[e] != rows * ts.k_dim or not (estate[e].is_bf16 or estate[e].is_f32) for e in prior.in_edges)):
+                    break
+                fused_us = _nax_activation_seam_us(ts, rows, source, node, producer=producer,
+                                                   producer_input_bytes=sum(estate[e].bytes_per_elem for e in prior.in_edges))
+                if fused_us < est_us + prior.est_us:
+                    est_us = fused_us
+                    src_edges = prior.in_edges
+                    metadata.append(("nax_activation_producer", producer))
+                    metadata.append(("nax_activation_input_dtypes", tuple("float" if estate[e].is_f32 else "bfloat" for e in src_edges)))
+                    final_ops.pop(idx)
+                break
+        prog = dc_replace(prog, metadata=tuple(prog.metadata) + tuple(metadata))
+        solved, plan = _solve_program_and_plan(prog, node)
+        streams = []
+        for arg, air_type, shape in activation_streams(ts, rows):
+            edge = f"{cid}__{arg}"
+            state = {"bfloat": STD_BF16_STATE, "half": _NAX_F16_STATE, "float": STD_F32_STATE,
+                     "i8": _NAX_I8_STATE}[air_type]
+            _reg_edge(edge, tuple(shape), math.prod(shape), state, cid, est_us)
+            streams.append((arg, edge))
+        bindings = tuple(streams)
+        args = (*src_edges, weight_arg) if weight_arg is not None else src_edges
+        final_ops.append(SolvedTileOp(cid, "repr_convert", solved, args, tuple(edge for _, edge in bindings),
+                                     source, source, plan.lowering_isa, plan, (), True, source, source,
+                                     est_us, None, tuple(metadata)))
+        activation_seams[key] = bindings
+        return bindings
+
     req_in_set = set(input_names or ())
     for u in topo:
         sp, nd, ch = specs[u], mg.nodes[u], dp_plan.choices[specs[u].node_id]
@@ -5004,7 +5138,22 @@ def compile_to_solved_tile_graph(
             w_row = (int(op_in_state.basis.walsh_row) & 63) if isinstance(op_in_state.basis, Fwht64Basis) else (int(sp.layer_idx) & 63)
             ant_b_op = op_in_state.basis.to_ortho_basis()[0] if (isinstance(op_in_state.basis, Fwht64Basis) and op_in_state.basis.rad_sign_mask is not None) else antithetic_fwht64_basis(w_row)
             op_attrs_d.setdefault("walsh_row", w_row); op_attrs_d.setdefault("antithetic_basis", ant_b_op)
-            if rewired_in:
+            if op_plan is not None and op_plan.exec_mode == "per_stratum_nax":
+                activation_spec = lower_codec_to_transducer(active_wc, int(tp_obj.k), node,
+                                                 skip_fwht=bool(dict(tp_obj.metadata).get("skip_fwht", False)))
+                from .air_emitter import _extract_air_layout_2d
+
+                a_edge, weight_edge = rewired_in[:2]
+                activation_layout = _extract_air_layout_2d(tp_obj.inputs[0].layout,
+                    def_sr=1 if sp.op.trans_a else tp_obj.k, def_sc=tp_obj.m if sp.op.trans_a else 1)
+                op_attrs_d["act_sideband_edges"] = _emit_nax_activation_seam(
+                    a_edge, weight_edge, activation_spec, int(tp_obj.m), activation_layout)
+                op_est_us -= _nax_activation_seam_us(activation_spec, int(tp_obj.m), estate[a_edge], node)
+                activation_edges = tuple(edge for _, edge in op_attrs_d["act_sideband_edges"])
+                if a_edge in prod_ir and not any(a_edge in prev.out_edges for prev in final_ops):
+                    rewired_in[0], *activation_edges = activation_edges
+                rewired_in.extend(activation_edges)
+            elif rewired_in:
                 a_edge = rewired_in[0]
                 if op_in_state.has_row_scale or op_in_state.has_blk64_scale:
                     if (se_nm := _primary_scale_edge(a_edge, op_in_state)) is not None: op_attrs_d["act_scale_edge"] = se_nm
@@ -5469,10 +5618,12 @@ def compile_to_solved_tile_graph(
         op_ad = dict(op.attrs)
         is_split_s2 = int(op_ad.get("split_stage", 0) or 0) == 2
         s2_partials = set(dict(op_ad.get("split_partial_edge_map") or ()).values()) if is_split_s2 else set()
+        activation_inputs = (set(dict(op_ad.get("act_sideband_edges") or ()).values())
+                             if op.plan is not None and op.plan.exec_mode == "per_stratum_nax" else set())
         for ei, enm in enumerate(op.in_edges):
             if enm not in final_edges: raise RuntimeError(f"Op {op.op_id!r} references unknown input edge {enm!r}")
             ed = final_edges[enm]
-            if ed.is_weight or _skip_edge_state_check(op_t, ei, len(op.in_edges), ed.state): continue
+            if ed.is_weight or enm in activation_inputs or _skip_edge_state_check(op_t, ei, len(op.in_edges), ed.state): continue
             if is_split_s2 and enm not in s2_partials: continue
             exp_in_st = _had_bf16_state_from_codec(op.tile_program.weight_codec) if (ei == 1 and op.tile_program is not None and _is_had_act_act_ta(op_t, op.tile_program.weight_codec)) else op.in_state
             if ed.state != exp_in_st: raise RuntimeError(f"Representation mismatch at {op.op_id!r} ({op.op_kind}): {enm!r} {ed.state.pretty()} != {exp_in_st.pretty()}")

@@ -930,7 +930,7 @@ def _bpe_of(expr: CodecExpr, bulk: bool, width: int | None = None, rows: int | N
             cp = expr.residual.col_pack
             data = 8.0 * (math.ceil(rows / cp) / rows if rows else 1.0 / cp)
             gain = 32.0 / (rows * k) if expr.mmse_gauge and rows and k else 0.0
-            return bits + data + scale + gain
+            return bits + 2 * (data + scale) + gain
         b0 = _bpe_of(expr.base, bulk)
         if bulk: return b0
         br = _bpe_of(expr.residual, False)
@@ -2302,7 +2302,7 @@ def is_forbidden_dense_int8_codec(expr: CodecExpr) -> bool:
     """True iff ``expr`` is an uncomposed uniform dense INT8 materialization (native FP8/FP4/INT4/BF16 are legal)."""
     core = unwrap_codec_transforms(expr).core
     if isinstance(core, CodecAtom):
-        return core.kind is AtomKind.INT8
+        return core.kind is AtomKind.INT8 and core.scale_fmt is None
     if isinstance(core, BlockSplitSum):
         active = [s for s in core.strata if int(s.width) > 0]
         if not active:

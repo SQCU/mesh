@@ -2412,6 +2412,29 @@ def _lower_rms_norm_bwd_kernel(prog: TileMonoidProgram, kernel_name: str, plan: 
     return em.finish_kernel(tuple(args), ret_blk, max_wg=max_wg)
 
 
+def emit_pointwise_nax_activation(
+    name: str, transducer: Any, rows: int, producer: TileMonoidProgram, source_dtype: str,
+    input_dtypes: Sequence[str], *, simd_width: int, source_layout: tuple[int, int, int] | None = None,
+) -> tuple[AirKernelSpec, str]:
+    from .nax_activation import activation_source_index, emit_activation_seam
+
+    op = producer.op
+    names = tuple("X" if i == 0 else f"X{i}" for i in range(len(input_dtypes)))
+    atoms = tuple(TensorAtom.FP32 if dtype == "float" else TensorAtom.BF16 for dtype in input_dtypes)
+
+    def eval_col(em, row, col):
+        idx = activation_source_index(em, row, col, source_layout or (transducer.k_dim, 1, 0))
+        values = [em.load_elem_f32(f"%{arg}", idx, atom, "src") for arg, atom in zip(names, atoms)]
+        value = em.scalar_expr(op.expr, dict(zip(op.input_vars, values)), "producer")
+        if source_dtype == "bfloat":
+            stored = em.op("bf", f"fptrunc float {value} to bfloat")
+            value = em.op("f32", f"fpext bfloat {stored} to float")
+        return value
+
+    return emit_activation_seam(name, transducer, rows, simd_width=simd_width, eval_col=eval_col,
+                                source_args=tuple(("buf_r", dtype, arg) for dtype, arg in zip(input_dtypes, names)))
+
+
 def _lower_pointwise_kernel(prog: TileMonoidProgram, kernel_name: str, plan: CanonicalEpiloguePlan, *, tile_plan: ParetoTilePlan | None = None) -> tuple[AirKernelSpec, str]:
     if not isinstance(pw_op := prog.op, PointwiseOp):
         raise TypeError(f"Expected PointwiseOp for AIR pointwise kernel, got {type(prog.op).__name__}")

@@ -193,8 +193,6 @@ def _emit_apple_nax_contract(prog: TileMonoidProgram, plan: ParetoTilePlan, node
         sfx = f"{sfx}_coh{'' if coh_out_vol else 'nv'}"
     cb_s, cb_g = int(getattr(plan, "codebook_space_s", 0)), int(getattr(plan, "codebook_group_dim", 1))
     tspec = lower_codec_to_transducer(eff_wc, int(prog.k), node, skip_fwht=skip_fwht)
-    if tspec.requires_per_stratum_nax:
-        raise ValueError(f"APPLE_NAX({prog.name!r}): {eff_wc.label()} requires per-stratum NAX emission")
     meta_d = dict(prog.metadata)
     trav_kw: dict[str, Any] = {}
     if meta_d.get("cta_traversal") is not None:
@@ -211,7 +209,16 @@ def _emit_apple_nax_contract(prog: TileMonoidProgram, plan: ParetoTilePlan, node
         trav_kw["quotient_m_extents"] = tuple(int(e) for e in meta_d["quotient_m_extents"])
     if meta_d.get("quotient_n_extents"):
         trav_kw["quotient_n_extents"] = tuple(int(e) for e in meta_d["quotient_n_extents"])
-    if (not is_sparse_moe) and str(plan.exec_mode) == "codebook_space" and cb_s > 0:
+    if tspec.requires_per_stratum_nax:
+        spec = mb.emit_nax_composed_gemm(
+            f"air_nax_strata_{prog.name}_{bm}x{bn}_sg{nsg}{sk_sfx}{sfx}",
+            K=int(prog.k), N=int(prog.n), BM=bm, BN=bn, M_exact=int(prog.m),
+            nsg=nsg, simd_width=node.primary_cu.warp_size, transducer_spec=tspec, plan=plan, epilogue_spec=ep_spec,
+            sram_budget_bytes=sram_b, coherent_out=coh_out, coherent_out_volatile=coh_out_vol,
+            split_k=splits, **lay_kw, **trav_kw,
+        )
+        extra_md = (("dyn_args", tuple(spec.dyn_args)),) + extra_md
+    elif (not is_sparse_moe) and str(plan.exec_mode) == "codebook_space" and cb_s > 0:
         if splits > 1:
             raise ValueError(f"APPLE_NAX codebook_space does not support split_factor={splits}")
         spec = mb.emit_nax_composed_gemm(f"air_nax_cb{cb_s}g{cb_g}_{prog.name}_{bm}x{bn}_sg{nsg}{f'_sm{smb}' if smb > 0 else ''}{sfx}", K=int(prog.k), N=int(prog.n), BM=bm, BN=bn, nsg=nsg, M_exact=int(prog.m), skip_mask_block=smb, epilogue_spec=ep_spec, plan=plan, sram_budget_bytes=sram_b, codebook_cfg=(cb_s, cb_g), coherent_out=coh_out, coherent_out_volatile=coh_out_vol, **trav_kw)
@@ -418,6 +425,32 @@ def _emit_apple_simt(prog: TileMonoidProgram, plan: ParetoTilePlan, node: NodeAr
     from .tile_monoid_ir import reject_dense_int8_materialization
     reject_dense_int8_materialization(prog)
     cap, skip_fwht = _require_air_cap(node), bool(dict(prog.metadata).get("skip_fwht", False))
+    metadata = dict(prog.metadata)
+    if (transducer := metadata.get("nax_activation_transducer")) is not None:
+        from .air_emitter import AirModuleBuilder, compile_air_metallib
+        from .nax_activation import emit_activation_seam
+        builder = AirModuleBuilder(cap)
+        name = f"air_tm_seam_strata_{prog.name}"
+        source_dtype = metadata["nax_activation_source_dtype"]
+        if (producer := metadata.get("nax_activation_producer")) is not None:
+            from .tile_air_lowering import emit_pointwise_nax_activation
+            seam, ir = emit_pointwise_nax_activation(
+                name, transducer, prog.m, producer, source_dtype, metadata["nax_activation_input_dtypes"],
+                simd_width=node.primary_cu.warp_size, source_layout=metadata.get("nax_activation_source_layout"),
+            )
+        else:
+            seam, ir = emit_activation_seam(
+                name, transducer, prog.m, simd_width=node.primary_cu.warp_size,
+                source_args=(("buf_r", source_dtype, "X"),),
+                source_layout=metadata.get("nax_activation_source_layout"),
+            )
+        seam = builder._register(seam, ir)
+        launch = KernelLaunchContract(
+            seam.name, (seam.max_wg_size, 1, 1), 0,
+            launch_grid=(prog.m, 1, 1), arg_schema=seam.dyn_args,
+        )
+        return _air_artifact(LoweringISA.APPLE_SIMT, prog, plan, node,
+                             compile_air_metallib(builder.build_ir(), cap), specs=(seam,), contracts=(launch,))
     if isinstance(prog.op, ScanOp) and not prog.op.is_single_step and not prog.op.is_matrix_scan and int(plan.split_factor) > 1:
         mlib, reps = compile_chunked_c2_affine_scan_air_metallib(prog, splits=max(2, int(plan.split_factor)), cap=cap, plan=plan, node=node)
     elif int(plan.split_factor) > 1 and not prog.is_elementwise_map:

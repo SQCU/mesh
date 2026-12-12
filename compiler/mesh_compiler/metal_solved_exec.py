@@ -905,8 +905,10 @@ class _DispatchContext:
             elif ak == "buf_r" and w_edge_b is not None and (wk := next((k for k in (w_lookup[anm] if anm in w_lookup else ((anm[2:],) if anm.startswith("w_") else ())) if k in w_smap), None)) is not None:
                 soff, slen = w_smap[wk]
                 b, in_c = _BufBinding(w_edge_b.buf, w_edge_b.offset + soff, max(16, slen)), max(in_c, 2)
-            elif ak == "buf_r" and anm.startswith("w_") and anm.endswith("perm_indices"):
-                raise ValueError(f"Op {op.op_id!r} is missing packed K permutation stream {anm!r}")
+            elif ak == "buf_r" and anm.startswith("w_") and (
+                anm.endswith("perm_indices") or (op.plan is not None and op.plan.exec_mode == "per_stratum_nax")
+            ):
+                raise ValueError(f"Op {op.op_id!r} is missing packed weight stream {anm!r}")
             elif ak == "buf_r" and (sb_m := dict(op_ad.get("act_sideband_edges") or ())) and (sb_e := next((sb_m[k] for k in (anm, anm.removeprefix("act_"), anm.removeprefix("A_"), anm.removeprefix("a_")) if k in sb_m), None)) is not None:
                 b = self.edge_binding(sb_e)
             elif ak == "buf_r":

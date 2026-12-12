@@ -603,8 +603,9 @@ def resolve_op_io_edges(op: Any) -> tuple[tuple[str, ...], tuple[str, ...]]:
 def resolve_weight_stream_map(op: Any, packed_weights: Any) -> tuple[str | None, dict[str, tuple[int, int]]]:
     in_e, _ = resolve_op_io_edges(op)
     if packed_weights is None or len(in_e) < 2: return None, {}
-    pw = getattr(packed_weights, "entries", {}).get(in_e[1])
-    return (in_e[1], {str(nm): (int(off), int(sz)) for nm, off, sz in pw.stream_offsets}) if (pw is not None and getattr(pw, "stream_offsets", None)) else (in_e[1], {})
+    weight = dict(getattr(op, "attrs", ()) or ()).get("permutation_weight_edge", in_e[1])
+    pw = getattr(packed_weights, "entries", {}).get(weight)
+    return weight, {str(nm): (int(off), int(sz)) for nm, off, sz in (getattr(pw, "stream_offsets", ()) or ())}
 
 def resolve_indirect_grid_binding(op: Any, prog: Any = None) -> tuple[IndirectGridSpec | None, bool]:
     attrs, eff_prog = getattr(op, "attrs", None), (prog if prog is not None else getattr(op, "tile_program", None))

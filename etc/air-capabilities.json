@@ -6,6 +6,10 @@
     "prefer_air_in_all_contexts": true,
     "env_override": "MESH_LOWERING_BACKEND"
   },
+  "nax_geometry": {
+    "matrix_extents": [16, 32, 64, 128],
+    "simdgroups": [1, 2, 4]
+  },
   "capabilities": {
     "27.0:26A425:apple_m5_ultra": {
       "os_product_version": "27.0",

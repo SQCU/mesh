@@ -245,6 +245,10 @@ def is_megakernel_eligible(
     if not live_ops or not (node.supports_isa("apple_nax") and node.supports_isa("apple_simt")):
         return False
     for op in live_ops:
+        prog = op.tile_program
+        if prog is not None and ("nax_activation_transducer" in dict(prog.metadata)
+                                 or getattr(op.plan, "exec_mode", "") == "per_stratum_nax"):
+            return False
         if not _op_is_megakernel_lowerable(op, edges):
             return False
     return True

@@ -37,7 +37,7 @@ from .fabric_flow_ir import (
 )
 from .hardware_model import (
     ComputeUnitArch, HwOperand, InterDieSyncContract, M5_MAX_NODE, M5_ULTRA_NODE, MmaUnitSpec,
-    NODE_REGISTRY, NodeArch, RTX_5090_NODE, get_node_arch, isa_engine_id, solve_inter_die_overlap,
+    NODE_REGISTRY, NodeArch, RTX_5090_NODE, air_capability_for_node, get_node_arch, isa_engine_id, solve_inter_die_overlap,
 )
 
 # 1. Core Types: Uniformity, LayoutMorphism, Tile Algebra, TensorType, Monoid
@@ -1062,7 +1062,7 @@ def pass_elaborate_uniformity_and_lifetimes(prog: TileMonoidProgram, node: NodeA
 
 _CODOMAIN_TO_HW_OPERAND = {"fp4": HwOperand.FP4, "fp8": HwOperand.FP8, "i8": HwOperand.I8, "bf16": HwOperand.BF16, "f32": HwOperand.F32}
 
-from .codec_algebra import RadixSpec as MixedRadixSpec
+from .codec_algebra import RadixSpec as MixedRadixSpec, effective_bpe
 from .codec_micro_ir import (
     CodecTransducerSpec, describe_transducer_footprint, lift_domain_to_codec_expr, lower_codec_to_transducer,
 )
@@ -1287,7 +1287,8 @@ def _evaluate_candidate_plan(
     exec_cd = str(exec_codomain_override).strip().lower() if exec_codomain_override else (
         (transducer.legal_codomains[0] if transducer.legal_codomains else "bf16") if transducer is not None else _resolve_default_exec_codomain(prog, node, sops, exec_mode, has_c)
     )
-    is_mma_exec = exec_mode in ("mma", "ozaki_crt")
+    per_stratum = exec_mode == "per_stratum_nax"
+    is_mma_exec = exec_mode in ("mma", "ozaki_crt", "per_stratum_nax")
     ref: MmaUnitSpec | None = None
     if is_mma_exec and has_c and not is_offload:
         chw_ref = _CODOMAIN_TO_HW_OPERAND.get(exec_cd, HwOperand.BF16)
@@ -1332,6 +1333,11 @@ def _evaluate_candidate_plan(
         est_regs = abi_frame_regs + (2 * carrier_regs if has_row_red else 2) + (6 if nf else 0)
         swz_row = 64
     elif is_offload: sram_b, est_regs, swz_row = 0, 0, 64
+    elif per_stratum:
+        planes = max((_nax_scale_planes(st) for st in transducer.strata), default=0)
+        sram_b = 4 * (bm * bn + planes * (bm + bn)) if planes else 0
+        est_regs = abi_frame_regs + carrier_regs + 2 * math.ceil(bm * bn / threads) + transducer.peak_live_vregs
+        swz_row = bm * 4
     else:
         if transducer is None:
             return None
@@ -1455,7 +1461,58 @@ def _evaluate_candidate_plan(
             eff_preload = max(0, min(stages, n_kt) - 1)
             stall_cyc_kt = max(0.0, dram_lat_cyc - float(eff_preload) * kt_mma_cyc) / max(1.0, active_tgs_eff)
             t_sync_us = (float(n_kt * oz_sync_passes) * (ctas_per_cu * bar_cyc_kt / max(1.0, active_tgs_eff) + cu_waves * stall_cyc_kt)) / (max(0.5, float(cu.clock_ghz)) * 1e3)
-        if is_offload:
+        if per_stratum:
+            from .air_stratum_gemm import reconstruction_op_counts, stratum_radix_window
+            from .nax_activation import activation_streams
+
+            aw = sum(math.prod(shape) * {"i8": 1, "half": 2, "bfloat": 2, "float": 4}[dtype]
+                     for _, dtype, shape in activation_streams(transducer, prog.m))
+            bw = effective_bpe(transducer.codec, k_dim=prog.k, rows=prog.n) * prog.n * prog.k / 8.0
+            bb_eff, ab_eff = bw / (prog.n * prog.k), aw / (prog.m * prog.k)
+            ew, ea = l2p(bw, aw)
+            ab_tot = prog.batch * (aw * ea + bw * ew)
+            l2_tot = prog.batch * (aw * tn_c + bw * tm_c)
+            t_mma, int_ops, float_ops, scale_bytes, barriers = 0.0, 0, 0, 0, 0
+            for product in transducer.products:
+                ast, wst = (transducer.strata[i] for i in (product.a_stratum, product.w_stratum))
+                rad = ast.radix_spec or wst.radix_spec
+                oz = ast.ozaki_spec
+                rp, cp = (rad.row_pack, rad.col_pack) if rad else (1, 1)
+                operand = HwOperand.BF16 if ast.stratum_kind == "bf16" else HwOperand.I8
+                mm = cu.mma_for(operand)
+                width = ast.k_len
+                block = ast.scale_block_k or wst.scale_block_k or width
+                step = stratum_radix_window(rad) if rad else block
+                full_blocks, tail_block = divmod(width, block)
+                full_windows, last_window = divmod(block, step)
+                tail_windows, tail_window = divmod(tail_block, step)
+                large_windows = full_blocks * full_windows + tail_windows
+                windows = large_windows + full_blocks * bool(last_window) + bool(tail_window)
+                physical_k = mm.tile_k * (large_windows * math.ceil(step / mm.tile_k)
+                                          + full_blocks * math.ceil(last_window / mm.tile_k)
+                                          + math.ceil(tail_window / mm.tile_k))
+                moduli = len(oz.moduli) if oz else 1
+                work = 2 * prog.batch * (m_eff // rp) * (n_eff // cp) * physical_k * moduli
+                issue_cyc = 2 * mm.tile_m * mm.tile_n * mm.tile_k / mm.ops_per_cycle
+                req_warps = max(cu.warp_schedulers, (cu.mma_latency_cycles + cu.sram_latency_cycles) / issue_cyc)
+                tile_issues = (bm // rp // mm.tile_m) * (bn // cp // mm.tile_n)
+                mma_occ = min(1.0, active_tgs_eff * min(num_subgroups, tile_issues) / req_warps)
+                t_mma += work / (node.mma_tflops(operand) * mma_occ * wave_eff * 1e6)
+                cells = prog.batch * m_eff * n_eff * windows
+                float_ops += cells * (0 if operand is HwOperand.BF16 else 3)
+                n_int, n_float = reconstruction_op_counts(rad, oz.moduli if oz else ())
+                physical_cells = cells // (rp * cp)
+                int_ops += physical_cells * n_int
+                float_ops += physical_cells * n_float
+                if operand is not HwOperand.BF16:
+                    scale_planes = 1 if product.a_stratum != product.w_stratum else max(_nax_scale_planes(ast), _nax_scale_planes(wst))
+                    scale_blocks = full_blocks + bool(tail_block)
+                    barriers += scale_blocks + 2 * windows
+                    scale_bytes += total_tgs * scale_blocks * (bm * _nax_scale_bytes(ast) + bn * _nax_scale_bytes(wst)) * scale_planes
+            l2_tot += scale_bytes
+            t_sync_us = cu_waves * barriers * cu.barrier_latency_cycles / (cu.clock_ghz * 1e3)
+            t_comp = t_mma + int_ops / (node.alu_int_tops * occ_eff * wave_eff * 1e6) + float_ops / (alu_tf * occ_eff * wave_eff * 1e6) + t_sync_us
+        elif is_offload:
             if transducer is None:
                 return None
             is_iq = (exec_cd == "i8") or transducer.direct_hw_i4 or transducer.direct_hw_i8
@@ -1642,6 +1699,22 @@ def _isa_offload_ok(prog: TileMonoidProgram, tspec: CodecTransducerSpec | None, 
     )
 
 
+def _nax_scale_planes(st: Any) -> int:
+    if st.stratum_kind == "bf16":
+        return 0
+    if st.ozaki_spec and st.ozaki_spec.unsigned_intra_block:
+        return 3
+    if st.radix_spec and st.radix_spec.unsigned_intra_block:
+        return 2
+    return 1
+
+
+def _nax_scale_bytes(st: Any) -> int:
+    from .codec_algebra import INT8_SCALE_LAYOUTS
+
+    return 2 if st.scale_fmt and INT8_SCALE_LAYOUTS[st.scale_fmt][1] == "f16" else 4
+
+
 def _gen_apple_nax_cands(prog: TileMonoidProgram, node: NodeArch, tspec: CodecTransducerSpec | None, exec_codomain: str | None, add: _AddPlanFn) -> None:
     if prog.is_two_contract_stream:
         _, dv, _, mma_2c_ok = _isa_2c_context(prog, node)
@@ -1660,12 +1733,40 @@ def _gen_apple_nax_cands(prog: TileMonoidProgram, node: NodeArch, tspec: CodecTr
         return
     cu = node.primary_cu
     max_sg_hw = max(1, cu.max_threads_per_tg // max(1, cu.warp_size))
+    if tspec.requires_per_stratum_nax:
+        if prog.batch != 1 or prog.indirect_domain is not None or not isinstance(prog.op, ContractOp):
+            return
+        if not all(st.stratum_kind in ("bf16", "direct_i8", "mr", "ozaki") and
+                   (not st.ozaki_spec or st.ozaki_spec.active_phase_channels == 1) for st in tspec.strata):
+            return
+        cap = air_capability_for_node(node)
+        cd = "i8" if any(st.stratum_kind != "bf16" for st in tspec.strata) else "bf16"
+        if cd not in cand_cds:
+            return
+        radices = tuple(st.radix_spec for st in tspec.strata if st.radix_spec is not None)
+        a_packs = {1, *(rad.row_pack for rad in radices)}
+        w_packs = {1, *(rad.col_pack for rad in radices)}
+        dims = cap.nax_matrix_extents
+        bms = tuple(m for m in dims if all(m % pack == 0 and m // pack in dims for pack in a_packs))
+        bns = tuple(n for n in dims if all(n % pack == 0 and n // pack in dims for pack in w_packs))
+        bk = cu.mma_for(_CODOMAIN_TO_HW_OPERAND[cd]).tile_k
+        for bm in bms:
+            for bn in bns:
+                for nsg in cap.nax_simdgroups:
+                    if nsg <= max_sg_hw:
+                        add(bm, bn, bk, 1, nsg, False, 1, "per_stratum_nax", LoweringISA.APPLE_NAX, cd=cd)
+        return
     is_sp_moe = prog.indirect_domain is not None and str(prog.indirect_domain.mode) == "grouped_moe"
     ref_mma = cu.mma_for(HwOperand.BF16) or cu.mma_units[0]
     min_tile = max(16, ref_mma.tile_m, ref_mma.tile_n)
     max_bm = min(128, max(min_tile, 1 << (max(1, int(prog.m)) - 1).bit_length()))
     max_bn = min(128, max(min_tile, 1 << (max(1, int(prog.n)) - 1).bit_length()))
     bm_grid, bn_grid, sg_grid = _pow2_range(min_tile, max_bm), _pow2_range(min_tile, max_bn), _pow2_range(1, min(4, max_sg_hw))
+    if tspec.ozaki_spec is not None:
+        cap = air_capability_for_node(node)
+        bm_grid = tuple(m for m in cap.nax_matrix_extents if m <= max_bm)
+        bn_grid = tuple(n for n in cap.nax_matrix_extents if n <= max_bn)
+        sg_grid = tuple(sg for sg in cap.nax_simdgroups if sg <= max_sg_hw)
     if (not is_sp_moe) and tspec.codebook_space_s > 0 and tspec.codebook_space_s < prog.n and (exec_codomain is None or exec_codomain in ("bf16", "codebook_space")):
         for bm in _pow2_range(min_tile, min(32, max_bm)):
             for bn in _pow2_range(64, min(512, max(64, prog.n))):
@@ -1691,6 +1792,8 @@ def _gen_apple_nax_cands(prog: TileMonoidProgram, node: NodeArch, tspec: CodecTr
         is_oz_cd = (cd == "i8" and tspec.ozaki_spec is not None)
         is_direct_cd = (cd == "bf16" and tspec.is_direct_bf16) or (cd == "f32" and tspec.is_direct_f32) or (cd == "i8" and (tspec.direct_hw_i8 or tspec.direct_hw_i4 or tspec.radix_spec is not None or is_oz_cd))
         bks = (64,) if is_direct_cd else _pow2_range(node.fwht_quantum, 128)
+        if is_oz_cd:
+            bks = (cu.mma_for(HwOperand.I8).tile_k,)
         em_cd = "ozaki_crt" if is_oz_cd else "mma"
         k_lo_nax = int(prog.k) - int(tspec.k_hi)
         for bm in bm_grid:
