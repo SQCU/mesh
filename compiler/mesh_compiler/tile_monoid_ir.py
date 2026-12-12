@@ -1336,7 +1336,7 @@ def _evaluate_candidate_plan(
     elif is_offload: sram_b, est_regs, swz_row = 0, 0, 64
     elif per_stratum:
         from .air_stratum_gemm import stratum_accumulator_layout, stratum_scale_workspace
-        _, exchanges = stratum_accumulator_layout(transducer)
+        owner, exchanges = stratum_accumulator_layout(transducer)
         _, words = stratum_scale_workspace(transducer, exchanges, bm, bn, None)
         sram_b = 4 * words
         products = _nax_products_work(transducer, node, prog.m, prog.n, math.ceil(prog.m / bm),
@@ -1346,7 +1346,8 @@ def _evaluate_candidate_plan(
             for work, product in zip(products, transducer.products)
             if work.exchange or work.operand != HwOperand.BF16 or transducer.strata[product.w_stratum].gain_stream
         ), default=0)
-        est_regs = abi_frame_regs + carrier_regs + math.ceil(bm * bn / threads) + product_regs + transducer.peak_live_vregs
+        coordinate_regs = bm * bn // threads if owner == "i8" and not (bm * bn % threads) and not all(exchanges) else 0
+        est_regs = abi_frame_regs + carrier_regs + math.ceil(bm * bn / threads) + product_regs + coordinate_regs + transducer.peak_live_vregs
         swz_row = bm * 4
     else:
         if transducer is None:
