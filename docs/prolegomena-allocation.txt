@@ -590,3 +590,94 @@ Preserving block support through selection and execution    2026-12-11
   retaining correction planes through compatible consumer operations.
   Removing the four-hop pricing cutoff only affects transfer lookahead.
   It does not prove the closure of a numerical representation.
+
+
+7    Joint allocation and execution    2026-12-11
+
+  For a measured contraction let e be squared error divided by signal
+  energy. The rate constraint uses sqrt(e). The graph's local KL model
+  uses H e / (2 T²), where H comes from a supplied trace or the squared
+  sensitivity estimate. Multiplying H by eight in a one-projection
+  graph changed the charged KL from 1.95523e-6 to 1.56418e-5 at fixed
+  57.176 dB. Before the split-reduction fix the certificate also charged
+  5.19006e-6 on the combine output. The measured image already included
+  that rounding. The two stages now identify the same final image.
+
+  The generic scalar and bilinear estimates previously put relative MSE
+  directly into the KL field. Both now apply the temperature and depth
+  model. This remains a surrogate for downstream loss. A scalar trace
+  cannot capture off-diagonal terms in J Σ Jᵀ or establish a bound on
+  a nonlinear continuation.
+
+  The search generates block runs using time, rate and padded matrix
+  work. The matrix count includes radix packing and correction passes.
+  Each completed run has its own support, permutation and joint error.
+  A custom objective invalidates default dominance pruning. A restriction
+  on a complete expression need not hold for an individual summand.
+  These are candidate generators. The search has no proof of coverage
+  for arbitrary mixtures or arbitrary objectives.
+
+  On the dual calibration path, retained panels allow rounding the
+  composed result before pruning. The primal Gram path still uses the
+  analytic law. In particular, cancellation can make a rounded result
+  better than the additive estimate. Reusable operands and signed Gram
+  prefixes occupy mapped windows. The window cache bounds the number of
+  mappings, while backing storage grows with the retained measurements.
+
+  One 42 dB solve took 2.11 s including calibration on the slice below.
+  Tightening the same snapshot to 54 dB took 129 microseconds. Solving
+  the frontier afresh using the retained moments took 391 ms and returned
+  the same 18 points. This measures the frontier query alone. Full graph
+  synthesis, materialization and backend compilation have separate costs.
+
+  Metal measurement    Gemma 4 E2B it, layer 0 key projection
+
+  First 16 normalized token embeddings from docs/prolegomena.txt,
+  first 512 columns of those activations and of the first 32 weight rows.
+  Both inputs were BF16. The reference was their FP32 matrix product.
+  Each named frontier point was bound to a solved graph and executed.
+  Times are medians of 21 wall observations after warmup. GPU counters
+  were unavailable. The first three split rows use INT8 matrix products.
+  R2 and R4 mean INT8 with a two-bit or four-bit residual at block 64.
+  I64 and I128 mean INT8 with the indicated scale block length.
+
+  K widths and codecs             model dB  output dB  resident B  MAC/MNK  us
+  512 BF16                          57.176    57.176       32768     1.00  112
+  64 R2, 64 I64, 384 I128           48.680    48.680       19968     1.25  133
+  64 R4, 384 R2, 64 I64             55.434    55.434       24320     2.75  157
+  256 R4, 64 R2, 64 R4, 128 R2      56.725    56.724       27256     3.00  159
+
+  MAC/MNK counts modeled matrix work. It excludes encoding, scale
+  application, scratch traffic and launch time. The 1.25 row misses
+  54 dB. The 55.434 dB row misses 1.5 MAC/MNK. None beat BF16 wall time
+  in this run. The four-run logical rate was 12.75 bits per weight,
+  including the permutation. Actual residency was 13.31 bits per weight.
+  Alignment and the stream table explain why rate and allocation size
+  must remain distinct in reporting and memory constraints.
+
+  The four-run case previously failed AIR optimization at buffer 31.
+  The encoder and GEMM now share an activation image with typed views.
+  The GEMM loads byte offsets for canonical weight streams from a table
+  appended to the packed weight. Separately transformed block-major
+  payloads keep independent bindings. Eight alternating R4/R2 intervals
+  of 64 columns measured 56.386 dB against 56.354 predicted. The latter
+  was an explicit composition, independent of automatic selection.
+
+  TP placement and outstanding claims
+
+  A modeled three-rank allreduce retained the producer collective. Its
+  8192-column permutation exchanged the two halves. Rank 0 addressed
+  [4096,6848), rank 1 addressed [6848,8192) and [0,1408), and rank 2
+  addressed [1408,4096). Output row counts stayed (43,43,42). The
+  competing subgroup assignment remains available for comparison.
+  Production use requires changing the producer's physical K ownership,
+  merging subgroup results and disseminating them to every consumer.
+
+  Neither the scalar sensitivity calculation nor the contraction trials
+  establish complex-step Jacobian accuracy, arbitrary exponent range,
+  or error propagation through iterated encoded chains. The remaining
+  comparisons require matched input and output contracts, basis and
+  mixed-radix choices on the same support, resident correction planes,
+  topology-dependent reduction errors, and measurements of the emitted
+  integer operations and cross-rank traffic. A fleet run started after
+  TP binding predates the later frontier, AIR and panel-storage changes.
