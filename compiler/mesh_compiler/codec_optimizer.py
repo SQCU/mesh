@@ -1850,21 +1850,15 @@ def measure_2d_operand_moments(
     return tm, ch_norms
 
 
-def _gram_covariance(lhs, rhs, ni, nj):
-    la, lw = lhs
-    ra, rw = rhs
-    ag = la.T @ ra
-    wg = lw.T @ rw
-    return ag.mul_(wg).reshape(ni, la.shape[1] // ni, nj, ra.shape[1] // nj).sum(dim=(1, 3))
-
-
 @allow_compiler_frontend("codec_optimizer.measure_nax_contraction_moments")
 def measure_nax_contraction_moments(
     activation: torch.Tensor, weight: torch.Tensor, node: NodeArch,
 ) -> TensorMoments:
     k = weight.shape[-1]
     a, w = activation.detach().reshape(-1, k), weight.detach()
-    device = torch.device("mps" if k * k >= 1 << 20 and torch.backends.mps.is_available() else a.device)
+    # Creating an MPS context for resident host operands wires driver
+    # resources outside the allocator. Keep calibration on the input device.
+    device = a.device
 
     # Own a compact immutable snapshot for all deferred requests.
     a, w = (x.to("cpu", copy=True).contiguous() for x in (a, w))
@@ -1883,6 +1877,7 @@ def measure_nax_contraction_moments(
     bf16_operands = activation.dtype == weight.dtype == torch.bfloat16
     order = {codec: i for i, codec in enumerate(pool)}
     bases = {}
+
     def release():
         if device.type == "mps":
             torch.mps.synchronize()
@@ -1965,7 +1960,7 @@ def measure_nax_contraction_moments(
         return tuple(x.index_select(1, perm) for x in (a, w)) if sorted_k else (a, w)
 
     def covariance(left, right, sorted_k, region=None, panel=False):
-        if device.type == "mps" and not panel and any(isinstance(c, ca.OzakiCrtCode) for c in (left, right)):
+        if device.type == "mps" and panel is not True and any(isinstance(c, ca.OzakiCrtCode) for c in (left, right)):
             overflow = torch.zeros(1, device=device, dtype=torch.int32)
             table = gram(left, right, sorted_k, region, overflow, panel)
             if not overflow.item():
@@ -2209,7 +2204,7 @@ def measure_nax_contraction_moments(
         measured_contraction_mse=tuple((c, 0.0) for c in exact),
         contraction_panel_norm=measurement_snapshot(panel_norm),
         restricted_error=measurement_snapshot(restricted_error) if len(a) > 512 or len(w) > 2048 else None,
-        contraction_strata=strata, contraction_blocks=measurement_snapshot(block_mse),
+        exact_contraction_codecs=exact, contraction_strata=strata, contraction_blocks=measurement_snapshot(block_mse),
         measure_contraction_split=measurement_snapshot(measure_split),
         plan_contraction_splits=measurement_snapshot(plan_splits), deferred_contraction_mse=deferred,
     )

@@ -63,7 +63,10 @@ def _fork(plan, source):
     table = replace(table, program_buffer_offsets={k: dict(v) for k, v in table.program_buffer_offsets.items()},
                     persistent_offsets=dict(table.persistent_offsets), slab_offsets=dict(table.slab_offsets))
     dp = replace(plan.dp_plan, choices=dict(plan.dp_plan.choices), _plan_cache={})
-    return replace(plan, source_graph=source, edges=dict(plan.edges), scratch_offsets=dict(plan.scratch_offsets),
+    duals = plan.timing_duals_summary
+    if duals is not None:
+        duals = {key: dict(row) for key, row in duals.items()}
+    return replace(plan, source_graph=source, timing_duals_summary=duals, edges=dict(plan.edges), scratch_offsets=dict(plan.scratch_offsets),
                    dp_plan=dp, page_table_plan=table,
                    scalar_specialization=_fork(plan.scalar_specialization, source) if plan.scalar_specialization else None)
 

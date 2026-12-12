@@ -859,6 +859,7 @@ class TensorMoments:
         default=(), repr=False, compare=False,
     )
 
+    exact_contraction_codecs: tuple[CodecExpr, ...] = ()
     contraction_strata: tuple[CodecExpr, ...] = ()
     restricted_error: Callable | None = field(default=None, repr=False, compare=False)
     contraction_panel_norm: Callable | None = field(default=None, repr=False, compare=False)
@@ -2933,6 +2934,7 @@ def solve_operand_tuple_dp(
     return tuple(sorted(nd, key=lambda c: tuple(float(v) for v in eff_cost_fn(c))))
 
 
+@lru_cache(maxsize=128)
 def native_nax_codec_pool(node: NodeArch, k: int) -> tuple[CodecExpr, ...]:
     if not node.supports_isa("apple_nax"):
         return ()
@@ -2969,6 +2971,15 @@ def native_nax_codec_pool(node: NodeArch, k: int) -> tuple[CodecExpr, ...]:
     if k % RAD_FWHT64_BASIS.block_size == 0:
         pool.append(OrthoWrap(RAD_FWHT64_BASIS, ATOM_LUT4_16))
     return tuple(pool)
+
+
+@lru_cache(maxsize=128)
+def _nax_prices(node, m, n, k, output_bytes):
+    from .tile_monoid_ir import nax_codec_roofline_us
+
+    prices = ((nax_codec_roofline_us(c, node=node, m=m, n=n, k=k, output_bytes_per_elem=output_bytes),
+               effective_bpe(c, k_dim=k), c) for c in native_nax_codec_pool(node, k))
+    return tuple(sorted(prices, key=lambda item: item[:2]))
 
 
 def _solve_nax_contraction_frontier(
@@ -3013,9 +3024,9 @@ def _solve_nax_contraction_frontier(
         mse = lower**2 + rounding_mse * (1 + lower)**2
         return mse > max_rel_rmse**2 or calibrate_kl_from_mse(mse, temperature=temperature) > max_kl
 
-    prices = sorted(((cost(c), effective_bpe(c, k_dim=k), c) for c in pool if tm.covers_contraction(c)),
-                    key=lambda item: item[:2])
-    zero = {c for c, mse in tm.measured_contraction_mse if mse == 0}
+    available = {c for c, _ in tm.measured_contraction_mse} | {c for c, _ in tm.deferred_contraction_mse}
+    prices = [item for item in _nax_prices(node, m, n, k, output_bytes) if item[2] in available]
+    zero = set(tm.exact_contraction_codecs)
     for t, _, c in prices:
         if c in zero:
             score(c, time_us=t)
@@ -3239,10 +3250,14 @@ def _solve_nax_contraction_frontier(
         else:
             if bounded and tm.restricted_error and len(codec.strata) == 2:
                 hi, lo = codec.strata
-                if hi.codec not in zero and lo.codec not in zero and infeasible(
-                    tm.restricted_error(hi.codec, lo.codec, hi.width)
-                ):
-                    continue
+                if hi.codec not in zero and lo.codec not in zero:
+                    try:
+                        if infeasible(tm.restricted_error(hi.codec, lo.codec, hi.width)):
+                            continue
+                    except ScaleRepresentabilityError:
+                        # A full-width projection can include scales outside
+                        # the active intervals. Evaluate only the split.
+                        pass
             score(codec, time_us=time_us)
     # Materialize exact SNR/KL only for surviving certified points.
     for t, b, codec in accepted:
