@@ -1,0 +1,175 @@
+Prolegomena to Any Future Interpretability
+Page 9    OZAKI III C    Sources and scope of the “proof by diagram”
+
+Reading of the page
+
+Two algorithms meet at the word “complex”. Complex-step differentiation
+puts a directional derivative in an imaginary coordinate. Mesh's Ozaki-IIIC
+multiplies quantized complex matrices using integer matrix engines. The
+first needs the second to preserve a signal whose size decreases with h.
+That is the missing link in the diagram.
+
+I found both a reference contraction and GPU kernel generators. I found
+no end-to-end complex-step Jacobian driver or Jacobian timing/error sweep
+in the mesh sources and history searched, the adjacent metal-microbench
+tree, or the other local source trees searched. The handwriting alone
+cannot establish which implementation the author had in mind. This note
+keeps the transcription intact. Source locations describe the tree as
+inspected on 2026-12-11, while compiler work was ongoing.
+
+
+Source trail    paths relative to mesh unless indicated
+
+  compiler/mesh_compiler/ozaki_cyclotomic.py
+    select_ozaki_moduli, build_ozaki_modulus_plans,
+    pack_supercomplex_ozaki_iiic_torch and
+    reconstruct_supercomplex_ozaki_iiic_torch (lines 284–361).
+    At phase_bits=2 the ring is Z[X]/(X²+1). For each suitable modulus
+    m take ζ² = −1 mod m. Evaluate a+ib at a+ζb and a−ζb. Multiply
+    corresponding evaluations, then recover the two coordinates by
+    inverse transform and combine residues by CRT. The product is A Wᵀ,
+    without conjugation. Modular exactness requires sufficient range
+    and applies to quantized inputs. The Torch implementation uses
+    floating-point matrix products of residue values and floating-point
+    reconstruction. It is useful for tracing the arithmetic.
+
+  compiler/mesh_compiler/codec_optimizer.py    pack_ozaki_iii_2d
+    Lines 946–978 split complex weights into real and imaginary parts,
+    then take one maximum over the coordinates within each block.
+    The resulting common scale matters for the last bracket below.
+
+  compiler/mesh_compiler/
+    Apple AIR    tile_air_lowering.py:1731 → air_emitter.py:1816
+    SM120 CUDA   sm120_jit_codegen.py:1036 → sm120_tc_jit.py:832
+    These sites generate forward root evaluations and inverse transform
+    coefficients in the contraction. The source history records the
+    modular construction (6bb29dce6), AIR optimization (b062fc490),
+    and block-scaled NTT implementation (ae1fafef2). The last commit
+    reports about 55.5 dB on M5 Max and RTX 5090 for the complex product.
+    This is an author report. The independent review in docs/checklists/
+    03-codec-ring-rate-distortion-and-micro-ir.md, line 24, covers
+    forward encoding. Neither reports errors in an extracted derivative.
+
+  bin/mesh-pareto-certify.py:305 and etc/pareto-certificates/ledger.jsonl
+    ref_lin_ozaki3c_p2_m64 is a 64 × 2048 by 2048 × 2048 linear workload.
+    Example clean records, identified by revision prefix and node_sku,
+    give median_wall_us and realized_snr_db for that workload.
+
+      141ca28a0   m5_ultra          121.916 µs    55.5377 dB
+      12095fded   sm120_rtx5090      48.539 µs    55.5380 dB
+
+    The name can mislead. In codec_algebra.py:1723–1752, ozaki3c_p2_m4
+    selects p=2 but lacks the literal “complex” that sets is_complex.
+    Line 662 selects one active channel when that flag is false.
+    The historical duplication of real values is also documented in
+    design/MEMORANDUM-2026-12-09-METHODOLOGY-REGRESSION-AND-COLLAPSE.md:39.
+    The anchor alone cannot certify two independent coordinates.
+    Likewise ~/metal-microbench/tools/snr_kl_oracle.py:273 requests
+    phase_bits=1 for its ozaki_iiic row. Jacobian-weighted codec
+    allocation and multi-objective Jacobian descent are different uses
+    of a Jacobian and supply no complex-step measurements here.
+
+
+Corner brackets    in reading order
+
+  ┌ mixed step numerical Jacobian by real finite diff.
+    Catastrophic cancellation.                              ┘
+
+    For column j, [F(x+h eⱼ) − F(x)]/h subtracts nearby values.
+    Absolute evaluation errors of size ε can contribute roughly 2ε/|h|.
+    Centering improves truncation order but still subtracts. The danger
+    is real. No particular “mixed step” schedule is specified on the page.
+
+  ┌ expansion to complex field thru taylor series ┘
+  ┌ non-subtractive derivative ┘
+
+    For F real on real inputs with a local holomorphic extension,
+
+      F(x+i h v) = F(x) + i h J(x)v − h² D²F(x)[v,v]/2
+                   − i h³ D³F(x)[v,v,v]/6 + O(h⁴)
+
+      Im F(x+i h v)/h = J(x)v − h² D³F(x)[v,v,v]/6 + O(h⁴).
+
+    Taking v=eⱼ gives one column. The extraction avoids subtraction of
+    nearby function values. It still depends on every intermediate
+    carrying the imaginary signal. Ordinary complex absolute value,
+    conjugation, and rounding need separate treatment. The identity
+    concerns the smooth target function, not the derivative of a
+    staircase quantizer.
+
+  ┌ *faster* ┘
+
+    Two residue GEMMs per modulus replace the four real products of
+    direct complex multiplication. Four moduli therefore cost eight
+    residue GEMMs before packing and reconstruction. This comparison
+    counts products. It does not time a Jacobian. With real weights,
+    (X+i h V)Wᵀ = XWᵀ+i h VWᵀ already needs only two real products,
+    and the primal may be reusable. A full dense Jacobian by coordinate
+    steps takes one complex evaluation per input coordinate, possibly
+    batched. Compare equal outputs and include all conversions.
+
+  ┌ in mixed precision. with less error than fp32/fp64 ┘
+
+    A lower error than a poorly conditioned real difference is plausible.
+    The page leaves the baseline algorithm and step unspecified. The
+    following observation rules out an unconditional accuracy claim.
+
+    Local CPU measurement    Torch 2.14.0, one scalar, f(x)=x² at x=1.
+    Use select_ozaki_moduli with k_dim=1, phase_bits=2, mantissa_bits=14,
+    num_moduli=4, giving (241,233,229,197). Pack the two 1×1 float64
+    coordinates [1,h] with pack_supercomplex_ozaki_iiic_torch. Supply
+    the same slices and scales on both sides of the reconstruction.
+    Divide the returned imaginary scalar by h. The exact answer is 2
+    at every step because the third derivative vanishes.
+
+        h           Re result       Im result / h
+        1e−2        0.999899745       2.00207531
+        1e−3        0.999999046       1.95324421
+        1e−4        0.999999940       2.44155526
+        1e−5        1                 0
+        1e−8        1                 0
+        1e−12       1                 0
+
+    Here the common scale is 1/16383. The imaginary integer rounds to
+    zero for |h| < 1/32766. Even exact CRT recovery then gives zero.
+    The real output can look excellent while the derivative disappears.
+    This observation concerns the Torch helper. GPU block sizes and
+    effective integer limits can change the threshold.
+
+  ┏ SQCU @ golden ridge labs ┛
+
+    Appears to be a signature. The sources do not establish authorship
+    of the notebook or a laboratory attribution.
+
+  Heading    “On All Hardware Ever”
+
+    The algebra is portable. The local kernel evidence covers Apple AIR
+    and NVIDIA SM120. Hardware-wide speed and accuracy remain open.
+
+
+What would settle the remaining inference
+
+    Follow one imaginary direction from input through packing, linear
+    and nonlinear operations, reconstruction, and division by h. Record
+    the first lost coordinate and derivative error against an analytic
+    answer over a step sweep. Compare tuned FP32 and FP64 differences,
+    native complex step, and forward AD on the same directions and
+    separately on the full Jacobian. Measure elapsed time including
+    packing. Carrying Im/h separately would change the multiplication
+    rule to (a,b)(c,d) = (ac−h²bd, ad+bc). At h=0 this becomes forward
+    differentiation with dual numbers. This is a possible continuation,
+    distinct from the ordinary complex product found in the sources.
+
+Literature
+
+    Martins, Sturdza & Alonso, The Connection Between the Complex-Step
+    Derivative Approximation and Algorithmic Differentiation.
+    https://public.websites.umich.edu/~mdolaboratory/pdf/Martins2001.pdf
+
+    MDO Lab, A Guide to the Complex-Step Derivative Approximation.
+    https://mdolab.engin.umich.edu/wiki/guide-complex-step-derivative-approximation.html
+
+    Ozaki scheme II, integer modular matrix multiplication.
+    https://doi.org/10.1177/10943420261467787
+    This supplies context for the residue method. III C is the name
+    used in the local code and notebook.
