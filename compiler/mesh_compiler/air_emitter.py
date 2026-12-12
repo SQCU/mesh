@@ -1503,7 +1503,8 @@ class AirModuleBuilder:
             _check_plan_tile("emit_stratum_gemm", plan, BM, BN, nsg, split=1)
             return emit_stratum_gemm(self, name, transducer_spec, M_exact, N, BM, BN, nsg,
                                      epilogue_spec, sram_budget_bytes, simd_width, accum_out, scale_const,
-                                     layout_o, coherent_out, coherent_out_volatile, cta_traversal, output_float)
+                                     layout_o, coherent_out, coherent_out_volatile, cta_traversal, output_float,
+                                     plan.bk if plan is not None else None)
 
         sk = max(1, int(split_k))
         is_sk = sk > 1

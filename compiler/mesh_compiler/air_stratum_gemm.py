@@ -228,6 +228,7 @@ def emit_stratum_gemm(
     coherent_out_volatile: bool = True,
     cta_traversal: CtaTraversalSpec | None = None,
     output_float: bool = False,
+    native_k: int | None = None,
 ) -> AirKernelSpec:
     if m is None or not ts.products:
         raise ValueError("Per-stratum contraction requires solved extents and bilinear products")
@@ -257,7 +258,18 @@ def emit_stratum_gemm(
         )
 
     owner, exchanges = stratum_accumulator_layout(ts)
-    acc_ct = _CtCfg(bm, bn, _BK_FULL, dc[owner], dc[owner], dc["f32" if owner == "bf16" else "i32"],
+    # All products sharing the accumulator must use the same cooperative layout.
+    owner_widths = set()
+    for product, exchange in zip(ts.products, exchanges):
+        if not exchange:
+            a, w = ts.strata[product.a_stratum], ts.strata[product.w_stratum]
+            block = a.scale_block_k or w.scale_block_k or a.k_len
+            step = min(block, stratum_radix_window(product.radix_spec)) if product.radix_spec else block
+            owner_widths.add(step if a.k_len % step == 0 and block % step == 0 else _BK_FULL)
+    owner_k = next(iter(owner_widths)) if len(owner_widths) == 1 else _BK_FULL
+    if owner != "i8" or not native_k or owner_k % native_k:
+        owner_k = _BK_FULL
+    acc_ct = _CtCfg(bm, bn, owner_k, dc[owner], dc[owner], dc["f32" if owner == "bf16" else "i32"],
                     mode=int(owner == "bf16"))
     batches, words = stratum_scale_workspace(ts, exchanges, bm, bn, sram_bytes)
     if sram_bytes is not None and 4 * words > sram_bytes:
@@ -354,7 +366,7 @@ def emit_stratum_gemm(
             raise ValueError("Selected tile does not contain integral packed cells")
         atom = "bf16" if ast.stratum_kind == "bf16" else "i8"
         ty, result = ("bfloat", "float") if atom == "bf16" else ("i8", "i32")
-        ct = _CtCfg(bm // ra, bn // rw, _BK_FULL, dc[atom], dc[atom], dc["f32" if atom == "bf16" else "i32"])
+        ct = _CtCfg(bm // ra, bn // rw, _BK_FULL if exchanges[pi] else owner_k, dc[atom], dc[atom], dc["f32" if atom == "bf16" else "i32"])
         tag = f"p{pi}"
         desc, raw, base = f"%{tag}_desc", f"%{tag}_raw", f"%{tag}_base"
         global_desc, szfn = f"@{name}_{tag}_desc", f"@{name}_{tag}_size"
