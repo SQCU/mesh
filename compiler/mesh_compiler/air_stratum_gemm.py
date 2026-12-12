@@ -229,7 +229,10 @@ def emit_stratum_gemm(
     cta_traversal: CtaTraversalSpec | None = None,
     output_float: bool = False,
     native_k: int | None = None,
+    cacheline_bytes: int = 0,
 ) -> AirKernelSpec:
+    from .nax_activation import block_major_data
+
     if m is None or not ts.products:
         raise ValueError("Per-stratum contraction requires solved extents and bilinear products")
     if simd_width is None or simd_width <= 0:
@@ -394,6 +397,7 @@ def emit_stratum_gemm(
         scale_base = bm * bn if exchange else 0
         operands = {}
         scale_buffers = {}
+        block_major = set()
         for term in group:
             for side, si, pack, coarse in (("a", term.a_stratum, ra, term.a_coarse),
                                            ("w", term.w_stratum, rw, term.w_coarse)):
@@ -404,7 +408,12 @@ def emit_stratum_gemm(
                 prefix = side + "_" + st.stream_prefix.removeprefix("w_")
                 if coarse:
                     prefix += "coarse_"
-                data = stream(prefix + "data", ty)
+                data_name = prefix + "data"
+                if not coarse and block_major_data(ts, st, axes[side][3], cacheline_bytes):
+                    block_major.add(key)
+                    if side == "w":
+                        data_name = f"w_blockmajor_{block}_{k}_{n}_{data_name[2:]}"
+                data = stream(data_name, ty)
                 scale = scale_ty = None
                 if atom != "bf16":
                     scale_ty = (
@@ -512,14 +521,22 @@ def emit_stratum_gemm(
                     pack = ra if side == "a" else rw
                     dim = axes[side][3]
                     row64 = b.value(f"zext i32 {row0} to i64")
-                    r = b.value(f"add nuw i64 {row64}, {modulus_index * ((dim + pack - 1) // pack)}")
-                    off = b.value(f"mul nuw i64 {r}, {k}")
                     offset64 = b.value(f"zext i32 {offset} to i64")
-                    off = b.value(f"add nuw i64 {off}, {offset64}")
+                    stride = k
+                    if key in block_major:
+                        stride = width
+                        slab_start = b.value(f"mul nuw i64 {offset64}, {dim}")
+                        width64 = b.value(f"zext i32 {width} to i64")
+                        row_start = b.value(f"mul nuw i64 {row64}, {width64}")
+                        off = b.value(f"add nuw i64 {slab_start}, {row_start}")
+                    else:
+                        r = b.value(f"add nuw i64 {row64}, {modulus_index * ((dim + pack - 1) // pack)}")
+                        off = b.value(f"mul nuw i64 {r}, {k}")
+                        off = b.value(f"add nuw i64 {off}, {offset64}")
                     ptr = b.value(f"getelementptr inbounds {ty}, {ty} addrspace(1)* {data}, i64 {off}")
                     if ty != "i8":
                         ptr = b.value(f"bitcast {ty} addrspace(1)* {ptr} to i8 addrspace(1)*")
-                    b.emit(_emit_tensor_init_2d(tag_ab, ptr, width, extent, 1, k, tc[atom]))
+                    b.emit(_emit_tensor_init_2d(tag_ab, ptr, width, extent, 1, stride, tc[atom]))
                 if native_accumulate:
                     b.emit(
                         _ct_run(

@@ -1494,6 +1494,7 @@ class AirModuleBuilder:
         quotient_gn: int = 1,
         quotient_m_extents: Sequence[int] = (),
         quotient_n_extents: Sequence[int] = (),
+        cacheline_bytes: int = 0,
     ) -> AirKernelSpec:
         """Single parametric NAX GEMM transducer (direct HW MMA, CodecMicroIR TG, MR, codebook-space, & Ozaki CRT)."""
         from .codec_micro_ir import ScaleApplyOp, _micro_needs_i8_blk_scale, compute_apple_nax_sram_layout
@@ -1504,7 +1505,7 @@ class AirModuleBuilder:
             return emit_stratum_gemm(self, name, transducer_spec, M_exact, N, BM, BN, nsg,
                                      epilogue_spec, sram_budget_bytes, simd_width, accum_out, scale_const,
                                      layout_o, coherent_out, coherent_out_volatile, cta_traversal, output_float,
-                                     plan.bk if plan is not None else None)
+                                     plan.bk if plan is not None else None, cacheline_bytes)
 
         sk = max(1, int(split_k))
         is_sk = sk > 1

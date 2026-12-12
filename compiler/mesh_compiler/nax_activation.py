@@ -34,6 +34,22 @@ def permutation_streams(spec: CodecTransducerSpec) -> StreamLayouts:
     return tuple((name, "i32", (length,)) for name, length in streams.items())
 
 
+def block_major_data(spec, st, rows, cacheline_bytes):
+    # Disjoint row intervals consume at least one line per row. Even at
+    # worst alignment, a contiguous slab must use strictly fewer lines.
+    bk = st.scale_block_k
+    line = cacheline_bytes
+    if not (line and bk and st.stratum_kind == "direct_i8"
+            and st.k_len >= line + bk and bk < line
+            and (rows * bk + 2 * (line - 1)) // line < rows):
+        return False
+    for term in spec.products:
+        a, w = spec.strata[term.a_stratum], spec.strata[term.w_stratum]
+        if (a is st or w is st) and (term.radix_spec or a.scale_block_k != w.scale_block_k):
+            return False
+    return True
+
+
 def _streams(st: TransducerStratum, rows: int) -> StreamLayouts:
     prefix = "a_" + st.stream_prefix.removeprefix("w_")
     k = st.k_len
@@ -206,6 +222,7 @@ def emit_activation_seam(
     source_args: SourceArgs = (("buf_r", "bfloat", "X"),),
     coherent_in_va: bool = False,
     subgroups: int = 1,
+    cacheline_bytes: int = 0,
     source_layout: tuple[int, int, int] | None = None,
 ) -> tuple[AirKernelSpec, str]:
     """Map independent scale reductions and copy spans to SIMD groups."""
@@ -373,6 +390,13 @@ def emit_activation_seam(
                 length = em.i32_sel(
                     em.i32_cmp("ult", remaining, block), remaining, block
                 )
+                def data_index(target, row, i):
+                    if block_major_data(spec, target, rows, cacheline_bytes):
+                        off = em.i64_mul(em.zext32(start), rows)
+                        within = em.i64_mul(em.zext32(row), em.zext32(length))
+                        return em.i64_add(em.i64_add(off, within), em.zext32(i))
+                    return em.linear_offset_i64([(row, k), (start, 1), (i, 1)])
+
                 length_f = em.op("length", f"uitofp i32 {length} to float")
                 lane_columns = tuple(
                     em.i32_add("%lane", i * simd_width) for i in range(_lane_block_values(st, simd_width))
@@ -514,9 +538,7 @@ def emit_activation_seam(
                             base_scale, coarse_scale, row = base_fields[digit]
                             q_base = quant(value, base_scale, _INT8_QMAX)
                             base_value = em.f32_mul(base_scale, q_base)
-                            base_idx = em.linear_offset_i64(
-                                [(row, k), (start, 1), (i, 1)]
-                            )
+                            base_idx = data_index(base_st, row, i)
                             em.emit_if(
                                 valid,
                                 lambda idx=base_idx, q=q_base: store(
@@ -540,7 +562,7 @@ def emit_activation_seam(
                         first = em.i32_mul("%row_idx", len(groups))
                         for group, value in enumerate(groups):
                             row = em.i32_add(first, group)
-                            idx = em.linear_offset_i64([(row, k), (start, 1), (i, 1)])
+                            idx = data_index(st, row, i)
                             byte = em.op("packed", f"trunc i32 {value} to i8")
                             if len(groups) > 1 and rows % group_pack:
                                 em.emit_if(

@@ -829,11 +829,22 @@ class _OutputSpec:
     name: str; binding: _BufBinding; shape: tuple[int, ...]; dtype: torch.dtype
 
 
+def _copy_block_major_bytes(src: torch.Tensor, dst: torch.Tensor, block: int) -> None:
+    rows, k = src.shape
+    blocks, tail = divmod(k, block)
+    full = blocks * block
+    if blocks:
+        dst[:rows * full].view(blocks, rows, block).copy_(src[:, :full].reshape(rows, blocks, block).transpose(0, 1))
+    if tail:
+        dst[rows * full:].view(rows, tail).copy_(src[:, full:])
+
+
 class _DispatchContext:
     def __init__(self, solved: SolvedTileGraph, device: MetalDevice, edge_bindings: dict[str, _BufBinding], scratch_bindings: dict[str, _BufBinding], owned_extra_bufs: list[MetalBuffer], cleanup_fns: list[Callable[[], None]], packed_weights: Any = None) -> None:
         self.solved, self.device, self.edge_bindings, self.scratch_bindings = solved, device, edge_bindings, scratch_bindings
         self.owned_extra_bufs, self.cleanup_fns, self.packed_weights = owned_extra_bufs, cleanup_fns, packed_weights
         self.seam_src = {op.out_edges[0]: op.in_edges[0] for op in solved.ops if op.is_inserted_seam and op.in_edges and op.out_edges}
+        self._block_major_weights: dict[tuple[str, str], _BufBinding] = {}
         self._scratch_by_id = {sp.scratch_id: sp for sp in solved.scratch_specs}
 
     def edge_binding(self, name: str) -> _BufBinding:
@@ -902,6 +913,22 @@ class _DispatchContext:
                     else:
                         raise ValueError(f"Op {op.op_id!r} arg 'K_MASK' missing skip_mask_edge binding")
                 b = self.edge_binding(km_e)
+            elif ak == "buf_r" and anm.startswith("w_blockmajor_") and w_edge_b is not None:
+                block_s, k_s, rows_s, canonical = anm.removeprefix("w_blockmajor_").split("_", 3)
+                block, k, rows = int(block_s), int(k_s), int(rows_s)
+                cache_key = (w_edge, anm)
+                if cache_key not in self._block_major_weights:
+                    offset, nbytes = w_smap[canonical]
+                    if nbytes < rows * k:
+                        raise ValueError(f"Packed weight {w_edge}/{canonical} has {nbytes} bytes for {rows}x{k}")
+                    buf = self.device.alloc_buffer(max(16, rows * k))
+                    self.owned_extra_bufs.append(buf)
+                    with allow_frontend("Metal immutable NAX operand layout"):
+                        src = w_edge_b.buf.as_tensor((rows, k), torch.uint8, w_edge_b.offset + offset)
+                        dst = buf.as_tensor((rows * k,), torch.uint8)
+                        _copy_block_major_bytes(src, dst, block)
+                    self._block_major_weights[cache_key] = _BufBinding(buf, 0, rows * k)
+                b, in_c = self._block_major_weights[cache_key], max(in_c, 2)
             elif ak == "buf_r" and w_edge_b is not None and (wk := next((k for k in (w_lookup[anm] if anm in w_lookup else ((anm[2:],) if anm.startswith("w_") else ())) if k in w_smap), None)) is not None:
                 soff, slen = w_smap[wk]
                 b, in_c = _BufBinding(w_edge_b.buf, w_edge_b.offset + soff, max(16, slen)), max(in_c, 2)

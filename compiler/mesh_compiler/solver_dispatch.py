@@ -213,7 +213,7 @@ def _emit_apple_nax_contract(prog: TileMonoidProgram, plan: ParetoTilePlan, node
         spec = mb.emit_nax_composed_gemm(
             f"air_nax_strata_{prog.name}_{bm}x{bn}_sg{nsg}{sk_sfx}{sfx}",
             K=int(prog.k), N=int(prog.n), BM=bm, BN=bn, M_exact=int(prog.m),
-            nsg=nsg, simd_width=node.primary_cu.warp_size, transducer_spec=tspec, plan=plan, epilogue_spec=ep_spec,
+            nsg=nsg, simd_width=node.primary_cu.warp_size, cacheline_bytes=node.primary_cu.cacheline_bytes, transducer_spec=tspec, plan=plan, epilogue_spec=ep_spec,
             output_float=prog.epilogue.out_type.domain.strata[0].atom is TensorAtom.FP32,
             sram_budget_bytes=int(plan.sram_bytes), coherent_out=coh_out, coherent_out_volatile=coh_out_vol,
             split_k=splits, **lay_kw, **trav_kw,
@@ -441,12 +441,12 @@ def _emit_apple_simt(prog: TileMonoidProgram, plan: ParetoTilePlan, node: NodeAr
             from .tile_air_lowering import emit_pointwise_nax_activation
             seam, ir = emit_pointwise_nax_activation(
                 name, transducer, prog.m, producer, source_dtype, metadata["nax_activation_input_dtypes"],
-                simd_width=cu.warp_size, subgroups=subgroups, source_layout=metadata.get("nax_activation_source_layout"),
+                simd_width=cu.warp_size, subgroups=subgroups, cacheline_bytes=cu.cacheline_bytes, source_layout=metadata.get("nax_activation_source_layout"),
             )
         else:
             coherent_in_va = source_dtype == "bfloat" and bool(metadata.get("coherent_in_va"))
             seam, ir = emit_activation_seam(
-                name + ("_cohva" if coherent_in_va else ""), transducer, prog.m, simd_width=cu.warp_size, subgroups=subgroups,
+                name + ("_cohva" if coherent_in_va else ""), transducer, prog.m, simd_width=cu.warp_size, subgroups=subgroups, cacheline_bytes=cu.cacheline_bytes,
                 source_args=(("buf_r", source_dtype, "X"),), coherent_in_va=coherent_in_va,
                 source_layout=metadata.get("nax_activation_source_layout"),
             )
