@@ -163,6 +163,7 @@ def run_metal_dist_worker(
     timeout_ms: int = 30000,
     tp: tuple[Any, int, Sequence[Any], Callable[[Any, int, int], tuple[Any, ...]]] | None = None,
 ) -> dict[str, Any]:
+    from mesh_compiler.operation_types import AwaitMode, CollectiveAlgebra, MonoidKind, StageRole, TransportKind
     """Execute one real `/mesh0` AOT RDMA rank for packed_tree_relay / vcoll_allgatherv / vcoll_reducescatterv."""
     import torch
     from mesh_compiler.eager_guard import allow_compiler_frontend
@@ -185,17 +186,17 @@ def run_metal_dist_worker(
     is_relay = my_r in relays
     sh_rows = tuple(int(x) for x in shard_rows) if shard_rows else ()
     if mode in ("packed_tree_relay", "tp_linear"):
-        ck = "allreduce"
+        ck = CollectiveAlgebra.ALLREDUCE
         eff_rows = int(rows)
         plan_sh_rows = None
     elif mode == "vcoll_allgatherv":
-        ck = "allgather"
+        ck = CollectiveAlgebra.ALLGATHER
         if len(sh_rows) != ws or sum(sh_rows) <= 0:
             raise ValueError(f"vcoll_allgatherv requires len(shard_rows)=={ws}, got {sh_rows}")
         eff_rows = sum(sh_rows)
         plan_sh_rows = sh_rows
     elif mode == "vcoll_reducescatterv":
-        ck = "reducescatter"
+        ck = CollectiveAlgebra.REDUCESCATTER
         if len(sh_rows) != ws or sum(sh_rows) <= 0:
             raise ValueError(f"vcoll_reducescatterv requires len(shard_rows)=={ws}, got {sh_rows}")
         eff_rows = sum(sh_rows)
@@ -313,7 +314,7 @@ def run_metal_dist_worker(
                 fused_producer_op_id=None,
                 total_elems=st_elems,
                 dtype_str="bf16",
-                monoid_kind="c0_sum",
+                monoid_kind=MonoidKind.SUM,
                 grid_x=max(1, int(st.shard_pages)),
                 grid_y=1,
                 in_bytes=in_b_n if st_i == 0 else int(st.shard_bytes),
@@ -324,24 +325,24 @@ def run_metal_dist_worker(
 
         for st_i, st in enumerate(cexec.stages):
             cr = crossings[st_i]
-            if cr.await_mode == "noop" and not cr.has_tx:
+            if cr.await_mode == AwaitMode.NOOP and not cr.has_tx:
                 continue
-            is_ag_stage = st.role in ("all_gather", "packed_tree_bcast") or int(st.skip_own_add) == 2
+            is_ag_stage = st.role in (StageRole.ALL_GATHER, StageRole.PACKED_TREE_BCAST) or int(st.skip_own_add) == 2
             tx_b = out_buf if (is_ag_stage or int(st.src_stage_idx) >= 0) else in_buf
             loc_b = out_buf if (is_ag_stage or int(st.own_stage_idx) >= 0) else in_buf
             do_chain = st_i in chain_next
             emit_kick = bool(cr.has_tx and (st_i not in chained_from))
-            emit_await = cr.await_mode != "noop"
+            emit_await = cr.await_mode != AwaitMode.NOOP
             if tp and is_relay and (
-                (emit_kick and tx_b is in_buf) or (cr.await_mode in ("reduce", "copy_local") and loc_b is in_buf)
+                (emit_kick and tx_b is in_buf) or (cr.await_mode in (AwaitMode.REDUCE, AwaitMode.COPY_LOCAL) and loc_b is in_buf)
             ):
                 raise RuntimeError("Relay schedule reads the poisoned local contribution")
-            loc_cached = (st_i not in chained_from) and (ck not in ("reducescatter", "all_to_all") or ((int(cr.rank_byte_offsets[my_r]) if my_r < len(cr.rank_byte_offsets) else 0) % 8) == 0)
+            loc_cached = (st_i not in chained_from) and (ck not in (CollectiveAlgebra.REDUCESCATTER, CollectiveAlgebra.ALL_TO_ALL) or ((int(cr.rank_byte_offsets[my_r]) if my_r < len(cr.rank_byte_offsets) else 0) % 8) == 0)
             mtlib, (k_name, f_name) = compile_mesh0_aot_collective_metallib(
                 cap,
                 dtype="bf16",
-                monoid_kind="c0_sum",
-                await_mode=cr.await_mode if emit_await else "copy_local",
+                monoid_kind=MonoidKind.SUM,
+                await_mode=cr.await_mode if emit_await else AwaitMode.COPY_LOCAL,
                 n_peers=max(1, cr.n_peers),
                 local_cached=loc_cached,
                 sharded_tx=bool(cr.sharded_tx),
@@ -360,7 +361,7 @@ def run_metal_dist_worker(
                 local_cached=loc_cached,
                 chain_pub=do_chain,
                 local_in_buf=loc_b,
-                local_in_off=(in_off if loc_b is in_buf else 0) + (int(cr.rank_byte_offsets[my_r]) if (ck in ("reducescatter", "all_to_all") and my_r < len(cr.rank_byte_offsets)) else 0),
+                local_in_off=(in_off if loc_b is in_buf else 0) + (int(cr.rank_byte_offsets[my_r]) if (ck in (CollectiveAlgebra.REDUCESCATTER, CollectiveAlgebra.ALL_TO_ALL) and my_r < len(cr.rank_byte_offsets)) else 0),
             )
             if do_chain:
                 nxt_cr = crossings[chain_next[st_i]]
@@ -371,7 +372,7 @@ def run_metal_dist_worker(
                     nb.sort(key=lambda t: t[0])
                     patched.append(tuple(nb))
                 f_gen = tuple(patched)
-            aw_gx = cr.total_gather_pages if (cr.await_mode == "gather" and cr.total_gather_pages > 0) else cr.pages_per_frame
+            aw_gx = cr.total_gather_pages if (cr.await_mode == AwaitMode.GATHER and cr.total_gather_pages > 0) else cr.pages_per_frame
             tg = (256 if is_compressed_wire_codec(cr.wire_codec) else 32, 1, 1)
             if emit_kick:
                 stage_exec_ops.append(MetalCollectiveStage(
@@ -387,7 +388,7 @@ def run_metal_dist_worker(
         session.finalize()
         executor = NativeMetalCollectiveExecutor(dev, session, tuple(stage_exec_ops), requested_transport="persistent_icb")
         compile_ms = (time.perf_counter() - t_compile) * 1e3
-        if executor.active_transport != "persistent_icb":
+        if executor.active_transport != TransportKind.PERSISTENT_ICB:
             raise RuntimeError(f"{mode} measurement requires persistent_icb, got {executor.active_transport}")
         session.barrier()
         executor.run_steps(0, 2)
@@ -408,15 +409,15 @@ def run_metal_dist_worker(
             else:
                 score = _collective_score(out_t, mode, my_r, sh_rows or (rows,)*ws, relays, eff_rows, cols, 1000)
 
-        await_modes = [str(cr.await_mode) for cr in crossings]
+        await_modes = [cr.await_mode for cr in crossings]
         relay_rx_bytes = sum(
             int(cr.n_peers) * int(cr.shard_bytes)
             for cr in crossings
-            if cr.await_mode in ("reduce_rx_only", "copy_rx")
+            if cr.await_mode in (AwaitMode.REDUCE_RX_ONLY, AwaitMode.COPY_RX)
         ) + sum(int(rb.nbytes) for cr in crossings for rb in cr.relay_bufs)
         relay_active = bool(is_relay and relay_rx_bytes > 0 and (
             any(cr.has_tx for cr in crossings) if tp else
-            any(m == "reduce_rx_only" or bool(cr.relay_bufs) for m, cr in zip(await_modes, crossings))
+            any(m == AwaitMode.REDUCE_RX_ONLY or bool(cr.relay_bufs) for m, cr in zip(await_modes, crossings))
         ))
         ok = relay_active if is_relay else score.get("reduction_verified", True)
         result = {
@@ -1216,7 +1217,7 @@ def run_metal_tcp_dist_worker(
         nb = int(n_rows) * int(cols) * 2
         g = nir.MeshIRGraph(
             values={"a": nir.IRValue("a", sh, dt, nb), "b": nir.IRValue("b", sh, dt, nb), "c": nir.IRValue("c", sh, dt, nb)},
-            nodes=[nir.IRNode(kind=nir.MG_OP_ELEMENTWISE, mg_dtype=dt, inputs=["a", "b"], outputs=["c"], u=[int(n_rows) * int(cols), nir.MG_EW_ADD, 0, 0, 0, 0, 0, 0], attrs={"node_id": "fold_add"}, op=alg.PointwiseOp(expr=alg.scalar_expr_from_op("add")))],
+            nodes=[nir.IRNode(kind=nir.MG_OP_ELEMENTWISE, mg_dtype=dt, inputs=["a", "b"], outputs=["c"], u=[int(n_rows) * int(cols), nir.MG_EW_ADD, 0, 0, 0, 0, 0, 0], attrs={"node_id": "fold_add"}, op=alg.PointwiseOp(expr=alg.scalar_expr_from_op(alg.PointwiseKind.ADD)))],
         )
         sg = compile_to_solved_tile_graph(g, node, input_names=["a", "b"], output_names=["c"])
         return CompiledMetalSolvedGraph(sg, node_arch=node, input_names=["a", "b"], output_names=["c"])
@@ -1506,6 +1507,7 @@ def _entry_from_dist_results(
     require_persistent_icb: bool = True,
     error_override: str = "",
 ) -> ProgramCertEntry:
+    from mesh_compiler.operation_types import TransportKind
     ok = (not error_override) and len(ranks) == world_size and all(bool(r.get("ok")) for r in ranks)
     comp_ranks = [r for r in ranks if not r.get("is_relay")]
     relay_rs = [r for r in ranks if r.get("is_relay")]
@@ -1520,7 +1522,7 @@ def _entry_from_dist_results(
         error_override = error_override or f"switch relay rank(s) {relay_ranks} failed relay_verified check"
     if ok and require_persistent_icb:
         for r in ranks:
-            if r.get("active_transport") != "persistent_icb":
+            if r.get("active_transport") != TransportKind.PERSISTENT_ICB:
                 ok = False
                 error_override = f"rank {r.get('rank')} requires persistent_icb, got {r.get('active_transport')}"
                 break
@@ -1623,13 +1625,14 @@ def _entry_from_tp_results(
     spec: Any, candidate: Any, *, ranks: Sequence[Mapping[str, Any]], available_cluster_ranks: int,
     peak_bf16_tf: float, peak_bw_gbs: float, standalone_gpu_us: float | None,
 ) -> ProgramCertEntry:
+    from mesh_compiler.operation_types import TransportKind
     expected = tuple(zip(candidate.participants, candidate.rank_shard_counts))
     actual = tuple((r.get("node_id"), r.get("K_r")) for r in ranks)
     n_trials = len(ranks[0].get("gpu_us", ())) if ranks else 0
     problems = [str(r["error"]) for r in ranks if r.get("error")]
     if actual != expected or sum(candidate.rank_shard_counts) != spec.d_in:
         problems.append(f"Expected rank shards {expected}, got {actual}, global K={spec.d_in}")
-    if not n_trials or any(not r.get("ok") or r.get("active_transport") != "persistent_icb" for r in ranks):
+    if not n_trials or any(not r.get("ok") or r.get("active_transport") != TransportKind.PERSISTENT_ICB for r in ranks):
         problems.append("Every rank must complete a persistent ICB measurement")
     timing_keys = ("wall_us", "gpu_us", "host_overhead_us")
     if any(len(r.get(key, ())) != n_trials or any(

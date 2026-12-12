@@ -12,207 +12,26 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
 import math
-from typing import Literal
+from .operation_types import (ActivationKind, MonoidKind, MonoidOp, POINTWISE_ADJOINTS, ScalarUnaryOp, ScalarBinaryOp, ScalarCmpOp, PointwiseKind, IndexMapKind, ScanDirection, CollectiveAlgebra)
 
-from .abi_schema import AtomId
-
-ALG_NONE = 0
-ALG_C0_COMM = 1
-ALG_C1_LIFTED = 2
-ALG_C2_INTERVAL = 3
-
-
-class MonoidKind(str, Enum):
-    """Dtype-free algebraic reduction monoid."""
-
-    NONE = "none"
-    SUM = "sum"
-    MAX = "max"
-    MIN = "min"
-    ONLINE_SOFTMAX = "online_softmax"
-    WELFORD = "welford"
-    ONLINE_LSE = "online_lse"
-    GUMBEL_MAX = "gumbel_max"
-    AFFINE_SCAN = "affine_scan"
-    MATRIX_SCAN = "matrix_scan"
-
-
-@dataclass(frozen=True)
-class PureMonoid:
-    """Representation-opaque algebraic monoid."""
-
-    kind: MonoidKind
-    alg_class: int
-    identity: tuple[float, ...]
-    wire_amp_ideal: float = 1.0
-
-
-PURE_MONOIDS: dict[MonoidKind, PureMonoid] = {
-    MonoidKind.SUM: PureMonoid(MonoidKind.SUM, ALG_C0_COMM, (0.0,), 1.0),
-    MonoidKind.MAX: PureMonoid(MonoidKind.MAX, ALG_C0_COMM, (-math.inf,), 1.0),
-    MonoidKind.MIN: PureMonoid(MonoidKind.MIN, ALG_C0_COMM, (math.inf,), 1.0),
-    MonoidKind.ONLINE_SOFTMAX: PureMonoid(MonoidKind.ONLINE_SOFTMAX, ALG_C1_LIFTED, (-math.inf, 0.0, 0.0), 1.0),
-    MonoidKind.WELFORD: PureMonoid(MonoidKind.WELFORD, ALG_C1_LIFTED, (0.0, 0.0, 0.0), 1.0),
-    MonoidKind.ONLINE_LSE: PureMonoid(MonoidKind.ONLINE_LSE, ALG_C1_LIFTED, (-math.inf, 0.0), 1.0),
-    MonoidKind.GUMBEL_MAX: PureMonoid(MonoidKind.GUMBEL_MAX, ALG_C1_LIFTED, (-math.inf, -1.0, -math.inf), 1.0),
-    MonoidKind.AFFINE_SCAN: PureMonoid(MonoidKind.AFFINE_SCAN, ALG_C2_INTERVAL, (1.0, 0.0), 1.0),
-    MonoidKind.MATRIX_SCAN: PureMonoid(MonoidKind.MATRIX_SCAN, ALG_C2_INTERVAL, (1.0, 0.0), 1.0),
-}
-
-
-def red_op(alg: int, op_id: int) -> int:
-    return ((alg & 0x3) << 6) | (op_id & 0x3F)
-
-
-def red_alg(op: int) -> int:
-    return (op >> 6) & 0x3
-
-
-def tag_weight(w: int) -> int:
-    return int(w) & 0xFFFF
-
-
-def tag_interval(lo: int, hi: int) -> int:
-    return (int(lo) & 0xFF) | ((int(hi) & 0xFF) << 8)
-
-
-RED_NONE = 0
-RED_SUM_F32 = red_op(ALG_C0_COMM, 1)
-RED_MAX_F32 = red_op(ALG_C0_COMM, 2)
-RED_MIN_F32 = red_op(ALG_C0_COMM, 3)
-RED_SUM_I32 = red_op(ALG_C0_COMM, 4)
-RED_SUM_I64 = red_op(ALG_C0_COMM, 5)
-RED_SUM_F16 = red_op(ALG_C0_COMM, 6)
-RED_MAX_F16 = red_op(ALG_C0_COMM, 7)
-RED_MIN_F16 = red_op(ALG_C0_COMM, 8)
-RED_SUM_BF16 = red_op(ALG_C0_COMM, 9)
-RED_MAX_BF16 = red_op(ALG_C0_COMM, 10)
-RED_MIN_BF16 = red_op(ALG_C0_COMM, 11)
-RED_SUM_HAD_I8 = red_op(ALG_C0_COMM, 12)
-RED_SUM_HAD_I6 = red_op(ALG_C0_COMM, 13)
-RED_ONLINE_SOFTMAX_F32 = red_op(ALG_C1_LIFTED, 1)
-RED_WELFORD_F32 = red_op(ALG_C1_LIFTED, 2)
-RED_ONLINE_LSE_F32 = red_op(ALG_C1_LIFTED, 3)
-RED_GUMBEL_MAX_F32 = red_op(ALG_C1_LIFTED, 4)
-RED_AFFINE_SCAN_F32 = red_op(ALG_C2_INTERVAL, 1)
-RED_MATRIX_SCAN_F32 = red_op(ALG_C2_INTERVAL, 2)
-
-LINEAR_SUM_OPS = frozenset({
-    RED_SUM_F32, RED_SUM_F16, RED_SUM_BF16, RED_SUM_I32, RED_SUM_I64, RED_SUM_HAD_I8, RED_SUM_HAD_I6,
-})
-
-
-def is_linear_coalescable_sum(op: int) -> bool:
-    return red_alg(op) == ALG_C0_COMM and op in LINEAR_SUM_OPS
-
-
-_OP_TO_MONOID_KIND: dict[int, MonoidKind] = {
-    RED_NONE: MonoidKind.NONE,
-    RED_SUM_F32: MonoidKind.SUM, RED_SUM_F16: MonoidKind.SUM, RED_SUM_BF16: MonoidKind.SUM,
-    RED_SUM_I32: MonoidKind.SUM, RED_SUM_I64: MonoidKind.SUM,
-    RED_SUM_HAD_I8: MonoidKind.SUM, RED_SUM_HAD_I6: MonoidKind.SUM,
-    RED_MAX_F32: MonoidKind.MAX, RED_MAX_F16: MonoidKind.MAX, RED_MAX_BF16: MonoidKind.MAX,
-    RED_MIN_F32: MonoidKind.MIN, RED_MIN_F16: MonoidKind.MIN, RED_MIN_BF16: MonoidKind.MIN,
-    RED_ONLINE_SOFTMAX_F32: MonoidKind.ONLINE_SOFTMAX, RED_WELFORD_F32: MonoidKind.WELFORD,
-    RED_ONLINE_LSE_F32: MonoidKind.ONLINE_LSE, RED_GUMBEL_MAX_F32: MonoidKind.GUMBEL_MAX,
-    RED_AFFINE_SCAN_F32: MonoidKind.AFFINE_SCAN, RED_MATRIX_SCAN_F32: MonoidKind.MATRIX_SCAN,
-}
-
-_FIXED_MONOID_WIRE_OP: dict[MonoidKind, int] = {
-    MonoidKind.ONLINE_SOFTMAX: RED_ONLINE_SOFTMAX_F32,
-    MonoidKind.WELFORD: RED_WELFORD_F32,
-    MonoidKind.ONLINE_LSE: RED_ONLINE_LSE_F32,
-    MonoidKind.GUMBEL_MAX: RED_GUMBEL_MAX_F32,
-    MonoidKind.AFFINE_SCAN: RED_AFFINE_SCAN_F32,
-    MonoidKind.MATRIX_SCAN: RED_MATRIX_SCAN_F32,
-}
-
-
-def monoid_of_op(op: int) -> PureMonoid:
-    return PURE_MONOIDS.get(_OP_TO_MONOID_KIND.get(int(op), MonoidKind.SUM), PURE_MONOIDS[MonoidKind.SUM])
-
-
-def resolve_wire_op(monoid: PureMonoid | MonoidKind, codec_expr: object) -> int:
-    from .codec_algebra import lower_expr_to_descriptor
-
-    kind = monoid.kind if isinstance(monoid, PureMonoid) else monoid
-    if kind in _FIXED_MONOID_WIRE_OP:
-        return _FIXED_MONOID_WIRE_OP[kind]
-    desc = lower_expr_to_descriptor(codec_expr)  # type: ignore[arg-type]
-    atom = desc.atom if desc is not None else AtomId.STREAM_LUT_I8
-    if kind == MonoidKind.SUM:
-        return {
-            AtomId.INT6_SYM: RED_SUM_HAD_I6,
-            AtomId.INT8_SYM: RED_SUM_HAD_I8,
-            AtomId.INT4_SYM: RED_SUM_HAD_I8,
-            AtomId.STREAM_LUT_I8: RED_SUM_HAD_I8,
-            AtomId.ZERO: RED_SUM_HAD_I8,
-            AtomId.BF16: RED_SUM_BF16,
-        }.get(atom, RED_SUM_F32)
-    if kind == MonoidKind.MAX:
-        return RED_MAX_BF16 if atom == AtomId.BF16 else RED_MAX_F32
-    if kind == MonoidKind.MIN:
-        return RED_MIN_BF16 if atom == AtomId.BF16 else RED_MIN_F32
-    return RED_NONE
-
-
-@dataclass(frozen=True)
-class AlgebraicOp:
-    name: str
-    op: int
-    alg_class: int
-    identity: tuple[float | int, ...]
-    wire_amp_ideal: float
-
-    @property
-    def pure_monoid(self) -> PureMonoid:
-        return monoid_of_op(self.op)
-
-
-_INT_IDENT_OPS = frozenset({RED_SUM_I32, RED_SUM_I64, RED_SUM_HAD_I8, RED_SUM_HAD_I6})
-
-REGISTRY: dict[int, AlgebraicOp] = {
-    op: AlgebraicOp(
-        name,
-        op,
-        PURE_MONOIDS[_OP_TO_MONOID_KIND[op]].alg_class,
-        (0,) if op in _INT_IDENT_OPS else PURE_MONOIDS[_OP_TO_MONOID_KIND[op]].identity,
-        amp,
-    )
-    for name, op, amp in (
-        ("sum_f32", RED_SUM_F32, 1.0), ("max_f32", RED_MAX_F32, 1.0), ("min_f32", RED_MIN_F32, 1.0),
-        ("sum_i32", RED_SUM_I32, 1.0), ("sum_i64", RED_SUM_I64, 1.0),
-        ("sum_f16", RED_SUM_F16, 1.0), ("max_f16", RED_MAX_F16, 1.0), ("min_f16", RED_MIN_F16, 1.0),
-        ("sum_bf16", RED_SUM_BF16, 1.0), ("max_bf16", RED_MAX_BF16, 1.0), ("min_bf16", RED_MIN_BF16, 1.0),
-        ("sum_had_i8", RED_SUM_HAD_I8, 8.5 / 16.0), ("sum_had_i6", RED_SUM_HAD_I6, 6.5 / 16.0),
-        ("online_softmax_f32", RED_ONLINE_SOFTMAX_F32, 1.0), ("welford_f32", RED_WELFORD_F32, 1.0),
-        ("online_lse_f32", RED_ONLINE_LSE_F32, 1.0), ("gumbel_max_f32", RED_GUMBEL_MAX_F32, 1.0),
-        ("affine_scan_f32", RED_AFFINE_SCAN_F32, 1.0), ("matrix_scan_f32", RED_MATRIX_SCAN_F32, 1.0),
-    )
-}
-
-
-def leaf_tag(op: int, rank_index: int) -> int:
-    return tag_interval(rank_index, rank_index + 1) if red_alg(op) == ALG_C2_INTERVAL else tag_weight(1)
-
-
-def complete_tag(op: int, count: int) -> int:
-    return tag_interval(0, count) if red_alg(op) == ALG_C2_INTERVAL else tag_weight(count)
+from .operation_types import ALG_C0_COMM, ALG_C1_LIFTED, ALG_C2_INTERVAL, ALG_NONE, PureMonoid, PURE_MONOIDS
+from .abi_schema import (
+    AlgebraicOp, LINEAR_SUM_OPS, REGISTRY, complete_tag, is_linear_coalescable_sum,
+    leaf_tag, monoid_of_op, red_alg, red_op, resolve_wire_op, tag_interval, tag_weight,
+    RED_NONE, RED_SUM_F32, RED_MAX_F32, RED_MIN_F32,
+    RED_SUM_I32, RED_SUM_I64, RED_SUM_F16, RED_MAX_F16,
+    RED_MIN_F16, RED_SUM_BF16, RED_MAX_BF16, RED_MIN_BF16,
+    RED_SUM_HAD_I8, RED_SUM_HAD_I6, RED_ONLINE_SOFTMAX_F32, RED_WELFORD_F32,
+    RED_ONLINE_LSE_F32, RED_GUMBEL_MAX_F32, RED_AFFINE_SCAN_F32, RED_MATRIX_SCAN_F32,
+)
 
 
 # ---------------------------------------------------------------------------
 # Executable Scalar Expression & Composable Monoid Combine IR
 # ---------------------------------------------------------------------------
 
-ScalarUnaryOp = Literal[
-    "exp", "exp2", "log", "log2", "sqrt", "rsqrt", "abs", "neg",
-    "tanh", "silu", "gelu", "relu", "sigmoid", "recip",
-]
-ScalarBinaryOp = Literal["add", "sub", "mul", "div", "max", "min", "pow"]
-ScalarCmpOp = Literal["gt", "ge", "lt", "le", "eq", "ne"]
-
-SCALAR_BINARY_OPS: frozenset[str] = frozenset({"add", "sub", "mul", "div", "max", "min", "pow"})
-_HW_UNARY_ACTIVATIONS: frozenset[str] = frozenset({"silu", "gelu", "relu", "tanh"})
+SCALAR_BINARY_OPS = frozenset(ScalarBinaryOp)
+_HW_UNARY_ACTIVATIONS: frozenset[ScalarUnaryOp] = frozenset({ScalarUnaryOp.SILU, ScalarUnaryOp.GELU, ScalarUnaryOp.RELU, ScalarUnaryOp.TANH})
 
 
 @dataclass(frozen=True)
@@ -233,7 +52,7 @@ class MonoidAlgebraProps:
     is_online_softmax: bool = False
 
 
-def _expr_uses_binop(expr: ScalarExpr, ops: frozenset[str]) -> bool:
+def _expr_uses_binop(expr: ScalarExpr, ops: frozenset[ScalarBinaryOp]) -> bool:
     if isinstance(expr, ScalarBinary):
         return expr.op in ops or _expr_uses_binop(expr.a, ops) or _expr_uses_binop(expr.b, ops)
     if isinstance(expr, ScalarUnary):
@@ -268,7 +87,7 @@ def _is_pure_linear_add(expr: ScalarExpr) -> bool:
     if isinstance(expr, ScalarConst):
         return float(expr.value) == 0.0
     if isinstance(expr, ScalarBinary):
-        return expr.op in ("add", "sub") and _is_pure_linear_add(expr.a) and _is_pure_linear_add(expr.b)
+        return expr.op in (ScalarBinaryOp.ADD, ScalarBinaryOp.SUB) and _is_pure_linear_add(expr.a) and _is_pure_linear_add(expr.b)
     return False
 
 
@@ -277,11 +96,11 @@ def _is_pure_order_expr(expr: ScalarExpr) -> bool:
     if isinstance(expr, ScalarVar):
         return True
     if isinstance(expr, ScalarBinary):
-        return expr.op in ("max", "min") and _is_pure_order_expr(expr.a) and _is_pure_order_expr(expr.b)
+        return expr.op in (ScalarBinaryOp.MAX, ScalarBinaryOp.MIN) and _is_pure_order_expr(expr.a) and _is_pure_order_expr(expr.b)
     return False
 
 
-def classify_monoid_algebra(monoid: str | MonoidCombineIR) -> MonoidAlgebraProps:
+def classify_monoid_algebra(monoid: MonoidKind | PureMonoid | MonoidCombineIR) -> MonoidAlgebraProps:
     """Derive homomorphism/scan properties structurally from ``MonoidCombineIR`` or canonical name."""
     if isinstance(monoid, MonoidCombineIR):
         if monoid.alg_class == ALG_C2_INTERVAL:
@@ -295,9 +114,9 @@ def classify_monoid_algebra(monoid: str | MonoidCombineIR) -> MonoidAlgebraProps
                 return MonoidAlgebraProps("overwrite", ALG_C0_COMM, is_overwrite=True, is_linear_scalar=True)
             if all(_is_pure_linear_add(e) for e in monoid.combine_exprs) and all(float(v) == 0.0 for v in monoid.identities):
                 return MonoidAlgebraProps("c0_sum", ALG_C0_COMM, is_sum_like=True, is_linear_scalar=True)
-            if all(_is_pure_order_expr(e) for e in monoid.combine_exprs) and any(_expr_uses_binop(e, frozenset({"max", "min"})) for e in monoid.combine_exprs):
+            if all(_is_pure_order_expr(e) for e in monoid.combine_exprs) and any(_expr_uses_binop(e, frozenset({ScalarBinaryOp.MAX, ScalarBinaryOp.MIN})) for e in monoid.combine_exprs):
                 return MonoidAlgebraProps("c0_order", ALG_C0_COMM, is_nonlinear_coord=True, is_product=False)
-            is_prod = any(_expr_uses_binop(e, frozenset({"mul"})) for e in monoid.combine_exprs)
+            is_prod = any(_expr_uses_binop(e, frozenset({ScalarBinaryOp.MUL})) for e in monoid.combine_exprs)
             return MonoidAlgebraProps(
                 "c0_prod" if is_prod else "c0_nonlinear", ALG_C0_COMM,
                 is_nonlinear_coord=True, is_product=True,
@@ -308,15 +127,15 @@ def classify_monoid_algebra(monoid: str | MonoidCombineIR) -> MonoidAlgebraProps
             "c1_online_softmax" if is_sm else ("c1_welford" if is_welf else "c1_lifted"),
             ALG_C1_LIFTED, is_linear_scalar=True, is_welford=is_welf, is_online_softmax=is_sm,
         )
-    key = str(monoid).strip().lower()
-    if key == "overwrite":
-        return MonoidAlgebraProps("overwrite", ALG_C0_COMM, is_overwrite=True, is_linear_scalar=True)
-    if key in ("c0_prod", "prod", "mul"):
-        return MonoidAlgebraProps("c0_prod", ALG_C0_COMM, is_nonlinear_coord=True, is_product=True)
-    norm_key = key[3:] if key.startswith(("c0_", "c1_", "c2_")) else key
-    if (cir := BUILTIN_COMBINE_IRS.get(norm_key)) is not None:
+    if isinstance(monoid, PureMonoid):
+        monoid = monoid.kind
+    try:
+        kind = MonoidKind(monoid)
+    except ValueError:
+        return MonoidAlgebraProps(str(monoid), ALG_NONE, is_known=False)
+    if (cir := BUILTIN_COMBINE_IRS.get(kind)) is not None:
         return classify_monoid_algebra(cir)
-    return MonoidAlgebraProps(key, ALG_NONE, is_known=False)
+    return MonoidAlgebraProps(kind, ALG_NONE, is_known=False)
 
 
 
@@ -332,12 +151,18 @@ class ScalarVar:
 
 @dataclass(frozen=True)
 class ScalarUnary:
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "op", ScalarUnaryOp(self.op))
+
     op: ScalarUnaryOp
     x: ScalarExpr
 
 
 @dataclass(frozen=True)
 class ScalarBinary:
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "op", ScalarBinaryOp(self.op))
+
     op: ScalarBinaryOp
     a: ScalarExpr
     b: ScalarExpr
@@ -345,6 +170,9 @@ class ScalarBinary:
 
 @dataclass(frozen=True)
 class ScalarSelect:
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "cmp_op", ScalarCmpOp(self.cmp_op))
+
     cmp_op: ScalarCmpOp
     lhs: ScalarExpr
     rhs: ScalarExpr
@@ -372,31 +200,31 @@ def eval_scalar_expr(expr: ScalarExpr, env: Mapping[str, float]) -> float:
     if isinstance(expr, ScalarUnary):
         v = eval_scalar_expr(expr.x, env)
         uop = expr.op
-        if uop == "exp": return math.exp(min(SCALAR_EXP_CLAMP, max(-SCALAR_EXP_CLAMP, v)))
-        if uop == "exp2": return math.pow(2.0, min(SCALAR_EXP2_CLAMP, max(-SCALAR_EXP2_CLAMP, v)))
-        if uop == "log": return math.log(max(SCALAR_POS_EPS, v))
-        if uop == "log2": return math.log2(max(SCALAR_POS_EPS, v))
-        if uop == "sqrt": return math.sqrt(max(0.0, v))
-        if uop == "rsqrt": return 1.0 / math.sqrt(max(SCALAR_POS_EPS, v))
-        if uop == "abs": return abs(v)
-        if uop == "neg": return -v
-        if uop == "tanh": return math.tanh(v)
-        if uop == "relu": return v if v > 0.0 else 0.0
-        if uop == "sigmoid": return 1.0 / (1.0 + math.exp(-min(SCALAR_EXP_CLAMP, max(-SCALAR_EXP_CLAMP, v))))
-        if uop == "silu": return v / (1.0 + math.exp(-min(SCALAR_EXP_CLAMP, max(-SCALAR_EXP_CLAMP, v))))
-        if uop == "gelu": return 0.5 * v * (1.0 + math.tanh(0.7978845608028654 * (v + 0.044715 * v * v * v)))
-        if uop == "recip": return 1.0 / v if abs(v) >= SCALAR_POS_EPS else 0.0
+        if uop == ScalarUnaryOp.EXP: return math.exp(min(SCALAR_EXP_CLAMP, max(-SCALAR_EXP_CLAMP, v)))
+        if uop == ScalarUnaryOp.EXP2: return math.pow(2.0, min(SCALAR_EXP2_CLAMP, max(-SCALAR_EXP2_CLAMP, v)))
+        if uop == ScalarUnaryOp.LOG: return math.log(max(SCALAR_POS_EPS, v))
+        if uop == ScalarUnaryOp.LOG2: return math.log2(max(SCALAR_POS_EPS, v))
+        if uop == ScalarUnaryOp.SQRT: return math.sqrt(max(0.0, v))
+        if uop == ScalarUnaryOp.RSQRT: return 1.0 / math.sqrt(max(SCALAR_POS_EPS, v))
+        if uop == ScalarUnaryOp.ABS: return abs(v)
+        if uop == ScalarUnaryOp.NEG: return -v
+        if uop == ScalarUnaryOp.TANH: return math.tanh(v)
+        if uop == ScalarUnaryOp.RELU: return v if v > 0.0 else 0.0
+        if uop == ScalarUnaryOp.SIGMOID: return 1.0 / (1.0 + math.exp(-min(SCALAR_EXP_CLAMP, max(-SCALAR_EXP_CLAMP, v))))
+        if uop == ScalarUnaryOp.SILU: return v / (1.0 + math.exp(-min(SCALAR_EXP_CLAMP, max(-SCALAR_EXP_CLAMP, v))))
+        if uop == ScalarUnaryOp.GELU: return 0.5 * v * (1.0 + math.tanh(0.7978845608028654 * (v + 0.044715 * v * v * v)))
+        if uop == ScalarUnaryOp.RECIP: return 1.0 / v if abs(v) >= SCALAR_POS_EPS else 0.0
         raise ValueError(f"Unsupported ScalarUnary op={uop!r}")
     if isinstance(expr, ScalarBinary):
         a, b = eval_scalar_expr(expr.a, env), eval_scalar_expr(expr.b, env)
         bop = expr.op
-        if bop == "add": return a + b
-        if bop == "sub": return a - b
-        if bop == "mul": return a * b
-        if bop == "div": return a / b if abs(b) >= SCALAR_POS_EPS else 0.0
-        if bop == "max": return a if a >= b else b
-        if bop == "min": return a if a <= b else b
-        if bop == "pow":
+        if bop == ScalarBinaryOp.ADD: return a + b
+        if bop == ScalarBinaryOp.SUB: return a - b
+        if bop == ScalarBinaryOp.MUL: return a * b
+        if bop == ScalarBinaryOp.DIV: return a / b if abs(b) >= SCALAR_POS_EPS else 0.0
+        if bop == ScalarBinaryOp.MAX: return a if a >= b else b
+        if bop == ScalarBinaryOp.MIN: return a if a <= b else b
+        if bop == ScalarBinaryOp.POW:
             if b == 0.0:
                 return 1.0
             if a <= SCALAR_POS_EPS:
@@ -406,7 +234,7 @@ def eval_scalar_expr(expr: ScalarExpr, env: Mapping[str, float]) -> float:
     if isinstance(expr, ScalarSelect):
         l, r = eval_scalar_expr(expr.lhs, env), eval_scalar_expr(expr.rhs, env)
         cmp_ok = {
-            "gt": l > r, "ge": l >= r, "lt": l < r, "le": l <= r, "eq": l == r, "ne": l != r,
+            ScalarCmpOp.GT: l > r, ScalarCmpOp.GE: l >= r, ScalarCmpOp.LT: l < r, ScalarCmpOp.LE: l <= r, ScalarCmpOp.EQ: l == r, ScalarCmpOp.NE: l != r,
         }[expr.cmp_op]
         return eval_scalar_expr(expr.t_val if cmp_ok else expr.f_val, env)
     raise TypeError(f"Unsupported ScalarExpr: {type(expr)!r}")
@@ -552,26 +380,26 @@ _B = ScalarBinary
 _S = ScalarSelect
 
 SUM_COMBINE_IR = MonoidCombineIR(
-    ALG_C0_COMM, ("acc",), (0.0,), (_V("x"),), (_B("add", _V("a_acc"), _V("b_acc")),), (_V("acc"),),
+    ALG_C0_COMM, ("acc",), (0.0,), (_V("x"),), (_B(ScalarBinaryOp.ADD, _V("a_acc"), _V("b_acc")),), (_V("acc"),),
 )
 OVERWRITE_COMBINE_IR = MonoidCombineIR(
     ALG_C0_COMM, ("out",), (0.0,), (_V("x"),), (_V("b_out"),), (_V("out"),),
     is_associative=True, is_commutative=False,
 )
 MAX_COMBINE_IR = MonoidCombineIR(
-    ALG_C0_COMM, ("acc",), (-1e30,), (_V("x"),), (_B("max", _V("a_acc"), _V("b_acc")),), (_V("acc"),),
+    ALG_C0_COMM, ("acc",), (-1e30,), (_V("x"),), (_B(ScalarBinaryOp.MAX, _V("a_acc"), _V("b_acc")),), (_V("acc"),),
 )
 MIN_COMBINE_IR = MonoidCombineIR(
-    ALG_C0_COMM, ("acc",), (1e30,), (_V("x"),), (_B("min", _V("a_acc"), _V("b_acc")),), (_V("acc"),),
+    ALG_C0_COMM, ("acc",), (1e30,), (_V("x"),), (_B(ScalarBinaryOp.MIN, _V("a_acc"), _V("b_acc")),), (_V("acc"),),
 )
 PROD_COMBINE_IR = MonoidCombineIR(
-    ALG_C0_COMM, ("acc",), (1.0,), (_V("x"),), (_B("mul", _V("a_acc"), _V("b_acc")),), (_V("acc"),),
+    ALG_C0_COMM, ("acc",), (1.0,), (_V("x"),), (_B(ScalarBinaryOp.MUL, _V("a_acc"), _V("b_acc")),), (_V("acc"),),
 )
-_M_NEW = _B("max", _V("a_m"), _V("b_m"))
+_M_NEW = _B(ScalarBinaryOp.MAX, _V("a_m"), _V("b_m"))
 _L_COMB = _B(
-    "add",
-    _B("mul", _V("a_l"), _U("exp", _B("sub", _V("a_m"), _M_NEW))),
-    _B("mul", _V("b_l"), _U("exp", _B("sub", _V("b_m"), _M_NEW))),
+    ScalarBinaryOp.ADD,
+    _B(ScalarBinaryOp.MUL, _V("a_l"), _U(ScalarUnaryOp.EXP, _B(ScalarBinaryOp.SUB, _V("a_m"), _M_NEW))),
+    _B(ScalarBinaryOp.MUL, _V("b_l"), _U(ScalarUnaryOp.EXP, _B(ScalarBinaryOp.SUB, _V("b_m"), _M_NEW))),
 )
 ONLINE_LSE_COMBINE_IR = MonoidCombineIR(
     ALG_C1_LIFTED,
@@ -579,7 +407,7 @@ ONLINE_LSE_COMBINE_IR = MonoidCombineIR(
     (-1e30, 0.0),
     (_V("x"), _C(1.0)),
     (_M_NEW, _L_COMB),
-    (_B("add", _V("m"), _U("log", _B("max", _V("l"), _C(1e-30)))),),
+    (_B(ScalarBinaryOp.ADD, _V("m"), _U(ScalarUnaryOp.LOG, _B(ScalarBinaryOp.MAX, _V("l"), _C(1e-30)))),),
 )
 ONLINE_SOFTMAX_COMBINE_IR = MonoidCombineIR(
     ALG_C1_LIFTED,
@@ -587,17 +415,17 @@ ONLINE_SOFTMAX_COMBINE_IR = MonoidCombineIR(
     (-1e30, 0.0),
     (_V("x"), _C(1.0)),
     (_M_NEW, _L_COMB),
-    (_B("add", _V("m"), _U("log", _B("max", _V("l"), _C(1e-30)))),),
+    (_B(ScalarBinaryOp.ADD, _V("m"), _U(ScalarUnaryOp.LOG, _B(ScalarBinaryOp.MAX, _V("l"), _C(1e-30)))),),
     vector_carrier_name="acc_o",
     vector_update=(
-        _U("exp", _B("sub", _V("a_m"), _V("new_m"))),
-        _B("mul", _V("b_l"), _U("exp", _B("sub", _V("b_m"), _V("new_m")))),
+        _U(ScalarUnaryOp.EXP, _B(ScalarBinaryOp.SUB, _V("a_m"), _V("new_m"))),
+        _B(ScalarBinaryOp.MUL, _V("b_l"), _U(ScalarUnaryOp.EXP, _B(ScalarBinaryOp.SUB, _V("b_m"), _V("new_m")))),
     ),
-    vector_finalize=_B("div", _V("acc_o"), _B("max", _V("l"), _C(1e-30))),
+    vector_finalize=_B(ScalarBinaryOp.DIV, _V("acc_o"), _B(ScalarBinaryOp.MAX, _V("l"), _C(1e-30))),
 )
-_WN_NEW = _B("add", _V("a_n"), _V("b_n"))
-_WN_SAFE = _B("max", _WN_NEW, _C(1.0))
-_WDELTA = _B("sub", _V("b_mean"), _V("a_mean"))
+_WN_NEW = _B(ScalarBinaryOp.ADD, _V("a_n"), _V("b_n"))
+_WN_SAFE = _B(ScalarBinaryOp.MAX, _WN_NEW, _C(1.0))
+_WDELTA = _B(ScalarBinaryOp.SUB, _V("b_mean"), _V("a_mean"))
 WELFORD_COMBINE_IR = MonoidCombineIR(
     ALG_C1_LIFTED,
     ("n", "mean", "m2"),
@@ -605,14 +433,14 @@ WELFORD_COMBINE_IR = MonoidCombineIR(
     (_C(1.0), _V("x"), _C(0.0)),
     (
         _WN_NEW,
-        _B("div", _B("add", _B("mul", _V("a_n"), _V("a_mean")), _B("mul", _V("b_n"), _V("b_mean"))), _WN_SAFE),
+        _B(ScalarBinaryOp.DIV, _B(ScalarBinaryOp.ADD, _B(ScalarBinaryOp.MUL, _V("a_n"), _V("a_mean")), _B(ScalarBinaryOp.MUL, _V("b_n"), _V("b_mean"))), _WN_SAFE),
         _B(
-            "add",
-            _B("add", _V("a_m2"), _V("b_m2")),
-            _B("div", _B("mul", _B("mul", _WDELTA, _WDELTA), _B("mul", _V("a_n"), _V("b_n"))), _WN_SAFE),
+            ScalarBinaryOp.ADD,
+            _B(ScalarBinaryOp.ADD, _V("a_m2"), _V("b_m2")),
+            _B(ScalarBinaryOp.DIV, _B(ScalarBinaryOp.MUL, _B(ScalarBinaryOp.MUL, _WDELTA, _WDELTA), _B(ScalarBinaryOp.MUL, _V("a_n"), _V("b_n"))), _WN_SAFE),
         ),
     ),
-    (_V("mean"), _B("div", _V("m2"), _B("max", _V("n"), _C(1.0)))),
+    (_V("mean"), _B(ScalarBinaryOp.DIV, _V("m2"), _B(ScalarBinaryOp.MAX, _V("n"), _C(1.0)))),
 )
 GUMBEL_MAX_COMBINE_IR = MonoidCombineIR(
     ALG_C1_LIFTED,
@@ -620,12 +448,12 @@ GUMBEL_MAX_COMBINE_IR = MonoidCombineIR(
     (-1e30, -1.0, -1e30),
     (_V("x"), _C(0.0), _V("x")),
     (
-        _B("max", _V("a_key_max"), _V("b_key_max")),
-        _S("ge", _V("a_key_max"), _V("b_key_max"), _V("a_win_id"), _V("b_win_id")),
+        _B(ScalarBinaryOp.MAX, _V("a_key_max"), _V("b_key_max")),
+        _S(ScalarCmpOp.GE, _V("a_key_max"), _V("b_key_max"), _V("a_win_id"), _V("b_win_id")),
         _B(
-            "add",
-            _B("max", _V("a_lse"), _V("b_lse")),
-            _U("log", _B("add", _C(1.0), _U("exp", _U("neg", _U("abs", _B("sub", _V("a_lse"), _V("b_lse"))))))),
+            ScalarBinaryOp.ADD,
+            _B(ScalarBinaryOp.MAX, _V("a_lse"), _V("b_lse")),
+            _U(ScalarUnaryOp.LOG, _B(ScalarBinaryOp.ADD, _C(1.0), _U(ScalarUnaryOp.EXP, _U(ScalarUnaryOp.NEG, _U(ScalarUnaryOp.ABS, _B(ScalarBinaryOp.SUB, _V("a_lse"), _V("b_lse"))))))),
         ),
     ),
     (_V("key_max"), _V("win_id"), _V("lse")),
@@ -635,7 +463,7 @@ AFFINE_SCAN_COMBINE_IR = MonoidCombineIR(
     ("decay", "state"),
     (1.0, 0.0),
     (_V("a"), _V("x")),
-    (_B("mul", _V("a_decay"), _V("b_decay")), _B("add", _B("mul", _V("b_decay"), _V("a_state")), _V("b_state"))),
+    (_B(ScalarBinaryOp.MUL, _V("a_decay"), _V("b_decay")), _B(ScalarBinaryOp.ADD, _B(ScalarBinaryOp.MUL, _V("b_decay"), _V("a_state")), _V("b_state"))),
     (_V("state"),),
     is_associative=True,
     is_commutative=False,
@@ -645,7 +473,7 @@ MATRIX_SCAN_COMBINE_IR = MonoidCombineIR(
     ("transition", "state"),
     (1.0, 0.0),
     (_V("a"), _V("x")),
-    (_B("mul", _V("b_transition"), _V("a_transition")), _B("add", _B("mul", _V("b_transition"), _V("a_state")), _V("b_state"))),
+    (_B(ScalarBinaryOp.MUL, _V("b_transition"), _V("a_transition")), _B(ScalarBinaryOp.ADD, _B(ScalarBinaryOp.MUL, _V("b_transition"), _V("a_state")), _V("b_state"))),
     (_V("state"),),
     is_associative=True,
     is_commutative=False,
@@ -693,56 +521,35 @@ def eval_matrix_scan_partial(
         cur_a, cur_h = combine_matrix_scan_partials(cur_a, cur_h, a_t, b_t, k, v)
     return cur_a, cur_h
 
-BUILTIN_COMBINE_IRS: dict[str, MonoidCombineIR] = {
-    "overwrite": OVERWRITE_COMBINE_IR,
-    "sum": SUM_COMBINE_IR,
-    "add": SUM_COMBINE_IR,
-    "c0_add": SUM_COMBINE_IR,
-    "c0_sum": SUM_COMBINE_IR,
-    "prod": PROD_COMBINE_IR,
-    "c0_prod": PROD_COMBINE_IR,
-    "mul": PROD_COMBINE_IR,
-    "c0_mul": PROD_COMBINE_IR,
-    "max": MAX_COMBINE_IR,
-    "c0_max": MAX_COMBINE_IR,
-    "min": MIN_COMBINE_IR,
-    "c0_min": MIN_COMBINE_IR,
-    "online_softmax": ONLINE_SOFTMAX_COMBINE_IR,
-    "c1_online_softmax": ONLINE_SOFTMAX_COMBINE_IR,
-    "online_softmax_cp": ONLINE_SOFTMAX_COMBINE_IR,
-    "online_lse": ONLINE_LSE_COMBINE_IR,
-    "c1_online_lse": ONLINE_LSE_COMBINE_IR,
-    "welford": WELFORD_COMBINE_IR,
-    "c1_welford": WELFORD_COMBINE_IR,
-    "gumbel_max": GUMBEL_MAX_COMBINE_IR,
-    "c1_gumbel_max": GUMBEL_MAX_COMBINE_IR,
-    "affine_scan": AFFINE_SCAN_COMBINE_IR,
-    "c2_affine_scan": AFFINE_SCAN_COMBINE_IR,
-    "affine_scan_fwd": AFFINE_SCAN_COMBINE_IR,
-    "affine_scan_rev": AFFINE_SCAN_COMBINE_IR,
-    "prefix_scan": AFFINE_SCAN_COMBINE_IR,
-    "suffix_scan": AFFINE_SCAN_COMBINE_IR,
-    "c2_scan": AFFINE_SCAN_COMBINE_IR,
-    "c2_prefix_scan": AFFINE_SCAN_COMBINE_IR,
-    "matrix_scan": MATRIX_SCAN_COMBINE_IR,
-    "c2_matrix_scan": MATRIX_SCAN_COMBINE_IR,
-}
-
 RMS_SQ_SUM_COMBINE_IR: MonoidCombineIR = MonoidCombineIR(
     ALG_C0_COMM, ("ss",), (0.0,),
-    (_B("mul", _V("x"), _V("x")),),
-    (_B("add", _V("a_ss"), _V("b_ss")),),
+    (_B(ScalarBinaryOp.MUL, _V("x"), _V("x")),),
+    (_B(ScalarBinaryOp.ADD, _V("a_ss"), _V("b_ss")),),
     (_V("ss"),),
     is_associative=True, is_commutative=True,
 )
-BUILTIN_COMBINE_IRS["rms_sq_sum"] = RMS_SQ_SUM_COMBINE_IR
+BUILTIN_COMBINE_IRS: dict[MonoidKind, MonoidCombineIR] = {
+    MonoidKind.OVERWRITE: OVERWRITE_COMBINE_IR,
+    MonoidKind.SUM: SUM_COMBINE_IR,
+    MonoidKind.PROD: PROD_COMBINE_IR,
+    MonoidKind.MAX: MAX_COMBINE_IR,
+    MonoidKind.MIN: MIN_COMBINE_IR,
+    MonoidKind.ONLINE_SOFTMAX: ONLINE_SOFTMAX_COMBINE_IR,
+    MonoidKind.ONLINE_LSE: ONLINE_LSE_COMBINE_IR,
+    MonoidKind.WELFORD: WELFORD_COMBINE_IR,
+    MonoidKind.GUMBEL_MAX: GUMBEL_MAX_COMBINE_IR,
+    MonoidKind.AFFINE_SCAN: AFFINE_SCAN_COMBINE_IR,
+    MonoidKind.MATRIX_SCAN: MATRIX_SCAN_COMBINE_IR,
+    MonoidKind.RMS_SQ_SUM: RMS_SQ_SUM_COMBINE_IR,
+}
 
 
-def builtin_combine_ir(kind: str) -> MonoidCombineIR:
-    key = str(kind).strip().lower()
-    if key in BUILTIN_COMBINE_IRS:
-        return BUILTIN_COMBINE_IRS[key]
-    return SUM_COMBINE_IR
+def builtin_combine_ir(kind: MonoidKind) -> MonoidCombineIR:
+    return BUILTIN_COMBINE_IRS[MonoidKind(kind)]
+
+
+def monoid_of_combine(combine: MonoidCombineIR) -> MonoidKind:
+    return next((k for k, ir in BUILTIN_COMBINE_IRS.items() if ir == combine), MonoidKind.CUSTOM)
 
 
 # ---------------------------------------------------------------------------
@@ -760,14 +567,14 @@ def scalar_expr_vars(expr: ScalarExpr) -> frozenset[str]:
 def scalar_expr_is_linear(expr: ScalarExpr, wrt: frozenset[str] | None = None) -> bool:
     if isinstance(expr, ScalarConst): return expr.value == 0.0
     if isinstance(expr, ScalarVar): return True
-    if isinstance(expr, ScalarUnary): return expr.op == "neg" and scalar_expr_is_linear(expr.x, wrt)
+    if isinstance(expr, ScalarUnary): return expr.op == ScalarUnaryOp.NEG and scalar_expr_is_linear(expr.x, wrt)
     if isinstance(expr, ScalarBinary):
-        if expr.op in ("add", "sub"): return scalar_expr_is_linear(expr.a, wrt) and scalar_expr_is_linear(expr.b, wrt)
+        if expr.op in (ScalarBinaryOp.ADD, ScalarBinaryOp.SUB): return scalar_expr_is_linear(expr.a, wrt) and scalar_expr_is_linear(expr.b, wrt)
         va, vb = scalar_expr_vars(expr.a), scalar_expr_vars(expr.b)
         if wrt is not None: va, vb = va & wrt, vb & wrt
-        if expr.op == "mul":
+        if expr.op == ScalarBinaryOp.MUL:
             return (not va and scalar_expr_is_linear(expr.b, wrt)) or (not vb and scalar_expr_is_linear(expr.a, wrt))
-        if expr.op == "div":
+        if expr.op == ScalarBinaryOp.DIV:
             return (not vb) and scalar_expr_is_linear(expr.a, wrt)
     return False
 
@@ -775,14 +582,14 @@ def scalar_expr_is_linear(expr: ScalarExpr, wrt: frozenset[str] | None = None) -
 def scalar_expr_is_additive(expr: ScalarExpr) -> bool:
     if isinstance(expr, ScalarConst): return expr.value == 0.0
     if isinstance(expr, ScalarVar): return True
-    if isinstance(expr, ScalarUnary): return expr.op == "neg" and scalar_expr_is_additive(expr.x)
-    if isinstance(expr, ScalarBinary): return expr.op in ("add", "sub") and scalar_expr_is_additive(expr.a) and scalar_expr_is_additive(expr.b)
+    if isinstance(expr, ScalarUnary): return expr.op == ScalarUnaryOp.NEG and scalar_expr_is_additive(expr.x)
+    if isinstance(expr, ScalarBinary): return expr.op in (ScalarBinaryOp.ADD, ScalarBinaryOp.SUB) and scalar_expr_is_additive(expr.a) and scalar_expr_is_additive(expr.b)
     return False
 
 
-def scalar_expr_unary_activation(expr: ScalarExpr) -> str | None:
+def scalar_expr_unary_activation(expr: ScalarExpr) -> ActivationKind | None:
     if isinstance(expr, ScalarUnary) and expr.x == ScalarVar("x") and expr.op in _HW_UNARY_ACTIVATIONS:
-        return expr.op
+        return ActivationKind(expr.op)
     return None
 
 
@@ -810,20 +617,20 @@ def _s_add(a: ScalarExpr, b: ScalarExpr) -> ScalarExpr:
     if isinstance(a, ScalarConst) and a.value == 0.0: return b
     if isinstance(b, ScalarConst) and b.value == 0.0: return a
     if isinstance(a, ScalarConst) and isinstance(b, ScalarConst): return ScalarConst(a.value + b.value)
-    return ScalarBinary("add", a, b)
+    return ScalarBinary(ScalarBinaryOp.ADD, a, b)
 
 
 def _s_sub(a: ScalarExpr, b: ScalarExpr) -> ScalarExpr:
     if isinstance(b, ScalarConst) and b.value == 0.0: return a
     if isinstance(a, ScalarConst) and a.value == 0.0: return _s_neg(b)
     if isinstance(a, ScalarConst) and isinstance(b, ScalarConst): return ScalarConst(a.value - b.value)
-    return ScalarBinary("sub", a, b)
+    return ScalarBinary(ScalarBinaryOp.SUB, a, b)
 
 
 def _s_neg(a: ScalarExpr) -> ScalarExpr:
     if isinstance(a, ScalarConst): return ScalarConst(-a.value)
-    if isinstance(a, ScalarUnary) and a.op == "neg": return a.x
-    return ScalarUnary("neg", a)
+    if isinstance(a, ScalarUnary) and a.op == ScalarUnaryOp.NEG: return a.x
+    return ScalarUnary(ScalarUnaryOp.NEG, a)
 
 
 def _s_mul(a: ScalarExpr, b: ScalarExpr) -> ScalarExpr:
@@ -833,14 +640,14 @@ def _s_mul(a: ScalarExpr, b: ScalarExpr) -> ScalarExpr:
     if isinstance(a, ScalarConst) and a.value == -1.0: return _s_neg(b)
     if isinstance(b, ScalarConst) and b.value == -1.0: return _s_neg(a)
     if isinstance(a, ScalarConst) and isinstance(b, ScalarConst): return ScalarConst(a.value * b.value)
-    return ScalarBinary("mul", a, b)
+    return ScalarBinary(ScalarBinaryOp.MUL, a, b)
 
 
 def _s_div(a: ScalarExpr, b: ScalarExpr) -> ScalarExpr:
     if isinstance(a, ScalarConst) and a.value == 0.0: return ScalarConst(0.0)
     if isinstance(b, ScalarConst) and b.value == 1.0: return a
     if isinstance(a, ScalarConst) and isinstance(b, ScalarConst) and b.value != 0.0: return ScalarConst(a.value / b.value)
-    return ScalarBinary("div", a, b)
+    return ScalarBinary(ScalarBinaryOp.DIV, a, b)
 
 
 def scalar_expr_diff(expr: ScalarExpr, var: str) -> ScalarExpr:
@@ -852,21 +659,21 @@ def scalar_expr_diff(expr: ScalarExpr, var: str) -> ScalarExpr:
     if isinstance(expr, ScalarBinary):
         da, db = scalar_expr_diff(expr.a, var), scalar_expr_diff(expr.b, var)
         op = expr.op
-        if op == "add": return _s_add(da, db)
-        if op == "sub": return _s_sub(da, db)
-        if op == "mul": return _s_add(_s_mul(da, expr.b), _s_mul(expr.a, db))
-        if op == "div":
+        if op == ScalarBinaryOp.ADD: return _s_add(da, db)
+        if op == ScalarBinaryOp.SUB: return _s_sub(da, db)
+        if op == ScalarBinaryOp.MUL: return _s_add(_s_mul(da, expr.b), _s_mul(expr.a, db))
+        if op == ScalarBinaryOp.DIV:
             return ScalarSelect(
-                "ge", ScalarUnary("abs", expr.b), ScalarConst(SCALAR_POS_EPS),
+                ScalarCmpOp.GE, ScalarUnary(ScalarUnaryOp.ABS, expr.b), ScalarConst(SCALAR_POS_EPS),
                 _s_sub(_s_div(da, expr.b), _s_mul(_s_div(expr.a, expr.b), _s_div(db, expr.b))),
                 ScalarConst(0.0),
             )
-        if op == "max": return ScalarSelect("ge", expr.a, expr.b, da, db)
-        if op == "min": return ScalarSelect("le", expr.a, expr.b, da, db)
-        if op == "pow":
+        if op == ScalarBinaryOp.MAX: return ScalarSelect(ScalarCmpOp.GE, expr.a, expr.b, da, db)
+        if op == ScalarBinaryOp.MIN: return ScalarSelect(ScalarCmpOp.LE, expr.a, expr.b, da, db)
+        if op == ScalarBinaryOp.POW:
             if isinstance(expr.b, ScalarConst) and expr.b.value == 0.0:
                 return ScalarConst(0.0)
-            u_pow = _s_mul(expr.b, ScalarUnary("log", expr.a))
+            u_pow = _s_mul(expr.b, ScalarUnary(ScalarUnaryOp.LOG, expr.a))
             # Base derivative term b * a^(b-1) * da is 0 when b == 0; exponent term a^b * ln(a) * db is smooth at b == 0 for a > 0.
             da_zero = isinstance(da, ScalarConst) and da.value == 0.0
             db_zero = isinstance(db, ScalarConst) and db.value == 0.0
@@ -874,106 +681,106 @@ def scalar_expr_diff(expr: ScalarExpr, var: str) -> ScalarExpr:
                 term_a: ScalarExpr = ScalarConst(0.0)
             else:
                 bm1 = ScalarConst(expr.b.value - 1.0) if isinstance(expr.b, ScalarConst) else _s_sub(expr.b, ScalarConst(1.0))
-                raw_a = _s_mul(_s_mul(expr.b, ScalarBinary("pow", expr.a, bm1)), da)
-                term_a = raw_a if isinstance(expr.b, ScalarConst) else ScalarSelect("ne", expr.b, ScalarConst(0.0), raw_a, ScalarConst(0.0))
+                raw_a = _s_mul(_s_mul(expr.b, ScalarBinary(ScalarBinaryOp.POW, expr.a, bm1)), da)
+                term_a = raw_a if isinstance(expr.b, ScalarConst) else ScalarSelect(ScalarCmpOp.NE, expr.b, ScalarConst(0.0), raw_a, ScalarConst(0.0))
             if db_zero:
                 term_b: ScalarExpr = ScalarConst(0.0)
             else:
-                term_b = _s_mul(_s_mul(ScalarBinary("pow", expr.a, expr.b), ScalarUnary("log", expr.a)), db)
+                term_b = _s_mul(_s_mul(ScalarBinary(ScalarBinaryOp.POW, expr.a, expr.b), ScalarUnary(ScalarUnaryOp.LOG, expr.a)), db)
             raw_dp = _s_add(term_a, term_b)
             clamped_dp = ScalarSelect(
-                "gt", u_pow, ScalarConst(-SCALAR_EXP_CLAMP),
-                ScalarSelect("lt", u_pow, ScalarConst(SCALAR_EXP_CLAMP), raw_dp, ScalarConst(0.0)),
+                ScalarCmpOp.GT, u_pow, ScalarConst(-SCALAR_EXP_CLAMP),
+                ScalarSelect(ScalarCmpOp.LT, u_pow, ScalarConst(SCALAR_EXP_CLAMP), raw_dp, ScalarConst(0.0)),
                 ScalarConst(0.0),
             )
-            return ScalarSelect("gt", expr.a, ScalarConst(SCALAR_POS_EPS), clamped_dp, ScalarConst(0.0))
+            return ScalarSelect(ScalarCmpOp.GT, expr.a, ScalarConst(SCALAR_POS_EPS), clamped_dp, ScalarConst(0.0))
         raise ValueError(f"Unsupported symbolic derivative for binary op={op!r}")
     dx = scalar_expr_diff(expr.x, var)
     if isinstance(dx, ScalarConst) and dx.value == 0.0: return ScalarConst(0.0)
     uop, x = expr.op, expr.x
-    if uop == "neg": return _s_neg(dx)
-    if uop == "exp":
+    if uop == ScalarUnaryOp.NEG: return _s_neg(dx)
+    if uop == ScalarUnaryOp.EXP:
         return ScalarSelect(
-            "gt", x, ScalarConst(-SCALAR_EXP_CLAMP),
-            ScalarSelect("lt", x, ScalarConst(SCALAR_EXP_CLAMP), _s_mul(ScalarUnary("exp", x), dx), ScalarConst(0.0)),
+            ScalarCmpOp.GT, x, ScalarConst(-SCALAR_EXP_CLAMP),
+            ScalarSelect(ScalarCmpOp.LT, x, ScalarConst(SCALAR_EXP_CLAMP), _s_mul(ScalarUnary(ScalarUnaryOp.EXP, x), dx), ScalarConst(0.0)),
             ScalarConst(0.0),
         )
-    if uop == "exp2":
+    if uop == ScalarUnaryOp.EXP2:
         return ScalarSelect(
-            "gt", x, ScalarConst(-SCALAR_EXP2_CLAMP),
-            ScalarSelect("lt", x, ScalarConst(SCALAR_EXP2_CLAMP), _s_mul(_s_mul(ScalarConst(math.log(2.0)), ScalarUnary("exp2", x)), dx), ScalarConst(0.0)),
+            ScalarCmpOp.GT, x, ScalarConst(-SCALAR_EXP2_CLAMP),
+            ScalarSelect(ScalarCmpOp.LT, x, ScalarConst(SCALAR_EXP2_CLAMP), _s_mul(_s_mul(ScalarConst(math.log(2.0)), ScalarUnary(ScalarUnaryOp.EXP2, x)), dx), ScalarConst(0.0)),
             ScalarConst(0.0),
         )
-    if uop == "log": return ScalarSelect("gt", x, ScalarConst(SCALAR_POS_EPS), _s_div(dx, x), ScalarConst(0.0))
-    if uop == "log2": return ScalarSelect("gt", x, ScalarConst(SCALAR_POS_EPS), _s_div(dx, _s_mul(ScalarConst(math.log(2.0)), x)), ScalarConst(0.0))
-    if uop == "sqrt": return ScalarSelect("gt", x, ScalarConst(0.0), _s_div(_s_mul(ScalarConst(0.5), dx), ScalarUnary("sqrt", x)), ScalarConst(0.0))
-    if uop == "rsqrt":
-        r = ScalarUnary("rsqrt", x)
-        return ScalarSelect("gt", x, ScalarConst(SCALAR_POS_EPS), _s_mul(_s_mul(ScalarConst(-0.5), _s_mul(r, _s_mul(r, r))), dx), ScalarConst(0.0))
-    if uop == "recip": return ScalarSelect("ge", ScalarUnary("abs", x), ScalarConst(SCALAR_POS_EPS), _s_div(_s_neg(_s_div(dx, x)), x), ScalarConst(0.0))
-    if uop == "abs": return ScalarSelect("ge", x, ScalarConst(0.0), dx, _s_neg(dx))
-    if uop == "relu": return ScalarSelect("gt", x, ScalarConst(0.0), dx, ScalarConst(0.0))
-    if uop == "tanh":
-        t = ScalarUnary("tanh", x)
+    if uop == ScalarUnaryOp.LOG: return ScalarSelect(ScalarCmpOp.GT, x, ScalarConst(SCALAR_POS_EPS), _s_div(dx, x), ScalarConst(0.0))
+    if uop == ScalarUnaryOp.LOG2: return ScalarSelect(ScalarCmpOp.GT, x, ScalarConst(SCALAR_POS_EPS), _s_div(dx, _s_mul(ScalarConst(math.log(2.0)), x)), ScalarConst(0.0))
+    if uop == ScalarUnaryOp.SQRT: return ScalarSelect(ScalarCmpOp.GT, x, ScalarConst(0.0), _s_div(_s_mul(ScalarConst(0.5), dx), ScalarUnary(ScalarUnaryOp.SQRT, x)), ScalarConst(0.0))
+    if uop == ScalarUnaryOp.RSQRT:
+        r = ScalarUnary(ScalarUnaryOp.RSQRT, x)
+        return ScalarSelect(ScalarCmpOp.GT, x, ScalarConst(SCALAR_POS_EPS), _s_mul(_s_mul(ScalarConst(-0.5), _s_mul(r, _s_mul(r, r))), dx), ScalarConst(0.0))
+    if uop == ScalarUnaryOp.RECIP: return ScalarSelect(ScalarCmpOp.GE, ScalarUnary(ScalarUnaryOp.ABS, x), ScalarConst(SCALAR_POS_EPS), _s_div(_s_neg(_s_div(dx, x)), x), ScalarConst(0.0))
+    if uop == ScalarUnaryOp.ABS: return ScalarSelect(ScalarCmpOp.GE, x, ScalarConst(0.0), dx, _s_neg(dx))
+    if uop == ScalarUnaryOp.RELU: return ScalarSelect(ScalarCmpOp.GT, x, ScalarConst(0.0), dx, ScalarConst(0.0))
+    if uop == ScalarUnaryOp.TANH:
+        t = ScalarUnary(ScalarUnaryOp.TANH, x)
         return _s_mul(_s_sub(ScalarConst(1.0), _s_mul(t, t)), dx)
-    if uop == "sigmoid":
-        s = ScalarUnary("sigmoid", x)
+    if uop == ScalarUnaryOp.SIGMOID:
+        s = ScalarUnary(ScalarUnaryOp.SIGMOID, x)
         return ScalarSelect(
-            "gt", x, ScalarConst(-SCALAR_EXP_CLAMP),
-            ScalarSelect("lt", x, ScalarConst(SCALAR_EXP_CLAMP), _s_mul(_s_mul(s, _s_sub(ScalarConst(1.0), s)), dx), ScalarConst(0.0)),
+            ScalarCmpOp.GT, x, ScalarConst(-SCALAR_EXP_CLAMP),
+            ScalarSelect(ScalarCmpOp.LT, x, ScalarConst(SCALAR_EXP_CLAMP), _s_mul(_s_mul(s, _s_sub(ScalarConst(1.0), s)), dx), ScalarConst(0.0)),
             ScalarConst(0.0),
         )
-    if uop == "silu":
-        s = ScalarUnary("sigmoid", x)
+    if uop == ScalarUnaryOp.SILU:
+        s = ScalarUnary(ScalarUnaryOp.SIGMOID, x)
         ds_term = ScalarSelect(
-            "gt", x, ScalarConst(-SCALAR_EXP_CLAMP),
-            ScalarSelect("lt", x, ScalarConst(SCALAR_EXP_CLAMP), _s_mul(_s_mul(x, _s_mul(s, _s_sub(ScalarConst(1.0), s))), dx), ScalarConst(0.0)),
+            ScalarCmpOp.GT, x, ScalarConst(-SCALAR_EXP_CLAMP),
+            ScalarSelect(ScalarCmpOp.LT, x, ScalarConst(SCALAR_EXP_CLAMP), _s_mul(_s_mul(x, _s_mul(s, _s_sub(ScalarConst(1.0), s))), dx), ScalarConst(0.0)),
             ScalarConst(0.0),
         )
         return _s_add(_s_mul(s, dx), ds_term)
-    if uop == "gelu":
+    if uop == ScalarUnaryOp.GELU:
         k0, k1 = ScalarConst(0.7978845608028654), ScalarConst(0.044715)
         x2 = _s_mul(x, x)
         inner = _s_mul(k0, _s_add(x, _s_mul(k1, _s_mul(x2, x))))
-        th = ScalarUnary("tanh", inner)
+        th = ScalarUnary(ScalarUnaryOp.TANH, inner)
         sech2 = _s_sub(ScalarConst(1.0), _s_mul(th, th))
         d_inner = _s_mul(k0, _s_add(ScalarConst(1.0), _s_mul(ScalarConst(3.0 * 0.044715), x2)))
         return _s_mul(_s_mul(ScalarConst(0.5), _s_add(_s_add(ScalarConst(1.0), th), _s_mul(x, _s_mul(sech2, d_inner)))), dx)
     raise ValueError(f"Unsupported symbolic derivative for unary op={uop!r}")
 
 
-def scalar_expr_from_op(op_name: str, *, alpha: float = 1.0, beta: float = 0.0) -> ScalarExpr:
+def scalar_expr_from_op(op_name: PointwiseKind, *, alpha: float = 1.0, beta: float = 0.0) -> ScalarExpr:
     """Construct the literal ``ScalarExpr`` AST for a standard pointwise operator."""
-    k = str(op_name).strip().lower()
+    if (forward := POINTWISE_ADJOINTS.get(op_name)) is not None:
+        return ScalarBinary(ScalarBinaryOp.MUL, ScalarVar("dy"), scalar_expr_diff(scalar_expr_from_op(forward, alpha=alpha, beta=beta), "x"))
+    k = PointwiseKind(op_name)
     x, y = ScalarVar("x"), ScalarVar("y")
-    if k in ("add", "c0_add", "residual_add", "elemwise_add", "bias_add"):
-        return ScalarBinary("add", x, y)
-    if k in ("sub", "mul", "div", "max", "min", "pow"):
-        return ScalarBinary(k, x, y)  # type: ignore[arg-type]
-    if k == "mul_slice":
-        return ScalarBinary("mul", x, y)
-    if k in ("copy", "cast", "elementwise", "pointwise", "bias_bwd"): return x
-    if k in ("zero", "zero_f32"): return ScalarConst(0.0)
-    if k == "scale":
-        sc = ScalarBinary("mul", ScalarConst(float(alpha)), x)
-        return ScalarBinary("add", sc, ScalarConst(float(beta))) if float(beta) != 0.0 else sc
-    if k == "add_scale":
+    if k in (PointwiseKind.ADD, PointwiseKind.C0_ADD, PointwiseKind.RESIDUAL_ADD, PointwiseKind.ELEMWISE_ADD, PointwiseKind.BIAS_ADD):
+        return ScalarBinary(ScalarBinaryOp.ADD, x, y)
+    if k in (PointwiseKind.SUB, PointwiseKind.MUL, PointwiseKind.DIV, PointwiseKind.MAX, PointwiseKind.MIN, PointwiseKind.POW):
+        return ScalarBinary(ScalarBinaryOp(k), x, y)
+    if k == PointwiseKind.MUL_SLICE:
+        return ScalarBinary(ScalarBinaryOp.MUL, x, y)
+    if k in (PointwiseKind.COPY, PointwiseKind.CAST, PointwiseKind.ELEMENTWISE, PointwiseKind.POINTWISE, PointwiseKind.BIAS_BWD): return x
+    if k in (PointwiseKind.ZERO, PointwiseKind.ZERO_F32): return ScalarConst(0.0)
+    if k == PointwiseKind.SCALE:
+        sc = ScalarBinary(ScalarBinaryOp.MUL, ScalarConst(float(alpha)), x)
+        return ScalarBinary(ScalarBinaryOp.ADD, sc, ScalarConst(float(beta))) if float(beta) != 0.0 else sc
+    if k == PointwiseKind.ADD_SCALE:
         b = float(beta) if float(beta) != 0.0 else 1.0
-        return ScalarBinary("add", ScalarBinary("mul", ScalarConst(float(alpha)), x), ScalarBinary("mul", ScalarConst(b), y))
-    if k == "res_scale": return ScalarBinary("add", x, ScalarBinary("mul", ScalarConst(float(alpha)), y))
-    if k == "add_const": return ScalarBinary("add", x, ScalarConst(float(alpha)))
-    if k == "rsub_const": return ScalarBinary("sub", ScalarConst(float(alpha)), x)
-    if k == "softcap":
+        return ScalarBinary(ScalarBinaryOp.ADD, ScalarBinary(ScalarBinaryOp.MUL, ScalarConst(float(alpha)), x), ScalarBinary(ScalarBinaryOp.MUL, ScalarConst(b), y))
+    if k == PointwiseKind.RES_SCALE: return ScalarBinary(ScalarBinaryOp.ADD, x, ScalarBinary(ScalarBinaryOp.MUL, ScalarConst(float(alpha)), y))
+    if k == PointwiseKind.ADD_CONST: return ScalarBinary(ScalarBinaryOp.ADD, x, ScalarConst(float(alpha)))
+    if k == PointwiseKind.RSUB_CONST: return ScalarBinary(ScalarBinaryOp.SUB, ScalarConst(float(alpha)), x)
+    if k == PointwiseKind.SOFTCAP:
         c = float(alpha) if float(alpha) > 0.0 else 30.0
-        return ScalarBinary("mul", ScalarConst(c), ScalarUnary("tanh", ScalarBinary("div", x, ScalarConst(c))))
-    if k == "swiglu": return ScalarBinary("mul", ScalarUnary("silu", x), y)
-    if k == "geglu": return ScalarBinary("mul", ScalarUnary("gelu", x), y)
-    if k in ("exp", "exp2", "log", "log2", "sqrt", "rsqrt", "abs", "neg", "tanh", "silu", "gelu", "relu", "sigmoid", "recip"):
-        return ScalarUnary(k, x)  # type: ignore[arg-type]
-    if k == "elementwise_nonlin":
-        return ScalarUnary("relu", x)
-    if k.endswith("_bwd") and len(k) > 4:
-        return ScalarBinary("mul", ScalarVar("dy"), scalar_expr_diff(scalar_expr_from_op(k[:-4], alpha=alpha, beta=beta), "x"))
+        return ScalarBinary(ScalarBinaryOp.MUL, ScalarConst(c), ScalarUnary(ScalarUnaryOp.TANH, ScalarBinary(ScalarBinaryOp.DIV, x, ScalarConst(c))))
+    if k == PointwiseKind.SWIGLU: return ScalarBinary(ScalarBinaryOp.MUL, ScalarUnary(ScalarUnaryOp.SILU, x), y)
+    if k == PointwiseKind.GEGLU: return ScalarBinary(ScalarBinaryOp.MUL, ScalarUnary(ScalarUnaryOp.GELU, x), y)
+    if k in (PointwiseKind.EXP, PointwiseKind.EXP2, PointwiseKind.LOG, PointwiseKind.LOG2, PointwiseKind.SQRT, PointwiseKind.RSQRT, PointwiseKind.ABS, PointwiseKind.NEG, PointwiseKind.TANH, PointwiseKind.SILU, PointwiseKind.GELU, PointwiseKind.RELU, PointwiseKind.SIGMOID, PointwiseKind.RECIP):
+        return ScalarUnary(ScalarUnaryOp(k), x)
+    if k == PointwiseKind.ELEMENTWISE_NONLIN:
+        return ScalarUnary(ScalarUnaryOp.RELU, x)
     return x
 
 
@@ -983,19 +790,19 @@ def scalar_expr_op_counts(expr: ScalarExpr) -> tuple[float, float]:
         return (0.0, 0.0)
     if isinstance(expr, ScalarUnary):
         a, s = scalar_expr_op_counts(expr.x)
-        if expr.op in ("abs", "neg", "relu"):
+        if expr.op in (ScalarUnaryOp.ABS, ScalarUnaryOp.NEG, ScalarUnaryOp.RELU):
             return (a + 1.0, s)
-        if expr.op == "silu":
+        if expr.op == ScalarUnaryOp.SILU:
             return (a + 3.0, s + 1.0)
-        if expr.op == "gelu":
+        if expr.op == ScalarUnaryOp.GELU:
             return (a + 6.0, s + 1.0)
         return (a, s + 1.0)
     if isinstance(expr, ScalarBinary):
         a1, s1 = scalar_expr_op_counts(expr.a)
         a2, s2 = scalar_expr_op_counts(expr.b)
-        if expr.op == "div":
+        if expr.op == ScalarBinaryOp.DIV:
             return (a1 + a2 + 1.0, s1 + s2 + 1.0)
-        if expr.op == "pow":
+        if expr.op == ScalarBinaryOp.POW:
             return (a1 + a2 + 1.0, s1 + s2 + 2.0)
         return (a1 + a2 + 1.0, s1 + s2)
     if isinstance(expr, ScalarSelect):
@@ -1011,13 +818,13 @@ def monoid_is_euclidean_norm(combine: MonoidCombineIR) -> bool:
     if combine.alg_class != ALG_C0_COMM or len(combine.scalar_carriers) != 1: return False
     cname = combine.scalar_carriers[0]
     l0, c0 = combine.lift_exprs[0], combine.combine_exprs[0]
-    sq = (isinstance(l0, ScalarBinary) and l0.op == "mul" and l0.a == ScalarVar("x") and l0.b == ScalarVar("x")) or (
-        isinstance(l0, ScalarBinary) and l0.op == "pow" and l0.a == ScalarVar("x") and isinstance(l0.b, ScalarConst) and l0.b.value == 2.0
+    sq = (isinstance(l0, ScalarBinary) and l0.op == ScalarBinaryOp.MUL and l0.a == ScalarVar("x") and l0.b == ScalarVar("x")) or (
+        isinstance(l0, ScalarBinary) and l0.op == ScalarBinaryOp.POW and l0.a == ScalarVar("x") and isinstance(l0.b, ScalarConst) and l0.b.value == 2.0
     )
     if not (
         sq
         and isinstance(c0, ScalarBinary)
-        and c0.op == "add"
+        and c0.op == ScalarBinaryOp.ADD
         and {c0.a, c0.b} == {ScalarVar(f"a_{cname}"), ScalarVar(f"b_{cname}")}
     ):
         return False
@@ -1028,21 +835,24 @@ def monoid_is_euclidean_norm(combine: MonoidCombineIR) -> bool:
     return combine.finalize_exprs[0] == ScalarVar(cname)
 
 
-def monoid_order_kind(combine: MonoidCombineIR) -> str:
-    if combine.alg_class != ALG_C0_COMM: return ""
-    if any(_expr_uses_binop(e, frozenset({"min"})) for e in combine.combine_exprs): return "min"
-    if any(_expr_uses_binop(e, frozenset({"max"})) for e in combine.combine_exprs): return "max"
-    return ""
+def monoid_order_kind(combine: MonoidCombineIR) -> MonoidKind | None:
+    if combine.alg_class != ALG_C0_COMM: return None
+    if any(_expr_uses_binop(e, frozenset({ScalarBinaryOp.MIN})) for e in combine.combine_exprs): return MonoidKind.MIN
+    if any(_expr_uses_binop(e, frozenset({ScalarBinaryOp.MAX})) for e in combine.combine_exprs): return MonoidKind.MAX
+    return None
 
 
 @dataclass(frozen=True)
 class ContractOp:
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "collective_kind", CollectiveAlgebra(self.collective_kind))
+
     trans_a: bool = False
     trans_b: bool = True
     is_dual: bool = False
     is_grouped: bool = False
     is_publish: bool = False
-    collective_kind: str = ""
+    collective_kind: CollectiveAlgebra = CollectiveAlgebra.NONE
 
 
 @dataclass(frozen=True)
@@ -1075,7 +885,7 @@ class RowFoldOp:
         return (not self.is_bwd) and (self.is_welford or self.is_euclidean_norm)
 
     @property
-    def order_kind(self) -> str:
+    def order_kind(self) -> MonoidKind | None:
         return monoid_order_kind(self.combine)
 
     @property
@@ -1085,9 +895,12 @@ class RowFoldOp:
 
 @dataclass(frozen=True)
 class ScanOp:
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "direction", ScanDirection(self.direction))
+
     combine: MonoidCombineIR = AFFINE_SCAN_COMBINE_IR
     gain_rank: int = 0
-    direction: str = "forward"
+    direction: ScanDirection = ScanDirection.FORWARD
     is_single_step: bool = False
 
     @property
@@ -1105,6 +918,25 @@ class PointwiseOp:
     broadcast_mod: int = 0
     is_bwd: bool = False
     bwd_of: str = ""
+
+    @property
+    def kind(self) -> PointwiseKind:
+        if self.is_bwd:
+            return PointwiseKind.POINTWISE_BWD
+        if self.broadcast_mod > 0: return PointwiseKind.BIAS_ADD
+        e = self.expr
+        if isinstance(e, ScalarUnary): return PointwiseKind(e.op)
+        if isinstance(e, ScalarBinary):
+            if e.op == ScalarBinaryOp.MUL and isinstance(e.a, ScalarUnary) and e.a.op in (ScalarUnaryOp.SILU, ScalarUnaryOp.GELU):
+                return PointwiseKind.SWIGLU if e.a.op == ScalarUnaryOp.SILU else PointwiseKind.GEGLU
+            if e.op == ScalarBinaryOp.MUL and isinstance(e.a, ScalarConst):
+                return PointwiseKind.SOFTCAP if (isinstance(e.b, ScalarUnary) and e.b.op == ScalarUnaryOp.TANH) else PointwiseKind.SCALE
+            if e.op == ScalarBinaryOp.ADD and isinstance(e.b, ScalarConst): return PointwiseKind.ADD_CONST
+            if e.op == ScalarBinaryOp.SUB and isinstance(e.a, ScalarConst): return PointwiseKind.RSUB_CONST
+            return PointwiseKind(e.op)
+        if isinstance(e, ScalarVar): return PointwiseKind.COPY
+        if isinstance(e, ScalarConst) and e.value == 0: return PointwiseKind.ZERO_F32
+        return PointwiseKind.SCALAR_EXPR
 
     @property
     def free_vars(self) -> frozenset[str]:
@@ -1135,7 +967,7 @@ class PointwiseOp:
     def is_pure_add(self) -> bool:
         return (
             (not self.is_bwd) and self.broadcast_mod == 0
-            and isinstance(self.expr, ScalarBinary) and self.expr.op == "add"
+            and isinstance(self.expr, ScalarBinary) and self.expr.op == ScalarBinaryOp.ADD
             and isinstance(self.expr.a, ScalarVar) and isinstance(self.expr.b, ScalarVar)
         )
 
@@ -1174,18 +1006,29 @@ class FrameCastOp:
 
 @dataclass(frozen=True)
 class IndexMapOp:
-    kind: str = "transpose"
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "kind", IndexMapKind(self.kind))
+
+    kind: IndexMapKind = IndexMapKind.TRANSPOSE
     perm: tuple[int, ...] = ()
     concat_dim: int = -1
 
     @property
     def is_rematerializable(self) -> bool:
-        return self.kind in ("transpose", "concat", "slice")
+        return self.kind in (IndexMapKind.TRANSPOSE, IndexMapKind.CONCAT, IndexMapKind.SLICE)
 
 
 @dataclass(frozen=True)
 class TransferOp:
-    collective_kind: str = "p2p"
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "collective_kind", CollectiveAlgebra(self.collective_kind))
+
+    def reduction(self, declared: MonoidKind | None = None) -> MonoidKind:
+        if self.combine is not None:
+            return monoid_of_combine(self.combine)
+        return MonoidKind(declared) if declared else self.collective_kind.default_monoid
+
+    collective_kind: CollectiveAlgebra = CollectiveAlgebra.P2P
     is_fused_norm: bool = False
     combine: MonoidCombineIR | None = None
 
@@ -1214,7 +1057,7 @@ def tile_op_label(op: TileOp) -> str:
         if op.is_bwd: return "rms_norm_bwd"
         if op.is_welford: return "welford"
         if op.is_euclidean_norm: return "rms_norm"
-        if ok := op.order_kind: return f"c0_{ok}"
+        if ok := op.order_kind: return ok.value
         return "streaming_row_fold"
     if isinstance(op, ScanOp):
         if op.is_single_step: return "recurrent_carry"
@@ -1223,26 +1066,14 @@ def tile_op_label(op: TileOp) -> str:
     if isinstance(op, IndexMapOp): return op.kind
     if isinstance(op, TransferOp): return "transfer"
     if op.is_bwd: return f"{op.bwd_of}_bwd" if op.bwd_of else "pointwise_bwd"
-    if op.broadcast_mod > 0: return "bias_add"
-    if (act := op.unary_activation) is not None: return act
-    e = op.expr
-    if isinstance(e, ScalarUnary): return e.op
-    if isinstance(e, ScalarBinary):
-        if e.op == "mul" and isinstance(e.a, ScalarUnary) and e.a.op in ("silu", "gelu"):
-            return "swiglu" if e.a.op == "silu" else "geglu"
-        if e.op == "mul" and isinstance(e.a, ScalarConst):
-            return "softcap" if (isinstance(e.b, ScalarUnary) and e.b.op == "tanh") else "scale"
-        if e.op == "add" and isinstance(e.b, ScalarConst): return "add_const"
-        if e.op == "sub" and isinstance(e.a, ScalarConst): return "rsub_const"
-        return e.op
-    return "copy" if isinstance(e, ScalarVar) else "zero_f32"
+    return op.kind.value
 
 
 __all__ = [
     "AFFINE_SCAN_COMBINE_IR", "ALG_C0_COMM", "ALG_C1_LIFTED", "ALG_C2_INTERVAL", "ALG_NONE",
     "AlgebraicOp", "BUILTIN_COMBINE_IRS", "ContractOp", "FrameCastOp", "GUMBEL_MAX_COMBINE_IR",
     "IndexMapOp", "LINEAR_SUM_OPS", "MATRIX_SCAN_COMBINE_IR", "MAX_COMBINE_IR", "MIN_COMBINE_IR",
-    "MonoidAlgebraProps", "MonoidCombineIR", "MonoidKind", "ONLINE_LSE_COMBINE_IR",
+    "monoid_of_combine", "MonoidAlgebraProps", "MonoidOp", "MonoidCombineIR", "MonoidKind", "ONLINE_LSE_COMBINE_IR",
     "ONLINE_SOFTMAX_COMBINE_IR", "OVERWRITE_COMBINE_IR", "PURE_MONOIDS", "PointwiseOp", "PureMonoid", "REGISTRY",
     "RED_AFFINE_SCAN_F32", "RED_GUMBEL_MAX_F32", "RED_MATRIX_SCAN_F32", "RED_MAX_BF16",
     "RED_MAX_F16", "RED_MAX_F32", "RED_MIN_BF16", "RED_MIN_F16", "RED_MIN_F32", "RED_NONE",

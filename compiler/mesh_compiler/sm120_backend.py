@@ -10,6 +10,10 @@ Single lowering & execution path::
 
 from __future__ import annotations
 
+from .operation_types import BindingRole, CollectiveAlgebra, TransportKind
+
+from .operation_types import MonoidKind, StageRole, ScanDirection
+
 from functools import cached_property
 
 from collections.abc import Callable, Mapping, Sequence
@@ -36,7 +40,7 @@ from .abi_schema import (
     pack_sm120_tile_fold_op_flags, pack_sm120_tile_publish_op_flags,
     resolve_tile_monoid_op, resolve_tile_wire_codec,
 )
-from .basis_gauge_types import ErrorBudget, SyncEdge
+from .basis_gauge_types import ErrorBudget, IndirectMode, SyncEdge
 from .fabric_flow_ir import CrossingEpilogueFusion, DagExecutionSchedule
 from .hardware_model import NodeArch, get_node_arch
 from .sm120_nvrtc_runtime import CUDA_SUCCESS, CudaDriverBinding, check_cuda_rc, get_libcudart, pack_kernel_args
@@ -147,7 +151,7 @@ def is_sm120_ops_backend_available(device: Any = None) -> bool:
 
 @dataclass(frozen=True)
 class SM120CollectiveBinding:
-    op_index: int; kind: str; alg_class: int; red_op: int; wire_codec: CodecExpr; native_push_symbol: str; native_wait_symbol: str
+    op_index: int; kind: CollectiveAlgebra; alg_class: int; red_op: int; wire_codec: CodecExpr; native_push_symbol: str; native_wait_symbol: str
     slot_in: int; slot_out: int; rows: int; cols: int; pipeline_tiles: int; est_exposed_comm_us: float
     collective_schedule: tuple[Any, ...] = (); fabric_schedule: Any = None; wire_codec_id: int = 3; monoid_op_id: int = 1; transfer_edge: Any = None
     strip_axis: str = "row"; chain_stages: tuple[tuple[int, int], ...] = (); self_sync_prev: bool = False
@@ -189,14 +193,14 @@ def _make_vc_seq_bump_kernel_source() -> Any:
         cuda_source=src,
         source_sha256=hashlib.sha256(src.encode("utf-8")).hexdigest(),
         program_kind="vc_seq_bump",
-        monoid_kind="overwrite",
+        monoid_kind=MonoidKind.OVERWRITE,
         epilogue_ops=(),
         param_names=("dev_seq", "_keep_out", "vc_id"),
         param_ctypes=("ptr", "ptr", "i32"),
         default_block=(1, 1, 1),
         smem_bytes=0,
         features=("vc_seq_bump",),
-        stage_role="vc_seq_bump",
+        stage_role=StageRole.VC_SEQ_BUMP,
     )
 
 
@@ -223,14 +227,14 @@ def _make_copy_bytes_kernel_source() -> Any:
         cuda_source=src,
         source_sha256=hashlib.sha256(src.encode("utf-8")).hexdigest(),
         program_kind="copy_aux_local",
-        monoid_kind="overwrite",
+        monoid_kind=MonoidKind.OVERWRITE,
         epilogue_ops=(),
         param_names=("src", "dst", "nbytes"),
         param_ctypes=("ptr", "ptr", "i32"),
         default_block=(64, 1, 1),
         smem_bytes=0,
         features=("copy_aux_local",),
-        stage_role="copy_aux_local",
+        stage_role=StageRole.COPY_AUX_LOCAL,
     )
 
 
@@ -260,14 +264,14 @@ def _make_strided_2d_pack_kernel_source() -> Any:
         cuda_source=src,
         source_sha256=hashlib.sha256(src.encode("utf-8")).hexdigest(),
         program_kind="strided_2d_pack",
-        monoid_kind="overwrite",
+        monoid_kind=MonoidKind.OVERWRITE,
         epilogue_ops=(),
         param_names=("src", "dst", "s_rows", "row_stride_b", "sub_row_b", "base_off_b"),
         param_ctypes=("ptr", "ptr", "i32", "i32", "i32", "i32"),
         default_block=(128, 1, 1),
         smem_bytes=0,
         features=("strided_2d_pack",),
-        stage_role="strided_2d_pack",
+        stage_role=StageRole.STRIDED_2D_PACK,
     )
 
 
@@ -297,14 +301,14 @@ def _make_strided_2d_unpack_kernel_source() -> Any:
         cuda_source=src,
         source_sha256=hashlib.sha256(src.encode("utf-8")).hexdigest(),
         program_kind="strided_2d_unpack",
-        monoid_kind="overwrite",
+        monoid_kind=MonoidKind.OVERWRITE,
         epilogue_ops=(),
         param_names=("src", "dst", "s_rows", "row_stride_b", "sub_row_b", "base_off_b"),
         param_ctypes=("ptr", "ptr", "i32", "i32", "i32", "i32"),
         default_block=(128, 1, 1),
         smem_bytes=0,
         features=("strided_2d_unpack",),
-        stage_role="strided_2d_unpack",
+        stage_role=StageRole.STRIDED_2D_UNPACK,
     )
 
 
@@ -349,7 +353,7 @@ def _infer_kernel_args(src: Any, sop: Any, solved: Any) -> list[Any]:
         pctypes, pnames = tuple(_CUBIN_PARAM_CTYPE[p.kind] for p in src.param_layout.params), tuple(p.name for p in src.param_layout.params)
     tp, plan, tcfg = getattr(sop, "tile_program", None), getattr(sop, "plan", None), dict(getattr(src, "tile_config", ()) or ())
     ep_p, meta, attrs = dict(getattr(getattr(tp, "epilogue", None), "params", ()) or ()), dict(getattr(tp, "metadata", ()) or ()), dict(getattr(sop, "attrs", ()) or ())
-    kind = str(getattr(src, "kernel_kind", getattr(src, "program_kind", ""))).lower()
+    role = getattr(src, "stage_role", StageRole.NONE)
     orig_tp = meta.get("split_original_prog") if int(meta.get("split_stage", 0) or 0) == 2 else None
     dim_tp = orig_tp if orig_tp is not None else tp
     b, m, n, k = max(1, int(getattr(dim_tp, "batch", 1))), max(1, int(getattr(dim_tp, "m", 1))), max(1, int(getattr(dim_tp, "n", 1))), max(1, int(getattr(dim_tp, "k", 1)))
@@ -363,8 +367,8 @@ def _infer_kernel_args(src: Any, sop: Any, solved: Any) -> list[Any]:
     in_l: Sequence[Any] = getattr(dim_tp, "inputs", ()) if dim_tp is not None else ()
     in0_s, in1_s = (getattr(in_l[0], "scale", None) if len(in_l) >= 1 else None), (getattr(in_l[1], "scale", None) if len(in_l) >= 2 else None)
     scalars: dict[str, Any] = {
-        "b": b, "batch": b, "bh": b, "m": (b * m) if kind == "recurrent_carry" else m,
-        "rows": (b * m) if kind in ("repr_convert", "rms_norm", "rope", "pointwise", "monoid_combine_fold") else m, "q_len": m, "sq": m, "kv_len": k, "skv": k, "l": k,
+        "b": b, "batch": b, "bh": b, "m": (b * m) if role is StageRole.RECURRENT_CARRY else m,
+        "rows": (b * m) if role in (StageRole.REPR_CONVERT, StageRole.RMS_NORM, StageRole.ROPE, StageRole.POINTWISE, StageRole.MONOID_FOLD) else m, "q_len": m, "sq": m, "kv_len": k, "skv": k, "l": k,
         "n": nel if ("m" not in pn_low and "rows" not in pn_low) else n, "n_out": n, "v": n, "cols": n, "dim": n, "h": n,
         "d": k if ("v" in pn_low and "d" in pn_low) else n, "head_dim": n, "dk": int(meta.get("D_k", n)), "dv": int(meta.get("D_v", n)),
         "k": k, "in_dim": k, "out_dim": n, "split_k": sk, "split_kv": int(tcfg.get("split_kv", sk)), "splits": sk, "n_parts": sk, "numel": nel, "total": nel,
@@ -378,9 +382,9 @@ def _infer_kernel_args(src: Any, sop: Any, solved: Any) -> list[Any]:
     }
     if (idom := getattr(tp, "indirect_domain", None)) is not None:
         imode, gcnt = getattr(idom, "mode", ""), int(getattr(idom, "group_count", 1))
-        if imode == "grouped_moe": scalars["num_experts"] = gcnt
-        elif imode == "ragged_ep": scalars.update({"num_ranks": gcnt, "total_routed": int(m if (tr := attrs.get("total_routed", meta.get("total_routed", m))) is None else tr)})
-        elif imode == "paged_kv":
+        if imode is IndirectMode.GROUPED_MOE: scalars["num_experts"] = gcnt
+        elif imode is IndirectMode.RAGGED_EP: scalars.update({"num_ranks": gcnt, "total_routed": int(m if (tr := attrs.get("total_routed", meta.get("total_routed", m))) is None else tr)})
+        elif imode is IndirectMode.PAGED_KV:
             scalars["batch_seqs"] = int(b if (bs := attrs.get("batch_seqs", meta.get("batch_seqs", b))) is None else bs)
             if (mp := attrs.get("max_pages", meta.get("max_pages"))) is not None: scalars["max_pages"] = int(mp)
     for ok in ("num_experts", "num_ranks", "total_routed", "batch_seqs", "max_pages", "vc_id", "sf_expert_stride", "slot_div_magic"):
@@ -395,7 +399,7 @@ def _infer_kernel_args(src: Any, sop: Any, solved: Any) -> list[Any]:
         if (nm := raw_nm.lower()) in scalars: val = scalars[nm]
         elif raw_nm in attrs: val = attrs[raw_nm]
         elif raw_nm in meta: val = meta[raw_nm]
-        else: raise UnsupportedMeshIROpError(f"Unknown SM120 scalar kernel parameter {raw_nm!r} (ctype={ct!r}) for op {getattr(sop, 'op_id', '?')!r} ({kind!r})")
+        else: raise UnsupportedMeshIROpError(f"Unknown SM120 scalar kernel parameter {raw_nm!r} (ctype={ct!r}) for op {getattr(sop, 'op_id', '?')!r} ({role!r})")
         args.append(float(val) if ct == "f32" else int(val))
     return args
 
@@ -497,29 +501,29 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
             ep_in_edges = tuple(op_attrs.get("epilogue_in_edges") or ())
             w_edge, smap = resolve_weight_stream_map(sop, self.packed_weights)
             pidx_of = {nm: i for i, nm in enumerate(pnames)}
-            max_in_idx = max((int(k) for _, r, k in pbinds if r == "in_edge"), default=-1)
+            max_in_idx = max((int(k) for _, r, k in pbinds if r == BindingRole.IN_EDGE), default=-1)
             base_in_cnt = max(max_in_idx + 1, 2 if w_edge is not None else 0)
             for pnm, role, key in pbinds:
                 if pnm not in pidx_of or (pidx_of[pnm] < len(pctypes) and pctypes[pidx_of[pnm]] != "ptr"):
                     raise UnsupportedMeshIROpError(f"Op {getattr(sop, 'op_id', '?')!r} explicit ptr_binding ({pnm!r}, {role!r}, {key!r}) not a ptr param in {pnames!r}")
                 pi = pidx_of[pnm]
-                if role == "in_edge":
+                if role == BindingRole.IN_EDGE:
                     idx = int(key)
                     if idx >= len(s_in): raise UnsupportedMeshIROpError(f"Op {sop.op_id!r} ptr_binding {pnm!r} needs in_edge[{idx}], only {len(s_in)} present")
                     in_sp_b.append((s_in[idx], pi))
-                elif role == "out_edge":
+                elif role == BindingRole.OUT_EDGE:
                     idx = int(key)
                     if idx >= len(s_out): raise UnsupportedMeshIROpError(f"Op {sop.op_id!r} ptr_binding {pnm!r} needs out_edge[{idx}], only {len(s_out)} present")
                     out_sp_b.append((s_out[idx], pi))
-                elif role in ("scratch_in", "scratch_out"):
+                elif role in (BindingRole.SCRATCH_IN, BindingRole.SCRATCH_OUT):
                     if key in partial_edge_map:
                         sc_slot = ensure_slot(str(partial_edge_map[key]))
                     elif resolve_scratch is not None:
                         sc_slot = resolve_scratch(sop, op_idx, key)
                     else:
                         raise UnsupportedMeshIROpError(f"Op {sop.op_id!r} ptr_binding {pnm!r} needs scratch {key!r} but no resolve_scratch provided")
-                    (in_sp_b if role == "scratch_in" else out_sp_b).append((sc_slot, pi))
-                elif role in ("act_scale", "act_sideband"):
+                    (in_sp_b if role == BindingRole.SCRATCH_IN else out_sp_b).append((sc_slot, pi))
+                elif role in (BindingRole.ACT_SCALE, BindingRole.ACT_SIDEBAND):
                     sb_map = dict(op_attrs.get("act_sideband_edges") or ())
                     sa_e = sb_map.get(key) or op_attrs.get(key)
                     if not isinstance(sa_e, str) or not sa_e:
@@ -530,7 +534,7 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                     if not isinstance(sa_e, str) or not sa_e:
                         raise UnsupportedMeshIROpError(f"Op {sop.op_id!r} ptr_binding {pnm!r} missing required sideband {key!r}")
                     in_sp_b.append((ensure_slot(sa_e), pi))
-                elif role == "weight_stream":
+                elif role == BindingRole.WEIGHT_STREAM:
                     if (w_edge is None or key not in smap) and key == "data" and not smap and len(s_in) >= 2:
                         in_sp_b.append((s_in[1], pi))
                     elif w_edge is None or key not in smap:
@@ -540,7 +544,7 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                         st_slot = ensure_slot(f"{w_edge}__stream__{key}", alias_base=s_in[1], alias_off=soff)
                         slot_bytes[st_slot] = max(4, slen)
                         in_sp_b.append((st_slot, pi))
-                elif role == "ep_in":
+                elif role == BindingRole.EP_IN:
                     idx = int(key)
                     if ep_in_edges:
                         if idx >= len(ep_in_edges): raise UnsupportedMeshIROpError(f"Op {sop.op_id!r} ptr_binding {pnm!r} needs ep_in[{idx}], only {len(ep_in_edges)} present")
@@ -549,7 +553,7 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                         eff_i = base_in_cnt + idx
                         if eff_i >= len(s_in): raise UnsupportedMeshIROpError(f"Op {sop.op_id!r} ptr_binding {pnm!r} needs ep_in[{idx}] (in_edge[{eff_i}]), only {len(s_in)} present")
                         in_sp_b.append((s_in[eff_i], pi))
-                elif role in ("pub_group_done", "pub_doorbell"):
+                elif role in (BindingRole.PUB_GROUP_DONE, BindingRole.PUB_DOORBELL):
                     if alloc_staging_slot is not None:
                         pub_slot = alloc_staging_slot(f"{sop.op_id}__{role}", 1024)
                     else:
@@ -614,16 +618,17 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                 cp_nb = max(4, rows_pre * cols_pre * elem_b_pre)
                 descs.append(self._build_cu_func_op_desc(_make_copy_bytes_kernel_source(), grid=(max(1, (cp_nb + 63) // 64), 1, 1), block=(64, 1, 1), args=[0, 0, int(cp_nb)], in_slot_params=[(in_s, 0)], out_slot_params=[(out_s, 1)], stream_lane=0))
             return
-        raw_mon = getattr(tx, "monoid_kind", None) or getattr(tx, "monoid_op", None) or (getattr(tx.alg_op, "name", None) if hasattr(tx, "alg_op") else None) or attrs.get("monoid_kind", "c0_add")
+        transfer = sop.tile_program.op
+        raw_mon = transfer.reduction(attrs.get("monoid_kind"))
         tp_mon = getattr(getattr(sop, "tile_program", None), "monoid", None)
-        combine_ir = getattr(tx, "combine_ir", None) or attrs.get("combine_ir") or (getattr(tp_mon, "resolved_combine_ir", None) if tp_mon is not None else None)
+        combine_ir = transfer.combine or getattr(tx, "combine_ir", None) or attrs.get("combine_ir") or (getattr(tp_mon, "resolved_combine_ir", None) if tp_mon is not None else None)
         from .algebra import (
             AFFINE_SCAN_COMBINE_IR, MATRIX_SCAN_COMBINE_IR, MAX_COMBINE_IR, MIN_COMBINE_IR,
             ONLINE_LSE_COMBINE_IR, ONLINE_SOFTMAX_COMBINE_IR, OVERWRITE_COMBINE_IR,
             SUM_COMBINE_IR, WELFORD_COMBINE_IR,
         )
         rows, cols = resolve_transfer_rows_cols(sop, solved, tx)
-        is_matrix_scan_ir = (combine_ir == MATRIX_SCAN_COMBINE_IR) or str(raw_mon).strip().lower() in ("matrix_scan", "c2_matrix_scan")
+        is_matrix_scan_ir = (combine_ir == MATRIX_SCAN_COMBINE_IR) or raw_mon is MonoidKind.MATRIX_SCAN
         builtin_hw_irs = (SUM_COMBINE_IR, MAX_COMBINE_IR, MIN_COMBINE_IR, OVERWRITE_COMBINE_IR, ONLINE_SOFTMAX_COMBINE_IR, ONLINE_LSE_COMBINE_IR, WELFORD_COMBINE_IR, AFFINE_SCAN_COMBINE_IR)
         is_custom_or_matrix_ir = bool(is_matrix_scan_ir or (combine_ir is not None and combine_ir not in builtin_hw_irs))
         monoid_fold_ksrc: Any = None
@@ -643,38 +648,31 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
             fold_row_f32 = (mat_k_v * mat_k_v + mat_k_v * max(1, cvec_v)) if (is_matrix_scan_ir and mat_k_v >= 2) else (len(eff_cir.scalar_carriers) + (cvec_v if bool(getattr(eff_cir, "has_vector_carrier", False)) else 0))
             monoid_fold_ksrc = emit_sm120_monoid_fold_cuda(eff_cir, carrier_vec_len=cvec_v, mat_k=mat_k_v, two_input=True)
             cid = int(resolve_tile_wire_codec(wc))
-            mid = int(TileMonoidOp.OVERWRITE)
+            mid = MonoidKind.OVERWRITE
         else:
-            if combine_ir is not None and str(raw_mon).strip().lower() in ("", "c0_add", "c0_sum", "sum", "add"):
-                if combine_ir == ONLINE_SOFTMAX_COMBINE_IR:
-                    raw_mon = "online_softmax"
-                elif combine_ir == ONLINE_LSE_COMBINE_IR:
-                    raw_mon = "online_lse"
-                elif combine_ir == WELFORD_COMBINE_IR:
-                    raw_mon = "welford"
-                elif combine_ir == AFFINE_SCAN_COMBINE_IR:
-                    raw_mon = "affine_scan"
-            cid, mid = int(resolve_tile_wire_codec(wc)), int(resolve_tile_monoid_op(str(getattr(raw_mon, "value", raw_mon))))
+            from .algebra import monoid_of_combine
+            mid = monoid_of_combine(combine_ir) if combine_ir is not None else raw_mon
+            cid = int(resolve_tile_wire_codec(wc))
         # Wire C1/C2 auxiliary carrier slots & monoid flags (online_softmax/LSE/welford/affine_scan) into SM120 tile descriptors
         aux_in_s = ensure_slot(sop.in_edges[1]) if len(sop.in_edges) > 1 else -1
         aux_out_s = ensure_slot(sop.out_edges[1]) if len(sop.out_edges) > 1 else aux_in_s
         aux_row_bytes = int(getattr(tp_mon, "aux_bytes_per_row", 0) or (getattr(combine_ir, "scalar_carrier_bytes", 0) if combine_ir is not None else 0))
         if aux_in_s >= 0 and aux_row_bytes <= 0:
             aux_row_bytes = 4
-        if mid == int(TileMonoidOp.C2_AFFINE_SCAN) and not bool(attrs.get("is_block_scalar_gain", True)):
+        if mid == MonoidKind.AFFINE_SCAN and not bool(attrs.get("is_block_scalar_gain", True)):
             aux_row_bytes = max(aux_row_bytes, int(cols) * 4)
-        is_fwd_scan = str(attrs.get("scan_direction", "forward")).lower() != "reverse"
+        is_fwd_scan = str(attrs.get("scan_direction", "forward")).lower() != ScanDirection.REVERSE
         base_tile_flags = 0
-        if mid == int(TileMonoidOp.C2_AFFINE_SCAN):
+        if mid == MonoidKind.AFFINE_SCAN:
             if not bool(attrs.get("is_block_scalar_gain", True)):
                 base_tile_flags |= int(TileFlags.C2_DIAG_GAIN)
-        elif mid in (int(TileMonoidOp.C1_ONLINE_SOFTMAX), int(TileMonoidOp.C1_ONLINE_LSE)):
+        elif mid in (MonoidKind.ONLINE_SOFTMAX, MonoidKind.ONLINE_LSE):
             if bool(attrs.get("lse_base_e", True)):
                 base_tile_flags |= int(TileFlags.LSE_BASE_E)
         vc = int(getattr(tx, "vc_id", attrs.get("vc_id", op_idx)) or 0)
         plan_sid = int(getattr(op_plan, "stream_id", 0) or 0) if op_plan is not None else 0
         lane = ((plan_sid - 1) % SM120_GRAPH_MAX_AUX_STREAMS) + 1 if plan_sid > 0 else ((vc % SM120_GRAPH_MAX_AUX_STREAMS) + 1)
-        tx_kind = tx if isinstance(tx, str) else str(getattr(tx, "kind", None) or attrs.get("collective_kind") or getattr(getattr(tx, "alg_op", None), "name", None) or "allreduce")
+        tx_kind = transfer.collective_kind.canonical
         stages = tuple(getattr(cex, "stages", ()) or ()) if cex is not None else ()
         st0 = stages[0] if stages else None
         st_axis = str(getattr(st0, "strip_axis", "row") or "row") if st0 is not None else "row"
@@ -682,7 +680,7 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
         r_row_offsets = tuple(int(o) for o in (getattr(st0, "rank_row_offsets", ()) or ())) if st0 is not None else ()
         r_row_counts = tuple(int(c) for c in (getattr(st0, "rank_row_counts", ()) or ())) if st0 is not None else ()
         is_relay_switch = bool(r_row_counts and self.rank < len(r_row_counts) and r_row_counts[self.rank] == 0)
-        eff_rows = int(r_row_counts[self.rank]) if (st0 is not None and str(getattr(st0, "role", "")).lower() == "v_ragged" and r_row_counts and self.rank < len(r_row_counts) and r_row_counts[self.rank] > 0) else rows
+        eff_rows = int(r_row_counts[self.rank]) if (st0 is not None and st0.role == StageRole.V_RAGGED and r_row_counts and self.rank < len(r_row_counts) and r_row_counts[self.rank] > 0) else rows
         ch_pairs = tuple((int(st.stage_idx), int(st.chain_to_stage)) for st in stages if int(getattr(st, "chain_to_stage", -1)) >= 0)
         strip_cnt = max(1, int(getattr(cex, "strip_count", getattr(tx, "pipeline_tiles", 1)) or 1))
         first_desc_idx = len(descs)
@@ -709,7 +707,7 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
             else:
                 p_addr = nic_ptr
             return p_addr - (1 << 64) if p_addr >= (1 << 63) else p_addr
-        _nic_transports = ("rdma_roce", "roce", "nic_rail")
+        _nic_transports = (TransportKind.RDMA_ROCE, TransportKind.ROCE, TransportKind.NIC_RAIL)
         _p2p_transports = ("pcie_p2p", "pcie", "nvlink", "cuda_ipc", "p2p")
         discharged_xport = getattr(cex, "discharged_crossing_transport", None) if cex is not None else None
         dx_kind = str(
@@ -739,13 +737,13 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
             if not matched:
                 matched = [lk for lk in fab_links if int(getattr(lk, "src_node", -1)) == u and int(getattr(lk, "dst_node", -1)) == v]
             if matched:
-                return all(str(getattr(lk, "transport", "")).strip().lower() in _nic_transports for lk in matched)
+                return all(lk.transport in _nic_transports for lk in matched)
             # Multi-hop pair with no direct link: BFS shortest path on fabric so both sender u and receiver v agree symmetrically.
             adj: dict[tuple[int, int], list[tuple[tuple[int, int], bool]]] = {}
             for lk in fab_links:
                 s_ep = (int(getattr(lk, "src_node", -1)), int(getattr(lk, "src_device", 0)))
                 d_ep = (int(getattr(lk, "dst_node", -1)), int(getattr(lk, "dst_device", 0)))
-                adj.setdefault(s_ep, []).append((d_ep, str(getattr(lk, "transport", "")).strip().lower() in _nic_transports))
+                adj.setdefault(s_ep, []).append((d_ep, lk.transport in _nic_transports))
             q_bfs: list[tuple[tuple[int, int], bool]] = [((un, ud), False)]
             vis = {(un, ud)}
             head = 0
@@ -760,9 +758,9 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                         q_bfs.append((nxt_ep, used_nic_path or edge_nic))
             return None
         explicit_op_nic = bool(
-            (getattr(tx, "transport_kind", "") or "").lower() in _nic_transports
-            or str(sop_attrs_d.get("transport_kind", "")).strip().lower() in _nic_transports
-            or dx_kind in _nic_transports
+            TransportKind(getattr(tx, "transport_kind", "")) in _nic_transports
+            or TransportKind(sop_attrs_d.get("transport_kind", "")) in _nic_transports
+            or TransportKind(dx_kind) in _nic_transports
         )
         any_stage_used_nic = False
         n_stages = max(1, len(stages))
@@ -774,15 +772,15 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
         in_total_rows = max(1, int(getattr(in_edge_obj, "num_elems", rows * cols) or (rows * cols)) // max(1, cols))
         out_total_rows = max(1, int(getattr(out_edge_obj, "num_elems", rows * cols) or (rows * cols)) // max(1, cols))
         out_edge_bytes = max(1, int(getattr(out_edge_obj, "num_elems", rows * cols) or (rows * cols)) * elem_b_sm)
-        is_sharded_coll = tx_kind in ("reducescatter", "reduce_scatter", "all_to_all")
-        is_gather_coll = tx_kind in ("allgather", "all_gather")
+        is_sharded_coll = tx_kind in (CollectiveAlgebra.REDUCESCATTER, CollectiveAlgebra.REDUCE_SCATTER, CollectiveAlgebra.ALL_TO_ALL)
+        is_gather_coll = tx_kind in (CollectiveAlgebra.ALLGATHER, CollectiveAlgebra.ALL_GATHER)
         prev_stage_mask = 0
         for st_idx in range(n_stages):
             st_obj = stages[st_idx] if st_idx < len(stages) else None
             if st_idx > 0 and prev_stage_mask:
                 emit_join(prev_stage_mask)
                 prev_stage_mask = 0
-            st_role = str(getattr(st_obj, "role", "flat") or "flat").strip().lower() if st_obj is not None else "flat"
+            st_role = st_obj.role if st_obj is not None else StageRole.FLAT
             st_cur_axis = str(getattr(st_obj, "strip_axis", st_axis) or st_axis) if st_obj is not None else st_axis
             st_strip_cnt = max(1, int(getattr(st_obj, "strip_count", strip_cnt if st_idx == 0 else 1) or 1)) if st_obj is not None else strip_cnt
             st_r_offs = tuple(int(o) for o in (getattr(st_obj, "rank_row_offsets", ()) or ())) if st_obj is not None else r_row_offsets
@@ -790,7 +788,7 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
             st_is_relay = bool(st_r_cnts and self.rank < len(st_r_cnts) and st_r_cnts[self.rank] == 0)
             st_row_count = int(getattr(st_obj, "row_count", 0) or 0) if st_obj is not None else 0
             # Only override stage row_count with rank_row_counts on ragged vcoll stages; cut_exchange / broadcast / multi-stage plans already set exact per-stage row_count.
-            use_rank_rcnt = bool(st_role == "v_ragged" and st_r_cnts and self.rank < len(st_r_cnts) and st_r_cnts[self.rank] > 0)
+            use_rank_rcnt = bool(st_role == StageRole.V_RAGGED and st_r_cnts and self.rank < len(st_r_cnts) and st_r_cnts[self.rank] > 0)
             st_eff_rows = (
                 int(st_r_cnts[self.rank])
                 if use_rank_rcnt
@@ -987,14 +985,14 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
             relay_rx_before_tx = bool(_fe_dag)
             is_pure_relay_rank = bool(relay_rx_before_tx and rhg_source_ranks and (self.rank not in rhg_source_ranks))
             st_skip_own = int(getattr(st_obj, "skip_own_add", 0) or 0) if st_obj is not None else 0
-            st_mid = int(TileMonoidOp.OVERWRITE) if (st_role == "all_gather" or st_skip_own == 2 or is_pure_relay_rank) else mid
+            st_mid = MonoidKind.OVERWRITE if (st_role == StageRole.ALL_GATHER or st_skip_own == 2 or is_pure_relay_rank) else mid
             st_explicit_tr = str(getattr(st_obj, "transport_kind", "") or "").strip().lower() if st_obj is not None else ""
             def _peer_hop_uses_nic(u: int, v: int) -> bool:
                 if not has_any_nic_handle:
                     return False
                 if st_explicit_tr:
-                    return st_explicit_tr in _nic_transports
-                if dx_kind in _nic_transports:
+                    return TransportKind(st_explicit_tr) in _nic_transports
+                if TransportKind(dx_kind) in _nic_transports:
                     return True
                 if dx_kind in _p2p_transports:
                     return False
@@ -1070,15 +1068,15 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                 s_lane = ((lane - 1 + s_i) % SM120_GRAPH_MAX_AUX_STREAMS) + 1
                 last_lane = s_lane
                 prev_stage_mask |= 1 << (s_lane - 1)
-                st_vc_key = int(getattr(st_obj, "stage_idx", st_idx)) if (st_obj is not None and st_role == "stratum_leader_merge") else st_idx
+                st_vc_key = int(getattr(st_obj, "stage_idx", st_idx)) if (st_obj is not None and st_role == StageRole.STRATUM_LEADER_MERGE) else st_idx
                 vc_eff = (vc + st_vc_key * n_emit_strips + s_i) & 0xFF
                 wire_row_elems = (s_cols * elem_b_sm) if cid == int(TileWireCodec.RAW_U8) else s_cols
 
                 def _emit_stage_sender(pub_in_slot: int, pub_aux_slot: int, *, relay_fwd: bool = False) -> None:
                     nonlocal any_stage_used_nic
                     pub_aux_bytes = (s_rows * aux_row_bytes) if (pub_aux_slot >= 0 and aux_row_bytes > 0) else 0
-                    is_scatter_flat = (st_role == "flat" and tx_kind in ("all_to_all", "reducescatter", "reduce_scatter") and self.world_size > 1)
-                    is_allgather_flat = (st_role == "flat" and tx_kind in ("allgather", "all_gather") and self.world_size > 1)
+                    is_scatter_flat = (st_role == StageRole.FLAT and tx_kind in (CollectiveAlgebra.ALL_TO_ALL, CollectiveAlgebra.REDUCESCATTER, CollectiveAlgebra.REDUCE_SCATTER) and self.world_size > 1)
+                    is_allgather_flat = (st_role == StageRole.FLAT and tx_kind in (CollectiveAlgebra.ALLGATHER, CollectiveAlgebra.ALL_GATHER) and self.world_size > 1)
                     ws_eff = max(1, self.world_size)
                     valid_st_cnts_in = (len(st_r_cnts) == ws_eff and all(c > 0 for c in st_r_cnts) and sum(st_r_cnts) == in_total_rows)
                     valid_st_cnts_out = (len(st_r_cnts) == ws_eff and all(c > 0 for c in st_r_cnts) and sum(st_r_cnts) == out_total_rows)
@@ -1088,7 +1086,7 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                     any_ipc_tx_emitted = False
                     for tp_idx, tx_p in enumerate(tx_peers):
                         local_is_left_tx = (self.rank < tx_p) if is_fwd_scan else (self.rank > tx_p)
-                        tflags_tx = base_tile_flags | (int(TileFlags.C2_LOCAL_LEFT) if (st_mid == int(TileMonoidOp.C2_AFFINE_SCAN) and not local_is_left_tx) else 0)
+                        tflags_tx = base_tile_flags | (int(TileFlags.C2_LOCAL_LEFT) if (st_mid == MonoidKind.AFFINE_SCAN and not local_is_left_tx) else 0)
                         if is_scatter_flat and not is_col_axis:
                             p_rcnt = int(st_r_cnts[tx_p]) if valid_st_cnts_in else max(1, in_total_rows // ws_eff)
                             p_roff = int(st_r_offs[tx_p]) if valid_st_offs_in else (tx_p * p_rcnt)
@@ -1123,7 +1121,7 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                             nic_in_s = pub_in_slot if tx_src_bo == 0 else ensure_slot(f"{sop.op_id}__nic_in_st{st_idx}_s{s_i}_p{tx_p}", alias_base=pub_in_slot, alias_off=tx_src_bo, nbytes=nic_strip_bytes)
                             nic_out_s = eff_blk_out_s if tx_dst_bo == 0 else ensure_slot(f"{sop.op_id}__nic_out_st{st_idx}_s{s_i}_p{tx_p}", alias_base=eff_blk_out_s, alias_off=tx_dst_bo, nbytes=nic_strip_bytes)
                             st_fold_out = [nic_out_s, s_aux_out] if s_aux_out >= 0 else [nic_out_s]
-                            descs.append(_make_op_desc(int(Sm120GraphOpKind.NIC_PUBLISH), flags=pack_sm120_tile_fold_op_flags(wire_codec=cid, index_mode=SM120_TILE_IDX_CONTIG, monoid_op=st_mid, vc_id=tx_nic_vc, tile_flags=tflags_tx, stream_lane=s_lane, explicit_join=False), in_slots=[nic_in_s, pub_aux_slot, -1] if pub_aux_slot >= 0 else [nic_in_s, -1, -1], out_slots=st_fold_out, u=[tx_rows, wire_row_elems, aux_row_bytes, tx_nic_rail, tx_nic_u4, cid, s_lane]))
+                            descs.append(_make_op_desc(int(Sm120GraphOpKind.NIC_PUBLISH), flags=pack_sm120_tile_fold_op_flags(wire_codec=cid, index_mode=SM120_TILE_IDX_CONTIG, monoid_op=int(resolve_tile_monoid_op(st_mid)), vc_id=tx_nic_vc, tile_flags=tflags_tx, stream_lane=s_lane, explicit_join=False), in_slots=[nic_in_s, pub_aux_slot, -1] if pub_aux_slot >= 0 else [nic_in_s, -1, -1], out_slots=st_fold_out, u=[tx_rows, wire_row_elems, aux_row_bytes, tx_nic_rail, tx_nic_u4, cid, s_lane]))
                         else:
                             any_ipc_tx_emitted = True
                             ptx_p, pfg_p = tx_peer_slot_map[tx_p]
@@ -1136,7 +1134,7 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                                 pub_in_p = [pub_in_slot, -1, -1, tx_seq_slot, tx_done_slot]
                                 pub_out_p = [tx_loc_out, ptx_p, pfg_p]
                             descs.append(_make_op_desc(SM120_GRAPH_OP_TILE_PUBLISH, flags=pack_sm120_tile_publish_op_flags(wire_codec=cid, index_mode=SM120_TILE_IDX_CONTIG, vc_id=vc_eff, tile_flags=tflags_tx, stream_lane=s_lane, explicit_join=False), in_slots=pub_in_p, out_slots=pub_out_p, u=[tx_rows, wire_row_elems, st_eff_rows, pub_aux_bytes, tx_src_bo, tx_dst_bo, s_lane]))
-                    if ((is_scatter_flat and tx_kind == "all_to_all") or is_allgather_flat) and not is_col_axis and st_in_s != out_s:
+                    if ((is_scatter_flat and tx_kind == CollectiveAlgebra.ALL_TO_ALL) or is_allgather_flat) and not is_col_axis and st_in_s != out_s:
                         # Copy self.rank's own shard into out_s at self.rank's output offset
                         my_rcnt = int(st_r_cnts[self.rank]) if (valid_st_cnts_out if is_allgather_flat else valid_st_cnts_in) else (ag_shard_rows if is_allgather_flat else max(1, in_total_rows // ws_eff))
                         my_roff = int(st_r_offs[self.rank]) if (valid_st_offs_out if is_allgather_flat else valid_st_offs_in) else (self.rank * my_rcnt)
@@ -1160,7 +1158,7 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                 def _emit_stage_receiver(*, defer_unpack: bool = False) -> None:
                     nonlocal any_stage_used_nic
                     eff_relay_rx = bool(st_is_relay or is_pure_relay_rank)
-                    is_scatter_rx = (st_role == "flat" and tx_kind in ("all_to_all", "reducescatter", "reduce_scatter", "allgather", "all_gather") and self.world_size > 1)
+                    is_scatter_rx = (st_role == StageRole.FLAT and tx_kind in (CollectiveAlgebra.ALL_TO_ALL, CollectiveAlgebra.REDUCESCATTER, CollectiveAlgebra.REDUCE_SCATTER, CollectiveAlgebra.ALLGATHER, CollectiveAlgebra.ALL_GATHER) and self.world_size > 1)
                     ws_eff = max(1, self.world_size)
                     valid_st_cnts_in_rx = (len(st_r_cnts) == ws_eff and all(c > 0 for c in st_r_cnts) and sum(st_r_cnts) == in_total_rows)
                     valid_st_cnts_out_rx = (len(st_r_cnts) == ws_eff and all(c > 0 for c in st_r_cnts) and sum(st_r_cnts) == out_total_rows)
@@ -1171,7 +1169,7 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                     for rp_idx, rx_p in enumerate(rx_peers):
                         st_peer_roff_p = int(all_tx_offs[rx_p]) if (0 <= rx_p < len(all_tx_offs)) else st_rx_roff
                         if is_scatter_rx and not is_col_axis:
-                            if tx_kind in ("reducescatter", "reduce_scatter"):
+                            if tx_kind in (CollectiveAlgebra.REDUCESCATTER, CollectiveAlgebra.REDUCE_SCATTER):
                                 r_rcnt = int(st_r_cnts[self.rank]) if valid_st_cnts_in_rx else rs_shard_rows_rx
                                 r_s_rows = max(1, (r_rcnt + n_emit_strips - 1) // n_emit_strips)
                                 rx_r0 = s_i * r_s_rows
@@ -1182,7 +1180,7 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                                 rx_src_bo = ((my_roff_rs + rx_r0) if rp_idx == 0 else rx_r0) * row_b_sm
                                 rx_dst_bo = rx_r0 * row_b_sm
                                 peer_bo = rx_r0 * row_b_sm
-                            elif tx_kind in ("allgather", "all_gather"):
+                            elif tx_kind in (CollectiveAlgebra.ALLGATHER, CollectiveAlgebra.ALL_GATHER):
                                 r_rcnt = int(st_r_cnts[rx_p]) if valid_st_cnts_out_rx else ag_shard_rows_rx
                                 r_roff = int(st_r_offs[rx_p]) if valid_st_offs_out_rx else (rx_p * r_rcnt)
                                 r_s_rows = max(1, (r_rcnt + n_emit_strips - 1) // n_emit_strips)
@@ -1211,7 +1209,7 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                             peer_bo = int(blk_peer_offsets[s_i]) if is_strided_subblock else ((st_peer_roff_p * row_b_sm + elem_bo) if is_col_axis else ((st_peer_roff_p + s_r0) * row_b_sm))
                             aux_peer_bo = 0 if (s_cols < int(cols)) else ((st_peer_roff_p + s_r0) * aux_row_bytes)
                         local_is_left_rx = (self.rank < rx_p) if is_fwd_scan else (self.rank > rx_p)
-                        tflags_rx = base_tile_flags | (int(TileFlags.C2_LOCAL_LEFT) if (st_mid == int(TileMonoidOp.C2_AFFINE_SCAN) and not local_is_left_rx) else 0)
+                        tflags_rx = base_tile_flags | (int(TileFlags.C2_LOCAL_LEFT) if (st_mid == MonoidKind.AFFINE_SCAN and not local_is_left_rx) else 0)
                         cur_fold_in_s = eff_blk_in_s if rp_idx == 0 else eff_blk_out_s
                         cur_fold_aux_in = s_aux_in if (rp_idx == 0 or s_aux_out < 0) else s_aux_out
                         rx_hop_nic = _peer_hop_uses_nic(rx_p, self.rank)
@@ -1250,7 +1248,7 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                             nic_in_s = cur_fold_in_s if rx_src_bo == 0 else ensure_slot(f"{sop.op_id}__nic_rx_in_st{st_idx}_s{s_i}_p{rx_p}", alias_base=cur_fold_in_s, alias_off=rx_src_bo, nbytes=nic_strip_bytes)
                             nic_out_s = eff_blk_out_s if rx_dst_bo == 0 else ensure_slot(f"{sop.op_id}__nic_rx_out_st{st_idx}_s{s_i}_p{rx_p}", alias_base=eff_blk_out_s, alias_off=rx_dst_bo, nbytes=nic_strip_bytes)
                             st_fold_out = [nic_out_s, s_aux_out] if s_aux_out >= 0 else [nic_out_s]
-                            descs.append(_make_op_desc(int(Sm120GraphOpKind.NIC_AWAIT_FOLD), flags=pack_sm120_tile_fold_op_flags(wire_codec=cid, index_mode=SM120_TILE_IDX_CONTIG, monoid_op=st_mid, vc_id=rx_nic_vc, tile_flags=tflags_rx, stream_lane=s_lane, explicit_join=False), in_slots=[(-1 if (eff_relay_rx and rp_idx == 0) else nic_in_s), cur_fold_aux_in, -1] if cur_fold_aux_in >= 0 else [(-1 if (eff_relay_rx and rp_idx == 0) else nic_in_s), -1, -1], out_slots=st_fold_out, u=[rx_rows, wire_row_elems, aux_row_bytes, rx_nic_rail, rx_nic_u4, st_mid, s_lane]))
+                            descs.append(_make_op_desc(int(Sm120GraphOpKind.NIC_AWAIT_FOLD), flags=pack_sm120_tile_fold_op_flags(wire_codec=cid, index_mode=SM120_TILE_IDX_CONTIG, monoid_op=int(resolve_tile_monoid_op(st_mid)), vc_id=rx_nic_vc, tile_flags=tflags_rx, stream_lane=s_lane, explicit_join=False), in_slots=[(-1 if (eff_relay_rx and rp_idx == 0) else nic_in_s), cur_fold_aux_in, -1] if cur_fold_aux_in >= 0 else [(-1 if (eff_relay_rx and rp_idx == 0) else nic_in_s), -1, -1], out_slots=st_fold_out, u=[rx_rows, wire_row_elems, aux_row_bytes, rx_nic_rail, rx_nic_u4, st_mid, s_lane]))
                         else:
                             prx_p, lfg_p = rx_peer_slot_map[rx_p]
                             rseq_p = rx_seq_slots[rx_p]
@@ -1262,7 +1260,7 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                             else:
                                 fold_in_p = [-1 if (eff_relay_rx and rp_idx == 0) else cur_fold_in_s, prx_p, -1, -1, -1, lfg_p, rseq_p]
                                 fold_out_p = [eff_blk_out_s, aux_out_s] if aux_out_s >= 0 else [eff_blk_out_s]
-                            descs.append(_make_op_desc(SM120_GRAPH_OP_TILE_AWAIT_FOLD, flags=pack_sm120_tile_fold_op_flags(wire_codec=cid, index_mode=SM120_TILE_IDX_CONTIG, monoid_op=st_mid, vc_id=vc_eff, tile_flags=tflags_rx, stream_lane=s_lane, explicit_join=False), in_slots=fold_in_p, out_slots=fold_out_p, u=[rx_rows, wire_row_elems, rx_src_bo, rx_dst_bo, peer_bo, st_mid, s_lane]))
+                            descs.append(_make_op_desc(SM120_GRAPH_OP_TILE_AWAIT_FOLD, flags=pack_sm120_tile_fold_op_flags(wire_codec=cid, index_mode=SM120_TILE_IDX_CONTIG, monoid_op=int(resolve_tile_monoid_op(st_mid)), vc_id=vc_eff, tile_flags=tflags_rx, stream_lane=s_lane, explicit_join=False), in_slots=fold_in_p, out_slots=fold_out_p, u=[rx_rows, wire_row_elems, rx_src_bo, rx_dst_bo, peer_bo, st_mid, s_lane]))
                     if is_strided_subblock and not defer_unpack:
                         sub_row_b = s_cols * elem_b_sm
                         sub_nb = max(4, s_rows * sub_row_b)

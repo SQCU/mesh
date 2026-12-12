@@ -3,6 +3,10 @@
 
 from __future__ import annotations
 
+from .operation_types import PointwiseKind, TokenOp
+
+from .operation_types import CollectiveAlgebra, StageRole, GainMode, ScanDirection, MonoidKind, TransportKind
+
 from .codec_types import KernelExecutionMode
 
 from dataclasses import dataclass, field, replace
@@ -12,7 +16,7 @@ from itertools import combinations
 import math
 from typing import Any, Mapping, Optional, Sequence
 from .abi_schema import is_compressed_wire_codec, resolve_wire_page_spec
-from .algebra import ALG_C0_COMM, ALG_C2_INTERVAL, RED_SUM_F32, RED_SUM_HAD_I6, RED_SUM_HAD_I8, AlgebraicOp, classify_monoid_algebra
+from .algebra import ALG_C0_COMM, ALG_C2_INTERVAL, PureMonoid, classify_monoid_algebra
 from .basis_gauge_types import SyncEdge, SyncTypestateError, verify_solved_sync_edges as _verify_sync_edges_bg
 from .codec_algebra import (
     ATOM_FP32, ATOM_WIRE_BF16, ATOM_INT6, RAD_FWHT64_BASIS, CodecExpr, OrthoWrap, effective_bpe,
@@ -29,7 +33,11 @@ class LinearTypestateError(TypeError):
 @dataclass(frozen=True)
 class TileStageToken: token_id: str; stage_id: int; phase_bit: int; buf_name: str; byte_offset: int; byte_len: int
 @dataclass(frozen=True)
-class AsyncOp: kind: str; token: TileStageToken; uses_hw_oob_zero: bool = False
+class AsyncOp:
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "kind", TokenOp(self.kind))
+
+    kind: TokenOp; token: TileStageToken; uses_hw_oob_zero: bool = False
 @dataclass(frozen=True)
 class AliasSlice: space: str; name: str; byte_offset: int; byte_len: int; live_start: int; live_end: int
 
@@ -56,7 +64,10 @@ class SyncDomain(str, Enum):
 
 @dataclass(frozen=True)
 class TileOpExpr:
-    op: str; params: tuple[tuple[str, Any], ...] = (); child: "TileOpExpr | None" = None
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "op", PointwiseKind(self.op))
+
+    op: PointwiseKind; params: tuple[tuple[str, Any], ...] = (); child: "TileOpExpr | None" = None
     def depth(self) -> int: return 1 + (self.child.depth() if self.child is not None else 0)
     def param_dict(self) -> dict[str, Any]: return dict(self.params)
     def stages(self) -> tuple["TileOpExpr", ...]:
@@ -66,14 +77,17 @@ class TileOpExpr:
         return tuple(reversed(out))
     def canonical_signature(self) -> str:
         return " -> ".join(f"{s.op}({','.join(f'{k}={v}' for k, v in s.params)})" if s.params else s.op for s in self.stages())
-ir_source = lambda name, placement=Placement(): TileOpExpr("source", (("name", name), ("placement", placement)))
-ir_pack = lambda child, kind: TileOpExpr("pack", (("kind", kind.value),), child=child)
-ir_ortho = lambda child, kind, *, walsh_row=0: child if kind == OrthoTransformKind.IDENTITY else TileOpExpr("ortho", (("kind", kind.value), ("walsh_row", int(walsh_row) & 63)), child=child)
+ir_source = lambda name, placement=Placement(): TileOpExpr(PointwiseKind.SOURCE, (("name", name), ("placement", placement)))
+ir_pack = lambda child, kind: TileOpExpr(PointwiseKind.PACK, (("kind", kind.value),), child=child)
+ir_ortho = lambda child, kind, *, walsh_row=0: child if kind == OrthoTransformKind.IDENTITY else TileOpExpr(PointwiseKind.ORTHO, (("kind", kind.value), ("walsh_row", int(walsh_row) & 63)), child=child)
 def ir_row_op(child: TileOpExpr, kind: RowOpKind, *, eps: float = 1e-6, has_weight: bool = True, has_residual: bool = False) -> TileOpExpr:
-    return child if kind == RowOpKind.IDENTITY else TileOpExpr("row_op", (("kind", kind.value), ("eps", float(eps)), ("has_weight", bool(has_weight)), ("has_residual", bool(has_residual))), child=child)
+    return child if kind == RowOpKind.IDENTITY else TileOpExpr(PointwiseKind.ROW_OP, (("kind", kind.value), ("eps", float(eps)), ("has_weight", bool(has_weight)), ("has_residual", bool(has_residual))), child=child)
 @dataclass(frozen=True)
 class InterconnectLink:
-    link_id: str; transport: str; bandwidth_gbs: float; latency_us: float; full_duplex: bool = True; num_virtual_channels: int = 8
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "transport", TransportKind(self.transport))
+
+    link_id: str; transport: TransportKind; bandwidth_gbs: float; latency_us: float; full_duplex: bool = True; num_virtual_channels: int = 8
     src_node: int = 0; dst_node: int = 0; src_device: int = 0; dst_device: int = 0
     write_bw_gbs: Optional[float] = None; read_bw_gbs: Optional[float] = None
     preferred_mechanism: TransferMechanism = TransferMechanism.POSTED_P2P_WRITE
@@ -83,7 +97,7 @@ class InterconnectLink:
         mech = mechanism or self.preferred_mechanism
         if mech == TransferMechanism.PULL_P2P_READ:
             if self.read_bw_gbs is not None: return max(0.05, float(self.read_bw_gbs))
-            if self.transport == "pcie_p2p": return max(0.05, float(self.bandwidth_gbs) * 0.40)
+            if self.transport == TransportKind.PCIE_P2P: return max(0.05, float(self.bandwidth_gbs) * 0.40)
         return max(0.05, float(self.write_bw_gbs if self.write_bw_gbs is not None else self.bandwidth_gbs))
     is_intra_node = property(lambda self: self.src_node == self.dst_node)
     is_intra_device = property(lambda self: self.src_node == self.dst_node and self.src_device == self.dst_device)
@@ -96,17 +110,22 @@ TB5_MESH0_RDMA_LINK = InterconnectLink("mesh0_one_sided_0", getattr(_TB5_PROF, "
 
 @dataclass(frozen=True)
 class TileTransferEdge:
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "monoid_kind", MonoidKind(self.monoid_kind))
+        object.__setattr__(self, "scan_direction", ScanDirection(self.scan_direction))
+        object.__setattr__(self, "scan_gain_mode", GainMode(self.scan_gain_mode))
+
     edge_id: str; src: Placement; dst: Placement; num_rows: int; row_elems: int
     src_index_map: TileIndexMap = field(default_factory=TileIndexMap); dst_index_map: TileIndexMap = field(default_factory=TileIndexMap)
-    codec: CodecExpr = DEFAULT_TRANSFER_CODEC; monoid_kind: str = "overwrite"; alg_class: int = ALG_C0_COMM
+    codec: CodecExpr = DEFAULT_TRANSFER_CODEC; monoid_kind: MonoidKind = MonoidKind.OVERWRITE; alg_class: int = ALG_C0_COMM
     aux_bytes_per_row: int = 0; compute_overlap_us: float = 0.0; preferred_chunks: int = 0
     transfer_mechanism: Optional[TransferMechanism] = None; sync_domain: Optional[SyncDomain] = None
     link_id: str = ""; tier: int = 0; depends_on: tuple[str, ...] = (); stream_depends_on: tuple[str, ...] = ()
     row_offset: int = 0; hop_parent_id: str = ""; src_basis: str = "identity"; dst_basis: str = "identity"
     skip_encode_fwht: bool = False; skip_decode_fwht: bool = False; is_block_scalar_gain: bool = True
-    scan_direction: str = "forward"; operand_order: str = "peer_left"
-    interval: tuple[int, int] | None = None; scan_gain_mode: str = "scalar"; transition_transpose: bool = False
-    effective_scalar_gain = property(lambda self: bool(self.is_block_scalar_gain and self.scan_gain_mode not in ("diag", "matrix_wy") and not classify_monoid_algebra(self.monoid_kind).is_matrix_scan))
+    scan_direction: ScanDirection = ScanDirection.FORWARD; operand_order: str = "peer_left"
+    interval: tuple[int, int] | None = None; scan_gain_mode: GainMode = GainMode.SCALAR; transition_transpose: bool = False
+    effective_scalar_gain = property(lambda self: bool(self.is_block_scalar_gain and self.scan_gain_mode not in (GainMode.DIAG, GainMode.MATRIX_WY) and not classify_monoid_algebra(self.monoid_kind).is_matrix_scan))
     is_local_fusable = property(lambda self: self.src.node_id == self.dst.node_id and self.src.device_id == self.dst.device_id and self.src.domain_id == self.dst.domain_id)
     wire_bytes = property(lambda self: int(math.ceil(self.num_rows * self.row_elems * (effective_bpe(self.codec) / 8.0))) + self.num_rows * self.aux_bytes_per_row)
 
@@ -130,30 +149,30 @@ def adjoint_tile_transfer_edge(edge: TileTransferEdge) -> TileTransferEdge | tup
     mp = classify_monoid_algebra(edge.monoid_kind)
     base = replace(edge, src=edge.dst, dst=edge.src, link_id=_reverse_link_id(edge.link_id, edge.src, edge.dst), src_index_map=_adjoint_index_map(edge.dst_index_map), dst_index_map=_adjoint_index_map(edge.src_index_map), src_basis=edge.dst_basis, dst_basis=edge.src_basis, skip_encode_fwht=edge.skip_decode_fwht, skip_decode_fwht=edge.skip_encode_fwht)
     if mp.is_online_softmax:
-        c0 = replace(base, monoid_kind="c0_add", alg_class=ALG_C0_COMM, aux_bytes_per_row=0, hop_parent_id=edge.hop_parent_id or edge.edge_id)
+        c0 = replace(base, monoid_kind=MonoidKind.SUM, alg_class=ALG_C0_COMM, aux_bytes_per_row=0, hop_parent_id=edge.hop_parent_id or edge.edge_id)
         return (replace(c0, edge_id=f"{edge.edge_id}_bwd_dq"), replace(c0, edge_id=f"{edge.edge_id}_bwd_dkv"))
     if mp.alg_class == ALG_C2_INTERVAL or edge.alg_class == ALG_C2_INTERVAL:
-        is_m = mp.is_matrix_scan or edge.scan_gain_mode == "matrix_wy"
-        return replace(base, scan_direction="reverse" if edge.scan_direction == "forward" else "forward", operand_order="local_left" if edge.operand_order == "peer_left" else "peer_left", transition_transpose=(not edge.transition_transpose) if is_m else edge.transition_transpose)
+        is_m = mp.is_matrix_scan or edge.scan_gain_mode == GainMode.MATRIX_WY
+        return replace(base, scan_direction=ScanDirection.REVERSE if edge.scan_direction == ScanDirection.FORWARD else ScanDirection.FORWARD, operand_order="local_left" if edge.operand_order == "peer_left" else "peer_left", transition_transpose=(not edge.transition_transpose) if is_m else edge.transition_transpose)
     return base
 
 _ADJOINT_DUAL_OPS = {
-    "all_gather": "reduce_scatter", "allgather": "reduce_scatter", "local_slice": "all_gather",
-    "reduce_scatter": "all_gather", "reducescatter": "all_gather", "reducescatter_sum": "all_gather",
-    "broadcast": "all_reduce", "all_to_all": "all_to_all", "alltoall": "all_to_all",
-    "all_to_all_dispatch": "all_to_all_combine", "ep_dispatch": "all_to_all_combine",
-    "all_to_all_combine": "all_to_all_dispatch", "ep_combine": "all_to_all_dispatch",
-    "p2p": "p2p", "basis_transform": "basis_transform", "codec_transcode": "codec_transcode",
+    CollectiveAlgebra.ALL_GATHER: CollectiveAlgebra.REDUCE_SCATTER, CollectiveAlgebra.ALLGATHER: CollectiveAlgebra.REDUCE_SCATTER, CollectiveAlgebra.LOCAL_SLICE: CollectiveAlgebra.ALL_GATHER,
+    CollectiveAlgebra.REDUCE_SCATTER: CollectiveAlgebra.ALL_GATHER, CollectiveAlgebra.REDUCESCATTER: CollectiveAlgebra.ALL_GATHER, CollectiveAlgebra.REDUCESCATTER_SUM: CollectiveAlgebra.ALL_GATHER,
+    CollectiveAlgebra.BROADCAST: CollectiveAlgebra.ALL_REDUCE, CollectiveAlgebra.ALL_TO_ALL: CollectiveAlgebra.ALL_TO_ALL, CollectiveAlgebra.ALLTOALL: CollectiveAlgebra.ALL_TO_ALL,
+    CollectiveAlgebra.ALL_TO_ALL_DISPATCH: CollectiveAlgebra.ALL_TO_ALL_COMBINE, CollectiveAlgebra.EP_DISPATCH: CollectiveAlgebra.ALL_TO_ALL_COMBINE,
+    CollectiveAlgebra.ALL_TO_ALL_COMBINE: CollectiveAlgebra.ALL_TO_ALL_DISPATCH, CollectiveAlgebra.EP_COMBINE: CollectiveAlgebra.ALL_TO_ALL_DISPATCH,
+    CollectiveAlgebra.P2P: CollectiveAlgebra.P2P, CollectiveAlgebra.BASIS_TRANSFORM: CollectiveAlgebra.BASIS_TRANSFORM, CollectiveAlgebra.CODEC_TRANSCODE: CollectiveAlgebra.CODEC_TRANSCODE,
 }
-def adjoint_collective_op(op_kind: str, *, root_rank: int | None = None, scan_direction: str = "forward") -> str | tuple[str, ...]:
+def adjoint_collective_op(op_kind: CollectiveAlgebra, *, root_rank: int | None = None, scan_direction: ScanDirection = ScanDirection.FORWARD) -> CollectiveAlgebra | tuple[CollectiveAlgebra, ...]:
     """Return the linear-algebraic adjoint collective kind(s) for a forward collective op."""
-    k = str(op_kind).strip().lower()
-    if k in ("affine_scan", "c2_affine_scan", "affine_scan_fwd", "affine_scan_rev"):
-        return "affine_scan_rev" if (k == "affine_scan_fwd" or (k in ("affine_scan", "c2_affine_scan") and scan_direction == "forward")) else "affine_scan_fwd"
-    if k in ("matrix_scan", "c2_matrix_scan", "matrix_scan_fwd", "matrix_scan_rev"):
-        return "matrix_scan_rev" if (k == "matrix_scan_fwd" or (k in ("matrix_scan", "c2_matrix_scan") and scan_direction == "forward")) else "matrix_scan_fwd"
-    if k in ("hier_softmax_reduce", "online_softmax", "online_softmax_cp", "c1_online_softmax"): return ("all_reduce", "reduce_scatter")
-    if k in ("all_reduce", "allreduce", "allreduce_sum"): return "broadcast" if root_rank is not None else "all_reduce"
+    k = CollectiveAlgebra(op_kind)
+    if k in (CollectiveAlgebra.AFFINE_SCAN, CollectiveAlgebra.C2_AFFINE_SCAN, CollectiveAlgebra.AFFINE_SCAN_FWD, CollectiveAlgebra.AFFINE_SCAN_REV):
+        return CollectiveAlgebra.AFFINE_SCAN_REV if (k == CollectiveAlgebra.AFFINE_SCAN_FWD or (k in (CollectiveAlgebra.AFFINE_SCAN, CollectiveAlgebra.C2_AFFINE_SCAN) and scan_direction == ScanDirection.FORWARD)) else CollectiveAlgebra.AFFINE_SCAN_FWD
+    if k in (CollectiveAlgebra.MATRIX_SCAN, CollectiveAlgebra.C2_MATRIX_SCAN, CollectiveAlgebra.MATRIX_SCAN_FWD, CollectiveAlgebra.MATRIX_SCAN_REV):
+        return CollectiveAlgebra.MATRIX_SCAN_REV if (k == CollectiveAlgebra.MATRIX_SCAN_FWD or (k in (CollectiveAlgebra.MATRIX_SCAN, CollectiveAlgebra.C2_MATRIX_SCAN) and scan_direction == ScanDirection.FORWARD)) else CollectiveAlgebra.MATRIX_SCAN_FWD
+    if k in (CollectiveAlgebra.HIER_SOFTMAX_REDUCE, CollectiveAlgebra.ONLINE_SOFTMAX, CollectiveAlgebra.ONLINE_SOFTMAX_CP, CollectiveAlgebra.C1_ONLINE_SOFTMAX): return (CollectiveAlgebra.ALL_REDUCE, CollectiveAlgebra.REDUCE_SCATTER)
+    if k in (CollectiveAlgebra.ALL_REDUCE, CollectiveAlgebra.ALLREDUCE, CollectiveAlgebra.ALLREDUCE_SUM): return CollectiveAlgebra.BROADCAST if root_rank is not None else CollectiveAlgebra.ALL_REDUCE
     if k in _ADJOINT_DUAL_OPS: return _ADJOINT_DUAL_OPS[k]
     raise ValueError(f"Unsupported collective op kind for adjoint: {op_kind!r}")
 
@@ -459,16 +478,23 @@ class InterconnectFabric:
 
 @dataclass(frozen=True)
 class ClusterCollectiveSpec:
-    world_size: int; rank: int; group_name: str; transport: str; alg_op: AlgebraicOp
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "transport", TransportKind(self.transport))
+
+    world_size: int; rank: int; group_name: str; transport: TransportKind; alg_op: PureMonoid
     codec: CodecExpr = DEFAULT_TRANSFER_CODEC; link_bw_gbs: float = 56.0; link_latency_us: float = 2.5; pipeline_tiles: int = 0
 @dataclass(frozen=True)
 class CollectiveStageToken:
     token_id: str; group_name: str; tile_id: int; slot_id: int; codec: CodecExpr
     alg_class: int; red_op: int; wire_bytes: int; interval_lo: int = 0; interval_hi: int = 0
 @dataclass(frozen=True)
-class CollectiveOp: kind: str; token: CollectiveStageToken; overlapped_with_compute: bool = True
+class CollectiveOp:
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "kind", TokenOp(self.kind))
 
-def _verify_linear_ops(ops: Sequence[Any], prod_k: str, cons_k: str, *, check_c2: bool = False) -> None:
+    kind: TokenOp; token: CollectiveStageToken; overlapped_with_compute: bool = True
+
+def _verify_linear_ops(ops: Sequence[Any], prod_k: TokenOp, cons_k: TokenOp, *, check_c2: bool = False) -> None:
     live: set[str] = set()
     done: set[str] = set()
     c2_by_grp: dict[str, list[tuple[int, int]]] = {}
@@ -487,8 +513,8 @@ def _verify_linear_ops(ops: Sequence[Any], prod_k: str, cons_k: str, *, check_c2
     for c2 in c2_by_grp.values():
         for i in range(1, len(c2)):
             if c2[i][0] != c2[i - 1][1]: raise LinearTypestateError(f"Non-contiguous ALG_C2_INTERVAL merge: {c2[i - 1]} -> {c2[i]}")
-verify_linear_collective_tokens = lambda ops: _verify_linear_ops(ops, "publish_tile", "await_collective", check_c2=True)
-verify_linear_tokens = lambda ops: _verify_linear_ops(ops, "async_load", "await_token", check_c2=False)
+verify_linear_collective_tokens = lambda ops: _verify_linear_ops(ops, TokenOp.PUBLISH_TILE, TokenOp.AWAIT_COLLECTIVE, check_c2=True)
+verify_linear_tokens = lambda ops: _verify_linear_ops(ops, TokenOp.ASYNC_LOAD, TokenOp.AWAIT_TOKEN, check_c2=False)
 def verify_disjoint_aliases(slices: Sequence[AliasSlice]) -> None:
     for i, a in enumerate(slices):
         if a.live_end <= a.live_start or a.byte_len <= 0: raise LinearTypestateError(f"Invalid AliasSlice bounds: {a}")
@@ -504,11 +530,15 @@ class StageFlowSlice:
     cable_indices: tuple[int, ...]; page_start: int; page_count: int; slot_id: int; bw_gbs: float
     relay_node_ids: tuple[int, ...] = ()
 @dataclass(frozen=True)
-class CollectiveStagePlan:
-    stage_idx: int; role: str; peer_mask: int; row_offset: int; row_count: int; skip_own_add: int
+class CollectiveStage:
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "role", StageRole(self.role))
+        object.__setattr__(self, "collective_kind", CollectiveAlgebra(self.collective_kind))
+
+    stage_idx: int; role: StageRole; peer_mask: int; row_offset: int; row_count: int; skip_own_add: int
     strip_count: int; transport_mode: int; multipath: int; route_edges: tuple[dict[str, int], ...]; est_us: float
     tx_row_offset: int = 0; src_stage_idx: int = -1; own_stage_idx: int = -1; dst_is_final: bool = True; ring_slots_used: int = 0
-    collective_kind: str = "allreduce"; shard_bytes: int = 0; shard_pages: int = 0; tx_pages: int = 0
+    collective_kind: CollectiveAlgebra = CollectiveAlgebra.ALLREDUCE; shard_bytes: int = 0; shard_pages: int = 0; tx_pages: int = 0
     all_peer_masks: tuple[int, ...] = (); all_rx_row_offsets: tuple[int, ...] = (); all_tx_row_offsets: tuple[int, ...] = ()
     flow_slices: tuple[StageFlowSlice, ...] = (); root_rank: int = 0; src_rank: int = 0; dst_rank: int = 1; wire_codec: CodecExpr = ATOM_WIRE_BF16
     sync_contract: InterDieSyncContract = InterDieSyncContract()
@@ -528,10 +558,16 @@ class CollectiveStagePlan:
     discharged_chained_transfer: Any = None
     discharged_mixed_stratum_tp_plan: Any = None
     discharged_stage_participant_subset: Any = None
+CollectiveStagePlan = CollectiveStage
+
+
 @dataclass(frozen=True)
 class CollectiveExecutionPlan:
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "collective_kind", CollectiveAlgebra(self.collective_kind))
+
     stages: tuple[CollectiveStagePlan, ...]; est_us: float; bottleneck_node_id: int; strip_count: int
-    participants: tuple[int, ...] = (); collective_kind: str = "allreduce"; world_size: int = 1
+    participants: tuple[int, ...] = (); collective_kind: CollectiveAlgebra = CollectiveAlgebra.ALLREDUCE; world_size: int = 1
     in_bytes: int = 0; out_bytes: int = 0; elem_bytes: int = 2; row_bytes: int = 0; wire_codec: CodecExpr = ATOM_WIRE_BF16
     sync_contract: InterDieSyncContract = InterDieSyncContract()
     rank_row_counts: tuple[int, ...] = ()
@@ -1023,18 +1059,18 @@ def solve_collective_execution_plan(
     node_arches: Optional[Mapping[int, NodeArch]] = None, dma_caps: Optional[DmaDriverCaps] = None,
     remaining_ring_slots: int = 1024,
     pages_per_frame_override: Optional[int] = None, producer_k: int = 0, producer_bpe: float = 8.5,
-    collective_kind: str = "allreduce", root_rank: int = 0, src_rank: int = 0, dst_rank: int = 1,
+    collective_kind: CollectiveAlgebra = CollectiveAlgebra.ALLREDUCE, root_rank: int = 0, src_rank: int = 0, dst_rank: int = 1,
     in_bytes: Optional[int] = None, out_bytes: Optional[int] = None,
     wire_codec: CodecExpr = ATOM_WIRE_BF16, grid_col: int = 1, producer_fused_stage0: bool = False,
     rank_shard_rows: Optional[Sequence[int]] = None,
     relay_ranks: Sequence[int] = (),
-    monoid_kind: str = "",
+    monoid_kind: MonoidKind | None = None,
     combine_ir: Any = None,
     wire_codec_expr: CodecExpr | None = None,
     full_tensor_stages: bool = False,
 ) -> CollectiveExecutionPlan:
     """Backend-agnostic AOT collective & streaming-tile polytope solver for any world size W >= 2."""
-    ck, wc_norm = str(collective_kind or "allreduce").strip().lower(), wire_codec_expr or wire_codec
+    ck, wc_norm = CollectiveAlgebra(collective_kind or CollectiveAlgebra.ALLREDUCE).canonical, wire_codec_expr or wire_codec
     is_comp_wc, eb = is_compressed_wire_codec(wc_norm), max(1, int(elem_bytes))
     ws, pn, my_r = len(participants), [int(p.node_id) for p in participants], max(0, min(int(rank), max(0, len(participants) - 1)))
     row_bytes_v = max(1, int(cols) * eb)
@@ -1110,20 +1146,11 @@ def solve_collective_execution_plan(
             )
             for lk in getattr(fabric, "links", ())
         )
-        mk_l = str(monoid_kind or "").strip().lower()
-        k_l = str(kind or "").strip().lower()
-        c_ir: _MCIR | None = combine_ir if isinstance(combine_ir, _MCIR) else None
-        if c_ir is None:
-            if "matrix_scan" in mk_l or "matrix_scan" in k_l:
-                c_ir = MATRIX_SCAN_COMBINE_IR
-            elif "scan" in mk_l or k_l in ("prefix_scan", "c2_scan", "c2_prefix_scan", "suffix_scan", "affine_scan", "c2_affine_scan", "affine_scan_fwd", "affine_scan_rev"):
-                c_ir = AFFINE_SCAN_COMBINE_IR
-            elif "softmax" in mk_l or "softmax" in k_l:
-                c_ir = ONLINE_SOFTMAX_COMBINE_IR
-            elif "welford" in mk_l:
-                c_ir = WELFORD_COMBINE_IR
-            elif k_l in ("allreduce", "all_reduce", "reducescatter", "reduce_scatter", "rooted_reduce") or mk_l in ("c0_sum", "c0_add", "sum"):
-                c_ir = SUM_COMBINE_IR
+        from .algebra import BUILTIN_COMBINE_IRS
+        mk = MonoidKind(monoid_kind) if monoid_kind else CollectiveAlgebra(kind).default_monoid
+        c_ir = combine_ir if isinstance(combine_ir, _MCIR) else (
+            None if mk is MonoidKind.OVERWRITE else BUILTIN_COMBINE_IRS.get(mk)
+        )
         mon_law: _MonLaw[Any] | None = _MonLaw.from_combine_ir(c_ir) if c_ir is not None else None
         wc_ce = wc_norm
         rhg_sol = _solve_steiner(
@@ -1132,7 +1159,7 @@ def solve_collective_execution_plan(
             root_rank=int(root_rank) % ws if ws > 0 else 0,
             src_rank=int(src_rank) % ws if ws > 0 else 0,
             dst_rank=int(dst_rank) % ws if ws > 0 else 0,
-            scan_direction="reverse" if kind in ("suffix_scan", "affine_scan_rev", "matrix_scan_rev") else "forward",
+            scan_direction=ScanDirection.REVERSE if kind in (CollectiveAlgebra.SUFFIX_SCAN, CollectiveAlgebra.AFFINE_SCAN_REV, CollectiveAlgebra.MATRIX_SCAN_REV) else ScanDirection.FORWARD,
         )
         _steiner_cache[kind] = rhg_sol
         return rhg_sol
@@ -1301,7 +1328,7 @@ def solve_collective_execution_plan(
         for s, ax in cand_pairs:
             if (ev := _eval_s(s, ax))[0] < bu - 1e-9: bu, bm, bs, bmp, bsl, baxis = ev[0], TRANSPORT_DIRECT_RING, int(s), ev[1], gslots * int(s), ax
         return (bm, bs, bmp, round(bu, 4), bsl, baxis)
-    def _mk(idx: int, role: str, all_pms: Sequence[int], all_rx: Sequence[int], all_tx: Sequence[int], rcnt: int, skip: int, res: tuple[int, int, int, float, int, str], src_s: int, own_s: int, dfin: bool, *, eppf: Optional[int] = None, st_ck: str = "allreduce", shard_b_ov: Optional[int] = None, tx_pages_ov: Optional[int] = None, flow_pairs_ov: Optional[Sequence[tuple[int, ...]]] = None, rank_bytes_ov: Optional[Sequence[int]] = None, rank_pages_ov: Optional[Sequence[int]] = None) -> CollectiveStagePlan:
+    def _mk(idx: int, role: StageRole, all_pms: Sequence[int], all_rx: Sequence[int], all_tx: Sequence[int], rcnt: int, skip: int, res: tuple[int, int, int, float, int, str], src_s: int, own_s: int, dfin: bool, *, eppf: Optional[int] = None, st_ck: CollectiveAlgebra = CollectiveAlgebra.ALLREDUCE, shard_b_ov: Optional[int] = None, tx_pages_ov: Optional[int] = None, flow_pairs_ov: Optional[Sequence[tuple[int, ...]]] = None, rank_bytes_ov: Optional[Sequence[int]] = None, rank_pages_ov: Optional[Sequence[int]] = None) -> CollectiveStagePlan:
         tm, sc, mp, est, sl, s_ax = res; pm, roff, tx = int(all_pms[my_r]), int(all_rx[my_r]), int(all_tx[my_r])
         sh_b = int(shard_b_ov) if shard_b_ov is not None else max(1, int(round(rcnt * cols * float(wire_ratio))))
         comp_div = (rcnt % sc == 0) if s_ax == "row" else (cols % (sc * 64) == 0)
@@ -1342,7 +1369,7 @@ def solve_collective_execution_plan(
     def _sh_spec(sh_b: int, div_rows: int = 0) -> tuple[int, float]:
         ep = (max(1, ppf_ov // max(1, div_rows)) if div_rows > 0 else ppf_ov) if ppf_ov is not None else _wire_codec_shard_pages(sh_b, eb, wc_norm, pbytes)
         return ep, (float(ep * pbytes) if is_comp_wc else float(sh_b))
-    if ck in ("prefix_scan", "c2_scan", "c2_prefix_scan", "suffix_scan", "matrix_scan", "c2_matrix_scan", "affine_scan", "c2_affine_scan", "affine_scan_fwd", "affine_scan_rev"):
+    if ck in (CollectiveAlgebra.PREFIX_SCAN, CollectiveAlgebra.C2_SCAN, CollectiveAlgebra.C2_PREFIX_SCAN, CollectiveAlgebra.SUFFIX_SCAN, CollectiveAlgebra.MATRIX_SCAN, CollectiveAlgebra.C2_MATRIX_SCAN, CollectiveAlgebra.AFFINE_SCAN, CollectiveAlgebra.C2_AFFINE_SCAN, CollectiveAlgebra.AFFINE_SCAN_FWD, CollectiveAlgebra.AFFINE_SCAN_REV):
         sh_b_c2 = max(1, min(tot_in_b, tot_out_b)) if in_bytes is not None else max(1, int(rows * cols * eb))
         ep_c2, wfb_c2 = _sh_spec(sh_b_c2)
         rhg_c2_sol = _resolve_steiner(ck)
@@ -1390,7 +1417,7 @@ def solve_collective_execution_plan(
                 ),
             )
             st_c2 = replace(
-                _mk(st_idx, "cut_exchange", pm_r, [0] * ws, [0] * ws, int(rows), 0, res_r, last_w[my_r], last_w[my_r], st_idx + 1 == len(rnd_keys), eppf=ep_c2, st_ck=ck, shard_b_ov=sh_b_c2, flow_pairs_ov=fp_r),
+                _mk(st_idx, StageRole.CUT_EXCHANGE, pm_r, [0] * ws, [0] * ws, int(rows), 0, res_r, last_w[my_r], last_w[my_r], st_idx + 1 == len(rnd_keys), eppf=ep_c2, st_ck=ck, shard_b_ov=sh_b_c2, flow_pairs_ov=fp_r),
                 routing_hypergraph=rnd_rhg,
             )
             c2_st.append(st_c2)
@@ -1398,9 +1425,9 @@ def solve_collective_execution_plan(
                 if last_w[u] < 0 or u in rx_ranks_rnd:
                     last_w[u] = st_idx
         return _plan(tuple(c2_st), round(comp_us + c2_cus, 4), int(bn_nid), 1, ck)
-    if ck != "allreduce":
+    if ck != CollectiveAlgebra.ALLREDUCE:
         rr, sr_p, dr_p = int(root_rank) % ws, int(src_rank) % ws, int(dst_rank) % ws
-        is_ragged_vcoll = ck in ("reducescatter", "allgather", "all_to_all") and len(rank_row_counts) == ws and (
+        is_ragged_vcoll = ck in (CollectiveAlgebra.REDUCESCATTER, CollectiveAlgebra.ALLGATHER, CollectiveAlgebra.ALL_TO_ALL) and len(rank_row_counts) == ws and (
             explicit_ragged or (len(set(rank_row_counts)) > 1 and sum(rank_row_counts) == int(rows))
         )
         if is_ragged_vcoll:
@@ -1412,7 +1439,7 @@ def solve_collective_execution_plan(
                 r_poffs_v.append(acc_pv)
                 acc_pv += rp
             pms_c = [fmask] * ws
-            if ck == "allgather":
+            if ck == CollectiveAlgebra.ALLGATHER:
                 fpairs_v: list[tuple[int, ...]] = [(u, v, 0, r_pages_v[u]) for u in range(ws) for v in range(ws) if u != v and r_pages_v[u] > 0]
                 my_sh_b = max(1, r_bytes_v[my_r]) if r_bytes_v[my_r] > 0 else max(1, max(r_bytes_v))
                 sh_p = max(1, max(r_pages_v))
@@ -1426,22 +1453,22 @@ def solve_collective_execution_plan(
                 wire_fb = float(sum(r_pages_v) * pbytes) if is_comp_wc else float(sum(r_bytes_v))
             res = _solve_st(pms_c, int(rows), max(1, int(grid_row)), comp_us, False, rem_sl0, max(1, max(r_pages_v)), wire_fb, sg_col=max(1, int(grid_col)))
             return _plan(
-                (_mk(0, "v_ragged", pms_c, [0] * ws, [0] * ws, int(rank_row_counts[my_r]) if ck == "reducescatter" else int(rows), 1 if (ck == "reducescatter" and my_r in switch_ranks) else 0, res, -1, -1, True, eppf=sh_p, st_ck=ck, shard_b_ov=my_sh_b, tx_pages_ov=tx_p_v, flow_pairs_ov=fpairs_v, rank_bytes_ov=r_bytes_v, rank_pages_ov=r_pages_v),),
+                (_mk(0, StageRole.V_RAGGED, pms_c, [0] * ws, [0] * ws, int(rank_row_counts[my_r]) if ck == CollectiveAlgebra.REDUCESCATTER else int(rows), 1 if (ck == CollectiveAlgebra.REDUCESCATTER and my_r in switch_ranks) else 0, res, -1, -1, True, eppf=sh_p, st_ck=ck, shard_b_ov=my_sh_b, tx_pages_ov=tx_p_v, flow_pairs_ov=fpairs_v, rank_bytes_ov=r_bytes_v, rank_pages_ov=r_pages_v),),
                 round(res[3], 4), int(bn_nid), res[1], ck,
             )
         _non_ar = {
-            "reducescatter": (tot_out_b if tot_in_b >= ws * tot_out_b else max(1, tot_in_b // ws), ws, [fmask] * ws, False, "scatter"),
-            "allgather": (tot_in_b if tot_out_b >= ws * tot_in_b else max(1, tot_out_b // ws), 1, [fmask] * ws, False, "all"),
-            "all_to_all": (max(1, min(tot_in_b, tot_out_b) // ws), ws, [fmask] * ws, False, "scatter"),
-            "broadcast": (max(1, min(tot_in_b, tot_out_b)), 1, [fmask if u == rr else ((1 << u) | (1 << rr)) for u in range(ws)], True, "bcast"),
-            "p2p": (max(1, min(tot_in_b, tot_out_b)), 1, [((1 << sr_p) | (1 << dr_p)) if u in (sr_p, dr_p) else (1 << u) for u in range(ws)], True, "p2p"),
+            CollectiveAlgebra.REDUCESCATTER: (tot_out_b if tot_in_b >= ws * tot_out_b else max(1, tot_in_b // ws), ws, [fmask] * ws, False, "scatter"),
+            CollectiveAlgebra.ALLGATHER: (tot_in_b if tot_out_b >= ws * tot_in_b else max(1, tot_out_b // ws), 1, [fmask] * ws, False, "all"),
+            CollectiveAlgebra.ALL_TO_ALL: (max(1, min(tot_in_b, tot_out_b) // ws), ws, [fmask] * ws, False, "scatter"),
+            CollectiveAlgebra.BROADCAST: (max(1, min(tot_in_b, tot_out_b)), 1, [fmask if u == rr else ((1 << u) | (1 << rr)) for u in range(ws)], True, "bcast"),
+            CollectiveAlgebra.P2P: (max(1, min(tot_in_b, tot_out_b)), 1, [((1 << sr_p) | (1 << dr_p)) if u in (sr_p, dr_p) else (1 << u) for u in range(ws)], True, "p2p"),
         }
         if ck not in _non_ar: raise ValueError(f"Unsupported collective_kind={collective_kind!r}")
         sh_b, tx_mul, pms_c, st_enable_s, mode = _non_ar[ck]; sh_p, wire_fb = _sh_spec(sh_b)
         fpairs_c = [(u, v, v * sh_p if mode == "scatter" else 0) for u in range(ws) for v in range(ws) if u != v] if mode in ("scatter", "all") else ([(rr, v, 0) for v in range(ws) if v != rr] if mode == "bcast" else ([] if sr_p == dr_p else [(sr_p, dr_p, 0)]))
         res = _solve_st(pms_c, rows, max(1, int(grid_row)), comp_us, st_enable_s, rem_sl0, sh_p, wire_fb, sg_col=max(1, int(grid_col)))
-        best_non_ar = _plan((_mk(0, "flat", pms_c, [0] * ws, [0] * ws, int(rows), 0, res, -1, -1, True, eppf=sh_p, st_ck=ck, shard_b_ov=sh_b, tx_pages_ov=tx_mul * sh_p, flow_pairs_ov=fpairs_c),), round(res[3], 4), int(bn_nid), res[1], ck)
-        if ck == "broadcast" and ws >= 3:
+        best_non_ar = _plan((_mk(0, StageRole.FLAT, pms_c, [0] * ws, [0] * ws, int(rows), 0, res, -1, -1, True, eppf=sh_p, st_ck=ck, shard_b_ov=sh_b, tx_pages_ov=tx_mul * sh_p, flow_pairs_ov=fpairs_c),), round(res[3], 4), int(bn_nid), res[1], ck)
+        if ck == CollectiveAlgebra.BROADCAST and ws >= 3:
             r_dir_bw_b = {(u, v): dir_bw[(p_eps[u], p_eps[v])] for u in range(ws) for v in range(ws) if u != v and dir_bw.get((p_eps[u], p_eps[v]), 0.0) > 0.0}
             if (b_phases := _broadcast_1hop_phases(ws, rr, r_dir_bw_b)) and len(b_phases) >= 1:
                 b_stages, b_rsl, b_cus, last_w = [], rem_sl0, 0.0, [-1] * ws
@@ -1452,9 +1479,9 @@ def solve_collective_execution_plan(
                     is_s0 = pi == 0
                     res_p = _solve_st(pm_p, rows, max(1, int(grid_row)) if is_s0 else 1, comp_us if is_s0 else 0.0, is_s0, b_rsl, sh_p, wire_fb, sg_col=max(1, int(grid_col)) if is_s0 else 1)
                     b_rsl, b_cus = max(0, b_rsl - res_p[4]), b_cus + res_p[3]
-                    b_stages.append(_mk(pi, "cut_exchange", pm_p, [0] * ws, [0] * ws, int(rows), 2, res_p, last_w[my_r], last_w[my_r], pi + 1 == len(b_phases), eppf=sh_p, st_ck="broadcast", shard_b_ov=sh_b, flow_pairs_ov=fp_p))
+                    b_stages.append(_mk(pi, StageRole.CUT_EXCHANGE, pm_p, [0] * ws, [0] * ws, int(rows), 2, res_p, last_w[my_r], last_w[my_r], pi + 1 == len(b_phases), eppf=sh_p, st_ck=CollectiveAlgebra.BROADCAST, shard_b_ov=sh_b, flow_pairs_ov=fp_p))
                     for _u, v in pairs_p: last_w[v] = pi
-                if (cand_b := _plan(tuple(b_stages), round(b_cus, 4), int(bn_nid), b_stages[0].strip_count if b_stages else 1, "broadcast")).est_us < best_non_ar.est_us - 1e-9:
+                if (cand_b := _plan(tuple(b_stages), round(b_cus, 4), int(bn_nid), b_stages[0].strip_count if b_stages else 1, CollectiveAlgebra.BROADCAST)).est_us < best_non_ar.est_us - 1e-9:
                     best_non_ar = cand_b
         return best_non_ar
     if full_tensor_stages:
@@ -1514,7 +1541,7 @@ def solve_collective_execution_plan(
                 res = (TRANSPORT_DIRECT_RING, 1, 0, round(est, 4), gslots if rem_sl0 >= gslots else 0, "row")
             else:
                 res = _solve_st([fmask] * ws, rows, max(1, int(grid_row)), comp_us, True, rem_sl0, ep_f, wire_fb_f, sg_col=max(1, int(grid_col)))
-            cand = _plan((_mk(0, "flat", [fmask] * ws, [0] * ws, [0] * ws, int(rows), 0, res, -1, -1, True, eppf=ep_f, st_ck="allreduce", shard_b_ov=sh_b_f),), round(res[3], 4), int(bn_nid), res[1], "allreduce")
+            cand = _plan((_mk(0, StageRole.FLAT, [fmask] * ws, [0] * ws, [0] * ws, int(rows), 0, res, -1, -1, True, eppf=ep_f, st_ck=CollectiveAlgebra.ALLREDUCE, shard_b_ov=sh_b_f),), round(res[3], 4), int(bn_nid), res[1], CollectiveAlgebra.ALLREDUCE)
             if best is None or cand.est_us < best.est_us - 1e-9: best = cand
             continue
         pg = math.prod(chain)
@@ -1535,34 +1562,34 @@ def solve_collective_execution_plan(
         _rms = lambda li, gl, ri: [(1 << u) if (pp := _round_robin_partner(gl, ri, rg[li][u][1])) is None else ((1 << u) | (1 << rg[li][u][0][pp])) for u in range(ws)]
         stages: list[CollectiveStagePlan] = []
         rsl, cus, pout = rem_sl0, 0.0, -1
-        def _run_stage(role: str, pm: Sequence[int], rx: Sequence[int], tx: Sequence[int], sh_r: int, skip: int, ss: int, os_i: int, dfin: bool) -> None:
+        def _run_stage(role: StageRole, pm: Sequence[int], rx: Sequence[int], tx: Sequence[int], sh_r: int, skip: int, ss: int, os_i: int, dfin: bool) -> None:
             nonlocal rsl, cus
             sh_b = max(1, int(sh_r) * int(cols) * eb); ep, wfb = _sh_spec(sh_b, int(rows) // max(1, sh_r))
             is_s0 = len(stages) == 0
             res = _solve_st(pm, sh_r, max(1, int(grid_row)) if is_s0 else 1, comp_us if is_s0 else 0.0, is_s0, rsl, ep, wfb, sg_col=max(1, int(grid_col)) if is_s0 else 1)
             rsl, cus = max(0, rsl - res[4]), cus + res[3]
-            stages.append(_mk(len(stages), role, pm, rx, tx, sh_r, skip, res, ss, os_i, dfin, eppf=ep, st_ck="allreduce", shard_b_ov=sh_b))
+            stages.append(_mk(len(stages), role, pm, rx, tx, sh_r, skip, res, ss, os_i, dfin, eppf=ep, st_ck=CollectiveAlgebra.ALLREDUCE, shard_b_ov=sh_b))
         for li, gl in enumerate(chain):
             sh, nr, ss, os_i = srl[li + 1], (gl - 1 if gl % 2 == 0 else gl), pout, pout
             for ri in range(nr):
                 rx = [rb[li][u] + rg[li][u][1] * sh for u in range(ws)]
                 tx = [rb[li][u] + (rg[li][u][1] if (p := _round_robin_partner(gl, ri, rg[li][u][1])) is None else p) * sh for u in range(ws)]
-                _run_stage("reduce_scatter", _rms(li, gl, ri), rx, tx, sh, 0, ss, os_i, False); os_i = len(stages) - 1
+                _run_stage(StageRole.REDUCE_SCATTER, _rms(li, gl, ri), rx, tx, sh, 0, ss, os_i, False); os_i = len(stages) - 1
             pout = os_i
         lh, pmc = srl[-1], [0] * ws
         for coh in cohs:
             cm = sum(1 << u for u in coh)
             for u in coh: pmc[u] = cm
         cut_offs = [rb[-1][u] for u in range(ws)]
-        _run_stage("cut_exchange", pmc, cut_offs, cut_offs, lh, 0, pout, pout, True)
+        _run_stage(StageRole.CUT_EXCHANGE, pmc, cut_offs, cut_offs, lh, 0, pout, pout, True)
         for li in range(len(chain) - 1, -1, -1):
             gl, sh = chain[li], srl[li + 1]
             for ri in range(gl - 1 if gl % 2 == 0 else gl):
                 tx = [rb[li][u] + rg[li][u][1] * sh for u in range(ws)]
                 rx = [tx[u] if (p := _round_robin_partner(gl, ri, rg[li][u][1])) is None else (rb[li][u] + p * sh) for u in range(ws)]
                 bye = _round_robin_partner(gl, ri, rg[li][my_r][1]) is None
-                _run_stage("all_gather", _rms(li, gl, ri), rx, tx, sh, 0 if bye else 2, -1, -1, not bye)
-        if best is None or (cand := _plan(tuple(stages), round(cus, 4), int(bn_nid), stages[0].strip_count if stages else 1, "allreduce")).est_us < best.est_us - 1e-9: best = cand
+                _run_stage(StageRole.ALL_GATHER, _rms(li, gl, ri), rx, tx, sh, 0 if bye else 2, -1, -1, not bye)
+        if best is None or (cand := _plan(tuple(stages), round(cus, 4), int(bn_nid), stages[0].strip_count if stages else 1, CollectiveAlgebra.ALLREDUCE)).est_us < best.est_us - 1e-9: best = cand
     if can_fact and ws >= 2 and not switch_ranks and not full_tensor_stages:
         r_dir_bw = {(u, v): dir_bw[(p_eps[u], p_eps[v])] for u in range(ws) for v in range(ws) if u != v and dir_bw.get((p_eps[u], p_eps[v]), 0.0) > 0.0}
         if (l_phases := _laminar_1hop_phases(ws, r_dir_bw)):
@@ -1581,12 +1608,12 @@ def solve_collective_execution_plan(
                 is_s0 = pi == 0
                 res_p = _solve_st(pm_p, rows, max(1, int(grid_row)) if is_s0 else 1, comp_us if is_s0 else 0.0, is_s0, l_rsl, ep_l, wfb_l, sg_col=max(1, int(grid_col)) if is_s0 else 1)
                 l_rsl, l_cus = max(0, l_rsl - res_p[4]), l_cus + res_p[3]
-                l_stages.append(_mk(pi, "cut_exchange", pm_p, [0] * ws, [0] * ws, int(rows), my_skip, res_p, last_w[my_r], last_w[my_r], pi + 1 == len(l_phases), eppf=ep_l, st_ck="allreduce", shard_b_ov=sh_b_l, flow_pairs_ov=fp_p))
+                l_stages.append(_mk(pi, StageRole.CUT_EXCHANGE, pm_p, [0] * ws, [0] * ws, int(rows), my_skip, res_p, last_w[my_r], last_w[my_r], pi + 1 == len(l_phases), eppf=ep_l, st_ck=CollectiveAlgebra.ALLREDUCE, shard_b_ov=sh_b_l, flow_pairs_ov=fp_p))
                 for u, v, md in matching:
                     if md == "sym": last_w[u] = last_w[v] = pi
                     elif md == "v2u": last_w[u] = pi
                     else: last_w[v] = pi
-            if best is None or (cand_l := _plan(tuple(l_stages), round(l_cus, 4), int(bn_nid), l_stages[0].strip_count if l_stages else 1, "allreduce")).est_us < best.est_us - 1e-9: best = cand_l
+            if best is None or (cand_l := _plan(tuple(l_stages), round(l_cus, 4), int(bn_nid), l_stages[0].strip_count if l_stages else 1, CollectiveAlgebra.ALLREDUCE)).est_us < best.est_us - 1e-9: best = cand_l
     if (can_fact or bool(switch_ranks)) and ws >= 2:
         sh_b_r = max(1, min(tot_in_b, tot_out_b)) if in_bytes is not None else max(1, int(rows * cols * eb))
         ep_r, wfb_r = _sh_spec(sh_b_r)
@@ -1636,7 +1663,7 @@ def solve_collective_execution_plan(
                     pm_ring[u] |= 1 << v; pm_ring[v] |= 1 << u
                     fp_rs.extend(((u, v, 0), (v, u, 0)))
                 res_rs = (TRANSPORT_DIRECT_RING, best_r_s, 0, round(best_r_us, 4), gslots * best_r_s if rem_sl0 >= gslots * best_r_s else 0, "row")
-                cand_ring = _plan((_mk(0, "ring_allreduce", pm_ring, [0] * ws, [0] * ws, int(rows), 0, res_rs, -1, -1, True, eppf=ep_r, st_ck="allreduce", shard_b_ov=sh_b_r, flow_pairs_ov=fp_rs),), round(best_r_us, 4), int(bn_nid), best_r_s, "allreduce")
+                cand_ring = _plan((_mk(0, StageRole.RING_ALLREDUCE, pm_ring, [0] * ws, [0] * ws, int(rows), 0, res_rs, -1, -1, True, eppf=ep_r, st_ck=CollectiveAlgebra.ALLREDUCE, shard_b_ov=sh_b_r, flow_pairs_ov=fp_rs),), round(best_r_us, 4), int(bn_nid), best_r_s, CollectiveAlgebra.ALLREDUCE)
             else:
                 # True multi-stage ring allreduce for W >= 3: (W-1) reduce_scatter stages + (W-1) all_gather stages,
                 # so every rank propagates & receives all W shards around the ring (never a 1-stage 2-neighbor stub!).
@@ -1674,7 +1701,7 @@ def solve_collective_execution_plan(
                     st_i = len(ring_stages)
                     ring_stages.append(
                         replace(
-                            _mk(st_i, "reduce_scatter", pm_s, rx_s, tx_s, my_rcnt, 0, res_st, st_i - 1, st_i - 1, False, eppf=ep_step, st_ck="allreduce", shard_b_ov=max(1, my_rcnt * int(cols) * eb), flow_pairs_ov=fp_s),
+                            _mk(st_i, StageRole.REDUCE_SCATTER, pm_s, rx_s, tx_s, my_rcnt, 0, res_st, st_i - 1, st_i - 1, False, eppf=ep_step, st_ck=CollectiveAlgebra.ALLREDUCE, shard_b_ov=max(1, my_rcnt * int(cols) * eb), flow_pairs_ov=fp_s),
                             chain_to_stage=st_i + 1,
                         )
                     )
@@ -1699,11 +1726,11 @@ def solve_collective_execution_plan(
                     is_last_ag = (step == ws - 2)
                     ring_stages.append(
                         replace(
-                            _mk(st_i, "all_gather", pm_s, rx_s, tx_s, my_rcnt, 2, res_st, st_i - 1, -1, is_last_ag, eppf=ep_step, st_ck="allreduce", shard_b_ov=max(1, my_rcnt * int(cols) * eb), flow_pairs_ov=fp_s),
+                            _mk(st_i, StageRole.ALL_GATHER, pm_s, rx_s, tx_s, my_rcnt, 2, res_st, st_i - 1, -1, is_last_ag, eppf=ep_step, st_ck=CollectiveAlgebra.ALLREDUCE, shard_b_ov=max(1, my_rcnt * int(cols) * eb), flow_pairs_ov=fp_s),
                             chain_to_stage=-1 if is_last_ag else st_i + 1,
                         )
                     )
-                cand_ring = _plan(tuple(ring_stages), round(best_r_us, 4), int(bn_nid), best_r_s, "allreduce")
+                cand_ring = _plan(tuple(ring_stages), round(best_r_us, 4), int(bn_nid), best_r_s, CollectiveAlgebra.ALLREDUCE)
             if best is None or cand_ring.est_us < best.est_us - 1e-9:
                 best = cand_ring
         # Multi-port packed streaming-reduction trees over the full physical fabric (including non-computing switch/relay nodes)
@@ -1883,20 +1910,20 @@ def solve_collective_execution_plan(
                     if is_up:
                         skip = int(my_rx and my_r in switch_ranks and not t_has_state[my_r])
                         final = my_rx and my_r == best_root_idx and my_r not in switch_ranks
-                        role = "streaming_reduce_relay" if my_r in switch_ranks and my_rx else "packed_tree_allreduce"
+                        role = StageRole.STREAMING_REDUCE_RELAY if my_r in switch_ranks and my_rx else StageRole.PACKED_TREE_ALLREDUCE
                     else:
                         skip = 2
                         final = my_rx and (my_r not in switch_ranks or not t_children[my_r])
-                        role = "packed_tree_bcast"
+                        role = StageRole.PACKED_TREE_BCAST
                     st_idx = len(t_stages)
                     est = round(best_stage_times[st_idx], 4) if full_tensor_stages else st_est
                     res = (TRANSPORT_DIRECT_RING, best_t_s if st_idx == 0 else 1, int(not full_tensor_stages), est, st_sl, "row")
-                    t_stages.append(_mk(st_idx, role, pm, [0] * ws, [0] * ws, int(rows), skip, res, src_s, own_s, final, eppf=ep_r, st_ck="allreduce", shard_b_ov=sh_b_r, flow_pairs_ov=pairs))
+                    t_stages.append(_mk(st_idx, role, pm, [0] * ws, [0] * ws, int(rows), skip, res, src_s, own_s, final, eppf=ep_r, st_ck=CollectiveAlgebra.ALLREDUCE, shard_b_ov=sh_b_r, flow_pairs_ov=pairs))
                     for _, dst, _ in pairs:
                         t_last_w[dst] = st_idx
                         t_has_state[dst] = True
                 if t_stages:
-                    cand_tree = _plan(tuple(t_stages), round(best_t_us, 4), int(bn_nid), t_stages[0].strip_count, "allreduce")
+                    cand_tree = _plan(tuple(t_stages), round(best_t_us, 4), int(bn_nid), t_stages[0].strip_count, CollectiveAlgebra.ALLREDUCE)
                     if best is None or cand_tree.est_us < best.est_us - 1e-9:
                         best = cand_tree
         for g0 in (range(2, ws) if not switch_ranks and not full_tensor_stages else ()):
@@ -1938,7 +1965,7 @@ def solve_collective_execution_plan(
                 pm_2d[u] |= 1 << v; pm_2d[v] |= 1 << u
             fp_2d = [(u, v, 0) for u, v in (*ax0_pairs, *ax1_pairs)]
             res_2d = (TRANSPORT_DIRECT_RING, best_2d_s, 0, round(best_2d_us, 4), gslots * best_2d_s if rem_sl0 >= gslots * best_2d_s else 0, "row")
-            cand_2d = _plan((_mk(0, "ring2d_allreduce", pm_2d, [0] * ws, [0] * ws, int(rows), 0, res_2d, -1, -1, True, eppf=ep_r, st_ck="allreduce", shard_b_ov=sh_b_r, flow_pairs_ov=fp_2d),), round(best_2d_us, 4), int(bn_nid), best_2d_s, "allreduce")
+            cand_2d = _plan((_mk(0, StageRole.RING2D_ALLREDUCE, pm_2d, [0] * ws, [0] * ws, int(rows), 0, res_2d, -1, -1, True, eppf=ep_r, st_ck=CollectiveAlgebra.ALLREDUCE, shard_b_ov=sh_b_r, flow_pairs_ov=fp_2d),), round(best_2d_us, 4), int(bn_nid), best_2d_s, CollectiveAlgebra.ALLREDUCE)
             if best is None or cand_2d.est_us < best.est_us - 1e-9:
                 best = cand_2d
     if full_tensor_stages and best is None:
@@ -1954,7 +1981,7 @@ def solve_tp_candidate_collective(
     nodes = candidate.participants
     links = tuple(
         link for link in fabric.links
-        if link.transport == "direct-nhi" and link.src_node in nodes and link.dst_node in nodes
+        if link.transport == TransportKind.DIRECT_NHI and link.src_node in nodes and link.dst_node in nodes
     )
     # A GEMM publishes the whole output before the first crossing can read it.
     plan = solve_collective_execution_plan(
@@ -1989,7 +2016,7 @@ def solve_tp_rank_candidates(
     structure = codec_expr_structure(codec_expr)
     unit = math.gcd(k, grain)
     units = k // unit
-    adjacent = {(ln.src_node, ln.dst_node) for ln in fabric.links if ln.transport == "direct-nhi"}
+    adjacent = {(ln.src_node, ln.dst_node) for ln in fabric.links if ln.transport == TransportKind.DIRECT_NHI}
 
     @lru_cache(maxsize=None)
     def compute_cost(nid: int, count: int) -> float:
@@ -2112,7 +2139,7 @@ def solve_mixed_stratum_tp_plan(
     uni_cplan = solve_collective_execution_plan(
         rows=int(m), cols=int(n), elem_bytes=elem_bytes, wire_ratio=uni_wr, is_packed_wire=is_compressed_wire_codec(uni_wc),
         grid_row=max(1, (int(m) + 31) // 32), producer_compute_us=uni_comp, fabric=fabric, participants=participants,
-        node_arches=arches, dma_caps=dma_caps, collective_kind="allreduce", wire_codec=uni_wc, wire_codec_expr=wire_expr,
+        node_arches=arches, dma_caps=dma_caps, collective_kind=CollectiveAlgebra.ALLREDUCE, wire_codec=uni_wc, wire_codec_expr=wire_expr,
     ) if ws >= 2 else None
     uni_us = float(uni_cplan.est_us) if uni_cplan is not None else uni_comp
     # Shard counts are indexed by original participant, including zeros.
@@ -2156,7 +2183,7 @@ def solve_mixed_stratum_tp_plan(
             cplan = solve_collective_execution_plan(
                 rows=int(m), cols=int(n), elem_bytes=elem_bytes, wire_ratio=uni_wr, is_packed_wire=is_compressed_wire_codec(uni_wc),
                 grid_row=max(1, (int(m) + 31) // 32), producer_compute_us=c_us, fabric=fabric, participants=sub_p,
-                node_arches=arches, dma_caps=dma_caps, collective_kind="allreduce", wire_codec=uni_wc, wire_codec_expr=wire_expr,
+                node_arches=arches, dma_caps=dma_caps, collective_kind=CollectiveAlgebra.ALLREDUCE, wire_codec=uni_wc, wire_codec_expr=wire_expr,
             )
             comm_s = max(0.0, float(cplan.est_us) - c_us)
         else:
@@ -2200,7 +2227,7 @@ def solve_stage_participant_subset(
     node_arches: Optional[Mapping[int, NodeArch]] = None,
     dma_caps: Optional[DmaDriverCaps] = None,
     elem_bytes: int = 2,
-    collective_kind: str = "allreduce",
+    collective_kind: CollectiveAlgebra = CollectiveAlgebra.ALLREDUCE,
     wire_codec: CodecExpr = ATOM_WIRE_BF16,
     wire_ratio: float = 2.0,
     is_packed_wire: bool = False,
@@ -2393,7 +2420,7 @@ def solve_stage_participant_subset(
 
 __all__ = [
     "AliasSlice", "AsyncOp", "ClusterCollectiveSpec", "CollectiveExecutionPlan",
-    "CollectiveOp", "CollectiveStagePlan", "CollectiveStageToken", "CrossingEpilogueFusion", "DagExecutionSchedule",
+    "CollectiveOp", "CollectiveStage", "CollectiveStagePlan", "CollectiveStageToken", "CrossingEpilogueFusion", "DagExecutionSchedule",
     "ExecutionLoweringPlan", "ExecutionTransport", "PersistentKernelPlan", "TriggerSource",
     "InterconnectFabric", "InterconnectLink", "LinearTypestateError", "MemorySpace", "OpConcurrencyPlan",
     "OrthoTransformKind", "OuterAxisFissionPlan", "PCIE5_X16_P2P_LINK", "Placement", "RowOpKind",

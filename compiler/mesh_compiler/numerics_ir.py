@@ -11,6 +11,8 @@ Pure Python stdlib only.
 
 from __future__ import annotations
 
+from .operation_types import COLLECTIVE_ALIASES, CollectiveAlgebra
+
 from collections import deque
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace as dc_replace
@@ -19,6 +21,7 @@ from typing import Any
 
 from . import abi_schema as _abi
 from .abi_schema import (
+    EW_SUB_TO_OP,
     CodecDescriptor, MG_BUF_ARENA, MG_BUF_PAGETABLE, MG_BUF_STATE, MG_BUF_TRANSIENT, MG_BUF_VIEW,
     MG_BUF_WEIGHT, MG_DRAFT_MASK_BLOCK_RECURRENT, MG_DRAFT_MASK_CAUSAL, MG_DRAFT_MASK_PARALLEL,
     MG_DTYPE_BF16, MG_DTYPE_F16, MG_DTYPE_F32, MG_DTYPE_I32, MG_DTYPE_U32, MG_EW_ADD,
@@ -52,7 +55,7 @@ from .abi_schema import (
     MG_WIRE_TRAILER_SCALE, MG_WIRE_USE_PAGE_TABLE, MG_WIRE_WRITE_F16,
 )
 from .algebra import (
-    ALG_C0_COMM, ALG_C1_LIFTED, ALG_C2_INTERVAL, ALG_NONE, TileOp,
+    ALG_C0_COMM, ALG_C1_LIFTED, ALG_C2_INTERVAL, ALG_NONE, TileOp, ContractOp, TransferOp,
 )
 from .basis_gauge_types import IDENTITY_BASIS, RAD_FWHT64_BASIS, OrthoBasis, OrthoKind
 from .solver_ledger import EMPTY_SOLVER_LEDGER, SolverLedger, require_solver_ledger
@@ -69,68 +72,36 @@ from .codec_algebra import (
 # ============================================================================
 
 _GLOBAL_FENCE_SCOPES = frozenset({"SYSTEM", "ALL", "GLOBAL", "BARRIER"})
-_COLLECTIVE_OP_KINDS = frozenset({
-    MG_OP_ALLREDUCE, MG_OP_ROUTER_SUBSPACE_ALLREDUCE, MG_OP_DUAL_CROSSING_NORM, 1003, 1006,
-})
-
-# Canonical elementwise sub-op -> op-name taxonomy (single source of truth across FX, DP, AD).
-EW_SUB_TO_OP: dict[int, str] = {
-    MG_EW_ADD: "add", MG_EW_MUL: "mul", MG_EW_SCALE: "scale", MG_EW_ADD_SCALE: "add_scale",
-    MG_EW_GELU: "gelu", MG_EW_SILU: "silu", MG_EW_RELU: "relu", MG_EW_COPY: "copy",
-    MG_EW_MUL_SLICE: "mul", MG_EW_RES_SCALE: "res_scale", MG_EW_TANH: "tanh", MG_EW_SOFTCAP: "softcap",
-    MG_EW_SIGMOID: "sigmoid", MG_EW_SUB: "sub", MG_EW_ADD_CONST: "add_const", MG_EW_RSUB_CONST: "rsub_const",
-    16: "cast", 17: "cast",
-}
 
 # Canonical collective alias table -> (snake_case, compact_name).
-COLLECTIVE_ALIASES: dict[str, tuple[str, str]] = {
-    "all_reduce": ("all_reduce", "allreduce"), "allreduce": ("all_reduce", "allreduce"),
-    "allreduce_sum": ("all_reduce", "allreduce"), "reduce": ("all_reduce", "allreduce"), "sum": ("all_reduce", "allreduce"),
-    "reduce_scatter": ("reduce_scatter", "reducescatter"), "reducescatter": ("reduce_scatter", "reducescatter"),
-    "reducescatter_sum": ("reduce_scatter", "reducescatter"), "ep_combine": ("reduce_scatter", "reducescatter"),
-    "all_gather": ("all_gather", "allgather"), "allgather": ("all_gather", "allgather"),
-    "all_to_all": ("all_to_all", "all_to_all"), "alltoall": ("all_to_all", "all_to_all"),
-    "all2all": ("all_to_all", "all_to_all"), "ep_dispatch": ("all_to_all", "all_to_all"),
-    "broadcast": ("broadcast", "broadcast"), "bcast": ("broadcast", "broadcast"),
-    "p2p": ("p2p", "p2p"), "send": ("p2p", "p2p"), "recv": ("p2p", "p2p"),
-    "send_recv": ("p2p", "p2p"), "recv_send": ("p2p", "p2p"), "sendrecv": ("p2p", "p2p"),
-    "online_softmax": ("online_softmax", "online_softmax"), "c1_online_softmax": ("online_softmax", "online_softmax"),
-    "online_softmax_cp": ("online_softmax", "online_softmax"), "hier_softmax_reduce": ("online_softmax", "online_softmax"),
-    "online_lse": ("online_lse", "online_lse"), "c1_online_lse": ("online_lse", "online_lse"),
-    "welford": ("welford", "welford"), "c1_welford": ("welford", "welford"),
-    "gumbel_max": ("gumbel_max", "gumbel_max"), "c1_gumbel_max": ("gumbel_max", "gumbel_max"),
-    "affine_scan": ("affine_scan", "affine_scan"), "c2_affine_scan": ("affine_scan", "affine_scan"),
-    "affine_scan_fwd": ("affine_scan_fwd", "affine_scan_fwd"), "affine_scan_rev": ("affine_scan_rev", "affine_scan_rev"),
-    "prefix_scan": ("prefix_scan", "prefix_scan"), "c2_scan": ("prefix_scan", "prefix_scan"), "c2_prefix_scan": ("prefix_scan", "prefix_scan"),
-    "suffix_scan": ("suffix_scan", "suffix_scan"),
-    "matrix_scan": ("matrix_scan", "matrix_scan"), "c2_matrix_scan": ("matrix_scan", "matrix_scan"),
-}
-
-
 def normalize_collective_kind(
-    raw: str | None, *, default: tuple[str, str] | None = ("all_reduce", "allreduce"),
-) -> tuple[str, str] | None:
+    raw: str | None, *, default: tuple[CollectiveAlgebra, CollectiveAlgebra] | None = COLLECTIVE_ALIASES[CollectiveAlgebra.ALLREDUCE],
+) -> tuple[CollectiveAlgebra, CollectiveAlgebra] | None:
     if raw:
-        if (hit := COLLECTIVE_ALIASES.get(str(raw).strip().lower())) is not None:
-            return hit
+        try:
+            kind = CollectiveAlgebra(str(raw).strip().lower())
+        except ValueError:
+            return default
+        return COLLECTIVE_ALIASES.get(kind, (kind, kind))
     return default
 
 
 def _effective_collective_for_node(node: IRNode) -> CollectiveEffect | None:
     if node.effects.collective is not None:
         return node.effects.collective
-    if node.kind in _COLLECTIVE_OP_KINDS:
+    op = node.op
+    if isinstance(op, TransferOp) or (isinstance(op, ContractOp) and op.collective_kind):
         ranks = tuple(int(r) for r in node.attrs.get("group_ranks", ()))
         if not ranks and node.attrs.get("explicit_tp2_p2p"):
             ranks = (0, 1)
         gname = str(node.attrs.get("group_name", "tp" if node.attrs.get("explicit_tp2_p2p") else ""))
         return CollectiveEffect(
-            kind="allreduce",
+            kind=op.collective_kind.canonical,
             alg_class=ALG_C0_COMM,
             red_op=int(node.attrs.get("red_op", 0)),
             group_ranks=ranks,
             group_name=gname,
-            payload_count=int(node.attrs.get("payload_count", 2 if node.kind in (MG_OP_DUAL_CROSSING_NORM, 1006) else 1)),
+            payload_count=int(node.attrs.get("payload_count", 2 if isinstance(op, ContractOp) and op.is_dual else 1)),
             sync_mode=str(node.attrs.get("sync_mode", "event")),
         )
     return None

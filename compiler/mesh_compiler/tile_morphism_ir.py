@@ -12,6 +12,10 @@ Pure Python stdlib + local compiler algebra only (zero numpy).
 
 from __future__ import annotations
 
+from .operation_types import ScanDirection
+
+from .operation_types import CollectiveAlgebra
+
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -782,7 +786,7 @@ def adjoint_routing_hypergraph(
 
 
 def build_collective_routing_hypergraph(
-    collective_kind: str,
+    collective_kind: CollectiveAlgebra,
     participants: Sequence[Locus],
     *,
     wire_codec: CodecExpr = ATOM_WIRE_BF16,
@@ -799,7 +803,7 @@ def build_collective_routing_hypergraph(
     loci = tuple(participants) if participants else (Locus(0, 0),)
     ws = len(loci)
     lay = wire_layout or LayoutMorphism((1,), (1,), 2)
-    ck = str(collective_kind).strip().lower()
+    ck = CollectiveAlgebra(collective_kind)
     rr = int(root_rank) % ws if (root_rank is not None and ws > 0) else 0
     sr = int(src_rank) % ws if ws > 0 else 0
     dr = int(dst_rank) % ws if ws > 0 else 0
@@ -826,18 +830,18 @@ def build_collective_routing_hypergraph(
     if ws <= 1:
         sources = ((_occ(0, "hop_tx"), loci[0]),)
         sinks = ((_occ(0, "hop_rx"), loci[0]),)
-    elif ck == "p2p":
+    elif ck == CollectiveAlgebra.P2P:
         sources = ((_occ(sr, "hop_tx"), loci[sr]),)
         sinks = ((_occ(dr, "hop_rx"), loci[dr]),)
         if sr != dr:
             hops.append(_hop(sr, dr, 0))
-    elif ck == "broadcast":
+    elif ck == CollectiveAlgebra.BROADCAST:
         sources = ((_occ(rr, "hop_tx"), loci[rr]),)
         sinks = tuple((_occ(r, "hop_rx"), loci[r]) for r in range(ws))
         for r in range(ws):
             if r != rr:
                 hops.append(_hop(rr, r, r))
-    elif ck in ("all_reduce", "allreduce", "allreduce_sum") and root_rank is not None:
+    elif ck in (CollectiveAlgebra.ALL_REDUCE, CollectiveAlgebra.ALLREDUCE, CollectiveAlgebra.ALLREDUCE_SUM) and root_rank is not None:
         sources = tuple((_occ(r, "hop_tx"), loci[r]) for r in range(ws))
         sinks = ((_occ(rr, "hop_rx"), loci[rr]),)
         for r in range(ws):
@@ -845,8 +849,8 @@ def build_collective_routing_hypergraph(
                 hops.append(_hop(r, rr, r))
         if monoid is not None:
             folds.append(FoldVertex(loci[rr], monoid, fstate))
-    elif ck in ("affine_scan", "c2_affine_scan", "affine_scan_fwd", "affine_scan_rev", "matrix_scan", "c2_matrix_scan", "matrix_scan_fwd", "matrix_scan_rev"):
-        is_rev = ck.endswith("_rev") or (not ck.endswith("_fwd") and str(scan_direction).strip().lower() == "reverse")
+    elif ck in (CollectiveAlgebra.AFFINE_SCAN, CollectiveAlgebra.C2_AFFINE_SCAN, CollectiveAlgebra.AFFINE_SCAN_FWD, CollectiveAlgebra.AFFINE_SCAN_REV, CollectiveAlgebra.MATRIX_SCAN, CollectiveAlgebra.C2_MATRIX_SCAN, CollectiveAlgebra.MATRIX_SCAN_FWD, CollectiveAlgebra.MATRIX_SCAN_REV):
+        is_rev = ck.is_reverse(ScanDirection(scan_direction))
         sources = tuple((_occ(r, "hop_tx"), loci[r]) for r in range(ws))
         sinks = tuple((_occ(r, "hop_rx"), loci[r]) for r in range(ws))
         stride = 1
@@ -865,7 +869,7 @@ def build_collective_routing_hypergraph(
         # Symmetric all-to-all / all_reduce / reduce_scatter / all_gather / online_softmax across ALL W participants
         sources = tuple((_occ(r, "hop_tx"), loci[r]) for r in range(ws))
         sinks = tuple((_occ(r, "hop_rx"), loci[r]) for r in range(ws))
-        if ws <= 4 or ck in ("all_to_all", "alltoall", "all_to_all_dispatch", "all_to_all_combine", "ep_dispatch", "ep_combine"):
+        if ws <= 4 or ck in (CollectiveAlgebra.ALL_TO_ALL, CollectiveAlgebra.ALLTOALL, CollectiveAlgebra.ALL_TO_ALL_DISPATCH, CollectiveAlgebra.ALL_TO_ALL_COMBINE, CollectiveAlgebra.EP_DISPATCH, CollectiveAlgebra.EP_COMBINE):
             for u in range(ws):
                 for v in range(ws):
                     if u != v:
@@ -1513,7 +1517,7 @@ def solve_steiner_placement_and_routing(
     participants: Sequence[Locus],
     links: Sequence[tuple[Locus, Locus, float, float, str]],
     *,
-    demand_mode: str = "all_reduce",
+    demand_mode: CollectiveAlgebra = CollectiveAlgebra.ALL_REDUCE,
     payload_bytes: int = 4096,
     wire_codec: CodecExpr = ATOM_WIRE_BF16,
     wire_layout: LayoutMorphism | None = None,
@@ -1537,7 +1541,7 @@ def solve_steiner_placement_and_routing(
     ws = len(loci)
     lay = wire_layout or LayoutMorphism((1,), (1,), 2)
     fstate = TileFiberState(frame=frame, codec=wire_codec, layout=lay)
-    dm = str(demand_mode).strip().lower()
+    dm = CollectiveAlgebra(demand_mode)
     pb = max(1, int(payload_bytes))
 
     def _occ(r: int, phase: OccPhase) -> Occ:
@@ -1608,15 +1612,15 @@ def solve_steiner_placement_and_routing(
         return tuple(sorted(ls, key=lambda l: (l.node_id, l.device_id, l.engine, str(l.space))))
 
     # 1. Point-to-point
-    if dm == "p2p":
+    if dm == CollectiveAlgebra.P2P:
         sr, dr = int(src_rank) % ws, int(dst_rank) % ws
         hs, cost, rls = _mk_hops_for_pair(loci[sr], loci[dr], 0)
         rhg = RoutingHypergraph(((_occ(sr, "hop_tx"), loci[sr]),), ((_occ(dr, "hop_rx"), loci[dr]),), tuple(hs), ())
         return SteinerRoutingSolution(rhg, "relay_switch" if rls else "direct_clique", round(cost, 4), _sort_loci(rls), len(hs))
 
     # 2. C2 interval scan tree for ARBITRARY W >= 2 (non-power-of-two exact contiguous intervals!)
-    if dm in ("affine_scan", "c2_affine_scan", "affine_scan_fwd", "affine_scan_rev", "matrix_scan", "c2_matrix_scan", "prefix_scan", "suffix_scan"):
-        is_rev = dm.endswith("_rev") or dm == "suffix_scan" or (not dm.endswith("_fwd") and str(scan_direction).strip().lower() == "reverse")
+    if dm in (CollectiveAlgebra.AFFINE_SCAN, CollectiveAlgebra.C2_AFFINE_SCAN, CollectiveAlgebra.AFFINE_SCAN_FWD, CollectiveAlgebra.AFFINE_SCAN_REV, CollectiveAlgebra.MATRIX_SCAN, CollectiveAlgebra.C2_MATRIX_SCAN, CollectiveAlgebra.PREFIX_SCAN, CollectiveAlgebra.SUFFIX_SCAN):
+        is_rev = dm.is_reverse(ScanDirection(scan_direction))
         sources = tuple((_occ(r, "hop_tx"), loci[r]) for r in range(ws))
         sinks = tuple((_occ(r, "hop_rx"), loci[r]) for r in range(ws))
         all_hops: list[Hop] = []
@@ -1662,9 +1666,9 @@ def solve_steiner_placement_and_routing(
         return SteinerRoutingSolution(rhg, "c2_interval_tree", round(total_us, 4), _sort_loci(all_relays), max(1, rnd))
 
     # 3. Single-source broadcast or rooted reduction -> minimum-cost Steiner arborescence over link graph
-    if dm == "broadcast" or (dm in ("all_reduce", "allreduce", "rooted_reduce") and root_rank is not None):
+    if dm == CollectiveAlgebra.BROADCAST or (dm in (CollectiveAlgebra.ALL_REDUCE, CollectiveAlgebra.ALLREDUCE, CollectiveAlgebra.ROOTED_REDUCE) and root_rank is not None):
         rr = int(root_rank or 0) % ws
-        is_bcast = (dm == "broadcast")
+        is_bcast = (dm == CollectiveAlgebra.BROADCAST)
         # Prim-like Steiner arborescence over participant + relay graph rooted at loci[rr]
         reached: set[Locus] = {loci[rr]}
         remaining: set[Locus] = {loci[r] for r in range(ws) if r != rr}
@@ -1712,7 +1716,7 @@ def solve_steiner_placement_and_routing(
     cands: list[SteinerRoutingSolution] = []
 
     # Candidate A: Direct clique (1-hop when all pairs have direct edges, else shortest-path mesh)
-    if ws <= 6 or dm in ("all_to_all", "alltoall"):
+    if ws <= 6 or dm in (CollectiveAlgebra.ALL_TO_ALL, CollectiveAlgebra.ALLTOALL):
         cl_hops: list[Hop] = []
         cl_relays: set[Locus] = set()
         cl_max = 0.0
@@ -1729,7 +1733,7 @@ def solve_steiner_placement_and_routing(
                     break
                 cl_hops.extend(hs)
                 cl_relays.update(rls)
-                u_sum += c_uv / float(ws) if dm in ("reduce_scatter", "all_to_all", "alltoall") else c_uv
+                u_sum += c_uv / float(ws) if dm in (CollectiveAlgebra.REDUCE_SCATTER, CollectiveAlgebra.ALL_TO_ALL, CollectiveAlgebra.ALLTOALL) else c_uv
             if not cl_ok:
                 break
             cl_max = max(cl_max, u_sum)
@@ -1741,7 +1745,7 @@ def solve_steiner_placement_and_routing(
             ))
 
     # Candidate B: Ring (exact W-1 steps of pb/W for all_reduce / reduce_scatter / all_gather)
-    if dm not in ("all_to_all", "alltoall"):
+    if dm not in (CollectiveAlgebra.ALL_TO_ALL, CollectiveAlgebra.ALLTOALL):
         ring_hops: list[Hop] = []
         ring_relays: set[Locus] = set()
         ring_step_max = 0.0
@@ -1757,7 +1761,7 @@ def solve_steiner_placement_and_routing(
             ring_relays.update(rls)
             ring_step_max = max(ring_step_max, c_uv)
         if ring_ok:
-            ring_steps = (2 * (ws - 1)) if dm in ("all_reduce", "allreduce", "online_softmax") else (ws - 1)
+            ring_steps = (2 * (ws - 1)) if dm in (CollectiveAlgebra.ALL_REDUCE, CollectiveAlgebra.ALLREDUCE, CollectiveAlgebra.ONLINE_SOFTMAX) else (ws - 1)
             ring_cost = ring_steps * (ring_step_max / float(ws))
             cands.append(SteinerRoutingSolution(
                 RoutingHypergraph(sources, sinks, tuple(ring_hops), fvs_all),
@@ -1765,7 +1769,7 @@ def solve_steiner_placement_and_routing(
             ))
 
     # Candidate C: Heterogeneous subgroup tree (group fast intra-island ranks first, then cross-island exchange)
-    if ws >= 4 and dm in ("all_reduce", "allreduce", "reduce_scatter", "all_gather"):
+    if ws >= 4 and dm in (CollectiveAlgebra.ALL_REDUCE, CollectiveAlgebra.ALLREDUCE, CollectiveAlgebra.REDUCE_SCATTER, CollectiveAlgebra.ALL_GATHER):
         # Partition into fast intra-group clusters by grouping ranks sharing top-half link bandwidths
         bw_vals = sorted(bw for (_u, _v), (bw, _lat, _lid) in direct_edge.items() if _u in loci and _v in loci)
         med_bw = bw_vals[len(bw_vals) // 2] if bw_vals else 10.0
@@ -1804,10 +1808,10 @@ def solve_steiner_placement_and_routing(
                         sg_ok = False
                         break
                     sg_hops.extend(hs1)
-                    if dm in ("all_reduce", "allreduce", "all_gather"):
+                    if dm in (CollectiveAlgebra.ALL_REDUCE, CollectiveAlgebra.ALLREDUCE, CollectiveAlgebra.ALL_GATHER):
                         sg_hops.extend(hs2)
                     sg_relays.update(r1 | r2)
-                    intra_us = max(intra_us, c1 + (c2 if dm in ("all_reduce", "allreduce", "all_gather") else 0.0))
+                    intra_us = max(intra_us, c1 + (c2 if dm in (CollectiveAlgebra.ALL_REDUCE, CollectiveAlgebra.ALLREDUCE, CollectiveAlgebra.ALL_GATHER) else 0.0))
                 if not sg_ok:
                     break
             inter_us = 0.0

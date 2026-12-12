@@ -8,6 +8,10 @@ Lowers all compiled collectives (`allreduce`, `reducescatter`, `allgather`, `all
 
 from __future__ import annotations
 
+from .operation_types import ScalarBinaryOp, ScalarCmpOp, ScalarUnaryOp, TransportKind
+
+from .operation_types import AwaitMode, BarrierOrder, StageRole, CollectiveAlgebra, MonoidKind
+
 from .codec_types import Direction
 
 from .codec_algebra import CodecExpr, ATOM_WIRE_BF16, ATOM_FP32, codec_expr_tag, unwrap_codec_transforms
@@ -20,7 +24,7 @@ import struct
 from threading import Lock
 from typing import Any
 
-from .abi_schema import MESH_PAGE_BYTES as _MESH_PAGE_BYTES, WIRE_CODEC_PAGE_SPEC, is_compressed_wire_codec, resolve_wire_page_spec
+from .abi_schema import METAL_TRANSPORT_OPCODE, METAL_TRANSPORT_KIND, MESH_PAGE_BYTES as _MESH_PAGE_BYTES, WIRE_CODEC_PAGE_SPEC, is_compressed_wire_codec, resolve_wire_page_spec
 from .air_emitter import (
     AirKernelSpec,
     AirModuleBuilder,
@@ -43,7 +47,7 @@ _AOT_NO_RELAY = 0xFFFF
 from .basis_gauge_types import RAD_FWHT64_BASIS
 
 _RAD_SIGN_MASK = (~int(RAD_FWHT64_BASIS.rad_sign_mask)) & ((1 << 64) - 1)
-_VALID_COLLECTIVES = frozenset({"allreduce", "reducescatter", "allgather", "all_to_all", "broadcast", "p2p"})
+_VALID_COLLECTIVES = frozenset({CollectiveAlgebra.ALLREDUCE, CollectiveAlgebra.REDUCESCATTER, CollectiveAlgebra.ALLGATHER, CollectiveAlgebra.ALL_TO_ALL, CollectiveAlgebra.BROADCAST, CollectiveAlgebra.P2P})
 _REDUCE_COLLECTIVES = frozenset({"allreduce", "reducescatter"})
 _GATHER_COLLECTIVES = frozenset({"allgather", "all_to_all"})
 
@@ -104,9 +108,14 @@ class _GenStripPlan:
 
 @dataclass
 class DirectRingCrossing:
-    crossing_id: int; op_id: str; collective_kind: str; fused_producer_op_id: str | None
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "collective_kind", CollectiveAlgebra(self.collective_kind))
+        object.__setattr__(self, "monoid_kind", MonoidKind(self.monoid_kind))
+        object.__setattr__(self, "await_mode", AwaitMode(self.await_mode))
+
+    crossing_id: int; op_id: str; collective_kind: CollectiveAlgebra; fused_producer_op_id: str | None
     in_bytes: int; out_bytes: int; xfer_bytes: int; shard_bytes: int; total_elems: int
-    dtype_str: str; monoid_kind: str; await_mode: str; sharded_tx: bool; has_tx: bool
+    dtype_str: str; monoid_kind: MonoidKind; await_mode: AwaitMode; sharded_tx: bool; has_tx: bool
     tx_pages: int; rx_pages_per_peer: int; pages_per_frame: int; strip_count: int
     expected_tgs_per_strip: int; row_tiles_per_strip: int; n_peers: int; slots_per_peer: int
     tx_bufs: tuple[Any, ...]; rx_bufs: tuple[tuple[Any, ...], ...]; rx_peer_va_bufs: tuple[Any, ...]
@@ -504,7 +513,7 @@ class Mesh0AotSession:
         fused_producer_op_id: str | None,
         total_elems: int,
         dtype_str: str,
-        monoid_kind: str,
+        monoid_kind: MonoidKind,
         grid_x: int,
         grid_y: int,
         in_bytes: int | None = None,
@@ -521,13 +530,13 @@ class Mesh0AotSession:
             if set(pt) == set(self.rank_nodes) and pt != self.rank_nodes:
                 raise RuntimeError(f"Solved plan participants {pt} != live rendezvous rank_nodes {self.rank_nodes}")
 
-        ck = str(stage_plan.collective_kind).strip().lower()
+        ck = stage_plan.collective_kind
         if ck not in _VALID_COLLECTIVES:
             raise ValueError(f"Unsupported collective_kind={ck!r}")
         wc = stage_plan.wire_codec
         if wc not in (ATOM_WIRE_BF16, ATOM_FP32) and not is_compressed_wire_codec(wc):
             raise ValueError(f"Unsupported solved wire_codec={wc!r} for {op_id!r}")
-        role = str(stage_plan.role).strip().lower()
+        role = stage_plan.role
         shard_bytes, shard_pages, tx_pages = max(1, int(stage_plan.shard_bytes)), max(1, int(stage_plan.shard_pages)), max(1, int(stage_plan.tx_pages))
         in_b = shard_bytes if in_bytes is None else int(in_bytes)
         out_b = shard_bytes if out_bytes is None else int(out_bytes)
@@ -536,18 +545,18 @@ class Mesh0AotSession:
         rx_src_ranks = sorted({int(sl.src_rank) for sl in flow_slices if int(sl.dst_rank) == self.rank})
         has_tx = any(int(sl.src_rank) == self.rank for sl in flow_slices)
         skip_own = int(getattr(stage_plan, "skip_own_add", 0) or 0)
-        if role in ("all_gather", "packed_tree_bcast") or skip_own == 2:
-            await_mode = "copy_rx" if rx_src_ranks else "noop"
+        if role in (StageRole.ALL_GATHER, StageRole.PACKED_TREE_BCAST) or skip_own == 2:
+            await_mode = AwaitMode.COPY_RX if rx_src_ranks else AwaitMode.NOOP
         elif skip_own == 1:
-            await_mode = "reduce_rx_only" if len(rx_src_ranks) >= 2 else ("copy_rx" if rx_src_ranks else "noop")
-        elif role in ("reduce_scatter", "cut_exchange"):
-            await_mode = "reduce" if rx_src_ranks else ("copy_local" if int(stage_plan.own_stage_idx) < 0 else "noop")
+            await_mode = AwaitMode.REDUCE_RX_ONLY if len(rx_src_ranks) >= 2 else (AwaitMode.COPY_RX if rx_src_ranks else AwaitMode.NOOP)
+        elif role in (StageRole.REDUCE_SCATTER, StageRole.CUT_EXCHANGE):
+            await_mode = AwaitMode.REDUCE if rx_src_ranks else (AwaitMode.COPY_LOCAL if int(stage_plan.own_stage_idx) < 0 else AwaitMode.NOOP)
         elif ck in _REDUCE_COLLECTIVES:
-            await_mode = "reduce" if rx_src_ranks else ("noop" if role in ("packed_tree_allreduce", "streaming_reduce_relay") else "copy_local")
+            await_mode = AwaitMode.REDUCE if rx_src_ranks else (AwaitMode.NOOP if role in (StageRole.PACKED_TREE_ALLREDUCE, StageRole.STREAMING_REDUCE_RELAY) else AwaitMode.COPY_LOCAL)
         elif ck in _GATHER_COLLECTIVES:
-            await_mode = "gather"
+            await_mode = AwaitMode.GATHER
         else:
-            await_mode = "copy_rx" if rx_src_ranks else "copy_local"
+            await_mode = AwaitMode.COPY_RX if rx_src_ranks else AwaitMode.COPY_LOCAL
         raw_rsb = tuple(int(x) for x in (getattr(stage_plan, "rank_shard_bytes", ()) or ()))
         if len(raw_rsb) == self.world_size and sum(raw_rsb) > 0:
             rank_sh_bytes = raw_rsb
@@ -572,7 +581,7 @@ class Mesh0AotSession:
             acc_p += rp
         rank_page_offs = tuple(r_poffs)
         total_gather_pages = max(1, sum(rank_sh_pages))
-        sharded_tx = (ck in ("reducescatter", "all_to_all")) and (
+        sharded_tx = (ck in (CollectiveAlgebra.REDUCESCATTER, CollectiveAlgebra.ALL_TO_ALL)) and (
             is_compressed_wire_codec(wc)
             or any((rb % _MESH_PAGE_BYTES) != 0 for rb in rank_sh_bytes)
             or (len(set(rank_sh_bytes)) > 1)
@@ -638,7 +647,7 @@ class Mesh0AotSession:
             return PersistentStatePort(pid, pid, pid, sz, align_bytes=al)
 
         rx_peer_pages = tuple(
-            max(1, rank_sh_pages[rx_src_ranks[p_idx]]) if await_mode == "gather" else shard_pages
+            max(1, rank_sh_pages[rx_src_ranks[p_idx]]) if await_mode == AwaitMode.GATHER else shard_pages
             for p_idx in range(n_rx_peers)
         )
         ports: list[PersistentStatePort] = [_port("page_slot", page_slot_sz, 256)]
@@ -825,7 +834,7 @@ class Mesh0AotSession:
             entries: list[Any] = []
             for cr in self.crossings:
                 elem_b_cr = 4 if str(cr.dtype_str).strip().lower() in ("f32", "fp32", "float32") else 2
-                kick_bytes = int(cr.rank_shard_bytes[self.rank]) if (cr.collective_kind == "allgather" and self.rank < len(cr.rank_shard_bytes) and cr.rank_shard_bytes[self.rank] > 0) else cr.in_bytes
+                kick_bytes = int(cr.rank_shard_bytes[self.rank]) if (cr.collective_kind == CollectiveAlgebra.ALLGATHER and self.rank < len(cr.rank_shard_bytes) and cr.rank_shard_bytes[self.rank] > 0) else cr.in_bytes
                 total_qwords = (kick_bytes // elem_b_cr) if is_compressed_wire_codec(cr.wire_codec) else (kick_bytes + 7) // 8
                 words, kick_meta = pack_pub_cfg_words(
                     strip_count=cr.strip_count,
@@ -842,7 +851,7 @@ class Mesh0AotSession:
                 )
                 cr.pub_cfg_bufs[g].copy_from_bytes(struct.pack(f"<{len(words)}I", *words))
                 pps_aw = max(1, cr.pages_per_frame // max(1, cr.strip_count))
-                aw_elems = (int(cr.rank_shard_bytes[self.rank]) // elem_b_cr) if (cr.collective_kind == "reducescatter" and self.rank < len(cr.rank_shard_bytes) and cr.rank_shard_bytes[self.rank] > 0) else cr.total_elems
+                aw_elems = (int(cr.rank_shard_bytes[self.rank]) // elem_b_cr) if (cr.collective_kind == CollectiveAlgebra.REDUCESCATTER and self.rank < len(cr.rank_shard_bytes) and cr.rank_shard_bytes[self.rank] > 0) else cr.total_elems
                 bps_aw = max(1, ((aw_elems + 63) // 64) // max(1, cr.strip_count))
                 rx_r_to_slot = {sr: idx for idx, sr in enumerate(sorted({r for r in range(self.world_size) if r != self.rank and (r >= len(cr.rank_shard_pages) or cr.rank_shard_pages[r] > 0)}))}
                 local_insert_pos = sum(1 for sr in rx_r_to_slot if sr < self.rank)
@@ -963,12 +972,12 @@ def _emit_unpack_ir(w_var: str, pfx: str, is_f32: bool) -> tuple[str, tuple[str,
     return "\n".join(ls), tuple(vs)
 
 
-def _emit_comb_ir(a: str, b: str, dst: str, mk: str) -> str:
-    if mk == "c0_sum":
+def _emit_comb_ir(a: str, b: str, dst: str, mk: MonoidKind) -> str:
+    if mk == MonoidKind.SUM:
         return f"  {dst} = fadd fast float {a}, {b}"
-    if mk == "c0_max":
+    if mk == MonoidKind.MAX:
         return f"  {dst} = call fast float @air.fast_fmax.f32(float {a}, float {b}) #11"
-    if mk == "c0_min":
+    if mk == MonoidKind.MIN:
         return f"  {dst}_lt = fcmp fast olt float {a}, {b}\n  {dst} = select i1 {dst}_lt, float {a}, float {b}"
     return f"  {dst} = fadd fast float {b}, 0.000000e+00"
 
@@ -993,17 +1002,17 @@ def emit_scalar_expr_air(expr: Any, env: dict[str, str], pfx: str, counter: list
         ir_x, vx = emit_scalar_expr_air(expr.x, env, pfx, ctr)
         dst = _tmp()
         op = expr.op
-        if op == "neg":
+        if op == ScalarUnaryOp.NEG:
             return f"{ir_x}  {dst} = fneg fast float {vx}\n", dst
-        if op == "abs":
+        if op == ScalarUnaryOp.ABS:
             return f"{ir_x}  {dst} = call fast float @air.fast_fabs.f32(float {vx}) #4\n", dst
-        if op == "exp":
+        if op == ScalarUnaryOp.EXP:
             return f"{ir_x}  {dst} = call fast float @air.fast_exp.f32(float {vx}) #4\n", dst
-        if op == "log":
+        if op == ScalarUnaryOp.LOG:
             return f"{ir_x}  {dst} = call fast float @air.fast_log.f32(float {vx}) #4\n", dst
-        if op == "rsqrt":
+        if op == ScalarUnaryOp.RSQRT:
             return f"{ir_x}  {dst} = call fast float @air.fast_rsqrt.f32(float {vx}) #4\n", dst
-        if op == "sqrt":
+        if op == ScalarUnaryOp.SQRT:
             cpos, rsq, mul = _tmp(), _tmp(), _tmp()
             return (
                 f"{ir_x}  {cpos} = fcmp fast ogt float {vx}, 0.000000e+00\n"
@@ -1011,11 +1020,11 @@ def emit_scalar_expr_air(expr: Any, env: dict[str, str], pfx: str, counter: list
                 f"  {mul} = fmul fast float {vx}, {rsq}\n"
                 f"  {dst} = select i1 {cpos}, float {mul}, float 0.000000e+00\n"
             ), dst
-        if op == "tanh":
+        if op == ScalarUnaryOp.TANH:
             return f"{ir_x}  {dst} = call fast float @air.fast_tanh.f32(float {vx}) #4\n", dst
-        if op == "relu":
+        if op == ScalarUnaryOp.RELU:
             return f"{ir_x}  {dst} = call fast float @air.fast_fmax.f32(float {vx}, float 0.000000e+00) #4\n", dst
-        if op == "sigmoid":
+        if op == ScalarUnaryOp.SIGMOID:
             nx, ex, dn = _tmp(), _tmp(), _tmp()
             return (
                 f"{ir_x}  {nx} = fneg fast float {vx}\n"
@@ -1023,7 +1032,7 @@ def emit_scalar_expr_air(expr: Any, env: dict[str, str], pfx: str, counter: list
                 f"  {dn} = fadd fast float 1.000000e+00, {ex}\n"
                 f"  {dst} = fdiv fast float 1.000000e+00, {dn}\n"
             ), dst
-        if op == "silu":
+        if op == ScalarUnaryOp.SILU:
             nx, ex, dn, sg = _tmp(), _tmp(), _tmp(), _tmp()
             return (
                 f"{ir_x}  {nx} = fneg fast float {vx}\n"
@@ -1038,17 +1047,17 @@ def emit_scalar_expr_air(expr: Any, env: dict[str, str], pfx: str, counter: list
         ir_b, vb = emit_scalar_expr_air(expr.b, env, pfx, ctr)
         dst = _tmp()
         bop = expr.op
-        if bop == "add":
+        if bop == ScalarBinaryOp.ADD:
             return f"{ir_a}{ir_b}  {dst} = fadd fast float {va}, {vb}\n", dst
-        if bop == "sub":
+        if bop == ScalarBinaryOp.SUB:
             return f"{ir_a}{ir_b}  {dst} = fsub fast float {va}, {vb}\n", dst
-        if bop == "mul":
+        if bop == ScalarBinaryOp.MUL:
             return f"{ir_a}{ir_b}  {dst} = fmul fast float {va}, {vb}\n", dst
-        if bop == "div":
+        if bop == ScalarBinaryOp.DIV:
             return f"{ir_a}{ir_b}  {dst} = fdiv fast float {va}, {vb}\n", dst
-        if bop == "max":
+        if bop == ScalarBinaryOp.MAX:
             return f"{ir_a}{ir_b}  {dst} = call fast float @air.fast_fmax.f32(float {va}, float {vb}) #4\n", dst
-        if bop == "min":
+        if bop == ScalarBinaryOp.MIN:
             return f"{ir_a}{ir_b}  {dst} = call fast float @air.fast_fmin.f32(float {va}, float {vb}) #4\n", dst
         raise ValueError(f"emit_scalar_expr_air: unsupported ScalarBinary op {bop!r}")
     if isinstance(expr, ScalarSelect):
@@ -1056,7 +1065,7 @@ def emit_scalar_expr_air(expr: Any, env: dict[str, str], pfx: str, counter: list
         ir_r, vr = emit_scalar_expr_air(expr.rhs, env, pfx, ctr)
         ir_t, vt = emit_scalar_expr_air(expr.t_val, env, pfx, ctr)
         ir_f, vf = emit_scalar_expr_air(expr.f_val, env, pfx, ctr)
-        pred_map = {"lt": "olt", "le": "ole", "gt": "ogt", "ge": "oge", "eq": "oeq", "ne": "one"}
+        pred_map = {ScalarCmpOp.LT: "olt", ScalarCmpOp.LE: "ole", ScalarCmpOp.GT: "ogt", ScalarCmpOp.GE: "oge", ScalarCmpOp.EQ: "oeq", ScalarCmpOp.NE: "one"}
         if expr.cmp_op not in pred_map:
             raise ValueError(f"emit_scalar_expr_air: unsupported ScalarSelect cmp_op {expr.cmp_op!r}")
         cc, dst = _tmp(), _tmp()
@@ -1091,7 +1100,7 @@ def _emit_monoid_combine_aot_ir(
     """
     chain_ir = _emit_air_pub_epilogue_ir("%group", pfx="mc_pub", sync_contract=sync_contract) if chain_pub else ""
     to_sym = f"@{fold_name}_aw_to"
-    spin_ir = _emit_trailer_spin_ir(mode="row_range", bounded=True, barrier_order="fence_then_wg", wait_local_done=wait_local_done, timeout_flag_sym=to_sym)
+    spin_ir = _emit_trailer_spin_ir(mode="row_range", bounded=True, barrier_order=BarrierOrder.FENCE_THEN_WG, wait_local_done=wait_local_done, timeout_flag_sym=to_sym)
 
     # Exact KxK non-commuting matrix scan fold: (A_R, H_R) ∘ (A_L, H_L) = (A_R @ A_L, A_R @ H_L + H_R)
     if int(mat_k) >= 2:
@@ -1842,7 +1851,7 @@ def _emit_trailer_spin_ir(
     *,
     mode: str,
     bounded: bool,
-    barrier_order: str = "wg_then_fence",
+    barrier_order: BarrierOrder = BarrierOrder.WG_THEN_FENCE,
     wait_local_done: bool = False,
     timeout_flag_sym: str | None = None,
 ) -> str:
@@ -1890,7 +1899,7 @@ def _emit_trailer_spin_ir(
     else:
         hdr = f"{to_init}{loc_spin}  %is0 = icmp eq i32 %tid, 0\n  br i1 %is0, label %aw_b, label %aw_sync\naw_b:\n  %ps64 = zext i32 %group to i64\n  %psp = getelementptr inbounds i32, i32 addrspace(1)* %PAGE_SLOT, i64 %ps64\n  %sl_id = load i32, i32 addrspace(1)* %psp, align 4\n  %ts64 = zext i32 %sl_id to i64\n"
         done_blk = "aw_done:\n  br label %aw_sync\n"
-    bar = "  call void @air.atomic.fence(i32 1, i32 5, i32 3) #9\n  call void @air.wg.barrier(i32 1, i32 2) #15\n" if barrier_order == "fence_then_wg" else "  call void @air.wg.barrier(i32 2, i32 1) #15\n  call void @air.atomic.fence(i32 1, i32 5, i32 3) #9\n"
+    bar = "  call void @air.atomic.fence(i32 1, i32 5, i32 3) #9\n  call void @air.wg.barrier(i32 1, i32 2) #15\n" if barrier_order == BarrierOrder.FENCE_THEN_WG else "  call void @air.wg.barrier(i32 2, i32 1) #15\n  call void @air.atomic.fence(i32 1, i32 5, i32 3) #9\n"
     return (
         f"{hdr}  %tq64 = shl nuw i64 %ts64, 3\n  %tp = getelementptr inbounds i64, i64 addrspace(1)* %RX_TRAILERS, i64 %tq64\n"
         f"{_emit_coherent_poll_ir('%tp', 64, '%exp_ep', 'aw_b', 'aw_done', 'sp', bounded=bounded, timeout_lbl=to_lbl)}{done_blk}{to_blk}aw_sync:\n{bar}{to_chk}"
@@ -1926,7 +1935,7 @@ def _emit_fold_abi_signature(
 
 
 def _emit_fused_crossing_sum_norm_ir(
-    fold_name: str, f_params: Sequence[str], *, is_f32: bool, out_ty: str, mk: str, multi_peer: bool,
+    fold_name: str, f_params: Sequence[str], *, is_f32: bool, out_ty: str, mk: MonoidKind, multi_peer: bool,
     local_cached: bool, cols: int, eps: float, fuse_residual: bool, has_res_out: bool,
     wait_local_done: bool, col_strip_rows: int = 1,
 ) -> str:
@@ -2005,7 +2014,7 @@ def _emit_fused_crossing_sum_norm_ir(
         "  %pg_c = icmp ult i32 %pg_end_r, %sh_pg\n  %pg_end = select i1 %pg_c, i32 %pg_end_r, i32 %sh_pg\n"
     )
     to_sym = f"@{fold_name}_aw_to"
-    spin_ir = _emit_trailer_spin_ir(mode="row_range", bounded=True, barrier_order="fence_then_wg", wait_local_done=wait_local_done, timeout_flag_sym=to_sym)
+    spin_ir = _emit_trailer_spin_ir(mode="row_range", bounded=True, barrier_order=BarrierOrder.FENCE_THEN_WG, wait_local_done=wait_local_done, timeout_flag_sym=to_sym)
     return (
         f"\n{sm_row} = internal addrspace(3) global [{cols} x {out_ty}] undef, align 16\n"
         f"{sm_sq} = internal addrspace(3) global [8 x float] undef, align 16\n"
@@ -2070,7 +2079,7 @@ def _emit_dual_width_copy_ir(*, out_ty: str, is_gather: bool, is_rx: bool, local
         if not multi_peer:
             bc, base = ("", "%RX_DATA_0") if w == 64 else (f"  %rx16_{sfx} = bitcast i64 addrspace(1)* %RX_DATA_0 to i16 addrspace(1)*\n", f"%rx16_{sfx}")
             return f"{bc}  %rp{w}_{sfx} = getelementptr inbounds i{w}, i{w} addrspace(1)* {base}, i64 {idx}\n  {dst} = {_air_ld(w, f'%rp{w}_{sfx}', True)}"
-        va_ir, va_p = _emit_peer_va_ptr("%p_idx", f"%sb_{sfx}", f"i{w}", f"cp{w}_{sfx}")
+        va_ir, va_p = _emit_peer_va_ptr("%p_idx" if is_gather else None, f"%sb_{sfx}", f"i{w}", f"cp{w}_{sfx}")
         return f"  %sb_{sfx} = shl nuw i64 {idx}, {3 if w == 64 else 1}\n{va_ir}  {dst} = {_air_ld(w, va_p, True)}"
 
     blocks = []
@@ -2101,8 +2110,8 @@ def _emit_dual_width_copy_ir(*, out_ty: str, is_gather: bool, is_rx: bool, local
 
 
 def compile_mesh0_aot_collective_metallib(
-    cap: AirCapability, *, dtype: str = "bf16", monoid_kind: str = "c0_sum",
-    await_mode: str = "reduce", n_peers: int = 1, local_cached: bool = False, sharded_tx: bool = False,
+    cap: AirCapability, *, dtype: str = "bf16", monoid_kind: MonoidKind = MonoidKind.SUM,
+    await_mode: AwaitMode = AwaitMode.REDUCE, n_peers: int = 1, local_cached: bool = False, sharded_tx: bool = False,
     chain_pub: bool = False, wire_codec: CodecExpr = ATOM_WIRE_BF16, out_basis: str = "id", rad_sign_mask: int | None = None,
     sync_contract: Any = None,
     wait_local_done: bool = False, fuse_residual: bool = False, fuse_rmsnorm: bool = False,
@@ -2118,31 +2127,30 @@ def compile_mesh0_aot_collective_metallib(
 
     if not isinstance(cap, AirCapability):
         raise TypeError(f"compile_mesh0_aot_collective_metallib requires an explicit AirCapability operand; got {type(cap).__name__}")
-    is_f32, mk, wc, ob = str(dtype).strip().lower() in ("f32", "fp32", "float32"), str(monoid_kind).strip().lower(), wire_codec, str(out_basis or "id").strip().lower()
+    is_f32, mk, wc, ob = str(dtype).strip().lower() in ("f32", "fp32", "float32"), MonoidKind(monoid_kind), wire_codec, str(out_basis or "id").strip().lower()
     resolved_cir: MonoidCombineIR | None = combine_ir if isinstance(combine_ir, MonoidCombineIR) else None
-    is_native_c0 = mk in ("c0_sum", "c0_max", "c0_min", "overwrite")
+    is_native_c0 = mk in (MonoidKind.SUM, MonoidKind.MAX, MonoidKind.MIN, MonoidKind.OVERWRITE)
     is_custom_or_higher_cir = (
         resolved_cir is not None
         and resolved_cir not in (SUM_COMBINE_IR, MAX_COMBINE_IR, MIN_COMBINE_IR, OVERWRITE_COMBINE_IR)
     )
     is_general_monoid = is_custom_or_higher_cir or (not is_native_c0)
     if is_general_monoid and resolved_cir is None:
-        mk_norm = mk.removeprefix("c1_").removeprefix("c2_").removeprefix("c0_")
-        resolved_cir = BUILTIN_COMBINE_IRS.get(mk_norm) or BUILTIN_COMBINE_IRS.get(mk)
+        resolved_cir = BUILTIN_COMBINE_IRS.get(mk)
         if resolved_cir is None:
             raise ValueError(f"Unsupported AOT monoid_kind={monoid_kind!r}")
-    if await_mode not in ("reduce", "reduce_rx_only", "gather", "copy_rx", "copy_local"): raise ValueError(f"Unsupported AOT await_mode={await_mode!r}")
+    if await_mode not in (AwaitMode.REDUCE, AwaitMode.REDUCE_RX_ONLY, AwaitMode.GATHER, AwaitMode.COPY_RX, AwaitMode.COPY_LOCAL): raise ValueError(f"Unsupported AOT await_mode={await_mode!r}")
     if wc not in (ATOM_WIRE_BF16, ATOM_FP32) and not is_compressed_wire_codec(wc): raise ValueError(f"Unsupported AOT wire_codec={wire_codec!r}")
     if ob not in ("id", "fwht64_i8", "fwht64_bf16"): raise ValueError(f"Unsupported AOT out_basis={out_basis!r}; expected 'id', 'fwht64_i8', or 'fwht64_bf16'")
-    if is_compressed_wire_codec(wc) and (is_f32 or is_general_monoid or (await_mode in ("reduce", "reduce_rx_only") and mk != "c0_sum") or await_mode in ("gather", "copy_local")):
+    if is_compressed_wire_codec(wc) and (is_f32 or is_general_monoid or (await_mode in (AwaitMode.REDUCE, AwaitMode.REDUCE_RX_ONLY) and mk != MonoidKind.SUM) or await_mode in (AwaitMode.GATHER, AwaitMode.COPY_LOCAL)):
         raise ValueError(f"Illegal compressed wire_codec={wc!r} for dtype={dtype!r}, await_mode={await_mode!r}, monoid_kind={mk!r} (silent bf16 downgrade forbidden)")
     is_comp = is_compressed_wire_codec(wc)
     has_fwht = _wire_codec_has_fwht(wc) if is_comp else False
     is_fwht64_i8, is_fwht64_bf16 = ob == "fwht64_i8", ob == "fwht64_bf16"
     if (is_fwht64_i8 or is_fwht64_bf16) and (not is_comp or not has_fwht or chain_pub):
         raise ValueError(f"AOT out_basis={ob!r} requires Hadamard compressed wire_codec and chain_pub=False; got wire_codec={wc!r}, chain_pub={chain_pub}")
-    eff_fuse_norm = bool(fuse_rmsnorm and (not is_comp) and (not is_general_monoid) and (not chain_pub) and await_mode == "reduce" and int(rmsnorm_cols) > 0 and int(rmsnorm_cols) <= (8192 if is_f32 else 16384))
-    eff_fuse_res = bool(fuse_residual and (not is_comp) and (not is_general_monoid) and (not chain_pub) and await_mode == "reduce")
+    eff_fuse_norm = bool(fuse_rmsnorm and (not is_comp) and (not is_general_monoid) and (not chain_pub) and await_mode == AwaitMode.REDUCE and int(rmsnorm_cols) > 0 and int(rmsnorm_cols) <= (8192 if is_f32 else 16384))
+    eff_fuse_res = bool(fuse_residual and (not is_comp) and (not is_general_monoid) and (not chain_pub) and await_mode == AwaitMode.REDUCE)
     eff_res_out = bool(eff_fuse_norm and has_res_out)
     eff_cs_rows = int(col_strip_rows) if (int(col_strip_rows) > 1 and int(col_strip_n) > 0 and not chain_pub) else 1
     eff_rad_mask, np_int = (_RAD_SIGN_MASK if rad_sign_mask is None else (int(rad_sign_mask) & ((1 << 64) - 1))), max(0, int(n_peers))
@@ -2169,8 +2177,8 @@ def compile_mesh0_aot_collective_metallib(
         bpp = resolve_wire_page_spec(wc)[0]
         sp_kick, ir_kick = _emit_compressed_stage_kick_ir(kick_name, wire_codec=wc, sharded_tx=sharded_tx, sync_contract=sync_contract, rad_sign_mask=eff_rad_mask)
         f_args, f_params = _emit_fold_abi_signature("i64" if chain_pub else ("i8" if is_fwht64_i8 else "bfloat"), local_cached=local_cached, multi_peer=multi_peer, chain_pub=chain_pub, has_out_scale=is_fwht64_i8, wait_local_done=wait_local_done)
-        if await_mode in ("reduce", "reduce_rx_only"):
-            is_rx_only = await_mode == "reduce_rx_only"
+        if await_mode in (AwaitMode.REDUCE, AwaitMode.REDUCE_RX_ONLY):
+            is_rx_only = await_mode == AwaitMode.REDUCE_RX_ONLY
             loc_ir, loc_p8 = ("", "") if is_rx_only else _emit_page_i8_ptr("%LOCAL_IN", "%pg_qoff", "loc")
             if is_rx_only:
                 if multi_peer:
@@ -2204,12 +2212,12 @@ def compile_mesh0_aot_collective_metallib(
             out_ptr_setup, out_write_ir = ((_emit_page_i8_ptr("%OUT", "%pg_qoff", "out")[0], _emit_codec_page_op_ir(wc, Direction.ENCODE, "%out_p8", "%b", "cpk", in_pair=("%sum0", "%sum1"), coherent=True)) if chain_pub else ("", _comp_exit("%sum0", "%sum1")))
             cfg_fields = ((2, "tot_el"), (3, "n_peers"), (4, "spp"), (5, "sh_pg"), (8, "pps"), (9, "bps")) + (((10, "loc_gen"),) if wait_local_done else ())
             to_sym_c = f"@{fold_name}_aw_to"
-            cfg_ir, spin_ir = _emit_cfg_epoch_ir(cfg_fields), _emit_trailer_spin_ir(mode="all_peers", bounded=False, barrier_order="fence_then_wg", wait_local_done=wait_local_done, timeout_flag_sym=to_sym_c)
+            cfg_ir, spin_ir = _emit_cfg_epoch_ir(cfg_fields), _emit_trailer_spin_ir(mode="all_peers", bounded=False, barrier_order=BarrierOrder.FENCE_THEN_WG, wait_local_done=wait_local_done, timeout_flag_sym=to_sym_c)
             ptr_setup = f"  %pg_qoff = shl nuw i64 %pg64, 9\n  %pg_boff = shl nuw i64 %pg64, 12\n{loc_ir}{rx_ptr_setup}{out_ptr_setup}"
             blk_body = f"{loc_init_ir}  br label %loc_dn\nloc_dn:\n{peer_fold_ir}{out_write_ir}"
         else:
             to_sym_c = f"@{fold_name}_aw_to"
-            cfg_ir, spin_ir = _emit_cfg_epoch_ir(((2, "tot_el"), (8, "pps"), (9, "bps"))), _emit_trailer_spin_ir(mode="single_rx", bounded=False, barrier_order="fence_then_wg", timeout_flag_sym=to_sym_c)
+            cfg_ir, spin_ir = _emit_cfg_epoch_ir(((2, "tot_el"), (8, "pps"), (9, "bps"))), _emit_trailer_spin_ir(mode="single_rx", bounded=False, barrier_order=BarrierOrder.FENCE_THEN_WG, timeout_flag_sym=to_sym_c)
             if multi_peer:
                 va_ir, rx0_p8 = _emit_peer_va_ptr(None, "%pg_boff", "i8", "srx")
                 ptr_setup = f"  %pg_boff = shl nuw i64 %pg64, 12\n{va_ir}"
@@ -2230,7 +2238,7 @@ def compile_mesh0_aot_collective_metallib(
         )
         pre_ir = f"{rad_hoist_ir}{cfg_ir}{spin_ir}  %pg64 = zext i32 %group to i64\n{strip_map_ir}{ptr_setup}"
         ir_fold, fold_threads = f"\n{to_sym_c} = internal addrspace(3) global i32 undef, align 4\n" + _emit_compressed_blk_kernel(fold_name, ", ".join(f_params), pre_ir, blk_body, bpp, "aw_ok", chain_ir), 256
-    elif is_general_monoid and resolved_cir is not None and await_mode in ("reduce", "reduce_rx_only"):
+    elif is_general_monoid and resolved_cir is not None and await_mode in (AwaitMode.REDUCE, AwaitMode.REDUCE_RX_ONLY):
         sp_kick, ir_kick = _emit_stage_kick_ir(kick_name, sharded_tx=sharded_tx, sync_contract=sync_contract)
         f_args, f_params = _emit_fold_abi_signature("float", local_cached=local_cached, multi_peer=multi_peer, chain_pub=chain_pub, wait_local_done=wait_local_done)
         ir_fold = _emit_monoid_combine_aot_ir(
@@ -2251,8 +2259,8 @@ def compile_mesh0_aot_collective_metallib(
                 col_strip_rows=eff_cs_rows,
             )
             fold_threads = 256
-        elif await_mode in ("reduce", "reduce_rx_only"):
-            is_rx_only = await_mode == "reduce_rx_only"
+        elif await_mode in (AwaitMode.REDUCE, AwaitMode.REDUCE_RX_ONLY):
+            is_rx_only = await_mode == AwaitMode.REDUCE_RX_ONLY
             n_el = 2 if is_f32 else 4
             lu_ir, lv = _emit_unpack_ir("%lw", "lv", is_f32)
             stores_ir = _emit_pack_store_ir(is_f32, out_ty, coherent_out=chain_pub, fuse_residual=eff_fuse_res, col_strip_rows=eff_cs_rows, col_strip_n=int(col_strip_n))
@@ -2296,7 +2304,7 @@ def compile_mesh0_aot_collective_metallib(
                 f"fl_b:\n  %fi5 = shl nuw i32 %it, 5\n  %fqin = or i32 %fi5, %tid\n  %fq64 = zext i32 %fqin to i64\n  %lqw = add nuw i64 %fpg_qw, %fq64\n{init_ld_ir}{fold_body}  %eb = shl nuw i64 %lqw, {1 if is_f32 else 2}\n{stores_ir}\n  br label %fl_l\nfl_l:\n  %it_n = add nuw i32 %it, 1\n  br label %fl_h\nfl_x:\n{chain_ir}  ret void\n}}\n"
             )
             fold_threads = 32
-        elif await_mode == "gather":
+        elif await_mode == AwaitMode.GATHER:
             to_sym_g = f"@{fold_name}_aw_to"
             ir_fold = (
                 f"\n{to_sym_g} = internal addrspace(3) global i32 undef, align 4\n"
@@ -2313,14 +2321,14 @@ def compile_mesh0_aot_collective_metallib(
             )
             fold_threads = 32
         else:
-            is_rx = await_mode == "copy_rx"
+            is_rx = await_mode == AwaitMode.COPY_RX
             to_sym_r = f"@{fold_name}_aw_to"
             to_decl_r = f"\n{to_sym_r} = internal addrspace(3) global i32 undef, align 4\n" if is_rx else ""
             aw_sec = _emit_trailer_spin_ir(mode="single_rx", bounded=True, timeout_flag_sym=to_sym_r) if is_rx else "  br label %aw_sync\naw_sync:\n"
             ir_fold = (
                 f"{to_decl_r}\ndefine void @{fold_name}({', '.join(f_params)}) local_unnamed_addr #0 {{\nentry:\n{_emit_cfg_epoch_ir(((6, 'tot_b'),))}{aw_sec}"
                 "  %bm8 = and i32 %tot_b, 7\n  %use_64 = icmp eq i32 %bm8, 0\n  %fpg64 = zext i32 %group to i64\n  br i1 %use_64, label %cp64_init, label %cp16_init\n"
-                f"{_emit_dual_width_copy_ir(out_ty=out_ty, is_gather=False, is_rx=is_rx, local_cached=local_cached, multi_peer=False, chain_pub=chain_pub)}done_all:\n{chain_ir}  ret void\n}}\n"
+                f"{_emit_dual_width_copy_ir(out_ty=out_ty, is_gather=False, is_rx=is_rx, local_cached=local_cached, multi_peer=multi_peer, chain_pub=chain_pub)}done_all:\n{chain_ir}  ret void\n}}\n"
             )
             fold_threads = 32
 
@@ -2338,7 +2346,7 @@ def build_transfer_bindings(
     res_out_buf: Any = None, res_out_off: int = 0,
 ) -> tuple[tuple[tuple[tuple[int, Any, int], ...], ...], tuple[tuple[tuple[int, Any, int], ...], ...]]:
     """Build per-generation `(kick_gen, fold_gen)` buffer-binding tables for the singular AOT primitive."""
-    is_sharded = crossing.collective_kind in ("reducescatter", "all_to_all")
+    is_sharded = crossing.collective_kind in (CollectiveAlgebra.REDUCESCATTER, CollectiveAlgebra.ALL_TO_ALL)
     loc_b = in_buf if local_in_buf is None else local_in_buf
     rank_off = (
         int(crossing.rank_byte_offsets[session.rank])
@@ -2396,11 +2404,11 @@ class NativeMetalCollectiveExecutor:
 
     def __init__(
         self, dev: Any, session: Mesh0AotSession, stage_ops: Sequence[MetalCollectiveStage | Mapping[str, Any]],
-        *, requested_transport: str = "persistent_icb", batch_window_steps: int = 256,
+        *, requested_transport: TransportKind = TransportKind.PERSISTENT_ICB, batch_window_steps: int = 256,
     ) -> None:
         from .metal_solved_exec import _load_metal_graph_exec_lib, _set_native_icb_controls
 
-        req = {"persistent_icb": 0, "direct_cb": 1}[requested_transport]
+        req = METAL_TRANSPORT_OPCODE[TransportKind(requested_transport)]
         stages = tuple(MetalCollectiveStage(**op) if isinstance(op, Mapping) else op for op in stage_ops)
         if not stages:
             raise ValueError("NativeMetalCollectiveExecutor requires at least one stage")
@@ -2431,10 +2439,10 @@ class NativeMetalCollectiveExecutor:
             rc = lib.mesh_metal_graph_finalize_with_plan(graph, req, batch_window_steps)
             if rc != 0:
                 raise RuntimeError(f"Native Metal collective finalization failed (rc={rc})")
-            self.active_transport = {0: "persistent_icb", 1: "direct_cb"}[lib.mesh_metal_graph_active_transport(graph)]
+            self.active_transport = METAL_TRANSPORT_KIND[lib.mesh_metal_graph_active_transport(graph)]
             self.timing_source = (
                 "gpu_counters" if lib.mesh_metal_graph_uses_gpu_counters(graph)
-                else "coherent_markers" if self.active_transport == "persistent_icb" else "command_buffer"
+                else "coherent_markers" if self.active_transport == TransportKind.PERSISTENT_ICB else "command_buffer"
             )
         except BaseException:
             self.close()

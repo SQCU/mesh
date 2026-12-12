@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from .operation_types import (ALG_C0_COMM, ALG_C1_LIFTED, ALG_C2_INTERVAL, MonoidKind, PointwiseKind, TransportKind, PureMonoid, PURE_MONOIDS)
+
 from .codec_types import MicroAtom, GlobalScaleMode, Packing, ScaleEncoding
 
 import argparse
@@ -335,6 +337,158 @@ class TileIndexMode(IntEnum):
     CONTIG = 0; GATHER = 1; SCATTER = 2
 
 
+EW_SUB_TO_OP: dict[int, PointwiseKind] = {
+    MG_EW_ADD: PointwiseKind.ADD, MG_EW_MUL: PointwiseKind.MUL, MG_EW_SCALE: PointwiseKind.SCALE, MG_EW_ADD_SCALE: PointwiseKind.ADD_SCALE,
+    MG_EW_GELU: PointwiseKind.GELU, MG_EW_SILU: PointwiseKind.SILU, MG_EW_RELU: PointwiseKind.RELU, MG_EW_COPY: PointwiseKind.COPY,
+    MG_EW_MUL_SLICE: PointwiseKind.MUL, MG_EW_RES_SCALE: PointwiseKind.RES_SCALE, MG_EW_TANH: PointwiseKind.TANH, MG_EW_SOFTCAP: PointwiseKind.SOFTCAP,
+    MG_EW_SIGMOID: PointwiseKind.SIGMOID, MG_EW_SUB: PointwiseKind.SUB, MG_EW_ADD_CONST: PointwiseKind.ADD_CONST, MG_EW_RSUB_CONST: PointwiseKind.RSUB_CONST,
+    16: PointwiseKind.CAST, 17: PointwiseKind.CAST,
+}
+
+def red_op(alg: int, op_id: int) -> int:
+    return ((alg & 0x3) << 6) | (op_id & 0x3F)
+
+
+def red_alg(op: int) -> int:
+    return (op >> 6) & 0x3
+
+
+def tag_weight(w: int) -> int:
+    return int(w) & 0xFFFF
+
+
+def tag_interval(lo: int, hi: int) -> int:
+    return (int(lo) & 0xFF) | ((int(hi) & 0xFF) << 8)
+
+
+RED_NONE = 0
+RED_SUM_F32 = red_op(ALG_C0_COMM, 1)
+RED_MAX_F32 = red_op(ALG_C0_COMM, 2)
+RED_MIN_F32 = red_op(ALG_C0_COMM, 3)
+RED_SUM_I32 = red_op(ALG_C0_COMM, 4)
+RED_SUM_I64 = red_op(ALG_C0_COMM, 5)
+RED_SUM_F16 = red_op(ALG_C0_COMM, 6)
+RED_MAX_F16 = red_op(ALG_C0_COMM, 7)
+RED_MIN_F16 = red_op(ALG_C0_COMM, 8)
+RED_SUM_BF16 = red_op(ALG_C0_COMM, 9)
+RED_MAX_BF16 = red_op(ALG_C0_COMM, 10)
+RED_MIN_BF16 = red_op(ALG_C0_COMM, 11)
+RED_SUM_HAD_I8 = red_op(ALG_C0_COMM, 12)
+RED_SUM_HAD_I6 = red_op(ALG_C0_COMM, 13)
+RED_ONLINE_SOFTMAX_F32 = red_op(ALG_C1_LIFTED, 1)
+RED_WELFORD_F32 = red_op(ALG_C1_LIFTED, 2)
+RED_ONLINE_LSE_F32 = red_op(ALG_C1_LIFTED, 3)
+RED_GUMBEL_MAX_F32 = red_op(ALG_C1_LIFTED, 4)
+RED_AFFINE_SCAN_F32 = red_op(ALG_C2_INTERVAL, 1)
+RED_MATRIX_SCAN_F32 = red_op(ALG_C2_INTERVAL, 2)
+
+LINEAR_SUM_OPS = frozenset({
+    RED_SUM_F32, RED_SUM_F16, RED_SUM_BF16, RED_SUM_I32, RED_SUM_I64, RED_SUM_HAD_I8, RED_SUM_HAD_I6,
+})
+
+
+def is_linear_coalescable_sum(op: int) -> bool:
+    return red_alg(op) == ALG_C0_COMM and op in LINEAR_SUM_OPS
+
+
+_OP_TO_MONOID_KIND: dict[int, MonoidKind] = {
+    RED_NONE: MonoidKind.NONE,
+    RED_SUM_F32: MonoidKind.SUM, RED_SUM_F16: MonoidKind.SUM, RED_SUM_BF16: MonoidKind.SUM,
+    RED_SUM_I32: MonoidKind.SUM, RED_SUM_I64: MonoidKind.SUM,
+    RED_SUM_HAD_I8: MonoidKind.SUM, RED_SUM_HAD_I6: MonoidKind.SUM,
+    RED_MAX_F32: MonoidKind.MAX, RED_MAX_F16: MonoidKind.MAX, RED_MAX_BF16: MonoidKind.MAX,
+    RED_MIN_F32: MonoidKind.MIN, RED_MIN_F16: MonoidKind.MIN, RED_MIN_BF16: MonoidKind.MIN,
+    RED_ONLINE_SOFTMAX_F32: MonoidKind.ONLINE_SOFTMAX, RED_WELFORD_F32: MonoidKind.WELFORD,
+    RED_ONLINE_LSE_F32: MonoidKind.ONLINE_LSE, RED_GUMBEL_MAX_F32: MonoidKind.GUMBEL_MAX,
+    RED_AFFINE_SCAN_F32: MonoidKind.AFFINE_SCAN, RED_MATRIX_SCAN_F32: MonoidKind.MATRIX_SCAN,
+}
+
+_FIXED_MONOID_WIRE_OP: dict[MonoidKind, int] = {
+    MonoidKind.ONLINE_SOFTMAX: RED_ONLINE_SOFTMAX_F32,
+    MonoidKind.WELFORD: RED_WELFORD_F32,
+    MonoidKind.ONLINE_LSE: RED_ONLINE_LSE_F32,
+    MonoidKind.GUMBEL_MAX: RED_GUMBEL_MAX_F32,
+    MonoidKind.AFFINE_SCAN: RED_AFFINE_SCAN_F32,
+    MonoidKind.MATRIX_SCAN: RED_MATRIX_SCAN_F32,
+}
+
+
+def monoid_of_op(op: int) -> PureMonoid:
+    return PURE_MONOIDS.get(_OP_TO_MONOID_KIND.get(int(op), MonoidKind.SUM), PURE_MONOIDS[MonoidKind.SUM])
+
+
+def resolve_wire_op(monoid: PureMonoid | MonoidKind, codec_expr: object) -> int:
+    from .codec_algebra import lower_expr_to_descriptor
+
+    kind = monoid.kind if isinstance(monoid, PureMonoid) else monoid
+    if kind in _FIXED_MONOID_WIRE_OP:
+        return _FIXED_MONOID_WIRE_OP[kind]
+    desc = lower_expr_to_descriptor(codec_expr)  # type: ignore[arg-type]
+    atom = desc.atom if desc is not None else AtomId.STREAM_LUT_I8
+    if kind == MonoidKind.SUM:
+        return {
+            AtomId.INT6_SYM: RED_SUM_HAD_I6,
+            AtomId.INT8_SYM: RED_SUM_HAD_I8,
+            AtomId.INT4_SYM: RED_SUM_HAD_I8,
+            AtomId.STREAM_LUT_I8: RED_SUM_HAD_I8,
+            AtomId.ZERO: RED_SUM_HAD_I8,
+            AtomId.BF16: RED_SUM_BF16,
+        }.get(atom, RED_SUM_F32)
+    if kind == MonoidKind.MAX:
+        return RED_MAX_BF16 if atom == AtomId.BF16 else RED_MAX_F32
+    if kind == MonoidKind.MIN:
+        return RED_MIN_BF16 if atom == AtomId.BF16 else RED_MIN_F32
+    return RED_NONE
+
+
+@dataclass(frozen=True)
+class AlgebraicOp:
+    name: str
+    op: int
+    alg_class: int
+    identity: tuple[float | int, ...]
+    wire_amp_ideal: float
+
+    @property
+    def pure_monoid(self) -> PureMonoid:
+        return monoid_of_op(self.op)
+
+
+_INT_IDENT_OPS = frozenset({RED_SUM_I32, RED_SUM_I64, RED_SUM_HAD_I8, RED_SUM_HAD_I6})
+
+REGISTRY: dict[int, AlgebraicOp] = {
+    op: AlgebraicOp(
+        name,
+        op,
+        PURE_MONOIDS[_OP_TO_MONOID_KIND[op]].alg_class,
+        (0,) if op in _INT_IDENT_OPS else PURE_MONOIDS[_OP_TO_MONOID_KIND[op]].identity,
+        amp,
+    )
+    for name, op, amp in (
+        ("sum_f32", RED_SUM_F32, 1.0), ("max_f32", RED_MAX_F32, 1.0), ("min_f32", RED_MIN_F32, 1.0),
+        ("sum_i32", RED_SUM_I32, 1.0), ("sum_i64", RED_SUM_I64, 1.0),
+        ("sum_f16", RED_SUM_F16, 1.0), ("max_f16", RED_MAX_F16, 1.0), ("min_f16", RED_MIN_F16, 1.0),
+        ("sum_bf16", RED_SUM_BF16, 1.0), ("max_bf16", RED_MAX_BF16, 1.0), ("min_bf16", RED_MIN_BF16, 1.0),
+        ("sum_had_i8", RED_SUM_HAD_I8, 8.5 / 16.0), ("sum_had_i6", RED_SUM_HAD_I6, 6.5 / 16.0),
+        ("online_softmax_f32", RED_ONLINE_SOFTMAX_F32, 1.0), ("welford_f32", RED_WELFORD_F32, 1.0),
+        ("online_lse_f32", RED_ONLINE_LSE_F32, 1.0), ("gumbel_max_f32", RED_GUMBEL_MAX_F32, 1.0),
+        ("affine_scan_f32", RED_AFFINE_SCAN_F32, 1.0), ("matrix_scan_f32", RED_MATRIX_SCAN_F32, 1.0),
+    )
+}
+
+
+def leaf_tag(op: int, rank_index: int) -> int:
+    return tag_interval(rank_index, rank_index + 1) if red_alg(op) == ALG_C2_INTERVAL else tag_weight(1)
+
+
+def complete_tag(op: int, count: int) -> int:
+    return tag_interval(0, count) if red_alg(op) == ALG_C2_INTERVAL else tag_weight(count)
+
+
+METAL_TRANSPORT_OPCODE = {TransportKind.PERSISTENT_ICB: 0, TransportKind.DIRECT_CB: 1}
+METAL_TRANSPORT_KIND = {opcode: kind for kind, opcode in METAL_TRANSPORT_OPCODE.items()}
+
+
 class TileMonoidOp(IntEnum):
     OVERWRITE = 0; C0_ADD = 1; C1_ONLINE_SOFTMAX = 2; C2_AFFINE_SCAN = 3; C0_MAX = 4; C0_MIN = 5; C1_WELFORD = 6; C1_ONLINE_LSE = 7
 
@@ -379,12 +533,16 @@ _WIRE_CODEC_STR_MAP: dict[str, TileWireCodec] = {
     "had6_pk": TileWireCodec.HAD6_PK, "had_int6_pk": TileWireCodec.HAD6_PK, "had_int6_wire_v1": TileWireCodec.HAD6_PK,
 }
 _INDEX_MODE_STR_MAP: dict[str, TileIndexMode] = {"contig": TileIndexMode.CONTIG, "contiguous": TileIndexMode.CONTIG, "gather": TileIndexMode.GATHER, "scatter": TileIndexMode.SCATTER}
-_MONOID_OP_STR_MAP: dict[str, TileMonoidOp] = {
-    "overwrite": TileMonoidOp.OVERWRITE, "add": TileMonoidOp.C0_ADD, "sum": TileMonoidOp.C0_ADD, "c0_add": TileMonoidOp.C0_ADD, "c0_sum": TileMonoidOp.C0_ADD,
-    "online_softmax": TileMonoidOp.C1_ONLINE_SOFTMAX, "c1_online_softmax": TileMonoidOp.C1_ONLINE_SOFTMAX,
-    "affine_scan": TileMonoidOp.C2_AFFINE_SCAN, "c2_affine_scan": TileMonoidOp.C2_AFFINE_SCAN, "matrix_scan": TileMonoidOp.C2_AFFINE_SCAN, "c2_matrix_scan": TileMonoidOp.C2_AFFINE_SCAN,
-    "max": TileMonoidOp.C0_MAX, "c0_max": TileMonoidOp.C0_MAX, "min": TileMonoidOp.C0_MIN, "c0_min": TileMonoidOp.C0_MIN,
-    "welford": TileMonoidOp.C1_WELFORD, "c1_welford": TileMonoidOp.C1_WELFORD, "online_lse": TileMonoidOp.C1_ONLINE_LSE, "c1_online_lse": TileMonoidOp.C1_ONLINE_LSE,
+_MONOID_OPS = {
+    MonoidKind.OVERWRITE: TileMonoidOp.OVERWRITE,
+    MonoidKind.SUM: TileMonoidOp.C0_ADD,
+    MonoidKind.ONLINE_SOFTMAX: TileMonoidOp.C1_ONLINE_SOFTMAX,
+    MonoidKind.AFFINE_SCAN: TileMonoidOp.C2_AFFINE_SCAN,
+    MonoidKind.MATRIX_SCAN: TileMonoidOp.C2_AFFINE_SCAN,
+    MonoidKind.MAX: TileMonoidOp.C0_MAX,
+    MonoidKind.MIN: TileMonoidOp.C0_MIN,
+    MonoidKind.WELFORD: TileMonoidOp.C1_WELFORD,
+    MonoidKind.ONLINE_LSE: TileMonoidOp.C1_ONLINE_LSE,
 }
 
 
@@ -430,7 +588,7 @@ def resolve_tile_index_mode(mode: str | int) -> TileIndexMode:
 
 def resolve_tile_monoid_op(monoid: str | int) -> TileMonoidOp:
     if isinstance(monoid, int) and not isinstance(monoid, bool): return TileMonoidOp(int(monoid))
-    if (k := str(monoid).strip().lower()) in _MONOID_OP_STR_MAP: return _MONOID_OP_STR_MAP[k]
+    if (kind := MonoidKind(monoid)) in _MONOID_OPS: return _MONOID_OPS[kind]
     raise ValueError(f"Unsupported monoid_op={monoid!r}")
 
 

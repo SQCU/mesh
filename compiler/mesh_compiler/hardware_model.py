@@ -14,6 +14,7 @@ from functools import lru_cache, wraps
 from pathlib import Path
 from typing import Any
 
+from .operation_types import CollectiveAlgebra
 from .topology import DirectedLink, TopologyGraph
 
 def _to_json_val(v: Any) -> Any:
@@ -821,14 +822,18 @@ def derive_split_k(node: NodeArch, *, base_ctas: int, seq_len: int, tile_k: int 
 
 def derive_cut_comm_cost(
     cluster: ClusterGraph, subgroup: Sequence[Any], n_elems: int, wire_codec: CodecStructure, *,
-    op_kind: str = "allreduce", slack_us: float = 0.0, pipelined: bool = False,
+    op_kind: CollectiveAlgebra = CollectiveAlgebra.ALLREDUCE, slack_us: float = 0.0, pipelined: bool = False,
     shares: Mapping[Any, float] | None = None, basis_hoisted: bool = False, dma_caps: DmaDriverCaps | None = None,
 ) -> CutCommCost:
     sub, p = tuple(subgroup), len(subgroup)
     if p <= 1 or n_elems <= 0: return CutCommCost(0.0, 0.0, 0.0, 0.0, 0.0, math.inf, 0.0, math.inf, math.inf)
     sg = cluster.induced_subgraph(sub)
     if not sg.is_connected(sub): return CutCommCost(math.inf, math.inf, 0.0, 0.0, math.inf, 0.0, 0.0, 0.0, 0.0)
-    vf = 2.0 * (p - 1) / float(p) if op_kind == "allreduce" else ((p - 1) / float(p) if op_kind in ("allgather", "reduce_scatter", "alltoall") else 1.0)
+    kind = CollectiveAlgebra(op_kind).canonical
+    volume = (p - 1) / float(p)
+    vf = 2.0 * volume if kind is CollectiveAlgebra.ALLREDUCE else (
+        volume if kind in (CollectiveAlgebra.ALLGATHER, CollectiveAlgebra.REDUCESCATTER, CollectiveAlgebra.ALL_TO_ALL) else 1.0
+    )
     if shares is not None and sum(ss := [float(shares[u]) for u in sub if u in shares]) > 0.0: vf *= max(1.0, (max(ss) / sum(ss)) * float(p))
     bf16_b = float(n_elems) * 2.0
     wire_b = (wire_codec.header_bytes_fixed + bf16_b * (wire_codec.bpe_payload / 16.0)) * vf

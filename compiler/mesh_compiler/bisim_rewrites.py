@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from .operation_types import CollectiveAlgebra, MonoidKind, RewriteOp, ScalarBinaryOp, ScalarUnaryOp, ScanDirection
+
 from .codec_types import ExecCodomain
 
 import math
@@ -13,7 +15,7 @@ from typing import Any
 from .algebra import (
     RMS_SQ_SUM_COMBINE_IR, ContractOp, FrameCastOp, IndexMapOp, PointwiseOp, RowFoldOp,
     ScalarBinary, ScalarConst, ScalarExpr, ScalarUnary, ScalarVar, TileOp, TransferOp,
-    scalar_expr_from_op, scalar_expr_subst, scalar_expr_unary_activation, scalar_expr_vars, tile_op_label,
+    scalar_expr_from_op, scalar_expr_subst, scalar_expr_unary_activation, scalar_expr_vars, BUILTIN_COMBINE_IRS,
 )
 from .basis_gauge_types import (
     FWHT64_FRAME, IDENTITY_BASIS_TYPE, AlgebraicFrame, BasisGaugeTypeError,
@@ -33,26 +35,221 @@ from .hardware_model import (
 from .numerics_ir import COLLECTIVE_ALIASES as _COLLECTIVE_ALIASES
 from .solver_ledger import SCOPE_VERIFICATION
 
-DEFAULT_EGRAPH_RULE_GROUPS: frozenset[str] = frozenset({"weak_bisim", "collective_monoid", "ortho_hadamard", "adjoint", "rope_so2", "diag_gauge", "quant_gather_layout", "cut_vs_replicate", "factor_commute"})
-_ADJOINT_OP_MAP: dict[str, str] = {"fwht64": "fwht64", "fwht": "fwht", "ifwht64": "ifwht64", "inv_fwht": "inv_fwht", "rope": "rope_inv", "rope_inv": "rope", "diag_gauge": "diag_gauge", "diag_gauge_inv": "diag_gauge_inv", "allgather": "reducescatter_sum", "reducescatter_sum": "allgather", "broadcast": "allreduce_sum", "allreduce_sum": "allreduce_sum", "allreduce": "allreduce", "alltoall": "alltoall_t", "alltoall_t": "alltoall", "affine_scan_fwd": "affine_scan_rev", "affine_scan_rev": "affine_scan_fwd", "online_softmax_cp": "c0_sum_dq_rs_dkv"}
-_REV_ADJOINT_1ARY_MAP: dict[str, str] = {k: v for k, v in _ADJOINT_OP_MAP.items() if k in ("reducescatter_sum", "allgather", "allreduce_sum", "alltoall_t", "alltoall", "affine_scan_rev", "affine_scan_fwd", "fwht64", "rope_inv", "rope", "diag_gauge", "diag_gauge_inv")}
-_FWHT_OPS = frozenset({"fwht64", "ifwht64", "fwht", "inv_fwht"})
-_COLLECTIVE_OPS = frozenset({"allreduce_sum", "allreduce", "reducescatter_sum", "reducescatter", "allgather", "broadcast", "p2p", "alltoall", "alltoall_t", "ep_dispatch", "affine_scan_fwd", "affine_scan_rev", "online_softmax_cp", "c0_sum_dq_rs_dkv"})
-_QUANT_CODEC_OPS = frozenset({"quant", "quant_nvfp4", "codec", "wire_encode", "wire_codec"})
-_NON_LEAF_OPS = _COLLECTIVE_OPS | _FWHT_OPS | _QUANT_CODEC_OPS | frozenset({"compose", "adjoint", "fold_monoid", "linear", "matmul", "rope", "rope_inv", "diag_gauge", "diag_gauge_inv"})
-_EXTRA_LOCAL_DRAM_OPS = frozenset({"add", "dot_rel_rope", "linear_layout", "rope_inv", "diag_gauge", "diag_gauge_inv", "gather", "t"})
-_DEFAULT_OP_COSTS: dict[str, float] = {"allreduce": 100.0, "allreduce_sum": 100.0, "allgather": 60.0, "reducescatter_sum": 60.0, "ep_dispatch": 80.0, "gather": 8.0, "fused_gather_res_norm": 5.0, "seq_barrier": 50.0, "par": 0.5, "fwht": 12.0, "inv_fwht": 12.0, "fwht64": 12.0, "ifwht64": 12.0, "absorb_fwht64": 0.1, "rope": 6.0, "rope_inv": 6.0, "dot": 2.0, "dot_qk": 2.0, "dot_rel_rope": 2.0, "diag_gauge": 6.0, "diag_gauge_inv": 6.0, "absorb_diag_gauge": 0.1, "absorb_diag_gauge_inv": 0.1, "transpose": 6.0, "t": 6.0, "contract": 1.0, "linear": 1.0, "linear_layout": 1.0, "matmul": 1.0, "gemm": 1.0, "rms_norm": 4.0, "rmsnorm": 4.0, "l2_norm": 4.0, "l2norm": 4.0, "lifted_norm": 4.0, "inv_norm": 2.0, "scale_factor": 2.0, "sharded_subgraph": 10.0, "replicated_subgraph": 25.0, "quant": 8.0, "quant_nvfp4": 8.0, "softcap": 4.0, "add": 2.0, "adjoint": 500.0, "compose": 0.1}
-_UNARY_CANCEL_RULES: dict[tuple[str, str], tuple[str, str, bool]] = {("inv_fwht", "fwht"): ("weak_bisim", "egraph:cancel_fwht", False), ("fwht", "inv_fwht"): ("weak_bisim", "egraph:cancel_fwht", False), ("absorb_fwht64", "absorb_fwht64"): ("ortho_hadamard", "egraph:absorb_fwht64_involution", True), ("rope_inv", "rope"): ("rope_so2", "egraph:cancel_rope", False), ("rope", "rope_inv"): ("rope_so2", "egraph:cancel_rope_inv", False), ("diag_gauge_inv", "diag_gauge"): ("diag_gauge", "egraph:cancel_diag_gauge", False), ("diag_gauge", "diag_gauge_inv"): ("diag_gauge", "egraph:cancel_diag_gauge", False), ("absorb_diag_gauge", "absorb_diag_gauge_inv"): ("diag_gauge", "egraph:cancel_absorb_diag_gauge", True), ("absorb_diag_gauge_inv", "absorb_diag_gauge"): ("diag_gauge", "egraph:cancel_absorb_diag_gauge", True)}
-_UNARY_COMMUTE_RULES: dict[tuple[str, str], tuple[tuple[str, str], ...]] = {
-    ("softcap", "allgather"): (("weak_bisim", "egraph:commute_softcap"),), ("allgather", "softcap"): (("collective_monoid", "egraph:commute_ag_softcap"),),
-    ("quant_nvfp4", "ep_dispatch"): (("weak_bisim", "egraph:commute_quant"), ("quant_gather_layout", "egraph:commute_quant_ep_dispatch")),
-    ("quant", "ep_dispatch"): (("quant_gather_layout", "egraph:commute_quant_ep_dispatch"),),
-    **{(a, q): (("collective_monoid", "egraph:commute_ag_quant"), ("quant_gather_layout", "egraph:uncommute_quant_gather")) for a in ("allgather",) for q in ("quant", "quant_nvfp4")},
-    **{(q, "allgather"): (("collective_monoid", "egraph:commute_quant_ag"), ("quant_gather_layout", "egraph:commute_quant_gather")) for q in ("quant", "quant_nvfp4")},
-    **{(q, "gather"): (("quant_gather_layout", "egraph:commute_quant_gather"),) for q in ("quant", "quant_nvfp4")},
-    **{(d, q): (("quant_gather_layout", "egraph:uncommute_quant_ep_dispatch" if d == "ep_dispatch" else "egraph:uncommute_quant_gather"),) for d in ("ep_dispatch", "gather") for q in ("quant", "quant_nvfp4")},
+DEFAULT_EGRAPH_RULE_GROUPS: frozenset[str] = frozenset(
+    {
+        "weak_bisim",
+        "collective_monoid",
+        "ortho_hadamard",
+        "adjoint",
+        "rope_so2",
+        "diag_gauge",
+        "quant_gather_layout",
+        "cut_vs_replicate",
+        "factor_commute",
+    }
+)
+_ADJOINT_OP_MAP: dict[RewriteOp, RewriteOp] = {
+    RewriteOp.FWHT64: RewriteOp.FWHT64,
+    RewriteOp.FWHT: RewriteOp.FWHT,
+    RewriteOp.IFWHT64: RewriteOp.IFWHT64,
+    RewriteOp.INV_FWHT: RewriteOp.INV_FWHT,
+    RewriteOp.ROPE: RewriteOp.ROPE_INV,
+    RewriteOp.ROPE_INV: RewriteOp.ROPE,
+    RewriteOp.DIAG_GAUGE: RewriteOp.DIAG_GAUGE,
+    RewriteOp.DIAG_GAUGE_INV: RewriteOp.DIAG_GAUGE_INV,
+    RewriteOp.ALLGATHER: RewriteOp.REDUCESCATTER_SUM,
+    RewriteOp.REDUCESCATTER_SUM: RewriteOp.ALLGATHER,
+    RewriteOp.BROADCAST: RewriteOp.ALLREDUCE_SUM,
+    RewriteOp.ALLREDUCE_SUM: RewriteOp.ALLREDUCE_SUM,
+    RewriteOp.ALLREDUCE: RewriteOp.ALLREDUCE,
+    RewriteOp.ALLTOALL: RewriteOp.ALLTOALL_T,
+    RewriteOp.ALLTOALL_T: RewriteOp.ALLTOALL,
+    RewriteOp.AFFINE_SCAN_FWD: RewriteOp.AFFINE_SCAN_REV,
+    RewriteOp.AFFINE_SCAN_REV: RewriteOp.AFFINE_SCAN_FWD,
+    RewriteOp.ONLINE_SOFTMAX_CP: RewriteOp.C0_SUM_DQ_RS_DKV,
 }
-_COLL_KIND_ALIASES: dict[str, str] = {k: v[0] for k, v in _COLLECTIVE_ALIASES.items()}
+_REV_ADJOINT_1ARY_MAP: dict[RewriteOp, RewriteOp] = {
+    k: v
+    for k, v in _ADJOINT_OP_MAP.items()
+    if k
+    in (
+        RewriteOp.REDUCESCATTER_SUM,
+        RewriteOp.ALLGATHER,
+        RewriteOp.ALLREDUCE_SUM,
+        RewriteOp.ALLTOALL_T,
+        RewriteOp.ALLTOALL,
+        RewriteOp.AFFINE_SCAN_REV,
+        RewriteOp.AFFINE_SCAN_FWD,
+        RewriteOp.FWHT64,
+        RewriteOp.ROPE_INV,
+        RewriteOp.ROPE,
+        RewriteOp.DIAG_GAUGE,
+        RewriteOp.DIAG_GAUGE_INV,
+    )
+}
+_FWHT_OPS = frozenset({RewriteOp.FWHT64, RewriteOp.IFWHT64, RewriteOp.FWHT, RewriteOp.INV_FWHT})
+_COLLECTIVE_OPS = frozenset(
+    {
+        RewriteOp.ALLREDUCE_SUM,
+        RewriteOp.ALLREDUCE,
+        RewriteOp.REDUCESCATTER_SUM,
+        RewriteOp.REDUCESCATTER,
+        RewriteOp.ALLGATHER,
+        RewriteOp.BROADCAST,
+        RewriteOp.P2P,
+        RewriteOp.ALLTOALL,
+        RewriteOp.ALLTOALL_T,
+        RewriteOp.EP_DISPATCH,
+        RewriteOp.AFFINE_SCAN_FWD,
+        RewriteOp.AFFINE_SCAN_REV,
+        RewriteOp.ONLINE_SOFTMAX_CP,
+        RewriteOp.C0_SUM_DQ_RS_DKV,
+    }
+)
+_QUANT_CODEC_OPS = frozenset(
+    {RewriteOp.QUANT, RewriteOp.QUANT_NVFP4, RewriteOp.CODEC, RewriteOp.WIRE_ENCODE, RewriteOp.WIRE_CODEC}
+)
+_NON_LEAF_OPS = (
+    _COLLECTIVE_OPS
+    | _FWHT_OPS
+    | _QUANT_CODEC_OPS
+    | frozenset(
+        {
+            RewriteOp.COMPOSE,
+            RewriteOp.ADJOINT,
+            RewriteOp.FOLD_MONOID,
+            RewriteOp.LINEAR,
+            RewriteOp.MATMUL,
+            RewriteOp.ROPE,
+            RewriteOp.ROPE_INV,
+            RewriteOp.DIAG_GAUGE,
+            RewriteOp.DIAG_GAUGE_INV,
+        }
+    )
+)
+_EXTRA_LOCAL_DRAM_OPS = frozenset(
+    {
+        RewriteOp.ADD,
+        RewriteOp.DOT_REL_ROPE,
+        RewriteOp.LINEAR_LAYOUT,
+        RewriteOp.ROPE_INV,
+        RewriteOp.DIAG_GAUGE,
+        RewriteOp.DIAG_GAUGE_INV,
+        RewriteOp.GATHER,
+        RewriteOp.T,
+    }
+)
+_DEFAULT_OP_COSTS: dict[RewriteOp, float] = {
+    RewriteOp.ALLREDUCE: 100.0,
+    RewriteOp.ALLREDUCE_SUM: 100.0,
+    RewriteOp.ALLGATHER: 60.0,
+    RewriteOp.REDUCESCATTER_SUM: 60.0,
+    RewriteOp.EP_DISPATCH: 80.0,
+    RewriteOp.GATHER: 8.0,
+    RewriteOp.FUSED_GATHER_RES_NORM: 5.0,
+    RewriteOp.SEQ_BARRIER: 50.0,
+    RewriteOp.PAR: 0.5,
+    RewriteOp.FWHT: 12.0,
+    RewriteOp.INV_FWHT: 12.0,
+    RewriteOp.FWHT64: 12.0,
+    RewriteOp.IFWHT64: 12.0,
+    RewriteOp.ABSORB_FWHT64: 0.1,
+    RewriteOp.ROPE: 6.0,
+    RewriteOp.ROPE_INV: 6.0,
+    RewriteOp.DOT: 2.0,
+    RewriteOp.DOT_QK: 2.0,
+    RewriteOp.DOT_REL_ROPE: 2.0,
+    RewriteOp.DIAG_GAUGE: 6.0,
+    RewriteOp.DIAG_GAUGE_INV: 6.0,
+    RewriteOp.ABSORB_DIAG_GAUGE: 0.1,
+    RewriteOp.ABSORB_DIAG_GAUGE_INV: 0.1,
+    RewriteOp.TRANSPOSE: 6.0,
+    RewriteOp.T: 6.0,
+    RewriteOp.CONTRACT: 1.0,
+    RewriteOp.LINEAR: 1.0,
+    RewriteOp.LINEAR_LAYOUT: 1.0,
+    RewriteOp.MATMUL: 1.0,
+    RewriteOp.GEMM: 1.0,
+    RewriteOp.RMS_NORM: 4.0,
+    RewriteOp.RMSNORM: 4.0,
+    RewriteOp.L2_NORM: 4.0,
+    RewriteOp.L2NORM: 4.0,
+    RewriteOp.LIFTED_NORM: 4.0,
+    RewriteOp.INV_NORM: 2.0,
+    RewriteOp.SCALE_FACTOR: 2.0,
+    RewriteOp.SHARDED_SUBGRAPH: 10.0,
+    RewriteOp.REPLICATED_SUBGRAPH: 25.0,
+    RewriteOp.QUANT: 8.0,
+    RewriteOp.QUANT_NVFP4: 8.0,
+    RewriteOp.SOFTCAP: 4.0,
+    RewriteOp.ADD: 2.0,
+    RewriteOp.ADJOINT: 500.0,
+    RewriteOp.COMPOSE: 0.1,
+}
+_UNARY_CANCEL_RULES: dict[tuple[RewriteOp, RewriteOp], tuple[str, str, bool]] = {
+    (RewriteOp.INV_FWHT, RewriteOp.FWHT): ("weak_bisim", "egraph:cancel_fwht", False),
+    (RewriteOp.FWHT, RewriteOp.INV_FWHT): ("weak_bisim", "egraph:cancel_fwht", False),
+    (RewriteOp.ABSORB_FWHT64, RewriteOp.ABSORB_FWHT64): (
+        "ortho_hadamard",
+        "egraph:absorb_fwht64_involution",
+        True,
+    ),
+    (RewriteOp.ROPE_INV, RewriteOp.ROPE): ("rope_so2", "egraph:cancel_rope", False),
+    (RewriteOp.ROPE, RewriteOp.ROPE_INV): ("rope_so2", "egraph:cancel_rope_inv", False),
+    (RewriteOp.DIAG_GAUGE_INV, RewriteOp.DIAG_GAUGE): ("diag_gauge", "egraph:cancel_diag_gauge", False),
+    (RewriteOp.DIAG_GAUGE, RewriteOp.DIAG_GAUGE_INV): ("diag_gauge", "egraph:cancel_diag_gauge", False),
+    (RewriteOp.ABSORB_DIAG_GAUGE, RewriteOp.ABSORB_DIAG_GAUGE_INV): (
+        "diag_gauge",
+        "egraph:cancel_absorb_diag_gauge",
+        True,
+    ),
+    (RewriteOp.ABSORB_DIAG_GAUGE_INV, RewriteOp.ABSORB_DIAG_GAUGE): (
+        "diag_gauge",
+        "egraph:cancel_absorb_diag_gauge",
+        True,
+    ),
+}
+_UNARY_COMMUTE_RULES: dict[tuple[RewriteOp, RewriteOp], tuple[tuple[str, str], ...]] = {
+    (RewriteOp.SOFTCAP, RewriteOp.ALLGATHER): (("weak_bisim", "egraph:commute_softcap"),),
+    (RewriteOp.ALLGATHER, RewriteOp.SOFTCAP): (("collective_monoid", "egraph:commute_ag_softcap"),),
+    (RewriteOp.QUANT_NVFP4, RewriteOp.EP_DISPATCH): (
+        ("weak_bisim", "egraph:commute_quant"),
+        ("quant_gather_layout", "egraph:commute_quant_ep_dispatch"),
+    ),
+    (RewriteOp.QUANT, RewriteOp.EP_DISPATCH): (("quant_gather_layout", "egraph:commute_quant_ep_dispatch"),),
+    **{
+        (a, q): (
+            ("collective_monoid", "egraph:commute_ag_quant"),
+            ("quant_gather_layout", "egraph:uncommute_quant_gather"),
+        )
+        for a in (RewriteOp.ALLGATHER,)
+        for q in (RewriteOp.QUANT, RewriteOp.QUANT_NVFP4)
+    },
+    **{
+        (q, RewriteOp.ALLGATHER): (
+            ("collective_monoid", "egraph:commute_quant_ag"),
+            ("quant_gather_layout", "egraph:commute_quant_gather"),
+        )
+        for q in (RewriteOp.QUANT, RewriteOp.QUANT_NVFP4)
+    },
+    **{
+        (q, RewriteOp.GATHER): (("quant_gather_layout", "egraph:commute_quant_gather"),)
+        for q in (RewriteOp.QUANT, RewriteOp.QUANT_NVFP4)
+    },
+    **{
+        (d, q): (
+            (
+                "quant_gather_layout",
+                "egraph:uncommute_quant_ep_dispatch"
+                if d == RewriteOp.EP_DISPATCH
+                else "egraph:uncommute_quant_gather",
+            ),
+        )
+        for d in (RewriteOp.EP_DISPATCH, RewriteOp.GATHER)
+        for q in (RewriteOp.QUANT, RewriteOp.QUANT_NVFP4)
+    },
+}
+_COLL_KIND_ALIASES = {k: _COLLECTIVE_ALIASES.get(k, (k, k))[0] for k in CollectiveAlgebra}
 
 
 def certificate_for_witnesses(witnesses: Sequence[EquivalenceWitness]) -> ErrorCertificate:
@@ -64,13 +261,13 @@ def certificate_for_witnesses(witnesses: Sequence[EquivalenceWitness]) -> ErrorC
     return cert
 
 
-def adjoint_op(op_name: str) -> str | None:
-    return _ADJOINT_OP_MAP.get(str(op_name).strip().lower())
+def adjoint_op(op_name: RewriteOp) -> RewriteOp | None:
+    return _ADJOINT_OP_MAP.get(op_name)
 
 
 def _payload_to_dict(payload: Any) -> dict[str, Any]:
     if not payload: return {}
-    if isinstance(payload, FoldMonoidPayload): return {"monoid_kind": payload.monoid_kind.value, "scan_gain_mode": payload.scan_gain_mode.value, "block_scalar_gain": payload.block_scalar_gain, "codec_expr": payload.codec_expr, "positive": payload.positive}
+    if isinstance(payload, FoldMonoidPayload): return {"monoid_kind": payload.monoid_kind, "scan_gain_mode": payload.scan_gain_mode, "block_scalar_gain": payload.block_scalar_gain, "codec_expr": payload.codec_expr, "positive": payload.positive}
     if isinstance(payload, DiagonalGaugePayload): return {"scale_id": payload.scale_id, "positive": payload.positive, "folded_into_norm": payload.folded_into_norm}
     if isinstance(payload, OrthoBasisPayload): return {"basis": payload.basis, "group_size": payload.group_size}
     if isinstance(payload, CollectiveAxisPayload): return {"axis": payload.axis, "group_name": payload.group_name, "wire_codec": payload.wire_codec}
@@ -92,10 +289,10 @@ def _same_collective_group(p1: Any, p2: Any) -> bool:
     return any(k in d1 or k in d2 for k in keys) and all(d1.get(k) == d2.get(k) for k in keys)
 
 
-def _fold_monoid_is_fwht_homomorphic(fold_nd: ENode) -> tuple[bool, str]:
+def _fold_monoid_is_fwht_homomorphic(fold_nd: ENode) -> tuple[bool, MonoidKind]:
     pd = _payload_to_dict(fold_nd.payload)
-    mk = str(pd.get("monoid_kind", pd.get("monoid", pd.get("kind", "c0_add"))))
-    typed = parse_enode_payload("fold_monoid", fold_nd.payload)
+    mk = MonoidKind(pd.get("monoid_kind", pd.get("monoid", pd.get("kind", MonoidKind.SUM))))
+    typed = parse_enode_payload(RewriteOp.FOLD_MONOID, fold_nd.payload)
     if not isinstance(typed, FoldMonoidPayload): return False, mk
     try: check_monoid_fold(FWHT64_FRAME, typed.monoid_kind, gain_mode=typed.scan_gain_mode)
     except BasisGaugeTypeError: return False, mk
@@ -104,10 +301,10 @@ def _fold_monoid_is_fwht_homomorphic(fold_nd: ENode) -> tuple[bool, str]:
     return is_homomorphic_for_monoid(oe, mk, block_scalar_gain=typed.block_scalar_gain), mk
 
 
-def _fold_monoid_is_diag_gauge_homomorphic(fold_nd: ENode, gauge_payload: Any = ()) -> tuple[bool, str]:
+def _fold_monoid_is_diag_gauge_homomorphic(fold_nd: ENode, gauge_payload: Any = ()) -> tuple[bool, MonoidKind]:
     pd, gd = _payload_to_dict(fold_nd.payload), _payload_to_dict(gauge_payload)
-    mk = str(pd.get("monoid_kind", pd.get("monoid", pd.get("kind", "c0_add")))).strip().lower()
-    tf, tg = parse_enode_payload("fold_monoid", fold_nd.payload), parse_enode_payload("diag_gauge", gauge_payload)
+    mk = MonoidKind(pd.get("monoid_kind", pd.get("monoid", pd.get("kind", MonoidKind.SUM))))
+    tf, tg = parse_enode_payload(RewriteOp.FOLD_MONOID, fold_nd.payload), parse_enode_payload(RewriteOp.DIAG_GAUGE, gauge_payload)
     if not isinstance(tf, FoldMonoidPayload): return False, mk
     pos = bool(tg.positive) if (isinstance(tg, DiagonalGaugePayload) and ("positive" in gd or isinstance(gauge_payload, DiagonalGaugePayload))) else bool(gd.get("positive", pd.get("positive", True)))
     try: check_monoid_fold(AlgebraicFrame(IDENTITY_BASIS_TYPE, DiagGauge(tg.scale_id if isinstance(tg, DiagonalGaugePayload) else "default", positive=pos)), tf.monoid_kind, gain_mode=tf.scan_gain_mode)
@@ -117,10 +314,18 @@ def _fold_monoid_is_diag_gauge_homomorphic(fold_nd: ENode, gauge_payload: Any = 
 
 @dataclass(frozen=True)
 class ENode:
-    op: str
+    op: RewriteOp
     children: tuple[int, ...] = ()
     payload: tuple[tuple[str, object], ...] | ENodePayload = ()
     tile_op: TileOp | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.op, RewriteOp):
+            if self.op not in RewriteOp._value2member_map_ and not self.children:
+                object.__setattr__(self, "payload", (*_payload_as_pairs(self.payload), ("name", self.op)))
+                object.__setattr__(self, "op", RewriteOp.INPUT)
+            else:
+                object.__setattr__(self, "op", RewriteOp(self.op))
 
     def typed_payload(self) -> ENodePayload:
         return parse_enode_payload(self.op, self.payload)
@@ -128,7 +333,7 @@ class ENode:
 
 @dataclass(frozen=True)
 class ExtractedExpr:
-    op: str
+    op: RewriteOp
     children: tuple[ExtractedExpr, ...] = ()
     payload: tuple[tuple[str, object], ...] = ()
     eclass_id: int = -1
@@ -139,7 +344,7 @@ class ExtractedExpr:
         args = [c.pretty() for c in self.children] + [f"{k}={v}" for k, v in self.payload]
         return f"{self.op}({', '.join(args)})" if args else self.op
 
-    def contains_op(self, op_name: str) -> bool:
+    def contains_op(self, op_name: RewriteOp) -> bool:
         return self.op == op_name or any(c.contains_op(op_name) for c in self.children)
 
 
@@ -227,7 +432,7 @@ class FabricCodecCostModel:
         for codec in (pd.get("codec_expr"), pd.get("wire_codec_expr"), pd.get("codec"), pd.get("wire_codec")):
             if isinstance(codec, CodecExpr):
                 return codec, False
-        for k in (nd.op, "nvfp4" if nd.op == "quant_nvfp4" else None):
+        for k in (nd.op, "nvfp4" if nd.op == RewriteOp.QUANT_NVFP4 else None):
             if k in self.codec_exprs:
                 return self.codec_exprs[k], False
         if nd.op in _COLLECTIVE_OPS:
@@ -258,11 +463,11 @@ class FabricCodecCostModel:
             bpe, kl_v, ok = self.evaluate_codec(ce)
             if not ok: return math.inf
             kl_pen = 0.0 if inh else self.kl_penalty_weight * kl_v
-        elif op in _QUANT_CODEC_OPS: bpe = float(pd.get("bpe", 4.5 if op == "quant_nvfp4" else 8.0))
+        elif op in _QUANT_CODEC_OPS: bpe = float(pd.get("bpe", 4.5 if op == RewriteOp.QUANT_NVFP4 else 8.0))
         elif op in _COLLECTIVE_OPS:
             qc = next((c for c in child_nodes if c.op in _QUANT_CODEC_OPS), None)
-            bpe = float(_payload_to_dict(qc.payload).get("bpe", 4.5 if qc.op == "quant_nvfp4" else 8.0)) if qc else float(pd.get("unquant_bpe", pd.get("bpe", raw_bpe)))
-        tk = float(max(1, int(pd.get("top_k", 1)))) if op == "ep_dispatch" else (float(max(1, int(_payload_to_dict(dc.payload).get("top_k", 1)))) if (op in _QUANT_CODEC_OPS and (dc := next((c for c in child_nodes if c.op == "ep_dispatch"), None))) else 1.0)
+            bpe = float(_payload_to_dict(qc.payload).get("bpe", 4.5 if qc.op == RewriteOp.QUANT_NVFP4 else 8.0)) if qc else float(pd.get("unquant_bpe", pd.get("bpe", raw_bpe)))
+        tk = float(max(1, int(pd.get("top_k", 1)))) if op == RewriteOp.EP_DISPATCH else (float(max(1, int(_payload_to_dict(dc.payload).get("top_k", 1)))) if (op in _QUANT_CODEC_OPS and (dc := next((c for c in child_nodes if c.op == RewriteOp.EP_DISPATCH), None))) else 1.0)
         eff_b, wire_b = n_b * tk, n_b * tk * (bpe / raw_bpe)
         dram_bytes_per_us = max(1e-6, dbw * 1e3)
         dram_2x = lu + (2.0 * n_b / dram_bytes_per_us)
@@ -298,26 +503,26 @@ class FabricCodecCostModel:
         ring_bytes = rf * wire_b
         ring_elems = max(1, int(round(rf * max(1.0, n_b * tk) / raw_eb))) if rf > 0.0 else max(1, int(round(max(1.0, n_b * tk) / raw_eb)))
         ring_hops = max(1, p - 1)
-        if op in ("allreduce_sum", "allreduce"):
+        if op in (RewriteOp.ALLREDUCE_SUM, RewriteOp.ALLREDUCE):
             if is_comp_wire:
                 return 2.0 * _wire_stage_us(ring_bytes, ring_hops, 0.0, stage_elems=ring_elems) + kl_pen
             return 2.0 * _wire_stage_us(ring_bytes, ring_hops, 0.0) + codec_alu_us + kl_pen
-        if op in ("reducescatter_sum", "reducescatter", "allgather", "alltoall", "alltoall_t", "ep_dispatch"):
+        if op in (RewriteOp.REDUCESCATTER_SUM, RewriteOp.REDUCESCATTER, RewriteOp.ALLGATHER, RewriteOp.ALLTOALL, RewriteOp.ALLTOALL_T, RewriteOp.EP_DISPATCH):
             c_part = 0.0 if (no_enc or any(c.op in _QUANT_CODEC_OPS for c in child_nodes)) else codec_alu_us
             # Separate allgather immediately after reducescatter incurs an inter-collective fence/doorbell vs fused allreduce.
-            sep_sync_us = float(caps.doorbell_alpha_us) if (op == "allgather" and any(c.op in ("reducescatter_sum", "reducescatter") for c in child_nodes)) else 0.0
+            sep_sync_us = float(caps.doorbell_alpha_us) if (op == RewriteOp.ALLGATHER and any(c.op in (RewriteOp.REDUCESCATTER_SUM, RewriteOp.REDUCESCATTER) for c in child_nodes)) else 0.0
             return _wire_stage_us(ring_bytes, ring_hops, c_part, stage_elems=ring_elems) + sep_sync_us + kl_pen
-        if op == "broadcast":
+        if op == RewriteOp.BROADCAST:
             return _wire_stage_us(wire_b, max(1, math.ceil(math.log2(max(2, p)))), codec_alu_us, stage_elems=max(1, int(round(max(1.0, n_b * tk) / raw_eb)))) + kl_pen
-        if op == "p2p":
+        if op == RewriteOp.P2P:
             return _wire_stage_us(wire_b, 1, codec_alu_us, stage_elems=max(1, int(round(max(1.0, n_b * tk) / raw_eb)))) + kl_pen
-        if op in ("affine_scan_fwd", "affine_scan_rev", "matrix_scan", "prefix_scan", "suffix_scan"):
+        if op in (RewriteOp.AFFINE_SCAN_FWD, RewriteOp.AFFINE_SCAN_REV, RewriteOp.MATRIX_SCAN, RewriteOp.PREFIX_SCAN, RewriteOp.SUFFIX_SCAN):
             # Matches fabric_flow_ir.solve_collective_execution_plan C2 cut_exchange tree:
             # ceil(log2(W)) rounds, each transferring the full carrier wire_b over 1 hop.
             n_rnds = max(1, math.ceil(math.log2(max(2, p))))
             c2_elems = max(1, int(round(max(1.0, n_b * tk) / raw_eb)))
             return float(n_rnds) * _wire_stage_us(wire_b, 1, 0.0, stage_elems=c2_elems) + kl_pen
-        if op in ("online_softmax_cp", "c0_sum_dq_rs_dkv", "online_lse", "welford", "gumbel_max"):
+        if op in (RewriteOp.ONLINE_SOFTMAX_CP, RewriteOp.C0_SUM_DQ_RS_DKV, RewriteOp.ONLINE_LSE, RewriteOp.WELFORD, RewriteOp.GUMBEL_MAX):
             return _wire_stage_us(ring_bytes, ring_hops, 0.0, stage_elems=ring_elems) + kl_pen
         if op in _QUANT_CODEC_OPS:
             if ce is not None and eff_node is not None:
@@ -325,17 +530,17 @@ class FabricCodecCostModel:
                 if enc_bw > 0.0:
                     return lu + ((eff_b + wire_b) / dram_bytes_per_us) + (eff_b / (enc_bw * 1e3)) + kl_pen
             return lu + ((eff_b + wire_b) / dram_bytes_per_us) + kl_pen
-        if op == "sharded_subgraph":
+        if op == RewriteOp.SHARDED_SUBGRAPH:
             sb, cu = float(pd.get("state_bytes", n_b)), float(pd.get("compute_us", 0.0))
             return lu + ((sb / float(p)) / dram_bytes_per_us) + (cu / float(p))
-        if op == "replicated_subgraph":
+        if op == RewriteOp.REPLICATED_SUBGRAPH:
             sb, cu = float(pd.get("state_bytes", n_b)), float(pd.get("compute_us", 0.0))
             return lu + (sb / dram_bytes_per_us) + cu
-        if op == "inv_norm": return lu + (n_b / dram_bytes_per_us)
-        if op == "scale_factor":
+        if op == RewriteOp.INV_NORM: return lu + (n_b / dram_bytes_per_us)
+        if op == RewriteOp.SCALE_FACTOR:
             return 0.05 if (len(child_nodes) >= 2 and isinstance(child_nodes[1].tile_op, ContractOp)) else dram_2x
         if op in _FWHT_OPS or op in _EXTRA_LOCAL_DRAM_OPS or isinstance(nd.tile_op, (ContractOp, RowFoldOp, IndexMapOp, FrameCastOp)): return dram_2x
-        if op in ("absorb_diag_gauge", "absorb_diag_gauge_inv"):
+        if op in (RewriteOp.ABSORB_DIAG_GAUGE, RewriteOp.ABSORB_DIAG_GAUGE_INV):
             fdr = float(pd.get("fold_distortion_ratio", 1.0))
             if fdr > 1.001:
                 base_eps = float(pd.get("base_quant_mse", 0.005))
@@ -344,16 +549,16 @@ class FabricCodecCostModel:
                 if self.max_kl_budget is not None and fold_kl > float(self.max_kl_budget): return math.inf
                 return 0.05 + self.kl_penalty_weight * fold_kl
             return 0.05
-        if op in ("absorb_fwht64", "compose"): return 0.05
-        if op == "fold_monoid": return lu + (3.0 * n_b / dram_bytes_per_us) + kl_pen
-        if op == "fused_gather_res_norm":
-            comm_p = _wire_stage_us(ring_bytes, ring_hops, 0.0) if pd.get("collective") == "allgather" else 0.0
+        if op in (RewriteOp.ABSORB_FWHT64, RewriteOp.COMPOSE): return 0.05
+        if op == RewriteOp.FOLD_MONOID: return lu + (3.0 * n_b / dram_bytes_per_us) + kl_pen
+        if op == RewriteOp.FUSED_GATHER_RES_NORM:
+            comm_p = _wire_stage_us(ring_bytes, ring_hops, 0.0) if pd.get("collective") == CollectiveAlgebra.ALLGATHER else 0.0
             return comm_p + lu + (2.5 * n_b / dram_bytes_per_us) + kl_pen
-        if op == "seq_barrier": return 4.0 * alpha
-        if op == "par": return 0.1
-        if op == "adjoint": return 0.1 if (child_nodes and all(not c.children and c.op not in _NON_LEAF_OPS for c in child_nodes)) else 500.0 + alpha
-        if op == "softcap": return (lu + (2.0 * n_b * float(p) / dram_bytes_per_us)) if (any(c.op == "allgather" for c in child_nodes) and p > 1) else dram_2x
-        if op == "proj": return 0.0
+        if op == RewriteOp.SEQ_BARRIER: return 4.0 * alpha
+        if op == RewriteOp.PAR: return 0.1
+        if op == RewriteOp.ADJOINT: return 0.1 if (child_nodes and all(not c.children and c.op not in _NON_LEAF_OPS for c in child_nodes)) else 500.0 + alpha
+        if op == RewriteOp.SOFTCAP: return (lu + (2.0 * n_b * float(p) / dram_bytes_per_us)) if (any(c.op == RewriteOp.ALLGATHER for c in child_nodes) and p > 1) else dram_2x
+        if op == RewriteOp.PROJ: return 0.0
         return 0.0 if not nd.children else lu
 
 
@@ -442,68 +647,68 @@ class EGraph:
                         for c in c0:
                             if len(c.children) != 1: continue
                             if (sp := _UNARY_CANCEL_RULES.get((op, c.op))) is not None and en[sp[0]] and (pay == c.payload):
-                                pending.append((cid, ENode("id", (c.children[0],)), sp[1]))
+                                pending.append((cid, ENode(RewriteOp.ID, (c.children[0],)), sp[1]))
                             pending.extend((cid, ENode(c.op, (self.add(ENode(op, (c.children[0],), pay)),), c.payload), rn) for grp, rn in _UNARY_COMMUTE_RULES.get((op, c.op), ()) if en[grp])
-                    if op == "add" and len(ch) == 2:
-                        for ar_op, grp, rname in (("allreduce", "weak_bisim", "egraph:coalesce_ar"), ("allreduce_sum", "collective_monoid", "egraph:coalesce_ar_sum")):
-                            if en[grp]: pending.extend((cid, ENode(ar_op, (self.add(ENode("add", (na.children[0], nb.children[0]), pay if ar_op == "allreduce_sum" else ())),), na.payload), rname) for na in c0 if na.op == ar_op and len(na.children) == 1 for nb in c1 if nb.op == ar_op and len(nb.children) == 1 and na.payload == nb.payload)
-                    if en["weak_bisim"] and op == "seq_barrier" and len(ch) == 2 and _payload_to_dict(pay).get("disjoint_extents") is True:
-                        pending.append((cid, ENode("par", ch), "egraph:elim_spurious_barrier"))
+                    if op == RewriteOp.ADD and len(ch) == 2:
+                        for ar_op, grp, rname in ((RewriteOp.ALLREDUCE, "weak_bisim", "egraph:coalesce_ar"), (RewriteOp.ALLREDUCE_SUM, "collective_monoid", "egraph:coalesce_ar_sum")):
+                            if en[grp]: pending.extend((cid, ENode(ar_op, (self.add(ENode(RewriteOp.ADD, (na.children[0], nb.children[0]), pay if ar_op == RewriteOp.ALLREDUCE_SUM else ())),), na.payload), rname) for na in c0 if na.op == ar_op and len(na.children) == 1 for nb in c1 if nb.op == ar_op and len(nb.children) == 1 and na.payload == nb.payload)
+                    if en["weak_bisim"] and op == RewriteOp.SEQ_BARRIER and len(ch) == 2 and _payload_to_dict(pay).get("disjoint_extents") is True:
+                        pending.append((cid, ENode(RewriteOp.PAR, ch), "egraph:elim_spurious_barrier"))
                     if en["collective_monoid"] and len(ch) == 1:
-                        if op == "allreduce_sum":
-                            pending.append((cid, ENode("allgather", (self.add(ENode("reducescatter_sum", ch, pay)),), pay), "egraph:factor_ar_to_ag_rs"))
-                            pending.extend((cid, ENode("add", (self.add(ENode("allreduce_sum", (c.children[0],), pay)), self.add(ENode("allreduce_sum", (c.children[1],), pay))), c.payload), "egraph:distribute_ar_sum") for c in c0 if c.op == "add" and len(c.children) == 2)
-                        elif op == "allgather": pending.extend((cid, ENode("allreduce_sum", c.children, pay), "egraph:fuse_ag_rs_to_ar") for c in c0 if c.op == "reducescatter_sum" and len(c.children) == 1 and _same_collective_group(pay, c.payload) and pay == c.payload)
+                        if op == RewriteOp.ALLREDUCE_SUM:
+                            pending.append((cid, ENode(RewriteOp.ALLGATHER, (self.add(ENode(RewriteOp.REDUCESCATTER_SUM, ch, pay)),), pay), "egraph:factor_ar_to_ag_rs"))
+                            pending.extend((cid, ENode(RewriteOp.ADD, (self.add(ENode(RewriteOp.ALLREDUCE_SUM, (c.children[0],), pay)), self.add(ENode(RewriteOp.ALLREDUCE_SUM, (c.children[1],), pay))), c.payload), "egraph:distribute_ar_sum") for c in c0 if c.op == RewriteOp.ADD and len(c.children) == 2)
+                        elif op == RewriteOp.ALLGATHER: pending.extend((cid, ENode(RewriteOp.ALLREDUCE_SUM, c.children, pay), "egraph:fuse_ag_rs_to_ar") for c in c0 if c.op == RewriteOp.REDUCESCATTER_SUM and len(c.children) == 1 and _same_collective_group(pay, c.payload) and pay == c.payload)
                         # NOTE: reducescatter_sum(allgather(x)) == W * x != x for W > 1; do NOT cancel sum-RS after AG unless normalized by 1/W.
                     if en["ortho_hadamard"]:
-                        if op in ("fwht64", "ifwht64") and len(ch) == 1:
+                        if op in (RewriteOp.FWHT64, RewriteOp.IFWHT64) and len(ch) == 1:
                             ax = _payload_to_dict(pay).get("axis")
                             for c in c0:
-                                if c.op in ("fwht64", "ifwht64") and len(c.children) == 1 and (pay == c.payload or (ax is not None and ax == _payload_to_dict(c.payload).get("axis") and _payload_to_dict(pay).get("walsh_row") == _payload_to_dict(c.payload).get("walsh_row") and _payload_to_dict(pay).get("rad_sign_mask") == _payload_to_dict(c.payload).get("rad_sign_mask"))): pending.append((cid, ENode("id", (c.children[0],)), "egraph:fwht64_involution"))
-                                elif can_absorb_ortho_into_weight(c.tile_op) and len(c.children) == 2 and not any(wn.op == "absorb_fwht64" and _payload_to_dict(wn.payload).get("side") == "out" for wn in self._pure_cls(c.children[0])): pending.append((cid, ENode(c.op, (self.add(ENode("absorb_fwht64", (self.find(c.children[0]),), (("side", "out"),))), c.children[1]), c.payload, c.tile_op), f"egraph:absorb_fwht64_out:{c.op}"))
+                                if c.op in (RewriteOp.FWHT64, RewriteOp.IFWHT64) and len(c.children) == 1 and (pay == c.payload or (ax is not None and ax == _payload_to_dict(c.payload).get("axis") and _payload_to_dict(pay).get("walsh_row") == _payload_to_dict(c.payload).get("walsh_row") and _payload_to_dict(pay).get("rad_sign_mask") == _payload_to_dict(c.payload).get("rad_sign_mask"))): pending.append((cid, ENode(RewriteOp.ID, (c.children[0],)), "egraph:fwht64_involution"))
+                                elif can_absorb_ortho_into_weight(c.tile_op) and len(c.children) == 2 and not any(wn.op == RewriteOp.ABSORB_FWHT64 and _payload_to_dict(wn.payload).get("side") == "out" for wn in self._pure_cls(c.children[0])): pending.append((cid, ENode(c.op, (self.add(ENode(RewriteOp.ABSORB_FWHT64, (self.find(c.children[0]),), (("side", "out"),))), c.children[1]), c.payload, c.tile_op), f"egraph:absorb_fwht64_out:{c.op}"))
                         if is_ortho_invariant_op(nd.tile_op):
                             if len(ch) == 1: pending.extend((cid, ENode(op, (c.children[0],), pay, nd.tile_op), f"egraph:ortho_invariant:{op}") for c in c0 if c.op in _FWHT_OPS and len(c.children) == 1)
                             elif len(ch) == 2: pending.extend((cid, ENode(op, (ca.children[0], cb.children[0]), pay, nd.tile_op), f"egraph:ortho_invariant:{op}") for ca in c0 if ca.op in _FWHT_OPS and len(ca.children) == 1 for cb in c1 if cb.op == ca.op and len(cb.children) == 1 and ca.payload == cb.payload)
                         if can_absorb_ortho_into_weight(nd.tile_op) and len(ch) == 2:
-                            wa, xr = [n for n in c0 if n.op == "absorb_fwht64" and len(n.children) == 1], [n for n in c1 if n.op in ("fwht64", "ifwht64") and len(n.children) == 1]
+                            wa, xr = [n for n in c0 if n.op == RewriteOp.ABSORB_FWHT64 and len(n.children) == 1], [n for n in c1 if n.op in (RewriteOp.FWHT64, RewriteOp.IFWHT64) and len(n.children) == 1]
                             pending.extend((cid, ENode(op, (wn.children[0], xn.children[0]), pay, nd.tile_op), f"egraph:unabsorb_fwht64:{op}") for wn in wa for xn in xr if wn.payload == xn.payload)
-                            if not (wa and xr): pending.append((cid, ENode(op, (self.add(ENode("absorb_fwht64", (self.find(ch[0]),))), self.add(ENode("fwht64", (self.find(ch[1]),)))), pay, nd.tile_op), f"egraph:absorb_fwht64:{op}"))
-                        if op == "fold_monoid" and len(ch) == 1 and not _payload_to_dict(pay).get("skip_fwht", False) and (hm_f := _fold_monoid_is_fwht_homomorphic(nd))[0]:
+                            if not (wa and xr): pending.append((cid, ENode(op, (self.add(ENode(RewriteOp.ABSORB_FWHT64, (self.find(ch[0]),))), self.add(ENode(RewriteOp.FWHT64, (self.find(ch[1]),)))), pay, nd.tile_op), f"egraph:absorb_fwht64:{op}"))
+                        if op == RewriteOp.FOLD_MONOID and len(ch) == 1 and not _payload_to_dict(pay).get("skip_fwht", False) and (hm_f := _fold_monoid_is_fwht_homomorphic(nd))[0]:
                             lp = tuple(sorted({**_payload_to_dict(pay), "skip_fwht": True}.items()))
-                            pending.extend((cid, ENode(c.op, (self.add(ENode("fold_monoid", (c.children[0],), lp)),), c.payload, c.tile_op), f"egraph:homomorphic_skip_fwht:{hm_f[1]}") for c in c0 if c.op in ("ifwht64", "fwht64", "inv_fwht") and len(c.children) == 1)
-                        if op in _COLLECTIVE_OPS and len(ch) == 1 and not _payload_to_dict(pay).get("skip_fwht", False) and any(can_absorb_ortho_into_weight(c.tile_op) and len(c.children) == 2 and any(wn.op == "absorb_fwht64" and _payload_to_dict(wn.payload).get("side") == "out" for wn in self._pure_cls(c.children[0])) for c in c0):
+                            pending.extend((cid, ENode(c.op, (self.add(ENode(RewriteOp.FOLD_MONOID, (c.children[0],), lp)),), c.payload, c.tile_op), f"egraph:homomorphic_skip_fwht:{hm_f[1]}") for c in c0 if c.op in (RewriteOp.IFWHT64, RewriteOp.FWHT64, RewriteOp.INV_FWHT) and len(c.children) == 1)
+                        if op in _COLLECTIVE_OPS and len(ch) == 1 and not _payload_to_dict(pay).get("skip_fwht", False) and any(can_absorb_ortho_into_weight(c.tile_op) and len(c.children) == 2 and any(wn.op == RewriteOp.ABSORB_FWHT64 and _payload_to_dict(wn.payload).get("side") == "out" for wn in self._pure_cls(c.children[0])) for c in c0):
                             pending.append((cid, ENode(op, ch, tuple(sorted({**_payload_to_dict(pay), "skip_fwht": True}.items()))), f"egraph:skip_encode_fwht:{op}"))
-                        if op in ("ifwht64", "fwht64", "inv_fwht") and len(ch) == 1:
+                        if op in (RewriteOp.IFWHT64, RewriteOp.FWHT64, RewriteOp.INV_FWHT) and len(ch) == 1:
                             for fnd in c0:
-                                if fnd.op == "fold_monoid" and fnd.children and (hm := _fold_monoid_is_fwht_homomorphic(fnd))[0]:
-                                    unw = [next((cn.children[0] for cn in self._pure_cls(fc) if cn.op in ("fwht64", "ifwht64", "fwht") and len(cn.children) == 1 and (cn.payload == pay or not cn.payload)), None) for fc in fnd.children]
-                                    if all(u is not None for u in unw): pending.append((cid, ENode("fold_monoid", tuple(u for u in unw if u is not None), fnd.payload), f"egraph:homomorphic_fwht_cancel:{hm[1]}"))
+                                if fnd.op == RewriteOp.FOLD_MONOID and fnd.children and (hm := _fold_monoid_is_fwht_homomorphic(fnd))[0]:
+                                    unw = [next((cn.children[0] for cn in self._pure_cls(fc) if cn.op in (RewriteOp.FWHT64, RewriteOp.IFWHT64, RewriteOp.FWHT) and len(cn.children) == 1 and (cn.payload == pay or not cn.payload)), None) for fc in fnd.children]
+                                    if all(u is not None for u in unw): pending.append((cid, ENode(RewriteOp.FOLD_MONOID, tuple(u for u in unw if u is not None), fnd.payload), f"egraph:homomorphic_fwht_cancel:{hm[1]}"))
                     if en["adjoint"] and len(ch) == 1:
-                        if op == "adjoint":
-                            if inners := [c for c in c0 if c.op == "adjoint" and len(c.children) == 1]: pending.extend((cid, ENode("id", (c.children[0],)), "egraph:adjoint_involution") for c in inners)
+                        if op == RewriteOp.ADJOINT:
+                            if inners := [c for c in c0 if c.op == RewriteOp.ADJOINT and len(c.children) == 1]: pending.extend((cid, ENode(RewriteOp.ID, (c.children[0],)), "egraph:adjoint_involution") for c in inners)
                             else:
                                 for c in c0:
-                                    if c.op == "compose" and len(c.children) >= 2: pending.append((cid, ENode("compose", tuple(self.add(ENode("adjoint", (k,))) for k in reversed(c.children)), c.payload), "egraph:adjoint_contravariant"))
+                                    if c.op == RewriteOp.COMPOSE and len(c.children) >= 2: pending.append((cid, ENode(RewriteOp.COMPOSE, tuple(self.add(ENode(RewriteOp.ADJOINT, (k,))) for k in reversed(c.children)), c.payload), "egraph:adjoint_contravariant"))
                                     elif not c.children and (d := adjoint_op(c.op)) is not None: pending.append((cid, ENode(d, (), c.payload), f"egraph:adjoint_{c.op}_to_{d}"))
                                 for spine, base_eid in self._collect_adjoint_spines(ch[0]):
-                                    cur = self.add(ENode("adjoint", (base_eid,)))
+                                    cur = self.add(ENode(RewriteOp.ADJOINT, (base_eid,)))
                                     for oi, pi in spine[:-1]: cur = self.add(ENode(adjoint_op(oi) or oi, (cur,), pi))
                                     oo, opay = spine[-1]; od = adjoint_op(oo) or oo
                                     pending.append((cid, ENode(od, (cur,), opay), f"egraph:adjoint_{oo}_to_{od}" if len(spine) == 1 else "egraph:adjoint_contravariant_chain"))
-                        elif op in _REV_ADJOINT_1ARY_MAP and not (op == "allreduce_sum" and any(n.op == "adjoint" and len(n.children) == 1 and any(b.op == "broadcast" for b in self._pure_cls(n.children[0])) for n in self._pure_cls(cid))):
+                        elif op in _REV_ADJOINT_1ARY_MAP and not (op == RewriteOp.ALLREDUCE_SUM and any(n.op == RewriteOp.ADJOINT and len(n.children) == 1 and any(b.op == RewriteOp.BROADCAST for b in self._pure_cls(n.children[0])) for n in self._pure_cls(cid))):
                             orig = _REV_ADJOINT_1ARY_MAP[op]
-                            pending.extend((cid, ENode("adjoint", (self.add(ENode(orig, (c.children[0],), pay)),)), f"egraph:adjoint_pull_{op}_to_{orig}") for c in c0 if c.op == "adjoint" and len(c.children) == 1 and not any(len(x.children) == 1 and adjoint_op(x.op) is not None for x in self._pure_cls(c.children[0])))
+                            pending.extend((cid, ENode(RewriteOp.ADJOINT, (self.add(ENode(orig, (c.children[0],), pay)),)), f"egraph:adjoint_pull_{op}_to_{orig}") for c in c0 if c.op == RewriteOp.ADJOINT and len(c.children) == 1 and not any(len(x.children) == 1 and adjoint_op(x.op) is not None for x in self._pure_cls(c.children[0])))
                     if en["rope_so2"]:
-                        if isinstance(nd.tile_op, RowFoldOp) and nd.tile_op.is_euclidean_norm and len(ch) == 1: pending.extend((cid, ENode(op, (c.children[0],), pay, nd.tile_op), f"egraph:rope_invariant:{op}") for c in c0 if c.op in ("rope", "rope_inv") and len(c.children) == 1)
-                        elif op in ("dot", "dot_qk", "qk_dot") and len(ch) == 2:
+                        if isinstance(nd.tile_op, RowFoldOp) and nd.tile_op.is_euclidean_norm and len(ch) == 1: pending.extend((cid, ENode(op, (c.children[0],), pay, nd.tile_op), f"egraph:rope_invariant:{op}") for c in c0 if c.op in (RewriteOp.ROPE, RewriteOp.ROPE_INV) and len(c.children) == 1)
+                        elif op in (RewriteOp.DOT, RewriteOp.DOT_QK, RewriteOp.QK_DOT) and len(ch) == 2:
                             for cq in c0:
                                 # Only factor relative RoPE onto Q when both Q and K have uniform scalar angle/pos (len==1).
                                 # Per-row runtime (cos, sin) tables (len>1) define an N_q x N_k pairwise angle matrix that cannot be factored onto Q alone.
-                                if cq.op != "rope" or len(cq.children) != 1:
+                                if cq.op != RewriteOp.ROPE or len(cq.children) != 1:
                                     continue
                                 pq = _payload_to_dict(cq.payload)
                                 for ck in c1:
-                                    if ck.op != "rope" or len(ck.children) != 1:
+                                    if ck.op != RewriteOp.ROPE or len(ck.children) != 1:
                                         continue
                                     pk = _payload_to_dict(ck.payload)
                                     bq, bk = pq.get("rope_base"), pk.get("rope_base")
@@ -538,64 +743,64 @@ class EGraph:
                                         rp_d["same_pos"] = bool(tq_id and tq_id == tk_id and tq_id != "default")
                                     if bq is not None:
                                         rp_d["rope_base"] = float(bq)
-                                    pending.append((cid, ENode("dot_rel_rope", (cq.children[0], ck.children[0]), tuple(sorted(rp_d.items()))), "egraph:rope_rel_dot"))
-                        elif op == "adjoint" and len(ch) == 1: pending.extend((cid, ENode("rope_inv" if c.op == "rope" else "rope", (self.add(ENode("adjoint", (c.children[0],))),), c.payload), f"egraph:adjoint_{c.op}_to_{'rope_inv' if c.op == 'rope' else 'rope'}") for c in c0 if c.op in ("rope", "rope_inv") and len(c.children) == 1)
+                                    pending.append((cid, ENode(RewriteOp.DOT_REL_ROPE, (cq.children[0], ck.children[0]), tuple(sorted(rp_d.items()))), "egraph:rope_rel_dot"))
+                        elif op == RewriteOp.ADJOINT and len(ch) == 1: pending.extend((cid, ENode(RewriteOp.ROPE_INV if c.op == RewriteOp.ROPE else RewriteOp.ROPE, (self.add(ENode(RewriteOp.ADJOINT, (c.children[0],))),), c.payload), f"egraph:adjoint_{c.op}_to_{'rope_inv' if c.op == RewriteOp.ROPE else 'rope'}") for c in c0 if c.op in (RewriteOp.ROPE, RewriteOp.ROPE_INV) and len(c.children) == 1)
                     if en["diag_gauge"]:
                         if can_absorb_ortho_into_weight(nd.tile_op) and len(ch) == 2:
                             wc, xc = self.find(ch[0]), self.find(ch[1])
-                            if not any(w.op in ("absorb_diag_gauge", "absorb_diag_gauge_inv") for w in c0): pending.extend((cid, ENode(op, (self.add(ENode("absorb_diag_gauge" if x.op == "diag_gauge_inv" else "absorb_diag_gauge_inv", (wc,), x.payload)), x.children[0]), pay, nd.tile_op), f"egraph:{'absorb_diag_gauge' if x.op == 'diag_gauge_inv' else 'absorb_diag_gauge_inv'}:{op}") for x in c1 if x.op in ("diag_gauge", "diag_gauge_inv") and len(x.children) == 1)
-                            if not any(x.op in ("diag_gauge", "diag_gauge_inv") for x in c1): pending.extend((cid, ENode(op, (w.children[0], self.add(ENode("diag_gauge_inv" if w.op == "absorb_diag_gauge" else "diag_gauge", (xc,), w.payload))), pay, nd.tile_op), f"egraph:un{w.op}:{op}") for w in c0 if w.op in ("absorb_diag_gauge", "absorb_diag_gauge_inv") and len(w.children) == 1)
-                        if op in ("dot", "dot_qk", "qk_dot", "softmax_qk") and len(ch) == 2: pending.extend((cid, ENode(op, (ca.children[0], cb.children[0]), pay), f"egraph:diag_gauge_qk_cancel:{op}") for ca in c0 if ca.op in ("diag_gauge", "diag_gauge_inv") and len(ca.children) == 1 for cb in c1 if cb.op == ("diag_gauge_inv" if ca.op == "diag_gauge" else "diag_gauge") and len(cb.children) == 1 and (ca.payload == cb.payload))
-                        if op in ("diag_gauge_inv", "diag_gauge") and len(ch) == 1:
-                            idg = "diag_gauge" if op == "diag_gauge_inv" else "diag_gauge_inv"
+                            if not any(w.op in (RewriteOp.ABSORB_DIAG_GAUGE, RewriteOp.ABSORB_DIAG_GAUGE_INV) for w in c0): pending.extend((cid, ENode(op, (self.add(ENode(RewriteOp.ABSORB_DIAG_GAUGE if x.op == RewriteOp.DIAG_GAUGE_INV else RewriteOp.ABSORB_DIAG_GAUGE_INV, (wc,), x.payload)), x.children[0]), pay, nd.tile_op), f"egraph:{'absorb_diag_gauge' if x.op == RewriteOp.DIAG_GAUGE_INV else 'absorb_diag_gauge_inv'}:{op}") for x in c1 if x.op in (RewriteOp.DIAG_GAUGE, RewriteOp.DIAG_GAUGE_INV) and len(x.children) == 1)
+                            if not any(x.op in (RewriteOp.DIAG_GAUGE, RewriteOp.DIAG_GAUGE_INV) for x in c1): pending.extend((cid, ENode(op, (w.children[0], self.add(ENode(RewriteOp.DIAG_GAUGE_INV if w.op == RewriteOp.ABSORB_DIAG_GAUGE else RewriteOp.DIAG_GAUGE, (xc,), w.payload))), pay, nd.tile_op), f"egraph:un{w.op}:{op}") for w in c0 if w.op in (RewriteOp.ABSORB_DIAG_GAUGE, RewriteOp.ABSORB_DIAG_GAUGE_INV) and len(w.children) == 1)
+                        if op in (RewriteOp.DOT, RewriteOp.DOT_QK, RewriteOp.QK_DOT, RewriteOp.SOFTMAX_QK) and len(ch) == 2: pending.extend((cid, ENode(op, (ca.children[0], cb.children[0]), pay), f"egraph:diag_gauge_qk_cancel:{op}") for ca in c0 if ca.op in (RewriteOp.DIAG_GAUGE, RewriteOp.DIAG_GAUGE_INV) and len(ca.children) == 1 for cb in c1 if cb.op == (RewriteOp.DIAG_GAUGE_INV if ca.op == RewriteOp.DIAG_GAUGE else RewriteOp.DIAG_GAUGE) and len(cb.children) == 1 and (ca.payload == cb.payload))
+                        if op in (RewriteOp.DIAG_GAUGE_INV, RewriteOp.DIAG_GAUGE) and len(ch) == 1:
+                            idg = RewriteOp.DIAG_GAUGE if op == RewriteOp.DIAG_GAUGE_INV else RewriteOp.DIAG_GAUGE_INV
                             for fnd in c0:
-                                if fnd.op == "fold_monoid" and fnd.children and (hm := _fold_monoid_is_diag_gauge_homomorphic(fnd, pay))[0]:
+                                if fnd.op == RewriteOp.FOLD_MONOID and fnd.children and (hm := _fold_monoid_is_diag_gauge_homomorphic(fnd, pay))[0]:
                                     unw = [next((cn.children[0] for cn in self._pure_cls(fc) if cn.op == idg and len(cn.children) == 1 and (cn.payload == pay) and not (hm[1] in ("c0_max", "max", "c0_min", "min") and _payload_to_dict(cn.payload).get("positive") is False)), None) for fc in fnd.children]
-                                    if all(u is not None for u in unw): pending.append((cid, ENode("fold_monoid", tuple(u for u in unw if u is not None), fnd.payload), f"egraph:homomorphic_diag_gauge_cancel:{hm[1]}"))
-                        if op == "adjoint" and len(ch) == 1: pending.extend((cid, ENode(c.op, (self.add(ENode("adjoint", (c.children[0],))),), c.payload), f"egraph:adjoint_{c.op}_to_{c.op}") for c in c0 if c.op in ("diag_gauge", "diag_gauge_inv") and len(c.children) == 1)
+                                    if all(u is not None for u in unw): pending.append((cid, ENode(RewriteOp.FOLD_MONOID, tuple(u for u in unw if u is not None), fnd.payload), f"egraph:homomorphic_diag_gauge_cancel:{hm[1]}"))
+                        if op == RewriteOp.ADJOINT and len(ch) == 1: pending.extend((cid, ENode(c.op, (self.add(ENode(RewriteOp.ADJOINT, (c.children[0],))),), c.payload), f"egraph:adjoint_{c.op}_to_{c.op}") for c in c0 if c.op in (RewriteOp.DIAG_GAUGE, RewriteOp.DIAG_GAUGE_INV) and len(c.children) == 1)
                     if en["quant_gather_layout"]:
-                        if op in ("rms_norm", "rmsnorm") and len(ch) == 1:
+                        if op in (RewriteOp.RMS_NORM, RewriteOp.RMSNORM) and len(ch) == 1:
                             for add_nd in c0:
-                                if add_nd.op == "add" and len(add_nd.children) == 2:
-                                    for gp, rp in ((0, 1), (1, 0)): pending.extend((cid, ENode("fused_gather_res_norm", (gnd.children[0], add_nd.children[rp]), tuple(sorted({**_payload_to_dict(pay), **_payload_to_dict(gnd.payload), **({"collective": "allgather"} if gnd.op == "allgather" else {})}.items()))), "egraph:fuse_gather_res_norm") for gnd in self._pure_cls(add_nd.children[gp]) if gnd.op in ("gather", "allgather") and len(gnd.children) == 1)
-                        elif op == "fused_gather_res_norm" and len(ch) == 2:
+                                if add_nd.op == RewriteOp.ADD and len(add_nd.children) == 2:
+                                    for gp, rp in ((0, 1), (1, 0)): pending.extend((cid, ENode(RewriteOp.FUSED_GATHER_RES_NORM, (gnd.children[0], add_nd.children[rp]), tuple(sorted({**_payload_to_dict(pay), **_payload_to_dict(gnd.payload), **({"collective": "allgather"} if gnd.op == RewriteOp.ALLGATHER else {})}.items()))), "egraph:fuse_gather_res_norm") for gnd in self._pure_cls(add_nd.children[gp]) if gnd.op in (RewriteOp.GATHER, RewriteOp.ALLGATHER) and len(gnd.children) == 1)
+                        elif op == RewriteOp.FUSED_GATHER_RES_NORM and len(ch) == 2:
                             fp = _payload_to_dict(pay); gpay = tuple((k, v) for k, v in fp.items() if k != "collective")
-                            pending.append((cid, ENode("rms_norm", (self.add(ENode("add", (self.add(ENode("allgather" if fp.get("collective") == "allgather" else "gather", (ch[0],), gpay)), ch[1]))),), gpay), "egraph:unfuse_gather_res_norm"))
-                        elif op in ("linear", "matmul", "gemm") and len(ch) == 2: pending.extend((cid, ENode("linear_layout", (ch[0], tnd.children[0]), tuple(sorted({**_payload_to_dict(pay), **_payload_to_dict(tnd.payload), "layout_transposed": True}.items()))), "egraph:absorb_transpose_layout") for tnd in c1 if tnd.op in ("transpose", "t") and len(tnd.children) == 1)
-                        elif op == "linear_layout" and len(ch) == 2: pending.append((cid, ENode("linear", (ch[0], self.add(ENode("transpose", (ch[1],)))), tuple((k, v) for k, v in _payload_to_dict(pay).items() if k != "layout_transposed")), "egraph:unabsorb_transpose_layout"))
+                            pending.append((cid, ENode(RewriteOp.RMS_NORM, (self.add(ENode(RewriteOp.ADD, (self.add(ENode(RewriteOp.ALLGATHER if fp.get("collective") == CollectiveAlgebra.ALLGATHER else RewriteOp.GATHER, (ch[0],), gpay)), ch[1]))),), gpay), "egraph:unfuse_gather_res_norm"))
+                        elif op in (RewriteOp.LINEAR, RewriteOp.MATMUL, RewriteOp.GEMM) and len(ch) == 2: pending.extend((cid, ENode(RewriteOp.LINEAR_LAYOUT, (ch[0], tnd.children[0]), tuple(sorted({**_payload_to_dict(pay), **_payload_to_dict(tnd.payload), "layout_transposed": True}.items()))), "egraph:absorb_transpose_layout") for tnd in c1 if tnd.op in (RewriteOp.TRANSPOSE, RewriteOp.T) and len(tnd.children) == 1)
+                        elif op == RewriteOp.LINEAR_LAYOUT and len(ch) == 2: pending.append((cid, ENode(RewriteOp.LINEAR, (ch[0], self.add(ENode(RewriteOp.TRANSPOSE, (ch[1],)))), tuple((k, v) for k, v in _payload_to_dict(pay).items() if k != "layout_transposed")), "egraph:unabsorb_transpose_layout"))
                     if en["cut_vs_replicate"]:
-                        if op in ("allreduce", "allreduce_sum") and len(ch) == 1:
+                        if op in (RewriteOp.ALLREDUCE, RewriteOp.ALLREDUCE_SUM) and len(ch) == 1:
                             for c in c0:
-                                if c.op == "sharded_subgraph" and _payload_to_dict(c.payload).get("replicated_input", True) is not False:
-                                    pending.append((cid, ENode("replicated_subgraph", c.children, c.payload), "egraph:cut_to_replicated_subgraph"))
-                        elif op == "replicated_subgraph" and not any(n.op in ("allreduce", "allreduce_sum") for n in self._pure_cls(cid)):
+                                if c.op == RewriteOp.SHARDED_SUBGRAPH and _payload_to_dict(c.payload).get("replicated_input", True) is not False:
+                                    pending.append((cid, ENode(RewriteOp.REPLICATED_SUBGRAPH, c.children, c.payload), "egraph:cut_to_replicated_subgraph"))
+                        elif op == RewriteOp.REPLICATED_SUBGRAPH and not any(n.op in (RewriteOp.ALLREDUCE, RewriteOp.ALLREDUCE_SUM) for n in self._pure_cls(cid)):
                             ar_pay = tuple(sorted((k, v) for k, v in _payload_to_dict(pay).items() if k in ("axis", "group", "group_name", "logical_bytes", "wire_codec", "bpe", "codec_expr")))
-                            pending.append((cid, ENode("allreduce_sum", (self.add(ENode("sharded_subgraph", ch, pay)),), ar_pay), "egraph:replicate_to_cut_subgraph"))
+                            pending.append((cid, ENode(RewriteOp.ALLREDUCE_SUM, (self.add(ENode(RewriteOp.SHARDED_SUBGRAPH, ch, pay)),), ar_pay), "egraph:replicate_to_cut_subgraph"))
                     if en["factor_commute"]:
-                        if isinstance(nd.tile_op, ContractOp) and len(ch) == 2 and not any(n.op == "scale_factor" for n in self._pure_cls(cid)):
+                        if isinstance(nd.tile_op, ContractOp) and len(ch) == 2 and not any(n.op == RewriteOp.SCALE_FACTOR for n in self._pure_cls(cid)):
                             for xn in c1:
                                 xpd = _payload_to_dict(xn.payload)
-                                if xn.op == "scale_factor" and len(xn.children) == 2 and xpd.get("k_invariant", True) is not False:
-                                    pending.append((cid, ENode("scale_factor", (xn.children[0], self.add(ENode(op, (ch[0], xn.children[1]), pay, nd.tile_op))), xn.payload), f"egraph:commute_uniform_factor:{op}"))
+                                if xn.op == RewriteOp.SCALE_FACTOR and len(xn.children) == 2 and xpd.get("k_invariant", True) is not False:
+                                    pending.append((cid, ENode(RewriteOp.SCALE_FACTOR, (xn.children[0], self.add(ENode(op, (ch[0], xn.children[1]), pay, nd.tile_op))), xn.payload), f"egraph:commute_uniform_factor:{op}"))
                                 elif isinstance(xn.tile_op, RowFoldOp) and xn.tile_op.is_norm and len(xn.children) == 1 and xpd.get("has_nonuniform_gamma", False) is not True:
-                                    s_eid = self.add(ENode("inv_norm", (xn.children[0],), xn.payload))
-                                    pending.append((cid, ENode("scale_factor", (s_eid, self.add(ENode(op, (ch[0], xn.children[0]), pay, nd.tile_op))), (("k_invariant", True),)), f"egraph:commute_lifted_norm:{op}"))
-                        elif op == "scale_factor" and len(ch) == 2 and _payload_to_dict(pay).get("k_invariant", True) is not False:
+                                    s_eid = self.add(ENode(RewriteOp.INV_NORM, (xn.children[0],), xn.payload))
+                                    pending.append((cid, ENode(RewriteOp.SCALE_FACTOR, (s_eid, self.add(ENode(op, (ch[0], xn.children[0]), pay, nd.tile_op))), (("k_invariant", True),)), f"egraph:commute_lifted_norm:{op}"))
+                        elif op == RewriteOp.SCALE_FACTOR and len(ch) == 2 and _payload_to_dict(pay).get("k_invariant", True) is not False:
                             for cn in c1:
                                 if isinstance(cn.tile_op, ContractOp) and len(cn.children) == 2 and not any(n.op == cn.op for n in self._pure_cls(cid)):
-                                    pending.append((cid, ENode(cn.op, (cn.children[0], self.add(ENode("scale_factor", (ch[0], cn.children[1]), pay))), cn.payload, cn.tile_op), f"egraph:uncommute_uniform_factor:{cn.op}"))
+                                    pending.append((cid, ENode(cn.op, (cn.children[0], self.add(ENode(RewriteOp.SCALE_FACTOR, (ch[0], cn.children[1]), pay))), cn.payload, cn.tile_op), f"egraph:uncommute_uniform_factor:{cn.op}"))
             before = len(self._hashcons) + len(self._witnesses)
             for cid, rhs, rule in pending:
                 if len(self._hashcons) >= max_nodes: break
-                self.union(cid, rhs.children[0] if (rhs.op == "id" and len(rhs.children) == 1) else self.add(rhs), rule=rule)
+                self.union(cid, rhs.children[0] if (rhs.op == RewriteOp.ID and len(rhs.children) == 1) else self.add(rhs), rule=rule)
             self.rebuild()
             if len(self._hashcons) + len(self._witnesses) == before: break
         return iters
 
     def extract(self, root_eid: int, cost_fn: Callable[[ENode], float] | None = None) -> tuple[float, ENode]:
         def _def_cost(nd: ENode) -> float:
-            if nd.op == "adjoint" and len(nd.children) == 1 and (cc := self._cls(nd.children[0])) and all(not n.children and n.op not in _NON_LEAF_OPS for n in cc): return 0.1
-            if nd.op == "ep_dispatch" and any(n.op in ("quant_nvfp4", "quant") for c in nd.children for n in self._cls(c)): return 22.5
+            if nd.op == RewriteOp.ADJOINT and len(nd.children) == 1 and (cc := self._cls(nd.children[0])) and all(not n.children and n.op not in _NON_LEAF_OPS for n in cc): return 0.1
+            if nd.op == RewriteOp.EP_DISPATCH and any(n.op in (RewriteOp.QUANT_NVFP4, RewriteOp.QUANT) for c in nd.children for n in self._cls(c)): return 22.5
             return _DEFAULT_OP_COSTS.get(nd.op, 1.0)
         cfn = cost_fn or _def_cost
         res_best: dict[int, tuple[float, ENode]] = {}
@@ -685,14 +890,23 @@ def _node_logical_bytes(nd: Any, values: Mapping[str, Any]) -> int:
 
 
 def _is_softcap_pointwise(op: Any, nd: Any, ad: Mapping[str, Any]) -> bool:
-    if str(ad.get("op_kind", "")).strip().lower() == "softcap":
-        return True
-    u: Sequence[Any] = getattr(nd, "u", ()) or ()
-    if int(getattr(nd, "kind", -1)) == 4 and len(u) > 0 and int(u[0]) == 11:
-        return True
-    if isinstance(op, PointwiseOp) and tile_op_label(op) == "softcap":
-        return True
-    return False
+    if not isinstance(op, PointwiseOp):
+        return False
+    classified = _classify_simple_epilogue(op.expr)
+    return classified is not None and classified[1] > 0
+
+
+def _rewrite_kind(nd: Any) -> RewriteOp:
+    op = getattr(nd, "op", None)
+    if isinstance(tag := nd.attrs.get("rewrite_op"), RewriteOp):
+        return tag
+    if isinstance(op, TransferOp) and op.collective_kind is CollectiveAlgebra.EP_DISPATCH:
+        return RewriteOp.EP_DISPATCH
+    if isinstance(op, FrameCastOp) and op.src_codomain != op.dst_codomain:
+        return RewriteOp.QUANT_NVFP4 if op.dst_codomain is ExecCodomain.FP4 else RewriteOp.QUANT
+    if isinstance(op, ContractOp) and nd.attrs.get("is_qk_dot"):
+        return RewriteOp.DOT_QK
+    return RewriteOp.OPAQUE
 
 
 def mesh_ir_to_egraph(
@@ -712,7 +926,7 @@ def mesh_ir_to_egraph(
 
     def _get_val(nm: str) -> int:
         if nm not in val_eid:
-            val_eid[nm] = eg.add(ENode("input", (), (("name", nm),)))
+            val_eid[nm] = eg.add(ENode(RewriteOp.INPUT, (), (("name", nm),)))
         return val_eid[nm]
 
     for idx, nd in enumerate(nodes):
@@ -722,7 +936,7 @@ def mesh_ir_to_egraph(
         op = getattr(nd, "op", None)
         ch = tuple(_get_val(nm) for nm in inps)
         nb = _node_logical_bytes(nd, values)
-        op_kind_s = str(ad.get("op_kind") or ad.get("op") or "").strip().lower()
+        op_kind_s = _rewrite_kind(nd)
         eid: int
         nd_eff = getattr(nd, "effects", None)
         _has_distinct_effects = False
@@ -737,15 +951,15 @@ def mesh_ir_to_egraph(
                 or any(str(w) not in _out_set for w in (getattr(nd_eff, "writes", ()) or ()))
             )
 
-        def _add_enode(en_op_s: str, ch_t: tuple[int, ...], pay_t: tuple[tuple[str, Any], ...], top_o: Any = None) -> int:
+        def _add_enode(en_op_s: RewriteOp, ch_t: tuple[int, ...], pay_t: tuple[tuple[str, Any], ...], top_o: Any = None) -> int:
             if _has_distinct_effects:
                 pay_t = tuple(sorted({**_payload_to_dict(pay_t), "effect_id": int(idx)}.items()))
             return eg.add(ENode(en_op_s, ch_t, pay_t, top_o))
 
         if isinstance(op, FrameCastOp) and len(ch) >= 1:
             sb, db = _norm_basis_tag(op.src_basis), _norm_basis_tag(op.dst_basis)
-            if op.is_rope or db == "rope" or sb == "rope":
-                en_op = "rope_inv" if (bool(getattr(op, "rope_inverse", False)) or (sb == "rope" and db != "rope")) else "rope"
+            if op.is_rope:
+                en_op = RewriteOp.ROPE_INV if op.rope_inverse else RewriteOp.ROPE
                 rp_items: list[tuple[str, Any]] = [("theta_id", str(ad.get("theta_id", "default")))]
                 if ad.get("rope_angle_rad") is not None:
                     rp_items.append(("rope_angle_rad", float(ad["rope_angle_rad"])))
@@ -766,31 +980,30 @@ def mesh_ir_to_egraph(
                 and op.src_codomain == op.dst_codomain
                 and op.src_gauge == op.dst_gauge
             ):
-                en_op = "fwht64" if db == "fwht64" else "ifwht64"
+                en_op = RewriteOp.FWHT64 if db == "fwht64" else RewriteOp.IFWHT64
                 pay = (
                     ("axis", int(ad.get("axis", -1))),
                     ("walsh_row", int(ad.get("walsh_row", 0))),
                     ("rad_sign_mask", int(ad.get("rad_sign_mask", 0))),
                 )
             elif op.src_gauge != op.dst_gauge and sb == db and op.src_codomain == op.dst_codomain:
-                en_op = "diag_gauge_inv" if "inv" in str(op.dst_gauge).lower() else "diag_gauge"
+                en_op = RewriteOp.DIAG_GAUGE_INV if "inv" in str(op.dst_gauge).lower() else RewriteOp.DIAG_GAUGE
                 pay = (("positive", bool(ad.get("positive", True))), ("scale_id", str(ad.get("scale_id", op.dst_gauge or "default"))))
             elif (
                 (sb == db and op.src_gauge == op.dst_gauge and op.src_codomain != op.dst_codomain)
-                or op_kind_s in ("quant", "quant_nvfp4")
-                or int(getattr(nd, "kind", -1)) == 92
+                or op_kind_s in (RewriteOp.QUANT, RewriteOp.QUANT_NVFP4)
             ):
-                en_op = "quant_nvfp4" if (op_kind_s == "quant_nvfp4" or op.dst_codomain is ExecCodomain.FP4) else "quant"
-                qp_d: dict[str, Any] = {"bpe": float(ad.get("bpe", 4.5 if en_op == "quant_nvfp4" else 8.0))}
+                en_op = RewriteOp.QUANT_NVFP4 if (op_kind_s == RewriteOp.QUANT_NVFP4 or op.dst_codomain is ExecCodomain.FP4) else RewriteOp.QUANT
+                qp_d: dict[str, Any] = {"bpe": float(ad.get("bpe", 4.5 if en_op == RewriteOp.QUANT_NVFP4 else 8.0))}
                 if nb > 0:
                     qp_d["logical_bytes"] = nb
                 if isinstance(ce := ad.get("codec_expr") or ad.get("codec"), CodecExpr):
                     qp_d["codec_expr"] = ce
                 pay = tuple(sorted(qp_d.items()))
             else:
-                en_op = "frame_cast"
+                en_op = RewriteOp.FRAME_CAST
                 pay = (("src_basis", sb), ("dst_basis", db), ("src_codomain", op.src_codomain), ("dst_codomain", op.dst_codomain), ("src_gauge", op.src_gauge), ("dst_gauge", op.dst_gauge))
-            eid = _add_enode(en_op, ch if en_op in ("rope", "rope_inv") else (ch[0],), pay, op)
+            eid = _add_enode(en_op, ch if en_op in (RewriteOp.ROPE, RewriteOp.ROPE_INV) else (ch[0],), pay, op)
         elif isinstance(op, RowFoldOp) and op.is_norm and len(ch) >= 1:
             # Non-uniform per-channel gamma blocks uniform scalar commutation unless scalar_norm_weight=True.
             has_gamma_inp = len(inps) >= 2 and not bool(ad.get("scalar_norm_weight", False))
@@ -798,57 +1011,42 @@ def mesh_ir_to_egraph(
             pay_n: list[tuple[str, Any]] = [("has_nonuniform_gamma", has_nonunif)]
             if nb > 0:
                 pay_n.append(("logical_bytes", nb))
-            eid = _add_enode("lifted_norm", (ch[0],), tuple(sorted(pay_n)), op)
+            eid = _add_enode(RewriteOp.LIFTED_NORM, (ch[0],), tuple(sorted(pay_n)), op)
         elif isinstance(op, ContractOp) and len(ch) >= 2:
-            if op_kind_s in ("dot", "dot_qk", "qk_dot") or bool(ad.get("is_qk_dot", False)):
+            if op_kind_s in (RewriteOp.DOT, RewriteOp.DOT_QK, RewriteOp.QK_DOT):
                 pay_qk: tuple[tuple[str, Any], ...] = tuple(sorted((("node_idx", idx), *( (("logical_bytes", nb),) if nb > 0 else () ))))
-                eid = eg.add(ENode("dot_qk", (ch[0], ch[1], *ch[2:]), pay_qk, op))
+                eid = eg.add(ENode(RewriteOp.DOT_QK, (ch[0], ch[1], *ch[2:]), pay_qk, op))
             else:
                 # EGraph contract convention puts (w_gate/weight, activation, *extra_inputs) so
                 # 2-input factor_commute matches ch[1]=lifted_norm(x) while dual gate/up preserves w_up.
                 pay_c: tuple[tuple[str, Any], ...] = tuple(sorted((("node_idx", idx), *( (("logical_bytes", nb),) if nb > 0 else () ))))
-                eid = eg.add(ENode("contract", (ch[1], ch[0], *ch[2:]), pay_c, op))
+                eid = eg.add(ENode(RewriteOp.CONTRACT, (ch[1], ch[0], *ch[2:]), pay_c, op))
+        elif isinstance(op, TransferOp) and op.collective_kind in (
+            CollectiveAlgebra.NONE, CollectiveAlgebra.LOCAL_SLICE, CollectiveAlgebra.CUT_EXCHANGE,
+            CollectiveAlgebra.ALL_TO_ALL_DISPATCH, CollectiveAlgebra.ALL_TO_ALL_COMBINE,
+            CollectiveAlgebra.BASIS_TRANSFORM, CollectiveAlgebra.CODEC_TRANSCODE, CollectiveAlgebra.ROOTED_REDUCE,
+        ):
+            eid = _add_enode(RewriteOp.OPAQUE, ch, (("node_idx", idx),), op)
         elif isinstance(op, TransferOp) and len(ch) >= 1:
-            raw_ck = str(op.collective_kind or ad.get("collective_kind") or "").strip().lower()
-            ck = _COLL_KIND_ALIASES.get(raw_ck, "p2p")
-            op_cir = op.combine if op.combine is not None else ad.get("combine_ir", ad.get("monoid_combine_ir"))
-            if "monoid_kind" in ad or "monoid" in ad:
-                mk = str(ad.get("monoid_kind", ad.get("monoid", "c0_add"))).strip().lower()
-            elif op_cir is not None:
-                from .algebra import SUM_COMBINE_IR, classify_monoid_algebra
-                mk = "c0_add" if op_cir == SUM_COMBINE_IR else f"custom_{classify_monoid_algebra(op_cir).alg_class}"
-            elif ck in ("online_softmax", "online_softmax_cp"):
-                mk = "online_softmax"
-            elif ck == "online_lse":
-                mk = "online_lse"
-            elif ck == "welford":
-                mk = "welford"
-            elif ck == "gumbel_max":
-                mk = "gumbel_max"
-            elif ck in ("affine_scan", "affine_scan_fwd", "affine_scan_rev", "prefix_scan", "suffix_scan"):
-                mk = "affine_scan"
-            elif ck == "matrix_scan":
-                mk = "matrix_scan"
-            elif ck in ("all_reduce", "reduce_scatter"):
-                mk = "c0_add"
+            raw_ck = op.collective_kind
+            ck = _COLL_KIND_ALIASES[raw_ck]
+            mk = op.reduction(ad.get("monoid_kind", ad.get("monoid")))
+            if raw_ck == CollectiveAlgebra.EP_DISPATCH or op_kind_s == RewriteOp.EP_DISPATCH:
+                en_op = RewriteOp.EP_DISPATCH
+            elif ck == CollectiveAlgebra.ALL_REDUCE and mk is MonoidKind.SUM:
+                en_op = RewriteOp.ALLREDUCE_SUM
+            elif ck == CollectiveAlgebra.REDUCE_SCATTER and mk is MonoidKind.SUM:
+                en_op = RewriteOp.REDUCESCATTER_SUM
+            elif ck in (CollectiveAlgebra.AFFINE_SCAN_FWD, CollectiveAlgebra.AFFINE_SCAN_REV, CollectiveAlgebra.ONLINE_SOFTMAX_CP, CollectiveAlgebra.MATRIX_SCAN, CollectiveAlgebra.ONLINE_LSE, CollectiveAlgebra.WELFORD, CollectiveAlgebra.GUMBEL_MAX):
+                en_op = RewriteOp(ck)
+            elif ck in (CollectiveAlgebra.ONLINE_SOFTMAX, CollectiveAlgebra.C1_ONLINE_SOFTMAX, CollectiveAlgebra.HIER_SOFTMAX_REDUCE):
+                en_op = RewriteOp.ONLINE_SOFTMAX_CP
+            elif ck in (CollectiveAlgebra.AFFINE_SCAN, CollectiveAlgebra.C2_AFFINE_SCAN, CollectiveAlgebra.PREFIX_SCAN, CollectiveAlgebra.C2_SCAN, CollectiveAlgebra.C2_PREFIX_SCAN):
+                en_op = RewriteOp.AFFINE_SCAN_REV if ScanDirection(ad.get("scan_direction", ScanDirection.FORWARD)) is ScanDirection.REVERSE else RewriteOp.AFFINE_SCAN_FWD
+            elif ck == CollectiveAlgebra.SUFFIX_SCAN:
+                en_op = RewriteOp.AFFINE_SCAN_REV
             else:
-                mk = "overwrite"
-            if raw_ck == "ep_dispatch" or op_kind_s == "ep_dispatch":
-                en_op = "ep_dispatch"
-            elif ck == "all_reduce" and mk in ("c0_add", "c0_sum", "sum", "add"):
-                en_op = "allreduce_sum"
-            elif ck == "reduce_scatter" and mk in ("c0_add", "c0_sum", "sum", "add"):
-                en_op = "reducescatter_sum"
-            elif ck in ("affine_scan_fwd", "affine_scan_rev", "online_softmax_cp", "matrix_scan", "online_lse", "welford", "gumbel_max"):
-                en_op = ck
-            elif ck in ("online_softmax", "c1_online_softmax", "hier_softmax_reduce"):
-                en_op = "online_softmax_cp"
-            elif ck in ("affine_scan", "c2_affine_scan", "prefix_scan", "c2_scan", "c2_prefix_scan"):
-                en_op = "affine_scan_rev" if str(ad.get("scan_direction", "forward")).strip().lower() == "reverse" else "affine_scan_fwd"
-            elif ck == "suffix_scan":
-                en_op = "affine_scan_rev"
-            else:
-                en_op = ck.replace("_", "")
+                en_op = RewriteOp.ALLTOALL if ck is CollectiveAlgebra.ALL_TO_ALL else RewriteOp(ck.canonical)
             ceff_grp = getattr(getattr(getattr(nd, "effects", None), "collective", None), "group_name", None)
             pay_d: dict[str, Any] = {"monoid_kind": mk, "group": str(ad.get("group", ad.get("group_name", ceff_grp or "tp")))}
             if nb > 0:
@@ -860,9 +1058,9 @@ def mesh_ir_to_egraph(
             if isinstance(wire := ad.get("wire_codec_expr") or ad.get("wire_codec"), CodecExpr):
                 pay_d["wire_codec"] = wire
             eid = _add_enode(en_op, ch, tuple(sorted(pay_d.items())), op)
-        elif op_kind_s in ("quant", "quant_nvfp4") or int(getattr(nd, "kind", -1)) == 92:
-            q_op = "quant_nvfp4" if op_kind_s == "quant_nvfp4" or ad.get("codec_expr") == ATOM_FP4_E2M1 else "quant"
-            q_pay: dict[str, Any] = {"bpe": float(ad.get("bpe", 4.5 if q_op == "quant_nvfp4" else 8.0))}
+        elif op_kind_s in (RewriteOp.QUANT, RewriteOp.QUANT_NVFP4):
+            q_op = RewriteOp.QUANT_NVFP4 if op_kind_s == RewriteOp.QUANT_NVFP4 or ad.get("codec_expr") == ATOM_FP4_E2M1 else RewriteOp.QUANT
+            q_pay: dict[str, Any] = {"bpe": float(ad.get("bpe", 4.5 if q_op == RewriteOp.QUANT_NVFP4 else 8.0))}
             if nb > 0:
                 q_pay["logical_bytes"] = nb
             if isinstance(ce := ad.get("codec_expr") or ad.get("codec"), CodecExpr):
@@ -872,8 +1070,8 @@ def mesh_ir_to_egraph(
             sc_pay: dict[str, Any] = {"softcap": float(ad.get("softcap", 30.0))}
             if nb > 0:
                 sc_pay["logical_bytes"] = nb
-            eid = _add_enode("softcap", (ch[0],), tuple(sorted(sc_pay.items())), op)
-        elif op_kind_s in ("sharded_subgraph", "replicated_subgraph") and len(ch) >= 1:
+            eid = _add_enode(RewriteOp.SOFTCAP, (ch[0],), tuple(sorted(sc_pay.items())), op)
+        elif op_kind_s in (RewriteOp.SHARDED_SUBGRAPH, RewriteOp.REPLICATED_SUBGRAPH) and len(ch) >= 1:
             sg_pay: dict[str, Any] = {
                 "group": str(ad.get("group", "tp")),
                 "replicated_input": bool(ad.get("replicated_input", True)),
@@ -884,15 +1082,15 @@ def mesh_ir_to_egraph(
                 sg_pay["logical_bytes"] = nb
             eid = _add_enode(op_kind_s, ch, tuple(sorted(sg_pay.items())), op)
         elif isinstance(op, PointwiseOp) and op.is_additive and len(ch) == 2:
-            eid = _add_enode("add", ch, (("logical_bytes", nb),) if nb > 0 else (), op)
+            eid = _add_enode(RewriteOp.ADD, ch, (("logical_bytes", nb),) if nb > 0 else (), op)
         else:
-            op_tag = str(ad.get("op_kind") or (type(op).__name__ if op is not None else "op"))
+            op_tag = RewriteOp.OPAQUE
             eid = _add_enode(op_tag, ch, (("node_idx", idx),), op)
         node_eid[idx] = eid
         if outs:
             val_eid[outs[0]] = eid
             for oi, onm in enumerate(outs[1:], 1):
-                val_eid[onm] = eg.add(ENode("proj", (eid,), (("out_idx", oi),)))
+                val_eid[onm] = eg.add(ENode(RewriteOp.PROJ, (eid,), (("out_idx", oi),)))
     return eg, val_eid, node_eid
 
 
@@ -959,15 +1157,12 @@ def extracted_expr_to_mesh_ir(
     orig_by_out: dict[str, Any] = {
         nm: nd for nd in orig_nodes for nm in (getattr(nd, "outputs", ()) or ()) if nm is not None
     }
-    orig_by_kind_op: dict[str, Any] = {}
+    orig_by_kind_op = {}
     for nd in orig_nodes:
-        op_k = str((getattr(nd, "attrs", None) or {}).get("op_kind", "")).strip().lower()
-        if op_k and op_k not in orig_by_kind_op:
-            orig_by_kind_op[op_k] = nd
         if isinstance(nd.op, TransferOp):
-            orig_by_kind_op.setdefault("transfer", nd)
+            orig_by_kind_op.setdefault(TransferOp, nd)
         elif isinstance(nd.op, RowFoldOp) and nd.op.is_norm:
-            orig_by_kind_op.setdefault("norm", nd)
+            orig_by_kind_op.setdefault(RowFoldOp, nd)
 
     eff_ws = int(world_size or 0)
     if eff_ws <= 1:
@@ -1090,12 +1285,12 @@ def extracted_expr_to_mesh_ir(
 
     def _emit(expr: ExtractedExpr, target_out: str | None = None) -> str:
         pd = _payload_to_dict(expr.payload)
-        if expr.op == "input":
+        if expr.op == RewriteOp.INPUT:
             nm = str(pd.get("name", ""))
             if not nm:
                 raise ValueError("ExtractedExpr input node missing 'name' payload")
             return nm
-        if expr.op == "proj" and len(expr.children) == 1:
+        if expr.op == RewriteOp.PROJ and len(expr.children) == 1:
             base_out = _emit(expr.children[0])
             oi = max(1, int(pd.get("out_idx", 1)))
             mkey_p = ("proj", (base_out,), expr.payload)
@@ -1162,34 +1357,38 @@ def extracted_expr_to_mesh_ir(
         in0_dt = int(getattr(in0_v, "mg_dtype", nir.MG_DTYPE_BF16))
 
         out_nm = _fresh(expr.op, target_out=target_out)
-        if expr.op in ("reducescatter_sum", "reducescatter", "allgather", "allreduce_sum", "allreduce", "ep_dispatch", "alltoall", "alltoall_t", "broadcast", "affine_scan_fwd", "affine_scan_rev", "online_softmax_cp", "matrix_scan", "online_lse", "welford", "gumbel_max"):
+        if expr.op in (RewriteOp.REDUCESCATTER_SUM, RewriteOp.REDUCESCATTER, RewriteOp.ALLGATHER, RewriteOp.ALLREDUCE_SUM, RewriteOp.ALLREDUCE, RewriteOp.EP_DISPATCH, RewriteOp.ALLTOALL, RewriteOp.ALLTOALL_T, RewriteOp.BROADCAST, RewriteOp.AFFINE_SCAN_FWD, RewriteOp.AFFINE_SCAN_REV, RewriteOp.ONLINE_SOFTMAX_CP, RewriteOp.MATRIX_SCAN, RewriteOp.ONLINE_LSE, RewriteOp.WELFORD, RewriteOp.GUMBEL_MAX):
             ck_map = {
-                "reducescatter_sum": "reduce_scatter", "reducescatter": "reduce_scatter",
-                "allgather": "all_gather", "allreduce_sum": "all_reduce", "allreduce": "all_reduce",
-                "ep_dispatch": "all_to_all", "alltoall": "all_to_all", "alltoall_t": "all_to_all",
-                "broadcast": "broadcast", "affine_scan_fwd": "affine_scan_fwd",
-                "affine_scan_rev": "affine_scan_rev", "online_softmax_cp": "online_softmax",
-                "matrix_scan": "matrix_scan", "online_lse": "online_lse",
-                "welford": "welford", "gumbel_max": "gumbel_max",
+                RewriteOp.REDUCESCATTER_SUM: CollectiveAlgebra.REDUCE_SCATTER, RewriteOp.REDUCESCATTER: CollectiveAlgebra.REDUCE_SCATTER,
+                RewriteOp.ALLGATHER: CollectiveAlgebra.ALL_GATHER, RewriteOp.ALLREDUCE_SUM: CollectiveAlgebra.ALL_REDUCE, RewriteOp.ALLREDUCE: CollectiveAlgebra.ALL_REDUCE,
+                RewriteOp.EP_DISPATCH: CollectiveAlgebra.EP_DISPATCH, RewriteOp.ALLTOALL: CollectiveAlgebra.ALL_TO_ALL, RewriteOp.ALLTOALL_T: CollectiveAlgebra.ALLTOALL_T,
+                RewriteOp.BROADCAST: CollectiveAlgebra.BROADCAST, RewriteOp.AFFINE_SCAN_FWD: CollectiveAlgebra.AFFINE_SCAN_FWD,
+                RewriteOp.AFFINE_SCAN_REV: CollectiveAlgebra.AFFINE_SCAN_REV, RewriteOp.ONLINE_SOFTMAX_CP: CollectiveAlgebra.ONLINE_SOFTMAX,
+                RewriteOp.MATRIX_SCAN: CollectiveAlgebra.MATRIX_SCAN, RewriteOp.ONLINE_LSE: CollectiveAlgebra.ONLINE_LSE,
+                RewriteOp.WELFORD: CollectiveAlgebra.WELFORD, RewriteOp.GUMBEL_MAX: CollectiveAlgebra.GUMBEL_MAX,
             }
             ck = ck_map[expr.op]
             # Derive exact post-collective shape (shard rows on reduce_scatter, gather rows on all_gather)
             if target_out and target_out in orig_values:
                 out_sh = tuple(orig_values[target_out].shape)
-            elif ck == "reduce_scatter" and eff_ws > 1 and len(in0_sh) >= 2 and in0_sh[0] >= eff_ws and (in0_sh[0] % eff_ws) == 0:
+            elif ck == CollectiveAlgebra.REDUCE_SCATTER and eff_ws > 1 and len(in0_sh) >= 2 and in0_sh[0] >= eff_ws and (in0_sh[0] % eff_ws) == 0:
                 out_sh = (in0_sh[0] // eff_ws, *in0_sh[1:])
-            elif ck == "all_gather" and eff_ws > 1 and len(in0_sh) >= 2:
+            elif ck == CollectiveAlgebra.ALL_GATHER and eff_ws > 1 and len(in0_sh) >= 2:
                 out_sh = (in0_sh[0] * eff_ws, *in0_sh[1:])
             else:
                 out_sh = in0_sh
             _ensure_val(out_nm, out_sh, in0_dt, in0_v)
-            tpl_tx = orig_nd if (orig_nd is not None and isinstance(orig_nd.op, TransferOp)) else orig_by_kind_op.get("transfer")
+            tpl_tx = orig_nd if (orig_nd is not None and isinstance(orig_nd.op, TransferOp)) else orig_by_kind_op.get(TransferOp)
             gname = str(pd.get("group", (getattr(tpl_tx, "attrs", None) or {}).get("group", "tp")))
-            mk = str(pd.get("monoid_kind", "c0_add"))
+            mk = MonoidKind(pd.get("monoid_kind", ck.default_monoid))
+            if ck.default_monoid is MonoidKind.OVERWRITE:
+                mk = MonoidKind.OVERWRITE
+            elif expr.op in (RewriteOp.ALLREDUCE_SUM, RewriteOp.REDUCESCATTER_SUM):
+                mk = MonoidKind.SUM
             ceff = getattr(getattr(tpl_tx, "effects", None), "collective", None)
             ranks = tuple(getattr(ceff, "group_ranks", ()) or (tuple(range(eff_ws)) if eff_ws > 1 else ()))
             new_ceff = nir.CollectiveEffect(
-                kind=ck.replace("_", ""),
+                kind=ck.canonical,
                 alg_class=int(getattr(ceff, "alg_class", ALG_C0_COMM) or ALG_C0_COMM),
                 red_op=int(getattr(ceff, "red_op", 0) or 0),
                 group_ranks=ranks,
@@ -1228,7 +1427,8 @@ def extracted_expr_to_mesh_ir(
                 )
                 if k in tpl_tx_attrs
             }
-            if tpl_combine is not None and "combine_ir" not in preserved_tx_meta:
+            tpl_combine = BUILTIN_COMBINE_IRS.get(mk, tpl_combine)
+            if tpl_combine is not None:
                 preserved_tx_meta["combine_ir"] = tpl_combine
             tx_attrs = {
                 **preserved_tx_meta,
@@ -1239,13 +1439,13 @@ def extracted_expr_to_mesh_ir(
                 "group": gname,
                 "world_size": eff_ws,
                 "tp_size": eff_ws,
-                **({"op_kind": "ep_dispatch"} if expr.op == "ep_dispatch" else {}),
+                **({"op_kind": "ep_dispatch"} if expr.op == RewriteOp.EP_DISPATCH else {}),
                 **({"top_k": int(pd["top_k"])} if "top_k" in pd else {}),
                 **({"wire_codec": pd["wire_codec"], "wire_codec_expr": pd["wire_codec"]} if "wire_codec" in pd else {}),
             }
             new_nodes.append(
                 nir.IRNode(
-                    kind=nir.MG_OP_EP_RDMA_DISPATCH if expr.op == "ep_dispatch" else nir.MG_OP_ALLREDUCE,
+                    kind=nir.MG_OP_EP_RDMA_DISPATCH if expr.op == RewriteOp.EP_DISPATCH else nir.MG_OP_ALLREDUCE,
                     mg_dtype=in0_dt,
                     inputs=list(child_names),
                     outputs=[out_nm],
@@ -1257,12 +1457,12 @@ def extracted_expr_to_mesh_ir(
                     op=TransferOp(collective_kind=ck, combine=tpl_combine),
                 )
             )
-            if expr.op in ("reducescatter_sum", "reducescatter"):
+            if expr.op in (RewriteOp.REDUCESCATTER_SUM, RewriteOp.REDUCESCATTER):
                 applied_rewrites.append("factor_ar_to_rs_ag")
-        elif expr.op == "softcap":
+        elif expr.op == RewriteOp.SOFTCAP:
             cap = float(pd.get("softcap", 30.0))
             _ensure_val(out_nm, in0_sh, in0_dt, in0_v)
-            sc_expr = ScalarBinary("mul", ScalarConst(cap), ScalarUnary("tanh", ScalarBinary("div", ScalarVar("x"), ScalarConst(cap))))
+            sc_expr = ScalarBinary(ScalarBinaryOp.MUL, ScalarConst(cap), ScalarUnary(ScalarUnaryOp.TANH, ScalarBinary(ScalarBinaryOp.DIV, ScalarVar("x"), ScalarConst(cap))))
             new_nodes.append(
                 nir.IRNode(
                     kind=nir.MG_OP_ELEMENTWISE,
@@ -1278,9 +1478,9 @@ def extracted_expr_to_mesh_ir(
                 )
             )
             applied_rewrites.append("commute_softcap")
-        elif expr.op in ("quant", "quant_nvfp4"):
+        elif expr.op in (RewriteOp.QUANT, RewriteOp.QUANT_NVFP4):
             _ensure_val(out_nm, in0_sh, in0_dt, in0_v)
-            q_codec = pd.get("codec_expr") or (ATOM_FP4_E2M1 if expr.op == "quant_nvfp4" else ATOM_INT8)
+            q_codec = pd.get("codec_expr") or (ATOM_FP4_E2M1 if expr.op == RewriteOp.QUANT_NVFP4 else ATOM_INT8)
             new_nodes.append(
                 nir.IRNode(
                     kind=nir.MG_OP_QUANT_MATERIALIZE,
@@ -1288,19 +1488,19 @@ def extracted_expr_to_mesh_ir(
                     inputs=[child_names[0]],
                     outputs=[out_nm],
                     u=[int(math.prod(in0_sh)), 0, 0, 0, 0, 0, 0, 0],
-                    attrs={"node_id": f"eg_{expr.op}_{len(new_nodes)}", "op_kind": expr.op, "codec_expr": q_codec, "bpe": float(pd.get("bpe", 4.5 if expr.op == "quant_nvfp4" else 8.0))},
+                    attrs={"node_id": f"eg_{expr.op}_{len(new_nodes)}", "op_kind": expr.op, "codec_expr": q_codec, "bpe": float(pd.get("bpe", 4.5 if expr.op == RewriteOp.QUANT_NVFP4 else 8.0))},
                     effects=_remap_effects(orig_nd, (child_names[0],), (out_nm,)),
                     numerics=_merge_node_numerics(base_num, nir.NumericsContract.TRUTH_RELATIVE_REFINEMENT, nir),
                     cert=base_cert,
-                    op=FrameCastOp(src_codomain=ExecCodomain.BF16, dst_codomain=ExecCodomain.FP4 if expr.op == "quant_nvfp4" else ExecCodomain.I8),
+                    op=FrameCastOp(src_codomain=ExecCodomain.BF16, dst_codomain=ExecCodomain.FP4 if expr.op == RewriteOp.QUANT_NVFP4 else ExecCodomain.I8),
                 )
             )
             applied_rewrites.append("commute_quant")
-        elif expr.op == "inv_norm":
+        elif expr.op == RewriteOp.INV_NORM:
             # Scalar per-row 1 / rms(x) of shape (*in0_sh[:-1], 1) in FP32
             inv_sh = (*in0_sh[:-1], 1) if len(in0_sh) >= 2 else (1,)
             _ensure_val(out_nm, inv_sh, nir.MG_DTYPE_F32, in0_v)
-            tpl_norm = orig_by_kind_op.get("norm")
+            tpl_norm = orig_by_kind_op.get(RowFoldOp)
             eps = float((getattr(tpl_norm, "attrs", None) or {}).get("eps", 1e-6))
             new_nodes.append(
                 nir.IRNode(
@@ -1317,7 +1517,7 @@ def extracted_expr_to_mesh_ir(
                 )
             )
             applied_rewrites.append("commute_uniform_rmsnorm_factor")
-        elif expr.op == "scale_factor" and len(child_names) == 2:
+        elif expr.op == RewriteOp.SCALE_FACTOR and len(child_names) == 2:
             # child_names[0] is scalar/row factor, child_names[1] is main tensor (e.g. contract(w, x))
             main_v = _val_template(child_names[1])
             main_sh = tuple(getattr(main_v, "shape", in0_sh) or in0_sh)
@@ -1330,15 +1530,15 @@ def extracted_expr_to_mesh_ir(
                     inputs=[child_names[1], child_names[0]],
                     outputs=[out_nm],
                     u=[nir.MG_EW_MUL, int(math.prod(main_sh)), 0, 0, 0, 0, 0, 0],
-                    attrs={"node_id": f"eg_scale_factor_{len(new_nodes)}", "op_kind": "scale_factor", "k_invariant": True},
+                    attrs={"node_id": f"eg_scale_factor_{len(new_nodes)}", "op_kind": expr.op, "rewrite_op": expr.op, "k_invariant": True},
                     effects=_remap_effects(orig_nd, (child_names[1], child_names[0]), (out_nm,)),
                     numerics=base_num,
                     cert=base_cert,
-                    op=PointwiseOp(expr=ScalarBinary("mul", ScalarVar("x"), ScalarVar("y"))),
+                    op=PointwiseOp(expr=ScalarBinary(ScalarBinaryOp.MUL, ScalarVar("x"), ScalarVar("y"))),
                 )
             )
             applied_rewrites.append("commute_uniform_rmsnorm_factor")
-        elif expr.op == "dot_rel_rope" and len(child_names) >= 2:
+        elif expr.op == RewriteOp.DOT_REL_ROPE and len(child_names) >= 2:
             q_v, k_v = _val_template(child_names[0]), _val_template(child_names[1])
             q_sh = tuple(getattr(q_v, "shape", in0_sh) or in0_sh)
             k_sh = tuple(getattr(k_v, "shape", in0_sh) or in0_sh)
@@ -1396,7 +1596,7 @@ def extracted_expr_to_mesh_ir(
                 q_eff = q_rel_nm
             dot_attrs: dict[str, Any] = {
                 "node_id": f"eg_dot_rel_rope_{len(new_nodes)}",
-                "op_kind": "dot_rel_rope",
+                "op_kind": expr.op, "rewrite_op": expr.op,
                 "relative_rope": True,
                 "is_qk_dot": True,
                 "same_pos_cancelled": same_pos,
@@ -1422,7 +1622,7 @@ def extracted_expr_to_mesh_ir(
                 )
             )
             applied_rewrites.append("rope_so2_rel_dot_cancel")
-        elif expr.op in ("replicated_subgraph", "sharded_subgraph"):
+        elif expr.op in (RewriteOp.REPLICATED_SUBGRAPH, RewriteOp.SHARDED_SUBGRAPH):
             out_sh = tuple(orig_values[target_out].shape) if (target_out and target_out in orig_values) else in0_sh
             _ensure_val(out_nm, out_sh, in0_dt, in0_v)
             new_nodes.append(
@@ -1435,8 +1635,8 @@ def extracted_expr_to_mesh_ir(
                     attrs={
                         **(dict(getattr(orig_nd, "attrs", None) or {})),
                         "node_id": f"eg_{expr.op}_{len(new_nodes)}",
-                        "op_kind": expr.op,
-                        "replicated": expr.op == "replicated_subgraph",
+                        "op_kind": expr.op, "rewrite_op": expr.op,
+                        "replicated": expr.op == RewriteOp.REPLICATED_SUBGRAPH,
                         "state_bytes": float(pd.get("state_bytes", _shape_nbytes(out_sh, in0_dt))),
                         "compute_us": float(pd.get("compute_us", 0.0)),
                     },
@@ -1447,7 +1647,7 @@ def extracted_expr_to_mesh_ir(
                 )
             )
             applied_rewrites.append(f"cut_vs_replicate:{expr.op}")
-        elif expr.op == "contract" and len(child_names) >= 2:
+        elif expr.op == RewriteOp.CONTRACT and len(child_names) >= 2:
             # EGraph stores (weight, activation, *extra); MeshIR ContractOp takes (activation, weight, *extra).
             ir_inps: list[str | None] = [child_names[1], child_names[0], *child_names[2:]]
             if orig_nd is not None and isinstance(orig_nd.op, ContractOp):
@@ -1480,12 +1680,12 @@ def extracted_expr_to_mesh_ir(
                         op=ContractOp(),
                     )
                 )
-        elif expr.op in ("fwht64", "ifwht64", "rope", "rope_inv", "diag_gauge", "diag_gauge_inv") and len(child_names) >= 1:
-            _ensure_val(out_nm, in0_sh, in0_dt, in0_v, is_had=(expr.op == "fwht64"))
-            if expr.op in ("rope", "rope_inv"):
-                fc_op = FrameCastOp(is_rope=True, rope_inverse=(expr.op == "rope_inv"))
-            elif expr.op in ("fwht64", "ifwht64"):
-                fc_op = FrameCastOp(src_basis="identity" if expr.op == "fwht64" else "fwht64", dst_basis="fwht64" if expr.op == "fwht64" else "identity")
+        elif expr.op in (RewriteOp.FWHT64, RewriteOp.IFWHT64, RewriteOp.ROPE, RewriteOp.ROPE_INV, RewriteOp.DIAG_GAUGE, RewriteOp.DIAG_GAUGE_INV) and len(child_names) >= 1:
+            _ensure_val(out_nm, in0_sh, in0_dt, in0_v, is_had=(expr.op == RewriteOp.FWHT64))
+            if expr.op in (RewriteOp.ROPE, RewriteOp.ROPE_INV):
+                fc_op = FrameCastOp(is_rope=True, rope_inverse=(expr.op == RewriteOp.ROPE_INV))
+            elif expr.op in (RewriteOp.FWHT64, RewriteOp.IFWHT64):
+                fc_op = FrameCastOp(src_basis="identity" if expr.op == RewriteOp.FWHT64 else "fwht64", dst_basis="fwht64" if expr.op == RewriteOp.FWHT64 else "identity")
             else:
                 fc_op = FrameCastOp(src_gauge="unit", dst_gauge=str(pd.get("scale_id", "diag")))
             new_nodes.append(
@@ -1502,7 +1702,7 @@ def extracted_expr_to_mesh_ir(
                     op=fc_op,
                 )
             )
-        elif expr.op == "add" and len(child_names) == 2:
+        elif expr.op == RewriteOp.ADD and len(child_names) == 2:
             _ensure_val(out_nm, in0_sh, in0_dt, in0_v)
             new_nodes.append(
                 nir.IRNode(
@@ -1515,7 +1715,7 @@ def extracted_expr_to_mesh_ir(
                     effects=_remap_effects(orig_nd, (child_names[0], child_names[1]), (out_nm,)),
                     numerics=base_num,
                     cert=base_cert,
-                    op=PointwiseOp(expr=ScalarBinary("add", ScalarVar("x"), ScalarVar("y"))),
+                    op=PointwiseOp(expr=ScalarBinary(ScalarBinaryOp.ADD, ScalarVar("x"), ScalarVar("y"))),
                 )
             )
         elif orig_nd is not None:
@@ -1548,7 +1748,7 @@ def extracted_expr_to_mesh_ir(
         memo[mkey] = out_nm
         return out_nm
 
-    ordered_roots = sorted(roots_map.items(), key=lambda kv: (1 if kv[1].op == "proj" else 0))
+    ordered_roots = sorted(roots_map.items(), key=lambda kv: (1 if kv[1].op == RewriteOp.PROJ else 0))
     for r_nm, r_expr in ordered_roots:
         emitted_roots[r_nm] = _emit(r_expr, target_out=r_nm)
 
@@ -1731,23 +1931,23 @@ def canonicalize_graph_via_egraph(
                         seen_w.add(w); all_witnesses.append(w)
 
     # Lower extracted global rewrites end-to-end when the extracted tree strictly rewrites a global pattern
-    _GLOBAL_REWRITE_OPS = frozenset({"reducescatter_sum", "dot_rel_rope", "replicated_subgraph", "scale_factor"})
+    _GLOBAL_REWRITE_OPS = frozenset({RewriteOp.REDUCESCATTER_SUM, RewriteOp.DOT_REL_ROPE, RewriteOp.REPLICATED_SUBGRAPH, RewriteOp.SCALE_FACTOR})
     def _has_global_rewrite(t: ExtractedExpr) -> bool:
         if t.op in _GLOBAL_REWRITE_OPS:
             return True
-        if t.op in ("allgather", "ep_dispatch") and any(c.op in ("softcap", "quant", "quant_nvfp4") for c in t.children):
+        if t.op in (RewriteOp.ALLGATHER, RewriteOp.EP_DISPATCH) and any(c.op in (RewriteOp.SOFTCAP, RewriteOp.QUANT, RewriteOp.QUANT_NVFP4) for c in t.children):
             return True
         return any(_has_global_rewrite(c) for c in t.children)
 
     if mid_graph is not None and extracted_trees and any(_has_global_rewrite(t) for t in extracted_trees.values()):
-        orig_ops_set = {str((getattr(nd, "attrs", None) or {}).get("op_kind", "")).strip().lower() for nd in nodes}
+        orig_ops_set = {_rewrite_kind(nd) for nd in nodes}
         # Only materialize lowering when the extracted tree actually differs structurally from the input graph
         if any(
-            (t.contains_op("dot_rel_rope") and "dot_rel_rope" not in orig_ops_set)
-            or (t.contains_op("replicated_subgraph") and "replicated_subgraph" not in orig_ops_set)
-            or (t.contains_op("scale_factor") and "scale_factor" not in orig_ops_set)
-            or (t.contains_op("reducescatter_sum") and not any(isinstance(nd.op, TransferOp) and _COLL_KIND_ALIASES.get(str(nd.op.collective_kind or "").lower(), "") == "reduce_scatter" for nd in nodes))
-            or (t.op in ("allgather", "ep_dispatch") and any(c.op in ("softcap", "quant", "quant_nvfp4") for c in t.children))
+            (t.contains_op(RewriteOp.DOT_REL_ROPE) and RewriteOp.DOT_REL_ROPE not in orig_ops_set)
+            or (t.contains_op(RewriteOp.REPLICATED_SUBGRAPH) and RewriteOp.REPLICATED_SUBGRAPH not in orig_ops_set)
+            or (t.contains_op(RewriteOp.SCALE_FACTOR) and RewriteOp.SCALE_FACTOR not in orig_ops_set)
+            or (t.contains_op(RewriteOp.REDUCESCATTER_SUM) and not any(isinstance(nd.op, TransferOp) and nd.op.collective_kind.canonical is CollectiveAlgebra.REDUCESCATTER for nd in nodes))
+            or (t.op in (RewriteOp.ALLGATHER, RewriteOp.EP_DISPATCH) and any(c.op in (RewriteOp.SOFTCAP, RewriteOp.QUANT, RewriteOp.QUANT_NVFP4) for c in t.children))
             for t in extracted_trees.values()
         ):
             lowered_g = extracted_expr_to_mesh_ir(
@@ -1773,14 +1973,14 @@ def canonicalize_graph_via_egraph(
             # Query actual saturated consumer contract e-classes for scale_factor commutation
             comm_cons = tuple(
                 cid_s for ci, cid_s in cons_pairs
-                if ci in final_node_eids and any(en.op == "scale_factor" for en in eg_final._cls(final_node_eids[ci]))
+                if ci in final_node_eids and any(en.op == RewriteOp.SCALE_FACTOR for en in eg_final._cls(final_node_eids[ci]))
             )
             if comm_cons and isinstance(getattr(nd, "attrs", None), dict):
                 nd.attrs["egraph_uniform_factor_commutable"] = comm_cons
         if isinstance(op, TransferOp):
-            ck = _COLL_KIND_ALIASES.get(str(op.collective_kind or "").strip().lower(), "p2p")
-            mk = str(ad.get("monoid_kind", ad.get("monoid", "c0_add"))).strip().lower()
-            stays = ck in ("all_gather", "all_to_all", "p2p") or _fold_monoid_is_fwht_homomorphic(ENode("fold_monoid", (), (("monoid_kind", mk),)))[0]
+            ck = _COLL_KIND_ALIASES[op.collective_kind]
+            mk = op.reduction(ad.get("monoid_kind", ad.get("monoid")))
+            stays = ck in (CollectiveAlgebra.ALL_GATHER, CollectiveAlgebra.ALL_TO_ALL, CollectiveAlgebra.P2P) or _fold_monoid_is_fwht_homomorphic(ENode(RewriteOp.FOLD_MONOID, (), (("monoid_kind", mk),)))[0]
             if isinstance(getattr(nd, "attrs", None), dict): nd.attrs["egraph_wire_hadamard_legal"] = stays
             comm_dec.append((nids[i], stays, f"{ck}_hadamard_homomorphic({mk})" if stays else f"{ck}_non_homomorphic_monoid:{mk}")); n_rew += int(stays)
     summary_rep = EGraphCanonicalizationReport(tuple(cancelled), tuple(shared_g), tuple(comm_dec), n_rem, n_rew, extracted_root_ops=tuple(extracted_roots), witnesses=tuple(all_witnesses))
@@ -1801,7 +2001,7 @@ def _extract_fusible_unary_pointwise(nd: Any) -> tuple[str, ScalarExpr] | None:
     if len([x for x in (getattr(nd, "inputs", ()) or ()) if x is not None]) != 1 or len([x for x in (getattr(nd, "outputs", ()) or ()) if x is not None]) != 1: return None
     op = nd.op
     if not isinstance(op, PointwiseOp) or not op.is_fusible_unary_epilogue: return None
-    return (tile_op_label(op), op.expr)
+    return (op.kind, op.expr)
 
 
 def _contract_base_epilogue_expr(attrs: Mapping[str, Any]) -> ScalarExpr:
@@ -1810,10 +2010,10 @@ def _contract_base_epilogue_expr(attrs: Mapping[str, Any]) -> ScalarExpr:
     cur: ScalarExpr = ScalarVar("x")
     sc = float(attrs.get("alpha", attrs.get("scale", 1.0)) or 1.0)
     if sc != 1.0:
-        cur = ScalarBinary("mul", ScalarConst(sc), cur)
+        cur = ScalarBinary(ScalarBinaryOp.MUL, ScalarConst(sc), cur)
     cap = float(attrs.get("softcap", 0.0) or 0.0)
     if cap != 0.0:
-        cur = ScalarBinary("mul", ScalarConst(cap), ScalarUnary("tanh", ScalarBinary("div", cur, ScalarConst(cap))))
+        cur = ScalarBinary(ScalarBinaryOp.MUL, ScalarConst(cap), ScalarUnary(ScalarUnaryOp.TANH, ScalarBinary(ScalarBinaryOp.DIV, cur, ScalarConst(cap))))
     act = str(attrs.get("act", attrs.get("act_kind", "")) or "").strip().lower()
     if act and scalar_expr_unary_activation(scalar_expr_from_op(act)) is not None:
         cur = ScalarUnary(act, cur)  # type: ignore[arg-type]
@@ -1823,14 +2023,14 @@ def _contract_base_epilogue_expr(attrs: Mapping[str, Any]) -> ScalarExpr:
 def _classify_simple_epilogue(expr: ScalarExpr) -> tuple[str, float, float] | None:
     if (act := scalar_expr_unary_activation(expr)) is not None:
         return (act, 0.0, 1.0)
-    if isinstance(expr, ScalarBinary) and expr.op == "mul":
+    if isinstance(expr, ScalarBinary) and expr.op == ScalarBinaryOp.MUL:
         if isinstance(expr.a, ScalarConst) and expr.b == ScalarVar("x"):
             return ("", 0.0, float(expr.a.value))
         if isinstance(expr.b, ScalarConst) and expr.a == ScalarVar("x"):
             return ("", 0.0, float(expr.b.value))
-        if isinstance(expr.a, ScalarConst) and isinstance(expr.b, ScalarUnary) and expr.b.op == "tanh":
+        if isinstance(expr.a, ScalarConst) and isinstance(expr.b, ScalarUnary) and expr.b.op == ScalarUnaryOp.TANH:
             inner = expr.b.x
-            if isinstance(inner, ScalarBinary) and inner.op == "div" and inner.a == ScalarVar("x") and isinstance(inner.b, ScalarConst) and abs(float(inner.b.value) - float(expr.a.value)) < 1e-6:
+            if isinstance(inner, ScalarBinary) and inner.op == ScalarBinaryOp.DIV and inner.a == ScalarVar("x") and isinstance(inner.b, ScalarConst) and abs(float(inner.b.value) - float(expr.a.value)) < 1e-6:
                 return ("", float(expr.a.value), 1.0)
     return None
 

@@ -1,6 +1,8 @@
 # docs/checklists/09-purge-fp64-reference-dtype-and-autobisect.md#r3-dyadic-refinement
 from __future__ import annotations
 
+from .operation_types import IndexMapKind, ScalarBinaryOp, ScalarCmpOp, ScalarUnaryOp
+
 import ctypes
 import math
 import os
@@ -183,19 +185,19 @@ def _scalar(e, env):
         if torch.any(torch.abs(a.q-b.q) <= a.r+b.r):
             raise ArithmeticError("unresolved scalar predicate")
         t, f = _scalar(e.t_val, env), _scalar(e.f_val, env)
-        cmp = {"gt": torch.greater, "lt": torch.less}[e.cmp_op]
+        cmp = {ScalarCmpOp.GT: torch.greater, ScalarCmpOp.LT: torch.less}[e.cmp_op]
         return Ball(torch.where(cmp(a.q, b.q), t.q, f.q), max(t.r, f.r))
     if isinstance(e, alg.ScalarBinary):
-        fn = {"mul": operator.mul, "add": operator.add, "sub": operator.sub}[e.op]
+        fn = {ScalarBinaryOp.MUL: operator.mul, ScalarBinaryOp.ADD: operator.add, ScalarBinaryOp.SUB: operator.sub}[e.op]
         return fn(_scalar(e.a, env), _scalar(e.b, env))
     x = _scalar(e.x, env)
-    if e.op == "silu":
+    if e.op == ScalarUnaryOp.SILU:
         return x * x.sigmoid()
-    if e.op == "sigmoid":
+    if e.op == ScalarUnaryOp.SIGMOID:
         return x.sigmoid()
-    if e.op == "relu":
+    if e.op == ScalarUnaryOp.RELU:
         return Ball(x.q.clamp_min(0), x.r)
-    if e.op == "gelu":
+    if e.op == ScalarUnaryOp.GELU:
         return x * (_const(1.5957691216057308) * (x + _const(0.044715)*x*x*x)).sigmoid()
     raise ValueError(e)
 
@@ -234,9 +236,9 @@ def execute_dyadic(graph, tensors):
             y = _scalar(op.expr, dict(zip(("dy", "x", "y") if op.is_bwd else ("x", "y"), args)))
         elif isinstance(op, alg.RowFoldOp):
             y = a.rms(node.f[0]) * args[1]
-        elif isinstance(op, alg.IndexMapOp) and op.kind == "transpose":
+        elif isinstance(op, alg.IndexMapOp) and op.kind == IndexMapKind.TRANSPOSE:
             y = Ball(a.q.T, a.r)
-        elif isinstance(op, alg.IndexMapOp) and op.kind == "slice":
+        elif isinstance(op, alg.IndexMapOp) and op.kind == IndexMapKind.SLICE:
             start = node.attrs["slice_offset"]
             width = graph.values[node.outputs[0]].shape[1]
             y = Ball(a.q[:, start:start+width], a.r)

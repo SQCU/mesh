@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from .operation_types import MonoidKind, StageRole
 from .codec_types import ScaleGranularity, Direction, ExecCodomain, StreamRole
 
 from collections.abc import Sequence
@@ -127,8 +128,8 @@ def _emit_epilogue_fn(ep_ops: tuple[EpilogueOp, ...], *, res_is_bf16: bool) -> t
 
 def _emit_tc_kernel(
     *, kname: str, helpers: Sequence[str], params: Sequence[tuple[str, str, str]], body_stmts: Sequence[str],
-    program_kind: str, monoid_kind: str, tile_config: tuple[tuple[str, Any], ...], epilogue_ops: tuple[EpilogueOp, ...],
-    threads: int, smem_bytes: int, features: Sequence[str], stage_role: str, output_param_names: tuple[str, ...],
+    program_kind: str, monoid_kind: MonoidKind, tile_config: tuple[tuple[str, Any], ...], epilogue_ops: tuple[EpilogueOp, ...],
+    threads: int, smem_bytes: int, features: Sequence[str], stage_role: StageRole, output_param_names: tuple[str, ...],
     weight_param_names: tuple[str, ...] = (), launch_bounds: int | None = None,
     launch_grid: tuple[int, int, int] | None = None, ptr_bindings: tuple[tuple[str, str, str], ...] = (),
 ) -> Sm120JitKernelSource:
@@ -886,11 +887,11 @@ def _emit_unified_tc_gemm(
         ep_ptr_binds = tuple((pn, "in_edge", str(2 + i)) for i, (_, pn, ct) in enumerate(ep_params) if ct == "ptr")
         return _emit_tc_kernel(
             kname=kname, helpers=[TC_NVRTC_PRELUDE, swz_fn_src, _S8_MMA_HELPER, *ep_fn], params=params, body_stmts=body,
-            program_kind="tc_ozaki3_s8_gemm", monoid_kind="sum",
+            program_kind="tc_ozaki3_s8_gemm", monoid_kind=MonoidKind.SUM,
             tile_config=(("bm", eff_bm), ("bn", eff_bn), ("bk", eff_bk), ("stages", eff_stages), ("ozaki_moduli", mods), ("ozaki_phase_bits", int(oz.phase_bits)), ("ozaki_block_size", eff_oz_bk)),
             epilogue_ops=eff_eps, threads=threads, smem_bytes=smem_bytes,
             features=["cp.async.s8_pipelined", "ldmatrix.m8n8.x4", swz_tag, "mma.sync.m16n8k32.s8", f"ozaki3:p{oz.phase_bits}:m{len(mods)}:bk{eff_oz_bk}", *ep_feats],
-            stage_role="tc_ozaki3_s8_gemm", output_param_names=("O",), weight_param_names=("W_data", "SW"),
+            stage_role=StageRole.TC_OZAKI3_S8_GEMM, output_param_names=("O",), weight_param_names=("W_data", "SW"),
             launch_bounds=threads, launch_grid=lgrid,
             ptr_bindings=(("A", "in_edge", "0"), ("SA", "act_sideband", "row_scale"), ("W_data", "weight_stream", "data"), ("SW", "weight_stream", "rscale"), ("O", "out_edge", "0"), *ep_ptr_binds),
         )
@@ -1108,11 +1109,11 @@ def _emit_unified_tc_gemm(
         w_pnames_mr = tuple(p[1] for p in (*aux_params, *w_params) if p[1] not in ("A_hi", "A_nv4_data", "A_nv4_scale"))
         return _emit_tc_kernel(
             kname=kname, helpers=[TC_NVRTC_PRELUDE, swz_fn_src, *([hi_swz_src] if hi_swz_src else []), *([nv4_swz_src, _NVFP4_MMA_HELPER] if has_aux_nv4 else []), _S8_MMA_HELPER, *ep_fn],
-            params=params, body_stmts=body, program_kind="tc_gemm_splitk_s1" if eff_sk > 1 else "tc_mixed_radix_s8_gemm", monoid_kind="sum",
+            params=params, body_stmts=body, program_kind="tc_gemm_splitk_s1" if eff_sk > 1 else "tc_mixed_radix_s8_gemm", monoid_kind=MonoidKind.SUM,
             tile_config=(("bm", eff_bm), ("bn", eff_bn), ("bk", eff_bk), ("stages", eff_stages), ("split_k", eff_sk), ("row_pack", ra), ("col_pack", rw), ("base_a", ba), ("base_w", bw), ("k_window", kw), *([("mr_strata", len(eff_mr_strata))] if multi_mr else []), *([("aux_strata", len(aux_strata))] if aux_strata else []), *([("k_hi", eff_khi)] if eff_khi > 0 else [])),
             epilogue_ops=eff_eps, threads=threads, smem_bytes=smem_bytes,
             features=["cp.async.s8_pipelined", "ldmatrix.m8n8.x4", swz_tag, "mma.sync.m16n8k32.s8", "centered_radix_extract", f"mixed_radix_{ra}x{rw}", f"base_a={ba}", f"base_w={bw}", f"k_window={kw}", *([f"mr_strata={len(eff_mr_strata)}"] if multi_mr else []), *([f"aux_strata={len(aux_strata)}"] if aux_strata else []), *(["mma.sync.m16n8k16.bf16"] if has_aux_bf16 else []), *(["mma.sync.m16n8k64.nvfp4", "cp.async.nvfp4_2stage"] if has_aux_nv4 else []), *ep_feats],
-            stage_role="tc_splitk_s1" if eff_sk > 1 else "tc_mixed_radix_s8_gemm", output_param_names=("O",), weight_param_names=w_pnames_mr,
+            stage_role=StageRole.TC_SPLITK_S1 if eff_sk > 1 else StageRole.TC_MIXED_RADIX_S8_GEMM, output_param_names=("O",), weight_param_names=w_pnames_mr,
             launch_bounds=threads, launch_grid=lgrid,
             ptr_bindings=(("A", "in_edge", "0"), ("SA", "act_sideband", "row_scale"), *aux_binds, *w_binds, o_bind_mr, *ep_ptr_binds),
         )
@@ -1249,11 +1250,11 @@ def _emit_unified_tc_gemm(
             c_pbinds = tuple(c_pb_l)
         return _emit_tc_kernel(
             kname=kname, helpers=[*helpers, *ep_fn], params=params, body_stmts=body,
-            program_kind="tc_gemm_splitk_s1" if eff_sk > 1 else "tc_gemm", monoid_kind="c0_add",
+            program_kind="tc_gemm_splitk_s1" if eff_sk > 1 else "tc_gemm", monoid_kind=MonoidKind.SUM,
             tile_config=(("bm", eff_bm), ("bn", eff_bn), ("bk", eff_bk), ("stages", eff_stages), ("split_k", eff_sk), ("trans_a", False), ("trans_b", True)),
             epilogue_ops=eff_eps, threads=threads, smem_bytes=(eff_stages * max_stage_v4 + sb_scratch_v4) * 16 + lut_total,
             features=(*(["mma:mma_nvfp4_e2m1_m16n8k64"] if has_nvfp4 else []), *(["mma:mma_bf16_m16n8k16"] if has_bf16_mma else []), f"block_split_strata={len(tspec.strata)}", f"act:{eff_act}", f"tile={eff_bm}x{eff_bn}", f"stages={eff_stages}", swz_tag, *ep_feats),
-            stage_role="tc_splitk_s1" if eff_sk > 1 else "tc_gemm", output_param_names=("O",), weight_param_names=w_pnames, launch_bounds=threads, ptr_bindings=c_pbinds,
+            stage_role=StageRole.TC_SPLITK_S1 if eff_sk > 1 else StageRole.TC_GEMM, output_param_names=("O",), weight_param_names=w_pnames, launch_bounds=threads, ptr_bindings=c_pbinds,
         )
 
     # Mode D: Single-stratum contraction (BF16 / FP8 / MXFP8 / NVFP4 / CodecMicroIR)
@@ -1587,10 +1588,10 @@ def _emit_unified_tc_gemm(
     return _emit_tc_kernel(
         kname=kname, helpers=[*helpers, *ep_fn], params=params, body_stmts=body,
         program_kind="tc_gemm_splitk_s1" if eff_sk > 1 else ("tc_nvfp4_gemm" if eff_nvfp4 else ("tc_fp8_gemm" if is_fp8 else "tc_gemm")),
-        monoid_kind="c0_add", tile_config=(("bm", eff_bm), ("bn", eff_bn), ("bk", eff_bk), ("stages", eff_stages), ("split_k", eff_sk), ("trans_a", trans_a), ("trans_b", trans_b)),
+        monoid_kind=MonoidKind.SUM, tile_config=(("bm", eff_bm), ("bn", eff_bn), ("bk", eff_bk), ("stages", eff_stages), ("split_k", eff_sk), ("trans_a", trans_a), ("trans_b", trans_b)),
         epilogue_ops=eff_eps, threads=threads, smem_bytes=total_smem,
         features=[f"mma:{mma_fn}", f"tile={eff_bm}x{eff_bn}x{eff_bk}", f"stages={eff_stages}", swz_tag, f"act:{eff_act}", *lut_feats, *lay_feats, *ep_feats],
-        stage_role="tc_splitk_s1" if eff_sk > 1 else "tc_gemm", output_param_names=("O",), weight_param_names=w_pnames, launch_bounds=threads, ptr_bindings=pbinds,
+        stage_role=StageRole.TC_SPLITK_S1 if eff_sk > 1 else StageRole.TC_GEMM, output_param_names=("O",), weight_param_names=w_pnames, launch_bounds=threads, ptr_bindings=pbinds,
     )
 
 
@@ -1634,9 +1635,9 @@ def _emit_splitk_reduce(kname: str, eff_eps: tuple[EpilogueOp, ...], out_bf16: b
     ep_pbinds_sk = tuple((pn, "ep_in", str(i)) for i, (_, pn, ct) in enumerate(ep_p) if ct == "ptr")
     return _emit_tc_kernel(
         kname=kname, helpers=[TC_NVRTC_PRELUDE, *ep_fn], params=params, body_stmts=body,
-        program_kind="tc_gemm_splitk_s2", monoid_kind="c0_add", tile_config=(("split_k", split_k), ("vec", 4)),
+        program_kind="tc_gemm_splitk_s2", monoid_kind=MonoidKind.SUM, tile_config=(("split_k", split_k), ("vec", 4)),
         epilogue_ops=eff_eps, threads=256, smem_bytes=0, features=("tc_splitk_reduce", "vec4", *ep_f),
-        stage_role="tc_splitk_s2", output_param_names=("O",),
+        stage_role=StageRole.TC_SPLITK_S2, output_param_names=("O",),
         ptr_bindings=(("partial", "scratch_in", "splitk_partial"), ("O", "out_edge", "0"), *ep_pbinds_sk),
     )
 
@@ -1907,10 +1908,10 @@ def _emit_fa_fwd_kernel(
         *_emit_fa_output_store(cfg, batch_var=batch_var, has_ep=bool(ep_fn), ep_call_suffix=ep_suf, partial_f32=partial_f32),
     ]
     return _emit_tc_kernel(
-        kname=kname, helpers=helpers, params=params, body_stmts=body, program_kind=kernel_kind, monoid_kind="online_softmax",
+        kname=kname, helpers=helpers, params=params, body_stmts=body, program_kind=kernel_kind, monoid_kind=MonoidKind.ONLINE_SOFTMAX,
         tile_config=tile_config, epilogue_ops=eff_eps, threads=128, smem_bytes=smem_tiles * cfg.bkv * cfg.d16 * 16,
         features=[swz_tag if f == "__SWZ_TAG__" else f for f in features],
-        stage_role="tc_splitkv_fa_s1" if kernel_kind == "tc_splitkv_fa_s1" else "tc_fa",
+        stage_role=StageRole.TC_SPLITKV_FA_S1 if kernel_kind == StageRole.TC_SPLITKV_FA_S1 else StageRole.TC_FA,
         output_param_names=tuple(p[1] for p in params if p[2] == "ptr" and p[1] in ("O", "O_partial", "LSE", "LSE_partial")), launch_bounds=128,
         ptr_bindings=ptr_bindings,
     )
@@ -2047,11 +2048,11 @@ def lower_tc_streaming_softmax_to_sm120_cuda(
             *[f"    if ({kvg} < KV_len) {{ float* dk_r = dK_b + static_cast<int64_t>({kvg}) * HEAD_DIM, *dv_r = dV_b + static_cast<int64_t>({kvg}) * HEAD_DIM;\n#pragma unroll\n        for (int d = 0; d < D_N8; ++d) {{ const int c0 = d * 8 + tid4 * 2; dk_r[c0] = rdK[d][{i0}] * {scale_lit}; dk_r[c0+1] = rdK[d][{i1}] * {scale_lit}; dv_r[c0] = rdV[d][{i0}]; dv_r[c0+1] = rdV[d][{i1}]; }} }}" for kvg, i0, i1 in (("kvg0", 0, 1), ("kvg1", 2, 3))],
         ]
         return (_emit_tc_kernel(
-            kname=kname, helpers=helpers, params=params, body_stmts=body, program_kind="tc_fa_bwd", monoid_kind="online_softmax",
+            kname=kname, helpers=helpers, params=params, body_stmts=body, program_kind="tc_fa_bwd", monoid_kind=MonoidKind.ONLINE_SOFTMAX,
             tile_config=(("bq", eff_bq), ("bkv", eff_bkv), ("head_dim", cfg.head_dim), ("causal", cfg.causal), ("causal_diag", cfg.causal_diag), ("window_size", cfg.window_size), ("softcap", cfg.softcap), ("scale", cfg.scale)),
             epilogue_ops=(), threads=128, smem_bytes=smem_bytes,
             features=["mma.sync.m16n8k16.bf16.fa_bwd_5gemm", "ldmatrix.m8n8.x4", "ldmatrix.m8n8.x4.trans", "fused_D_dot", bwd_swz_tag, f"head_dim={cfg.head_dim}", f"tile={eff_bq}x{eff_bkv}", *([f"causal(diag={cfg.causal_diag})"] if cfg.causal else []), *([f"window({cfg.window_size})"] if cfg.has_window else []), *([f"softcap_deriv({cfg.softcap:g})"] if cfg.has_softcap else [])],
-            stage_role="tc_fa_bwd", output_param_names=("dQ", "dK", "dV"), launch_bounds=128,
+            stage_role=StageRole.TC_FA_BWD, output_param_names=("dQ", "dK", "dV"), launch_bounds=128,
         ),)
 
     if dv is not None:
@@ -2183,10 +2184,10 @@ def lower_tc_streaming_softmax_to_sm120_cuda(
         ep_pbinds_fa = tuple((pn, "ep_in", str(i)) for i, (_, pn, ct) in enumerate(ctx.ep_params) if ct == "ptr")
         stage2 = _emit_tc_kernel(
             kname=sanitize_ident(f"{kbase}_s2_combine"), helpers=[TC_NVRTC_PRELUDE, *ctx.ep_fn_lines], params=s2_params, body_stmts=s2_body,
-            program_kind="tc_splitkv_fa_s2", monoid_kind="online_softmax", tile_config=(("split_kv", eff_skv), ("head_dim", cfg.head_dim), ("save_lse", eff_save_lse)),
+            program_kind="tc_splitkv_fa_s2", monoid_kind=MonoidKind.ONLINE_SOFTMAX, tile_config=(("split_kv", eff_skv), ("head_dim", cfg.head_dim), ("save_lse", eff_save_lse)),
             epilogue_ops=ctx.eff_eps, threads=cfg.head_dim, smem_bytes=0,
             features=["alg_c1_lifted_lse_combine", "empty_partition_neginf_safe", f"split_kv={eff_skv}", f"head_dim={cfg.head_dim}", f"tile={cfg.bq}x{cfg.bkv}", *_fa_guard_features(cfg), *(["save_lse"] if eff_save_lse else []), *ctx.ep_feats],
-            stage_role="tc_splitkv_fa_s2", output_param_names=tuple(p[1] for p in s2_params if p[2] == "ptr" and p[1] in ("O", "LSE")), launch_bounds=cfg.head_dim,
+            stage_role=StageRole.TC_SPLITKV_FA_S2, output_param_names=tuple(p[1] for p in s2_params if p[2] == "ptr" and p[1] in ("O", "LSE")), launch_bounds=cfg.head_dim,
             ptr_bindings=(("O_partial", "scratch_in", "splitkv_partial"), ("LSE_partial", "scratch_in", "splitkv_lse"), ("O", "out_edge", "0"), *([("LSE", "out_edge", "1")] if eff_save_lse else ()), *ep_pbinds_fa),
         )
         return stage1, stage2

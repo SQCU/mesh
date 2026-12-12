@@ -3,6 +3,10 @@
 
 from __future__ import annotations
 
+from .operation_types import POINTWISE_ADJOINTS, GainMode, IndirectDirection, TokenOp, GuardKind, PointwiseKind
+
+from .operation_types import CollectiveAlgebra, ActivationKind, ScalarUnaryOp
+
 from .codec_types import ScaleGranularity, ExecCodomain, ExecutionMode, StratumKind
 
 from dataclasses import dataclass, field, replace
@@ -15,10 +19,9 @@ from .abi_schema import align_up_bytes
 from .algebra import (
     AFFINE_SCAN_COMBINE_IR, ALG_C0_COMM, ALG_C1_LIFTED, ALG_C2_INTERVAL,
     GUMBEL_MAX_COMBINE_IR, MATRIX_SCAN_COMBINE_IR, ONLINE_LSE_COMBINE_IR,
-    ONLINE_SOFTMAX_COMBINE_IR, OVERWRITE_COMBINE_IR, RED_AFFINE_SCAN_F32, RED_GUMBEL_MAX_F32, RED_MATRIX_SCAN_F32,
-    RED_ONLINE_LSE_F32, RED_ONLINE_SOFTMAX_F32, RED_SUM_F32, RED_WELFORD_F32,
-    REGISTRY as ALGEBRA_REGISTRY, RMS_SQ_SUM_COMBINE_IR, SUM_COMBINE_IR, WELFORD_COMBINE_IR,
-    AlgebraicOp, ContractOp, FrameCastOp, IndexMapOp, MonoidCombineIR, PointwiseOp,
+    ONLINE_SOFTMAX_COMBINE_IR, OVERWRITE_COMBINE_IR, PURE_MONOIDS,
+    RMS_SQ_SUM_COMBINE_IR, SUM_COMBINE_IR, WELFORD_COMBINE_IR,
+    PureMonoid, monoid_of_combine, ContractOp, FrameCastOp, IndexMapOp, MonoidCombineIR, PointwiseOp,
     RowFoldOp, ScalarExpr, ScanOp, Stream2COp, TileOp, TransferOp, builtin_combine_ir,
     classify_monoid_algebra, scalar_expr_from_op, scalar_expr_op_counts, scalar_expr_unary_activation,
 )
@@ -279,7 +282,11 @@ class TensorType:
 
 @dataclass(frozen=True)
 class MonoidSpec:
-    alg_op: AlgebraicOp; combine_kind: str; carrier_names: tuple[str, ...]; carrier_shapes: tuple[tuple[int, ...], ...]
+    def __post_init__(self) -> None:
+        kind = monoid_of_combine(self.combine_ir) if self.combine_ir is not None else MonoidKind(self.combine_kind)
+        object.__setattr__(self, "combine_kind", kind)
+
+    alg_op: PureMonoid; combine_kind: MonoidKind; carrier_names: tuple[str, ...]; carrier_shapes: tuple[tuple[int, ...], ...]
     aux_bytes_per_row: int = 0; is_block_scalar_gain: bool = True; requires_rescaling: bool = False
     combine_ir: MonoidCombineIR | None = None
     alg_class = property(lambda self: int(self.combine_ir.alg_class) if self.combine_ir is not None else int(self.alg_op.alg_class))
@@ -289,19 +296,19 @@ class MonoidSpec:
     requires_contiguous_intervals = property(lambda self: self.alg_class == ALG_C2_INTERVAL)
     resolved_combine_ir = property(lambda self: self.combine_ir if self.combine_ir is not None else builtin_combine_ir(self.combine_kind))
 
-sum_monoid = lambda m, n: MonoidSpec(ALGEBRA_REGISTRY[RED_SUM_F32], "sum", ("acc",), ((m, n),), 0, True, False, SUM_COMBINE_IR)
-online_softmax_monoid = lambda m, dv: MonoidSpec(ALGEBRA_REGISTRY[RED_ONLINE_SOFTMAX_F32], "online_softmax", ("row_max", "row_sum", "acc_o"), ((m,), (m,), (m, dv)), 8, True, True, ONLINE_SOFTMAX_COMBINE_IR)
-online_lse_monoid = lambda m: MonoidSpec(ALGEBRA_REGISTRY[RED_ONLINE_LSE_F32], "online_lse", ("row_max", "row_sum"), ((m,), (m,)), 8, True, True, ONLINE_LSE_COMBINE_IR)
-welford_monoid = lambda m: MonoidSpec(ALGEBRA_REGISTRY[RED_WELFORD_F32], "welford", ("count", "mean", "m2"), ((m,), (m,), (m,)), 12, True, False, WELFORD_COMBINE_IR)
-gumbel_max_monoid = lambda m: MonoidSpec(ALGEBRA_REGISTRY[RED_GUMBEL_MAX_F32], "gumbel_max", ("key_max", "win_id", "lse"), ((m,), (m,), (m,)), 12, True, False, GUMBEL_MAX_COMBINE_IR)
+sum_monoid = lambda m, n: MonoidSpec(PURE_MONOIDS[MonoidKind.SUM], MonoidKind.SUM, ("acc",), ((m, n),), 0, True, False, SUM_COMBINE_IR)
+online_softmax_monoid = lambda m, dv: MonoidSpec(PURE_MONOIDS[MonoidKind.ONLINE_SOFTMAX], MonoidKind.ONLINE_SOFTMAX, ("row_max", "row_sum", "acc_o"), ((m,), (m,), (m, dv)), 8, True, True, ONLINE_SOFTMAX_COMBINE_IR)
+online_lse_monoid = lambda m: MonoidSpec(PURE_MONOIDS[MonoidKind.ONLINE_LSE], MonoidKind.ONLINE_LSE, ("row_max", "row_sum"), ((m,), (m,)), 8, True, True, ONLINE_LSE_COMBINE_IR)
+welford_monoid = lambda m: MonoidSpec(PURE_MONOIDS[MonoidKind.WELFORD], MonoidKind.WELFORD, ("count", "mean", "m2"), ((m,), (m,), (m,)), 12, True, False, WELFORD_COMBINE_IR)
+gumbel_max_monoid = lambda m: MonoidSpec(PURE_MONOIDS[MonoidKind.GUMBEL_MAX], MonoidKind.GUMBEL_MAX, ("key_max", "win_id", "lse"), ((m,), (m,), (m,)), 12, True, False, GUMBEL_MAX_COMBINE_IR)
 def affine_scan_monoid(d: int, *, is_block_scalar_gain: bool = True) -> MonoidSpec:
     sc = bool(is_block_scalar_gain)
-    return MonoidSpec(ALGEBRA_REGISTRY[RED_AFFINE_SCAN_F32], "affine_scan", ("decay", "state"), ((1,) if sc else (d,), (d,)), 4 if sc else int(d) * 4, sc, False, AFFINE_SCAN_COMBINE_IR)
+    return MonoidSpec(PURE_MONOIDS[MonoidKind.AFFINE_SCAN], MonoidKind.AFFINE_SCAN, ("decay", "state"), ((1,) if sc else (d,), (d,)), 4 if sc else int(d) * 4, sc, False, AFFINE_SCAN_COMBINE_IR)
 def matrix_scan_monoid(d_k: int, d_v: int, wy_rank: int | None = None) -> MonoidSpec:
     dk, dv = int(d_k), int(d_v)
     if wy_rank is not None and int(wy_rank) > 0:
-        rk = int(wy_rank); return MonoidSpec(ALGEBRA_REGISTRY[RED_MATRIX_SCAN_F32], "matrix_scan", ("wy_w", "wy_y", "state"), ((dk, rk), (dk, rk), (dk, dv)), 2 * rk * dk * 4, False, False, MATRIX_SCAN_COMBINE_IR)
-    return MonoidSpec(ALGEBRA_REGISTRY[RED_MATRIX_SCAN_F32], "matrix_scan", ("transition", "state"), ((dk, dk), (dk, dv)), dk * dk * 4, False, False, MATRIX_SCAN_COMBINE_IR)
+        rk = int(wy_rank); return MonoidSpec(PURE_MONOIDS[MonoidKind.MATRIX_SCAN], MonoidKind.MATRIX_SCAN, ("wy_w", "wy_y", "state"), ((dk, rk), (dk, rk), (dk, dv)), 2 * rk * dk * 4, False, False, MATRIX_SCAN_COMBINE_IR)
+    return MonoidSpec(PURE_MONOIDS[MonoidKind.MATRIX_SCAN], MonoidKind.MATRIX_SCAN, ("transition", "state"), ((dk, dk), (dk, dv)), dk * dk * 4, False, False, MATRIX_SCAN_COMBINE_IR)
 def custom_monoid(
     combine_ir: MonoidCombineIR,
     m: int,
@@ -310,36 +317,40 @@ def custom_monoid(
     name: str = "custom_stream",
     carrier_shapes: tuple[tuple[int, ...], ...] | None = None,
 ) -> MonoidSpec:
-    base_op = ALGEBRA_REGISTRY[RED_AFFINE_SCAN_F32 if combine_ir.alg_class == ALG_C2_INTERVAL else (RED_ONLINE_SOFTMAX_F32 if combine_ir.has_vector_carrier else (RED_ONLINE_LSE_F32 if combine_ir.alg_class == ALG_C1_LIFTED else RED_SUM_F32))]
+    kind = monoid_of_combine(combine_ir)
+    base_op = PureMonoid(kind, combine_ir.alg_class, combine_ir.identities)
     cnames = (*combine_ir.scalar_carriers, *((combine_ir.vector_carrier_name,) if combine_ir.has_vector_carrier else ()))
     if carrier_shapes is not None and len(carrier_shapes) == len(cnames):
         cshapes = tuple(tuple(int(d) for d in sh) for sh in carrier_shapes)
     else:
         cshapes = (*(((m,),) * len(combine_ir.scalar_carriers)), *((((m, max(1, int(dv))),) if combine_ir.has_vector_carrier else ())))
-    return MonoidSpec(base_op, name, cnames, cshapes, combine_ir.scalar_carrier_bytes, True, combine_ir.requires_rescaling, combine_ir)
+    return MonoidSpec(base_op, kind, cnames, cshapes, combine_ir.scalar_carrier_bytes, True, combine_ir.requires_rescaling, combine_ir)
 
 # 2. Affine Guard, IR Nodes, LoweringISA (19 Backends), & Program Container
 
 @dataclass(frozen=True)
 class AffineGuard:
-    kind: str; diag: int = 1; window_size: int = 0; k_limit: int = 0; children: tuple[AffineGuard, ...] = ()
-    always_true = staticmethod(lambda: AffineGuard("always_true"))
-    causal = staticmethod(lambda diag=1: AffineGuard("causal", diag=int(diag)))
-    window = staticmethod(lambda window_size: AffineGuard("window", window_size=int(window_size)))
-    bounds = staticmethod(lambda k_limit: AffineGuard("bounds", k_limit=int(k_limit)))
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "kind", GuardKind(self.kind))
+
+    kind: GuardKind; diag: int = 1; window_size: int = 0; k_limit: int = 0; children: tuple[AffineGuard, ...] = ()
+    always_true = staticmethod(lambda: AffineGuard(GuardKind.ALWAYS_TRUE))
+    causal = staticmethod(lambda diag=1: AffineGuard(GuardKind.CAUSAL, diag=int(diag)))
+    window = staticmethod(lambda window_size: AffineGuard(GuardKind.WINDOW, window_size=int(window_size)))
+    bounds = staticmethod(lambda k_limit: AffineGuard(GuardKind.BOUNDS, k_limit=int(k_limit)))
     @staticmethod
     def combine(*guards: AffineGuard) -> AffineGuard:
-        flat = [c for g in guards for c in (g.children if g.kind == "and" else (() if g.kind == "always_true" else (g,)))]
-        return AffineGuard.always_true() if not flat else (flat[0] if len(flat) == 1 else AffineGuard("and", children=tuple(flat)))
+        flat = [c for g in guards for c in (g.children if g.kind == GuardKind.AND else (() if g.kind == GuardKind.ALWAYS_TRUE else (g,)))]
+        return AffineGuard.always_true() if not flat else (flat[0] if len(flat) == 1 else AffineGuard(GuardKind.AND, children=tuple(flat)))
     def evaluate_tile(self, q_lo: int, q_hi: int, k_lo: int, k_hi: int) -> TileRegion:
         if q_hi <= q_lo or k_hi <= k_lo: return TileRegion.EMPTY
-        if self.kind == "always_true": return TileRegion.INTERIOR
-        if self.kind == "bounds": return TileRegion.EMPTY if k_lo >= self.k_limit else (TileRegion.INTERIOR if k_hi <= self.k_limit else TileRegion.BOUNDARY)
-        if self.kind == "causal": return TileRegion.EMPTY if k_lo > (q_hi - 1) + self.diag - 1 else (TileRegion.INTERIOR if (k_hi - 1) <= q_lo + self.diag - 1 else TileRegion.BOUNDARY)
-        if self.kind == "window":
+        if self.kind == GuardKind.ALWAYS_TRUE: return TileRegion.INTERIOR
+        if self.kind == GuardKind.BOUNDS: return TileRegion.EMPTY if k_lo >= self.k_limit else (TileRegion.INTERIOR if k_hi <= self.k_limit else TileRegion.BOUNDARY)
+        if self.kind == GuardKind.CAUSAL: return TileRegion.EMPTY if k_lo > (q_hi - 1) + self.diag - 1 else (TileRegion.INTERIOR if (k_hi - 1) <= q_lo + self.diag - 1 else TileRegion.BOUNDARY)
+        if self.kind == GuardKind.WINDOW:
             w = self.window_size
             return TileRegion.EMPTY if (k_hi - 1 < q_lo - w or k_lo > (q_hi - 1) + w) else (TileRegion.INTERIOR if (k_lo >= (q_hi - 1) - w and (k_hi - 1) <= q_lo + w) else TileRegion.BOUNDARY)
-        if self.kind == "and":
+        if self.kind == GuardKind.AND:
             regs = [c.evaluate_tile(q_lo, q_hi, k_lo, k_hi) for c in self.children]
             return TileRegion.EMPTY if any(r == TileRegion.EMPTY for r in regs) else (TileRegion.INTERIOR if all(r == TileRegion.INTERIOR for r in regs) else TileRegion.BOUNDARY)
         return TileRegion.BOUNDARY
@@ -441,13 +452,15 @@ class RaggedExtent:
     def __post_init__(self) -> None:
         if int(self.max_extent) < 0 or int(self.total_extent) < 0: raise ValueError(f"RaggedExtent extents must be >= 0, got {(self.max_extent, self.total_extent)}")
 
-_INDIRECT_DOMAIN_MODES = frozenset(m.value for m in IndirectMode)
+
 @dataclass(frozen=True)
 class IndirectTileDomain:
-    mode: str | IndirectMode; group_count: int; ragged_extent: RaggedExtent
-    page_table_buf: str = ""; page_size: int = 0; gather_indices_buf: str = ""; scatter_indices_buf: str = ""; direction: str = "forward"
+    mode: IndirectMode; group_count: int; ragged_extent: RaggedExtent
+    page_table_buf: str = ""; page_size: int = 0; gather_indices_buf: str = ""; scatter_indices_buf: str = ""; direction: IndirectDirection = IndirectDirection.FORWARD
     def __post_init__(self) -> None:
-        if self.mode not in _INDIRECT_DOMAIN_MODES or int(self.group_count) < 1 or (parse_indirect_mode(self.mode) == IndirectMode.PAGED_KV and int(self.page_size) < 1):
+        object.__setattr__(self, "mode", parse_indirect_mode(self.mode))
+        object.__setattr__(self, "direction", IndirectDirection(self.direction))
+        if int(self.group_count) < 1 or (self.mode == IndirectMode.PAGED_KV and int(self.page_size) < 1):
             raise ValueError(f"Invalid IndirectTileDomain: {self!r}")
 
 @dataclass(frozen=True)
@@ -512,7 +525,7 @@ def _stratum_pair_hw_operand(a: TensorAtom, b: TensorAtom) -> HwOperand:
     if a in (TensorAtom.INT8_SYM, TensorAtom.INT4_SYM) and b in (TensorAtom.INT8_SYM, TensorAtom.INT4_SYM): return HwOperand.I8
     return HwOperand.F32 if (a == TensorAtom.FP32 or b == TensorAtom.FP32) else HwOperand.BF16
 
-_overwrite_monoid = lambda m, n: MonoidSpec(ALGEBRA_REGISTRY[RED_SUM_F32], "overwrite", ("out",), ((m, n),), 0, True, False, OVERWRITE_COMBINE_IR)
+_overwrite_monoid = lambda m, n: MonoidSpec(PURE_MONOIDS[MonoidKind.OVERWRITE], MonoidKind.OVERWRITE, ("out",), ((m, n),), 0, True, False, OVERWRITE_COMBINE_IR)
 _uniform_tensor = lambda name, shape, atom, basis="id": TensorType(name, shape, MixedTensorDomain.uniform(shape[-1], atom, basis=basis), _row_major_layout(shape, atom))
 
 def lift_streaming_fold_to_tile_ir(
@@ -633,7 +646,7 @@ def lift_contract_to_tile_ir(
     ct_op = ContractOp(
         trans_a=bool(ec.trans_a), trans_b=bool(ec.trans_b),
         is_dual=bool(ad_m.get("dual_contract_act", False)), is_grouped=is_grp,
-        is_publish=is_pub, collective_kind="all_reduce" if is_pub else "",
+        is_publish=is_pub, collective_kind=CollectiveAlgebra.ALL_REDUCE if is_pub else CollectiveAlgebra.NONE,
     )
     return TileMonoidProgram(
         f"gemm_b{B}_m{M}_n{N}_k{K}", "gemm", B, M, N, K, (tA, tB), fold, ep, ct_op,
@@ -653,15 +666,15 @@ def lift_recurrent_carry_to_tile_ir(batch: int, m: int, d: int, *, decay_aware: 
     fold = MonoidFoldNode("recurrent_carry_fold", "col_blk", D, min(blk, D), _overwrite_monoid(M, D), (MapCoordNode("recurrent_carry_step", "H_base", ("row_idx", "col_idx"), "recurrent_carry", params, AffineGuard.bounds(D)),))
     return TileMonoidProgram(name or f"recurrent_carry_b{B}_m{M}_d{D}", "recurrent_carry", B, M, D, D, inputs, fold, EpilogueNode("recurrent_carry_ep", ("out",), "recurrent_carry_epilogue", params, _uniform_tensor("H_out", (B, M, D), ia)), ScanOp(combine=AFFINE_SCAN_COMBINE_IR, gain_rank=1 if decay_aware else 0, direction="forward", is_single_step=True), metadata=(("op_family", "recurrent_carry"), *params, ("D_state", D)))
 
-def lift_affine_scan_to_tile_ir(batch: int, seq_len: int, d_state: int, *, is_block_scalar_gain: bool = True, direction: str = "forward", atom: TensorAtom = TensorAtom.BF16, fp_contract: FpContract = FpContract.FMA_FUSED, name: str | None = None) -> TileMonoidProgram:
-    if direction not in ("forward", "reverse"): raise ValueError(f"direction must be 'forward' or 'reverse', got {direction!r}")
-    B, L, D, gm = max(1, int(batch)), max(1, int(seq_len)), max(1, int(d_state)), ("scalar" if is_block_scalar_gain else "diag")
+def lift_affine_scan_to_tile_ir(batch: int, seq_len: int, d_state: int, *, is_block_scalar_gain: bool = True, direction: ScanDirection = ScanDirection.FORWARD, atom: TensorAtom = TensorAtom.BF16, fp_contract: FpContract = FpContract.FMA_FUSED, name: str | None = None) -> TileMonoidProgram:
+    direction = ScanDirection(direction)
+    B, L, D, gm = max(1, int(batch)), max(1, int(seq_len)), max(1, int(d_state)), (GainMode.SCALAR if is_block_scalar_gain else GainMode.DIAG)
     tA, tB, tY = _uniform_tensor("A_decay", (B, L, 1 if is_block_scalar_gain else D), TensorAtom.FP32), _uniform_tensor("B_input", (B, L, D), atom), _uniform_tensor("Y_state", (B, L, D), atom)
     fold = MonoidFoldNode("seq_scan_fold", "t_blk", L, min(64, L), affine_scan_monoid(D, is_block_scalar_gain=is_block_scalar_gain), (MapCoordNode("affine_step", "B_input", ("t_idx", "d_idx"), "affine_step", (("direction", direction), ("is_block_scalar_gain", bool(is_block_scalar_gain)), ("gain_mode", gm)), AffineGuard.bounds(L), fp_contract),))
     return TileMonoidProgram(name or f"affine_scan_b{B}_l{L}_d{D}_{gm}", "affine_scan", B, L, D, L, (tA, tB), fold, EpilogueNode("scan_readout", ("decay", "state"), "scan_readout", (("direction", direction), ("is_block_scalar_gain", bool(is_block_scalar_gain))), tY), ScanOp(combine=AFFINE_SCAN_COMBINE_IR, gain_rank=0 if is_block_scalar_gain else 1, direction=direction), metadata=(("D_state", D), ("is_block_scalar_gain", bool(is_block_scalar_gain)), ("scan_gain_mode", gm), ("scan_direction", direction)))
 
-def lift_matrix_scan_to_tile_ir(batch: int, seq_len: int, d_k: int, d_v: int, *, wy_rank: int | None = None, direction: str = "forward", atom: TensorAtom = TensorAtom.BF16, fp_contract: FpContract = FpContract.FMA_FUSED, name: str | None = None) -> TileMonoidProgram:
-    if direction not in ("forward", "reverse"): raise ValueError(f"direction must be 'forward' or 'reverse', got {direction!r}")
+def lift_matrix_scan_to_tile_ir(batch: int, seq_len: int, d_k: int, d_v: int, *, wy_rank: int | None = None, direction: ScanDirection = ScanDirection.FORWARD, atom: TensorAtom = TensorAtom.BF16, fp_contract: FpContract = FpContract.FMA_FUSED, name: str | None = None) -> TileMonoidProgram:
+    direction = ScanDirection(direction)
     B, L, Dk, Dv = max(1, int(batch)), max(1, int(seq_len)), max(1, int(d_k)), max(1, int(d_v))
     rk = int(wy_rank) if (wy_rank is not None and int(wy_rank) > 0) else None
     k_in, tOut = (rk or Dk), _uniform_tensor("S_out", (B, Dk, Dv), atom)
@@ -672,11 +685,11 @@ def lift_matrix_scan_to_tile_ir(batch: int, seq_len: int, d_k: int, d_v: int, *,
     else:
         tA, tS = _uniform_tensor("A_transition", (B, Dk, Dk), atom), _uniform_tensor("S_state", (B, Dk, Dv), atom)
         inputs, c_node = (tA, tS), ContractNode("matrix_state_contract", tA, tS, Dk, Dv, Dk, fp_contract=fp_contract)
-    step = MapCoordNode("matrix_scan_step", c_node.name, ("t_idx", "dk_idx", "dv_idx"), "matrix_scan_step", (("direction", direction), ("is_block_scalar_gain", False), ("gain_mode", "matrix_wy"), ("wy_rank", rk or 0), ("transition_transpose", direction == "reverse")), AffineGuard.bounds(L), fp_contract)
+    step = MapCoordNode("matrix_scan_step", c_node.name, ("t_idx", "dk_idx", "dv_idx"), "matrix_scan_step", (("direction", direction), ("is_block_scalar_gain", False), ("gain_mode", "matrix_wy"), ("wy_rank", rk or 0), ("transition_transpose", direction == ScanDirection.REVERSE)), AffineGuard.bounds(L), fp_contract)
     mon = matrix_scan_monoid(Dk, Dv, wy_rank=rk)
     fold = MonoidFoldNode("matrix_scan_fold", "t_blk", L, min(64, max(1, rk or L)), mon, (c_node, step))
-    ep = EpilogueNode("matrix_scan_readout", mon.carrier_names, "scan_readout", (("direction", direction), ("is_block_scalar_gain", False), ("wy_rank", rk or 0), ("transition_transpose", direction == "reverse")), tOut)
-    return TileMonoidProgram(name or f"matrix_scan_b{B}_l{L}_dk{Dk}_dv{Dv}_{f'wy{rk}' if rk else 'full'}", "matrix_scan", B, Dk, Dv, k_in, inputs, fold, ep, ScanOp(combine=MATRIX_SCAN_COMBINE_IR, gain_rank=2, direction=direction), metadata=(("D_k", Dk), ("D_v", Dv), ("seq_len", L), ("wy_rank", rk or 0), ("is_block_scalar_gain", False), ("scan_gain_mode", "matrix_wy"), ("scan_direction", direction), ("transition_transpose", direction == "reverse")))
+    ep = EpilogueNode("matrix_scan_readout", mon.carrier_names, "scan_readout", (("direction", direction), ("is_block_scalar_gain", False), ("wy_rank", rk or 0), ("transition_transpose", direction == ScanDirection.REVERSE)), tOut)
+    return TileMonoidProgram(name or f"matrix_scan_b{B}_l{L}_dk{Dk}_dv{Dv}_{f'wy{rk}' if rk else 'full'}", "matrix_scan", B, Dk, Dv, k_in, inputs, fold, ep, ScanOp(combine=MATRIX_SCAN_COMBINE_IR, gain_rank=2, direction=direction), metadata=(("D_k", Dk), ("D_v", Dv), ("seq_len", L), ("wy_rank", rk or 0), ("is_block_scalar_gain", False), ("scan_gain_mode", "matrix_wy"), ("scan_direction", direction), ("transition_transpose", direction == ScanDirection.REVERSE)))
 
 def lift_welford_to_tile_ir(batch: int, m: int, k: int, *, eps: float = 1e-5, atom: TensorAtom = TensorAtom.BF16, fp_contract: FpContract = FpContract.FMA_FUSED, name: str | None = None) -> TileMonoidProgram:
     B, M, K = max(1, int(batch)), max(1, int(m)), max(1, int(k))
@@ -692,13 +705,15 @@ def lift_rms_norm_to_tile_ir(rows: int, dim: int, eps: float = 1e-6, *, gemma_of
     meta = (("map_kind", "rms_norm"), ("eps", float(eps)), ("gemma_offset", bool(gemma_offset)), ("dim", D), ("epilogue_ops", eops), ("epilogue_op_kinds", ek)) + ((("ad_phase", "bwd"),) if is_bwd else ())
     return TileMonoidProgram(name or f"rms_norm{'_bwd' if is_bwd else ''}_r{R}_d{D}", "rms_norm_bwd" if is_bwd else "rms_norm", 1, R, D, D, (_uniform_tensor("X", (1, R, D), ia), _uniform_tensor("W", (D,), ia)), fold, ep, RowFoldOp(combine=RMS_SQ_SUM_COMBINE_IR, has_affine_weight=True, is_bwd=bool(is_bwd)), metadata=meta)
 
-def lift_pointwise_to_tile_ir(numel: int, op_kind: str = "add", *, rows: int = 1, cols: int | None = None, in_atom: TensorAtom = TensorAtom.BF16, out_atom: TensorAtom = TensorAtom.BF16, alpha: float = 1.0, beta: float = 0.0, epilogue_ops: tuple[EpilogueNode, ...] = (), expr: ScalarExpr | None = None, broadcast_mod: int = 0, is_bwd: bool = False, bwd_of: str = "", name: str | None = None) -> TileMonoidProgram:
+def lift_pointwise_to_tile_ir(numel: int, op_kind: PointwiseKind = PointwiseKind.ADD, *, rows: int = 1, cols: int | None = None, in_atom: TensorAtom = TensorAtom.BF16, out_atom: TensorAtom = TensorAtom.BF16, alpha: float = 1.0, beta: float = 0.0, epilogue_ops: tuple[EpilogueNode, ...] = (), expr: ScalarExpr | None = None, broadcast_mod: int = 0, is_bwd: bool = False, bwd_of: str = "", name: str | None = None) -> TileMonoidProgram:
     op, R, C = (str(op_kind).strip().lower() or "add"), max(1, int(rows)), max(1, int(cols) if cols is not None else int(numel))
     ia, oa, eops = validate_library_compute_atom(in_atom), validate_library_compute_atom(out_atom), tuple(epilogue_ops)
     pw_expr = expr if expr is not None else scalar_expr_from_op(op, alpha=float(alpha), beta=float(beta))
-    eff_bwd = bool(is_bwd or op.endswith("_bwd"))
-    eff_bwd_of = bwd_of or (op[:-4] if op.endswith("_bwd") else "")
-    eff_bmod = int(broadcast_mod) if int(broadcast_mod) > 0 else (C if op == "bias_add" else 0)
+    forward = POINTWISE_ADJOINTS.get(op)
+    eff_bwd = is_bwd or forward is not None or op in (PointwiseKind.POINTWISE_BWD, PointwiseKind.BIAS_BWD)
+    eff_bwd_of = bwd_of or forward or (PointwiseKind.BIAS if op == PointwiseKind.BIAS_BWD else "")
+    op = PointwiseKind.POINTWISE_BWD if eff_bwd else PointwiseKind(op)
+    eff_bmod = int(broadcast_mod) if int(broadcast_mod) > 0 else (C if op == PointwiseKind.BIAS_ADD else 0)
     pw_op = PointwiseOp(expr=pw_expr, broadcast_mod=eff_bmod, is_bwd=eff_bwd, bwd_of=eff_bwd_of)
     in_names = ("X", "Y", "U", "V")
     inputs: tuple[TensorType, ...] = tuple(
@@ -749,7 +764,7 @@ def _resolve_transfer_monoid_spec(
     rows: int,
     cols: int,
     *,
-    monoid_kind: str | None = None,
+    monoid_kind: MonoidKind | None = None,
     combine_ir: MonoidCombineIR | None = None,
     is_block_scalar_gain: bool = True,
     wy_rank: int | None = None,
@@ -758,7 +773,13 @@ def _resolve_transfer_monoid_spec(
     """Resolve full ``(MonoidSpec, MonoidCombineIR)`` for a transfer op without collapsing C1/C2/custom carriers."""
     mon: MonoidSpec
     resolved_cir: MonoidCombineIR | None
-    if combine_ir is not None:
+    from .algebra import OVERWRITE_COMBINE_IR
+    if combine_ir is None:
+        kind = MonoidKind(monoid_kind) if monoid_kind else CollectiveAlgebra(ck).default_monoid
+        combine_ir = builtin_combine_ir(MonoidKind.OVERWRITE if kind is MonoidKind.NONE else kind)
+    if combine_ir == OVERWRITE_COMBINE_IR:
+        mon, resolved_cir = _overwrite_monoid(rows, cols), None
+    else:
         resolved_cir = combine_ir
         if combine_ir == SUM_COMBINE_IR:
             mon = sum_monoid(rows, cols)
@@ -780,57 +801,13 @@ def _resolve_transfer_monoid_spec(
                 name="_".join(combine_ir.scalar_carriers) or "custom_stream",
                 carrier_shapes=carrier_shapes,
             )
-    else:
-        from .algebra import BUILTIN_COMBINE_IRS
-        from .numerics_ir import COLLECTIVE_ALIASES
-        _ca_hit = COLLECTIVE_ALIASES.get(ck)
-        ck_norm = _ca_hit[0] if _ca_hit is not None else ck
-        raw_mk_v = getattr(monoid_kind, "value", monoid_kind)
-        mk = str(raw_mk_v or "").strip().lower()
-        if not mk:
-            if ck_norm in ("online_softmax", "c1_online_softmax", "online_softmax_cp", "hier_softmax_reduce"):
-                mk = "online_softmax"
-            elif ck_norm in ("online_lse", "c1_online_lse"):
-                mk = "online_lse"
-            elif ck_norm in ("welford", "c1_welford"):
-                mk = "welford"
-            elif ck_norm in ("gumbel_max", "c1_gumbel_max"):
-                mk = "gumbel_max"
-            elif ck_norm in ("affine_scan", "c2_affine_scan", "affine_scan_fwd", "affine_scan_rev", "prefix_scan", "suffix_scan", "c2_scan", "c2_prefix_scan"):
-                mk = "affine_scan"
-            elif ck_norm in ("matrix_scan", "c2_matrix_scan"):
-                mk = "matrix_scan"
-            elif ck_norm in ("all_reduce", "allreduce", "reduce_scatter", "reducescatter"):
-                mk = "c0_sum"
-            else:
-                mk = "overwrite"
-        if mk in ("overwrite", "copy", "none"):
-            mon, resolved_cir = _overwrite_monoid(rows, cols), None
-        elif mk in ("sum", "add", "c0_sum", "c0_add"):
-            mon, resolved_cir = sum_monoid(rows, cols), SUM_COMBINE_IR
-        elif mk in ("online_softmax", "c1_online_softmax", "online_softmax_cp"):
-            mon, resolved_cir = online_softmax_monoid(rows, cols), ONLINE_SOFTMAX_COMBINE_IR
-        elif mk in ("online_lse", "c1_online_lse"):
-            mon, resolved_cir = online_lse_monoid(rows), ONLINE_LSE_COMBINE_IR
-        elif mk in ("welford", "c1_welford"):
-            mon, resolved_cir = welford_monoid(rows), WELFORD_COMBINE_IR
-        elif mk in ("gumbel_max", "c1_gumbel_max"):
-            mon, resolved_cir = gumbel_max_monoid(rows), GUMBEL_MAX_COMBINE_IR
-        elif mk in ("affine_scan", "c2_affine_scan", "affine_scan_fwd", "affine_scan_rev", "prefix_scan", "suffix_scan", "c2_scan", "c2_prefix_scan"):
-            mon, resolved_cir = affine_scan_monoid(cols, is_block_scalar_gain=is_block_scalar_gain), AFFINE_SCAN_COMBINE_IR
-        elif mk in ("matrix_scan", "c2_matrix_scan"):
-            mon, resolved_cir = matrix_scan_monoid(rows, cols, wy_rank=wy_rank), MATRIX_SCAN_COMBINE_IR
-        elif (cir_b := BUILTIN_COMBINE_IRS.get(mk)) is not None:
-            mon, resolved_cir = custom_monoid(cir_b, rows, dv=cols, name=mk or "_".join(cir_b.scalar_carriers) or "custom_stream", carrier_shapes=carrier_shapes), cir_b
-        else:
-            raise ValueError(f"Unknown monoid_kind {monoid_kind!r} for transfer {ck!r}; pass an explicit combine_ir or canonical monoid kind")
     if carrier_shapes:
         mon = replace(mon, carrier_shapes=carrier_shapes)
     return mon, resolved_cir
 
 
 def lift_transfer_to_tile_ir(
-    collective_kind: str,
+    collective_kind: CollectiveAlgebra,
     rows: int,
     cols: int,
     world_size: int = 1,
@@ -844,7 +821,7 @@ def lift_transfer_to_tile_ir(
     is_linear_homomorphic: bool = True,
     collective_spec: ClusterCollectiveSpec | None = None,
     extra_meta: tuple[tuple[str, Any], ...] = (),
-    monoid_kind: str | None = None,
+    monoid_kind: MonoidKind | None = None,
     combine_ir: MonoidCombineIR | None = None,
     is_block_scalar_gain: bool = True,
     wy_rank: int | None = None,
@@ -852,12 +829,12 @@ def lift_transfer_to_tile_ir(
     name: str | None = None,
 ) -> TileMonoidProgram:
     R, C, ws = max(1, int(rows)), max(1, int(cols)), max(1, int(world_size))
-    ck = collective_kind.strip().lower() or "all_reduce"
+    ck = CollectiveAlgebra(collective_kind or CollectiveAlgebra.ALL_REDUCE)
     oa, ob = (out_atom if out_atom is not None else in_atom), (out_basis if out_basis is not None else in_basis)
     em_d = dict(extra_meta)
     eff_cir = combine_ir if combine_ir is not None else (em_d.get("combine_ir") if isinstance(em_d.get("combine_ir"), MonoidCombineIR) else None)
     raw_em_mk = em_d.get("monoid_kind", em_d.get("monoid"))
-    eff_mk = monoid_kind if monoid_kind is not None else (str(getattr(raw_em_mk, "value", raw_em_mk)) if raw_em_mk is not None else None)
+    eff_mk = monoid_kind if monoid_kind is not None else (MonoidKind(raw_em_mk) if raw_em_mk is not None else None)
     eff_bsg = bool(em_d.get("is_block_scalar_gain", is_block_scalar_gain))
     raw_cs = carrier_shapes if carrier_shapes is not None else em_d.get("carrier_shapes")
     eff_cs: tuple[tuple[int, ...], ...] | None = (
@@ -866,7 +843,7 @@ def lift_transfer_to_tile_ir(
     mon, resolved_cir = _resolve_transfer_monoid_spec(
         ck, R, C, monoid_kind=eff_mk, combine_ir=eff_cir, is_block_scalar_gain=eff_bsg, wy_rank=wy_rank, carrier_shapes=eff_cs,
     )
-    is_red = mon.combine_kind != "overwrite"
+    is_red = mon.combine_kind != MonoidKind.OVERWRITE
     prog_name = name or f"transfer_{ck}_w{ws}_r{R}_c{C}"
     meta_list: list[tuple[str, Any]] = [
         ("op_family", "transfer"),
@@ -1007,7 +984,7 @@ def pass_split_affine_domains(prog: TileMonoidProgram, node: NodeArch) -> TileMo
     hw_oob, tsz = _cu_supports_hw_oob_zero(node.primary_cu), (prog.selected_plan.bk if prog.selected_plan else max(1, prog.fold.tile_size))
     gs = [it.guard for it in prog.fold.body if isinstance(it, MapCoordNode)]
     comb = AffineGuard.combine(*gs) if gs else AffineGuard.bounds(prog.fold.domain_extent)
-    q_hi, only_b = min(prog.m, prog.selected_plan.bm if prog.selected_plan else 64), (comb.kind == "bounds") and (prog.indirect_domain is None)
+    q_hi, only_b = min(prog.m, prog.selected_plan.bm if prog.selected_plan else 64), (comb.kind == GuardKind.BOUNDS) and (prog.indirect_domain is None)
     runs: list[DomainPartition] = []
     for t in range(max(1, math.ceil(prog.fold.domain_extent / tsz))):
         reg = comb.evaluate_tile(0, q_hi, t * tsz, (t + 1) * tsz)
@@ -1060,7 +1037,7 @@ def pass_elaborate_uniformity_and_lifetimes(prog: TileMonoidProgram, node: NodeA
         l_v.extend(b for b in (ind.gather_indices_buf, ind.scatter_indices_buf) if b and b != ind.page_table_buf)
     bs = max(1024, (bm + bn) * bk)
     toks = [TileStageToken(f"tok_stage{s}_p0", s, 0, f"sram_ring_{s}", s * bs, bs) for s in range(st)]
-    a_ops = [AsyncOp("async_load", t, uses_hw_oob_zero=hw_oob) for t in toks] + [AsyncOp("await_token", t, uses_hw_oob_zero=hw_oob) for t in toks]
+    a_ops = [AsyncOp(TokenOp.ASYNC_LOAD, t, uses_hw_oob_zero=hw_oob) for t in toks] + [AsyncOp(TokenOp.AWAIT_TOKEN, t, uses_hw_oob_zero=hw_oob) for t in toks]
     verify_linear_tokens(a_ops)
     mon = prog.monoid
     if prog.is_two_contract_stream:
@@ -1104,7 +1081,7 @@ _apple_sme2_tflops = lambda n: max(0.0, float(es.peak_fp16_tflops)) if (es := n.
 @dataclass(frozen=True)
 class CanonicalEpiloguePlan:
     """Single canonical elaborated epilogue representation shared across IR, dispatch, and emitters."""
-    act: str | None; alpha: float; beta: float; softcap: float; has_bias: bool; has_residual: bool
+    act: ActivationKind | None; alpha: float; beta: float; softcap: float; has_bias: bool; has_residual: bool
     ortho_transform: Any; emit_fwht64: bool; walsh_row: int; skip_fwht: bool
     direct_ring_publish: bool; is_identity: bool; is_scalar_only: bool; has_non_trivial_ops: bool
     rad_sign_mask: int = 0; has_fwht64: bool = False; scalar_expr: Any = None
@@ -1118,7 +1095,7 @@ def _monoid_is_had64_homomorphic(monoid: MonoidSpec) -> bool:
     return (mp.is_linear_scalar and not mp.is_welford) or (mp.is_affine_scan and bool(monoid.is_block_scalar_gain))
 
 def _is_hw_unary_act(name: str) -> bool:
-    return scalar_expr_unary_activation(scalar_expr_from_op(name)) is not None
+    return name in (ScalarUnaryOp.SILU, ScalarUnaryOp.GELU, ScalarUnaryOp.RELU, ScalarUnaryOp.TANH)
 
 def resolve_canonical_epilogue(prog: TileMonoidProgram, epilogue_expr: Any = None) -> CanonicalEpiloguePlan:
     """Resolve all epilogue parameters, activations, FWHT64 flags, and eligibility predicates once."""
@@ -1147,8 +1124,8 @@ def resolve_canonical_epilogue(prog: TileMonoidProgram, epilogue_expr: Any = Non
     raw_rm = ep.get("rad_sign_mask", meta.get("rad_sign_mask", None))
     has_fwht64 = (
         bool(ep.get("emit_fwht64", meta.get("emit_fwht64", False))) or bool(meta.get("needs_fwht", False))
-        or any(op in ("fwht64", "ifwht64") for op in op_kinds)
-        or (ortho_transform is not None and "fwht" in str(getattr(ortho_transform, "value", ortho_transform)).lower())
+        or any(op in (PointwiseKind.FWHT64, PointwiseKind.IFWHT64) for op in op_kinds)
+        or (ortho_transform == OrthoTransformKind.FWHT64)
         or any(st.basis == "fwht64" for t in (*prog.inputs, *((prog.epilogue.out_type,) if prog.epilogue.out_type is not None else ())) for st in t.domain.strata)
     )
     if raw_rm is not None:
@@ -1166,31 +1143,31 @@ def resolve_canonical_epilogue(prog: TileMonoidProgram, epilogue_expr: Any = Non
             if edge.skip_encode_fwht or edge.skip_decode_fwht: skip_fwht = True
     if epilogue_expr is not None:
         for st in epilogue_expr.stages():
-            pd, op = st.param_dict(), st.op.lower()
-            if op == "ortho":
+            pd, op = st.param_dict(), st.op
+            if op == PointwiseKind.ORTHO:
                 if str(pd.get("kind", "")).lower() == OrthoTransformKind.FWHT64.value:
                     has_fwht64, walsh_row = True, int(pd.get("walsh_row", walsh_row)) & 63
                 skip_fwht = skip_fwht or bool(pd.get("skip_fwht", False))
-            elif op in ("wire_encode", "wire_decode"):
+            elif op in (PointwiseKind.WIRE_ENCODE, PointwiseKind.WIRE_DECODE):
                 codec = pd.get("codec_expr") or pd.get("wire_codec") or pd.get("codec")
                 if isinstance(codec, CodecExpr):
                     has_fwht64 |= any(b.is_hadamard for b in codec.unwrap_transforms().ortho_bases)
                 skip_fwht = skip_fwht or bool(pd.get("skip_fwht", False))
-            elif op == "skip_fwht": has_fwht64, skip_fwht = True, bool(pd.get("skip_fwht", True))
-            elif op == "scale": alpha *= float(pd.get("scale", pd.get("alpha", pd.get("value", 1.0))))
-            elif op == "softcap": softcap = float(pd.get("softcap", pd.get("cap", pd.get("value", softcap))))
-            elif op in ("act", "activation"): eff_act = str(pd.get("act", pd.get("kind", eff_act)) or "").strip().lower()
+            elif op == PointwiseKind.SKIP_FWHT: has_fwht64, skip_fwht = True, bool(pd.get("skip_fwht", True))
+            elif op == PointwiseKind.SCALE: alpha *= float(pd.get("scale", pd.get("alpha", pd.get("value", 1.0))))
+            elif op == PointwiseKind.SOFTCAP: softcap = float(pd.get("softcap", pd.get("cap", pd.get("value", softcap))))
+            elif op in (PointwiseKind.ACT, PointwiseKind.ACTIVATION): eff_act = str(pd.get("act", pd.get("kind", eff_act)) or "").strip().lower()
             elif _is_hw_unary_act(op): eff_act = op
-            elif op in ("bias", "add_bias"): has_bias = True
-            elif op in ("residual", "add_residual", "residual_add"):
+            elif op in (PointwiseKind.BIAS, PointwiseKind.ADD_BIAS): has_bias = True
+            elif op in (PointwiseKind.RESIDUAL, PointwiseKind.ADD_RESIDUAL, PointwiseKind.RESIDUAL_ADD):
                 has_residual = True
                 if "beta" in pd: beta = float(pd["beta"])
-            elif op == "row_op" and bool(pd.get("has_residual", False)): has_residual = True
-            elif op == "monoid_fold" and str(pd.get("basis", "")).lower() == "had64": has_fwht64 = skip_fwht = True
-            if "softcap" in pd and op != "softcap": softcap = float(pd["softcap"])
-            if "act" in pd and op not in ("act", "activation"): eff_act = str(pd["act"] or "").strip().lower()
+            elif op == PointwiseKind.ROW_OP and bool(pd.get("has_residual", False)): has_residual = True
+            elif op == PointwiseKind.MONOID_FOLD and str(pd.get("basis", "")).lower() == "had64": has_fwht64 = skip_fwht = True
+            if "softcap" in pd and op != PointwiseKind.SOFTCAP: softcap = float(pd["softcap"])
+            if "act" in pd and op not in (PointwiseKind.ACT, PointwiseKind.ACTIVATION): eff_act = str(pd["act"] or "").strip().lower()
             if bool(pd.get("skip_fwht", False)): has_fwht64 = skip_fwht = True
-    act = eff_act or None
+    act = ActivationKind(eff_act) if eff_act else None
     if has_residual and beta == 0.0: beta = 1.0
     if skip_fwht and not _monoid_is_had64_homomorphic(prog.monoid): skip_fwht = False
     direct_ring_publish = bool(ep.get("direct_ring_publish", meta.get("direct_ring_publish", False))) or (str(ep.get("publish_mode", meta.get("publish_mode", ""))).strip().upper() == "DIRECT_RING")
@@ -2114,7 +2091,7 @@ def _gen_apple_simt_cands(prog: TileMonoidProgram, node: NodeArch, tspec: CodecT
             return
         bqs: tuple[int, ...] = (32, 64, 128)
         bkvs: tuple[int, ...] = (32, 64, 128)
-        if prog.indirect_domain is not None and prog.indirect_domain.mode == "paged_kv":
+        if prog.indirect_domain is not None and prog.indirect_domain.mode is IndirectMode.PAGED_KV:
             ps = max(1, int(prog.indirect_domain.page_size))
             bkvs = tuple(b for b in bkvs if (b % ps) == 0 or (ps % b) == 0) or ((ps, ps * 2) if ps >= 16 else bkvs)
         sp_cands = (1,) if not std_sm else (1, 2, 4, 8)
@@ -2172,7 +2149,7 @@ def _gen_sm120_tc_cands(prog: TileMonoidProgram, node: NodeArch, tspec: CodecTra
             return
         is_bwd = str(meta.get("ad_phase", "")).strip().lower() == "bwd"
         bkvs: tuple[int, ...] = (64,) if is_bwd else (32, 64)
-        if prog.indirect_domain is not None and prog.indirect_domain.mode == "paged_kv":
+        if prog.indirect_domain is not None and prog.indirect_domain.mode is IndirectMode.PAGED_KV:
             ps = max(1, int(prog.indirect_domain.page_size))
             bkvs = tuple(b for b in bkvs if (b % ps) == 0 or (ps % b) == 0) or ((ps, ps * 2) if ps >= 16 else bkvs)
         sp_cands = (1,) if is_bwd else (1, 2, 4, 8)
@@ -2223,7 +2200,7 @@ def _gen_sm120_simt_cands(prog: TileMonoidProgram, node: NodeArch, tspec: CodecT
             return
         is_bwd = str(meta.get("ad_phase", "")).strip().lower() == "bwd"
         bkvs: tuple[int, ...] = (64,) if is_bwd else (32, 64)
-        if prog.indirect_domain is not None and prog.indirect_domain.mode == "paged_kv":
+        if prog.indirect_domain is not None and prog.indirect_domain.mode is IndirectMode.PAGED_KV:
             ps = max(1, int(prog.indirect_domain.page_size))
             bkvs = tuple(b for b in bkvs if (b % ps) == 0 or (ps % b) == 0) or ((ps, ps * 2) if ps >= 16 else bkvs)
         for bkv in (b for b in bkvs if b <= max(64, prog.k)):
@@ -2348,13 +2325,13 @@ def adjoint_tile_monoid_program(prog: TileMonoidProgram) -> TileMonoidProgram:
     ind, mon = prog.indirect_domain, prog.monoid
     fl = {"direction": {"dispatch": "combine", "combine": "dispatch", "forward": "backward", "backward": "forward"}, "ep_direction": {"dispatch": "combine", "combine": "dispatch"}, "index_map_kind": {"gather": "scatter", "scatter": "gather"}, "gather_scatter_mode": {"gather_gemm_scatter": "scatter_gemm_gather_bwd", "scatter_gemm_gather_bwd": "gather_gemm_scatter"}}
     clear_sched: dict[str, Any] = dict(uniform_values=(), lane_values=(), async_schedule=(), alias_slices=(), sram_layouts=(), pareto_frontier=(), selected_plan=None, collective_schedule=(), fabric_schedule=None, est_exposed_comm_us=0.0)
-    if ind is not None and ind.mode == "ragged_ep":
-        is_d, n_in, n_out = (ind.direction == "dispatch"), (prog.epilogue.out_type or prog.inputs[0]), (prog.inputs[0] if prog.inputs else prog.epilogue.out_type)
+    if ind is not None and ind.mode is IndirectMode.RAGGED_EP:
+        is_d, n_in, n_out = (ind.direction is IndirectDirection.DISPATCH), (prog.epilogue.out_type or prog.inputs[0]), (prog.inputs[0] if prog.inputs else prog.epilogue.out_type)
         nm = int(n_out.shape[0]) if (n_out and n_out.shape) else prog.m
         nb = tuple(replace(n, src_name=n_in.name, expr_kind="ep_combine" if is_d else "ep_dispatch", params=_flip_params(n.params, fl)) if isinstance(n, MapCoordNode) else n for n in prog.fold.body)
         return replace(prog, kind="ragged_ep_combine" if is_d else "ragged_ep_dispatch", m=nm, inputs=(n_in,), fold=replace(prog.fold, monoid=sum_monoid(nm, prog.n), body=nb), epilogue=replace(prog.epilogue, expr_kind="ep_combine_reduce" if is_d else "ep_dispatch_pack", params=_flip_params(prog.epilogue.params, fl), out_type=n_out), metadata=_flip_params(prog.metadata, fl), indirect_domain=replace(ind, gather_indices_buf=ind.scatter_indices_buf, scatter_indices_buf=ind.gather_indices_buf, direction="combine" if is_d else "dispatch"), **clear_sched)
-    if ind is not None and ind.mode == "grouped_moe":
-        is_f, nn, nk = (ind.direction == "forward"), int(prog.k), int(prog.n)
+    if ind is not None and ind.mode is IndirectMode.GROUPED_MOE:
+        is_f, nn, nk = (ind.direction is IndirectDirection.FORWARD), int(prog.k), int(prog.n)
         t_in, t_out, wo = (prog.epilogue.out_type or prog.inputs[0]), prog.inputs[0], (prog.inputs[1] if len(prog.inputs) > 1 else prog.inputs[0])
         t_w = TensorType(wo.name, (prog.batch, nn, nk), wo.domain, _transpose_last_two(wo.layout, (prog.batch, nn, nk), wo.primary_atom), wo.uniformity)
         nb = tuple(replace(n, lhs=t_in, rhs=t_w, m=prog.m, n=nn, k=nk, stratum_ops=()) if isinstance(n, ContractNode) else replace(n, params=_flip_params(n.params, fl), guard=AffineGuard.bounds(nk)) for n in prog.fold.body)
@@ -2363,14 +2340,14 @@ def adjoint_tile_monoid_program(prog: TileMonoidProgram) -> TileMonoidProgram:
         return replace(prog, kind="grouped_moe_bwd" if is_f else "grouped_moe", n=nn, k=nk, inputs=(t_in, t_w), fold=replace(prog.fold, domain_extent=nk, monoid=sum_monoid(prog.m, nn), body=nb), epilogue=replace(prog.epilogue, expr_kind="grouped_moe_bwd_scatter_add" if is_f else "grouped_moe_epilogue", params=_flip_params(prog.epilogue.params, fl), out_type=t_out), metadata=tuple(md.items()), indirect_domain=replace(ind, gather_indices_buf=ind.scatter_indices_buf, scatter_indices_buf=ind.gather_indices_buf, direction="backward" if is_f else "forward"), **clear_sched)
     mp_adj = classify_monoid_algebra(mon.resolved_combine_ir)
     if isinstance(prog.op, ScanOp) or mp_adj.is_affine_scan or mp_adj.is_matrix_scan:
-        df = {"direction": {"forward": "reverse", "reverse": "forward"}, "scan_direction": {"forward": "reverse", "reverse": "forward"}, "transition_transpose": {}}
+        df = {"direction": {ScanDirection.FORWARD: ScanDirection.REVERSE, ScanDirection.REVERSE: ScanDirection.FORWARD}, "scan_direction": {ScanDirection.FORWARD: ScanDirection.REVERSE, ScanDirection.REVERSE: ScanDirection.FORWARD}, "transition_transpose": {}}
         nb = tuple(replace(n, params=_flip_params(n.params, df)) if isinstance(n, MapCoordNode) else n for n in prog.fold.body)
-        ml = list(_flip_params(prog.metadata, df)) + ([] if any(k == "scan_direction" for k, _ in prog.metadata) else [("scan_direction", "reverse")])
-        new_op = replace(prog.op, direction=("forward" if prog.op.direction == "reverse" else "reverse")) if isinstance(prog.op, ScanOp) else prog.op
+        ml = list(_flip_params(prog.metadata, df)) + ([] if any(k == "scan_direction" for k, _ in prog.metadata) else [("scan_direction", ScanDirection.REVERSE)])
+        new_op = replace(prog.op, direction=(ScanDirection.FORWARD if prog.op.direction is ScanDirection.REVERSE else ScanDirection.REVERSE)) if isinstance(prog.op, ScanOp) else prog.op
         return replace(prog, op=new_op, fold=replace(prog.fold, body=nb), epilogue=replace(prog.epilogue, params=_flip_params(prog.epilogue.params, df)), metadata=tuple(ml), **clear_sched)
     if mp_adj.is_online_softmax:
-        nf, nc, md = replace(prog.fold, monoid=sum_monoid(prog.m, prog.n)), (replace(prog.collective_spec, alg_op=ALGEBRA_REGISTRY[RED_SUM_F32]) if prog.collective_spec else None), dict(prog.metadata)
-        if ind is not None and ind.mode == "paged_kv":
+        nf, nc, md = replace(prog.fold, monoid=sum_monoid(prog.m, prog.n)), (replace(prog.collective_spec, alg_op=PURE_MONOIDS[MonoidKind.SUM]) if prog.collective_spec else None), dict(prog.metadata)
+        if ind is not None and ind.mode is IndirectMode.PAGED_KV:
             md.update({"adjoint_of": "paged_kv_online_softmax", "grad_roles": ("dQ_c0_add", "dK_dV_indirect_scatter_add"), "indirect_scatter_buf": ind.page_table_buf})
             ep_p = {**dict(prog.epilogue.params), "page_table_buf": ind.page_table_buf, "page_size": int(ind.page_size), "scatter_add_dkv": True}
             return replace(prog, kind="paged_attention_bwd_c0", fold=nf, epilogue=replace(prog.epilogue, inputs=("acc_dq", "acc_dk_scatter", "acc_dv_scatter"), expr_kind="paged_softmax_bwd_dq_dkv_scatter_add", params=tuple(ep_p.items())), collective_spec=nc, metadata=tuple(md.items()), indirect_domain=replace(ind, scatter_indices_buf=ind.page_table_buf, direction="backward"), **clear_sched)

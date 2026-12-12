@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from .operation_types import ActivationKind, ScalarBinaryOp, ScalarCmpOp, ScalarUnaryOp
+
 from .codec_types import ExecCodomain, ScaleEncoding, StreamRole
 
 from .codec_algebra import CodecExpr, ATOM_WIRE_BF16
@@ -237,7 +239,7 @@ def emit_scalar_expr_air_ssa(
         if isinstance(e, ScalarUnary):
             from .algebra import SCALAR_EXP2_CLAMP, SCALAR_EXP_CLAMP, SCALAR_POS_EPS
             v, op = _emit(e.x), e.op
-            if op == "exp":
+            if op == ScalarUnaryOp.EXP:
                 lo, hi, o = _tmp("el"), _tmp("eh"), _tmp("exp")
                 lines.extend([
                     f"  {lo} = call {fmf}float @air.fast_fmax.f32(float {v}, float {_f32_llvm_hex(-SCALAR_EXP_CLAMP)}) #11",
@@ -245,7 +247,7 @@ def emit_scalar_expr_air_ssa(
                     f"  {o} = call {fmf}float @air.fast_exp.f32(float {hi}) #11",
                 ])
                 return o
-            if op == "exp2":
+            if op == ScalarUnaryOp.EXP2:
                 lo, hi, o = _tmp("e2l"), _tmp("e2h"), _tmp("e2")
                 lines.extend([
                     f"  {lo} = call {fmf}float @air.fast_fmax.f32(float {v}, float {_f32_llvm_hex(-SCALAR_EXP2_CLAMP)}) #11",
@@ -253,11 +255,11 @@ def emit_scalar_expr_air_ssa(
                     f"  {o} = call {fmf}float @air.fast_exp2.f32(float {hi}) #11",
                 ])
                 return o
-            if op == "log":
+            if op == ScalarUnaryOp.LOG:
                 m, o = _tmp("lm"), _tmp("log")
                 lines.extend([f"  {m} = call {fmf}float @air.fast_fmax.f32(float {v}, float {_f32_llvm_hex(SCALAR_POS_EPS)}) #11", f"  {o} = call {fmf}float @air.fast_log.f32(float {m}) #11"])
                 return o
-            if op == "log2":
+            if op == ScalarUnaryOp.LOG2:
                 m, lg, o = _tmp("l2m"), _tmp("l2l"), _tmp("l2")
                 lines.extend([
                     f"  {m} = call {fmf}float @air.fast_fmax.f32(float {v}, float {_f32_llvm_hex(SCALAR_POS_EPS)}) #11",
@@ -265,22 +267,22 @@ def emit_scalar_expr_air_ssa(
                     f"  {o} = fmul {fmf}float {lg}, {_f32_llvm_hex(1.4426950408889634)}",
                 ])
                 return o
-            if op == "rsqrt":
+            if op == ScalarUnaryOp.RSQRT:
                 m, o = _tmp("rsm"), _tmp("rsq")
                 lines.extend([f"  {m} = call {fmf}float @air.fast_fmax.f32(float {v}, float {_f32_llvm_hex(SCALAR_POS_EPS)}) #11", f"  {o} = call {fmf}float @air.fast_rsqrt.f32(float {m}) #11"])
                 return o
-            if op == "sqrt":
+            if op == ScalarUnaryOp.SQRT:
                 cl, o = _tmp("sqm"), _tmp("sq")
                 lines.extend([
                     f"  {cl} = call {fmf}float @air.fast_fmax.f32(float {v}, float 0.000000e+00) #11",
                     f"  {o} = call {fmf}float @air.fast_sqrt.f32(float {cl}) #11",
                 ])
                 return o
-            if op == "abs":
+            if op == ScalarUnaryOp.ABS:
                 o = _tmp("abs"); lines.append(f"  {o} = call {fmf}float @air.fast_fabs.f32(float {v}) #11"); return o
-            if op == "neg":
+            if op == ScalarUnaryOp.NEG:
                 o = _tmp("neg"); lines.append(f"  {o} = fneg {fmf}float {v}"); return o
-            if op == "tanh":
+            if op == ScalarUnaryOp.TANH:
                 # Apple Silicon @air.fast_tanh.f32 overflows to NaN for |v| >= ~44;
                 # tanh(±20) == ±1.0 to full host scalar precision.
                 tl, th, o = _tmp("thl"), _tmp("thh"), _tmp("th")
@@ -290,9 +292,9 @@ def emit_scalar_expr_air_ssa(
                     f"  {o} = call {fmf}float @air.fast_tanh.f32(float {th}) #11",
                 ])
                 return o
-            if op == "relu":
+            if op == ScalarUnaryOp.RELU:
                 o = _tmp("rl"); lines.append(f"  {o} = call {fmf}float @air.fast_fmax.f32(float {v}, float 0.000000e+00) #11"); return o
-            if op == "sigmoid":
+            if op == ScalarUnaryOp.SIGMOID:
                 cl0, cl1, nv, ev, dv, o = _tmp("scl"), _tmp("sch"), _tmp("sn"), _tmp("se"), _tmp("sd"), _tmp("sg")
                 lines.extend([
                     f"  {cl0} = call {fmf}float @air.fast_fmax.f32(float {v}, float {_f32_llvm_hex(-SCALAR_EXP_CLAMP)}) #11",
@@ -303,7 +305,7 @@ def emit_scalar_expr_air_ssa(
                     f"  {o} = fdiv {fmf}float 1.000000e+00, {dv}",
                 ])
                 return o
-            if op == "silu":
+            if op == ScalarUnaryOp.SILU:
                 cl0, cl1, nv, ev, dv, o = _tmp("sll"), _tmp("slh"), _tmp("sln"), _tmp("sle"), _tmp("sld"), _tmp("sl")
                 lines.extend([
                     f"  {cl0} = call {fmf}float @air.fast_fmax.f32(float {v}, float {_f32_llvm_hex(-SCALAR_EXP_CLAMP)}) #11",
@@ -314,7 +316,7 @@ def emit_scalar_expr_air_ssa(
                     f"  {o} = fdiv {fmf}float {v}, {dv}",
                 ])
                 return o
-            if op == "gelu":
+            if op == ScalarUnaryOp.GELU:
                 x2, x3, cx3, gs0, gin, gcl0, gcl1, gth, gp1, ghx, o = (_tmp(k) for k in ("g2", "g3", "gc", "ga", "gi", "gl0", "gl1", "gt", "gp", "gh", "gl"))
                 lines.extend([
                     f"  {x2} = fmul {fmf}float {v}, {v}", f"  {x3} = fmul {fmf}float {x2}, {v}",
@@ -327,7 +329,7 @@ def emit_scalar_expr_air_ssa(
                     f"  {o} = fmul {fmf}float {ghx}, {gp1}",
                 ])
                 return o
-            if op == "recip":
+            if op == ScalarUnaryOp.RECIP:
                 av, nz, sv, qv, o = _tmp("rav"), _tmp("rnz"), _tmp("rsv"), _tmp("rqv"), _tmp("rcp")
                 lines.extend([
                     f"  {av} = call {fmf}float @air.fast_fabs.f32(float {v}) #11",
@@ -341,9 +343,9 @@ def emit_scalar_expr_air_ssa(
         if isinstance(e, ScalarBinary):
             from .algebra import SCALAR_EXP_CLAMP, SCALAR_POS_EPS
             a, b, bop = _emit(e.a), _emit(e.b), e.op
-            if bop in ("add", "sub", "mul"):
+            if bop in (ScalarBinaryOp.ADD, ScalarBinaryOp.SUB, ScalarBinaryOp.MUL):
                 o = _tmp(bop); lines.append(f"  {o} = f{bop} {fmf}float {a}, {b}"); return o
-            if bop == "div":
+            if bop == ScalarBinaryOp.DIV:
                 ab, nz, sb, qv, o = _tmp("dab"), _tmp("dnz"), _tmp("dsb"), _tmp("dqv"), _tmp("div")
                 lines.extend([
                     f"  {ab} = call {fmf}float @air.fast_fabs.f32(float {b}) #11",
@@ -353,13 +355,13 @@ def emit_scalar_expr_air_ssa(
                     f"  {o} = select i1 {nz}, float {qv}, float 0.000000e+00",
                 ])
                 return o
-            if bop == "max":
+            if bop == ScalarBinaryOp.MAX:
                 o = _tmp("max"); lines.append(f"  {o} = call {fmf}float @air.fast_fmax.f32(float {a}, float {b}) #11"); return o
-            if bop == "min":
+            if bop == ScalarBinaryOp.MIN:
                 c, o = _tmp("mnc"), _tmp("min")
                 lines.extend([f"  {c} = fcmp olt float {a}, {b}", f"  {o} = select i1 {c}, float {a}, float {b}"])
                 return o
-            if bop == "pow":
+            if bop == ScalarBinaryOp.POW:
                 m, lg, ex, el, eh, pw, pos, p1, bz, o = (_tmp(k) for k in ("pwm", "pwl", "pwe", "pwc0", "pwc1", "pwx", "pwp", "pw1", "pwbz", "pow"))
                 eps_h = _f32_llvm_hex(SCALAR_POS_EPS)
                 lines.extend([
@@ -378,7 +380,7 @@ def emit_scalar_expr_air_ssa(
             raise ValueError(f"Unsupported AIR ScalarBinary op={bop!r}")
         if isinstance(e, ScalarSelect):
             l, r, tv, fv = _emit(e.lhs), _emit(e.rhs), _emit(e.t_val), _emit(e.f_val)
-            pred = {"gt": "ogt", "ge": "oge", "lt": "olt", "le": "ole", "eq": "oeq", "ne": "one"}[e.cmp_op]
+            pred = {ScalarCmpOp.GT: "ogt", ScalarCmpOp.GE: "oge", ScalarCmpOp.LT: "olt", ScalarCmpOp.LE: "ole", ScalarCmpOp.EQ: "oeq", ScalarCmpOp.NE: "one"}[e.cmp_op]
             c, o = _tmp("sc"), _tmp("sel")
             lines.extend([f"  {c} = fcmp {pred} float {l}, {r}", f"  {o} = select i1 {c}, float {tv}, float {fv}"])
             return o
@@ -407,8 +409,8 @@ def _emit_scalar_epilogue_f32(val_var: str, ep: Any, pfx: str = "ep") -> Tuple[s
             f"  %{epx}_cap = fmul fast float %{epx}_capt, {_f32_llvm_hex(sc)}",
         ]
         cur = f"%{epx}_cap"
-    act = str(getattr(ep, "act", "") or "")
-    if act == "silu":
+    act = ActivationKind(getattr(ep, "act", "") or "")
+    if act == ActivationKind.SILU:
         lines += [
             f"  %{epx}_nx = fneg fast float {cur}",
             f"  %{epx}_ex = call fast float @air.fast_exp.f32(float %{epx}_nx) #11",
@@ -416,7 +418,7 @@ def _emit_scalar_epilogue_f32(val_var: str, ep: Any, pfx: str = "ep") -> Tuple[s
             f"  %{epx}_silu = fdiv fast float {cur}, %{epx}_dn",
         ]
         cur = f"%{epx}_silu"
-    elif act == "gelu":
+    elif act == ActivationKind.GELU:
         lines += [
             f"  %{epx}_x2 = fmul fast float {cur}, {cur}",
             f"  %{epx}_x3 = fmul fast float %{epx}_x2, {cur}",
@@ -429,10 +431,10 @@ def _emit_scalar_epilogue_f32(val_var: str, ep: Any, pfx: str = "ep") -> Tuple[s
             f"  %{epx}_gelu = fmul fast float %{epx}_ghx, %{epx}_gp1",
         ]
         cur = f"%{epx}_gelu"
-    elif act == "relu":
+    elif act == ActivationKind.RELU:
         lines.append(f"  %{epx}_relu = call fast float @air.fast_fmax.f32(float {cur}, float 0.000000e+00) #11")
         cur = f"%{epx}_relu"
-    elif act == "tanh":
+    elif act == ActivationKind.TANH:
         lines.append(f"  %{epx}_tanh = call fast float @air.fast_tanh.f32(float {cur}) #11")
         cur = f"%{epx}_tanh"
     return "\n".join(lines), cur

@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from .operation_types import MONOID_ALIASES, FrameKind, RewriteOp
+
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
@@ -26,22 +28,10 @@ class BasisGaugeTypeError(TypeError):
         self.op, self.expected, self.actual = op, expected, actual
 
 
-class MonoidAlgebraClass(str, Enum):
-    OVERWRITE = "overwrite"; C0_ADD = "c0_add"; C0_MAX = "c0_max"; C0_MIN = "c0_min"
-    C1_ONLINE_SOFTMAX = "c1_online_softmax"; C1_WELFORD = "c1_welford"; C1_ONLINE_LSE = "c1_online_lse"
-    C1_GUMBEL_MAX = "gumbel_max"
-    GUMBEL_MAX = "gumbel_max"
-    C2_AFFINE_SCAN = "c2_affine_scan"; C2_MATRIX_SCAN = "c2_matrix_scan"
+from .operation_types import GainMode as ScanGainMode, MonoidKind, ScanDirection
 
+MonoidAlgebraClass = MonoidKind
 
-MonoidKind = MonoidAlgebraClass
-
-
-class ScanGainMode(str, Enum):
-    SCALAR = "scalar"; DIAG = "diag"; MATRIX_WY = "matrix_wy"
-
-class ScanDirection(str, Enum):
-    FORWARD = "forward"; REVERSE = "reverse"
 
 class IndirectMode(str, Enum):
     GROUPED_MOE = "grouped_moe"; PAGED_KV = "paged_kv"; RAGGED_EP = "ragged_ep"
@@ -99,20 +89,7 @@ class OrthoBasis:
 IDENTITY_BASIS = OrthoBasis()
 RAD_FWHT64_BASIS = OrthoBasis(OrthoKind.RADEMACHER_FWHT, -1, 64, 0, None, RAD_SIGN_MASK64, 0.125)
 
-_MONOID_ALIASES: dict[str, MonoidAlgebraClass] = {
-    "overwrite": MonoidAlgebraClass.OVERWRITE,
-    "add": MonoidAlgebraClass.C0_ADD, "sum": MonoidAlgebraClass.C0_ADD,
-    "c0_add": MonoidAlgebraClass.C0_ADD, "c0_sum": MonoidAlgebraClass.C0_ADD,
-    "max": MonoidAlgebraClass.C0_MAX, "c0_max": MonoidAlgebraClass.C0_MAX,
-    "min": MonoidAlgebraClass.C0_MIN, "c0_min": MonoidAlgebraClass.C0_MIN,
-    "online_softmax": MonoidAlgebraClass.C1_ONLINE_SOFTMAX, "c1_online_softmax": MonoidAlgebraClass.C1_ONLINE_SOFTMAX,
-    "welford": MonoidAlgebraClass.C1_WELFORD, "c1_welford": MonoidAlgebraClass.C1_WELFORD,
-    "online_lse": MonoidAlgebraClass.C1_ONLINE_LSE, "c1_online_lse": MonoidAlgebraClass.C1_ONLINE_LSE,
-    "gumbel_max": MonoidAlgebraClass.C1_GUMBEL_MAX, "c1_gumbel_max": MonoidAlgebraClass.C1_GUMBEL_MAX,
-    "affine_scan": MonoidAlgebraClass.C2_AFFINE_SCAN, "c2_affine_scan": MonoidAlgebraClass.C2_AFFINE_SCAN,
-    "matrix_scan": MonoidAlgebraClass.C2_MATRIX_SCAN, "c2_matrix_scan": MonoidAlgebraClass.C2_MATRIX_SCAN,
-    "matrix_wy": MonoidAlgebraClass.C2_MATRIX_SCAN,
-}
+_MONOID_ALIASES = {**MONOID_ALIASES, **{kind.value: kind for kind in MonoidKind}}
 _GAIN_MODE_ALIASES: dict[str, ScanGainMode] = {
     "": ScanGainMode.SCALAR, "scalar": ScanGainMode.SCALAR, "block_scalar": ScanGainMode.SCALAR,
     "diag": ScanGainMode.DIAG, "diagonal": ScanGainMode.DIAG, "per_channel": ScanGainMode.DIAG, "vector": ScanGainMode.DIAG,
@@ -146,13 +123,13 @@ def parse_indirect_mode(raw: str | IndirectMode) -> IndirectMode:
 
 @dataclass(frozen=True)
 class IdentityBasis:
-    kind: Literal["identity"] = "identity"
+    kind: FrameKind = FrameKind.IDENTITY
     def pretty(self) -> str: return "Identity"
 
 @dataclass(frozen=True)
 class Fwht64Basis:
     walsh_row: int = 0; rad_sign_mask: int | None = None
-    block_size: int = 64; is_transposed: bool = False; kind: Literal["fwht64"] = "fwht64"
+    block_size: int = 64; is_transposed: bool = False; kind: FrameKind = FrameKind.FWHT64
 
     @property
     def effective_rad_sign_mask(self) -> int:
@@ -182,7 +159,7 @@ class Fwht64Basis:
 
 @dataclass(frozen=True)
 class RopeBasis:
-    theta_id: str = "default"; sign: Literal[1, -1] = 1; block_size: int = 2; kind: Literal["rope"] = "rope"
+    theta_id: str = "default"; sign: Literal[1, -1] = 1; block_size: int = 2; kind: FrameKind = FrameKind.ROPE
     def __post_init__(self) -> None:
         if self.sign not in (1, -1): raise ValueError(f"RopeBasis.sign must be +1 or -1, got {self.sign!r}")
     def adjoint(self) -> RopeBasis:
@@ -203,7 +180,7 @@ class GeneralOrthoBasis:
     rad_sign_mask: int = 0
     norm_factor: float = 1.0
     is_transposed: bool = False
-    kind: Literal["general_ortho"] = "general_ortho"
+    kind: FrameKind = FrameKind.GENERAL_ORTHO
 
     def adjoint(self) -> GeneralOrthoBasis:
         return GeneralOrthoBasis(
@@ -241,18 +218,18 @@ def basis_type_to_ortho_basis(basis: BasisType, *, axis: int = -1) -> tuple[Orth
 
 @dataclass(frozen=True)
 class UnitGauge:
-    kind: Literal["unit"] = "unit"
+    kind: FrameKind = FrameKind.UNIT
     def pretty(self) -> str: return "Unit"
 
 @dataclass(frozen=True)
 class DiagGauge:
-    scale_id: str = "default"; positive: bool = True; alpha: float | None = None; kind: Literal["diag"] = "diag"
+    scale_id: str = "default"; positive: bool = True; alpha: float | None = None; kind: FrameKind = FrameKind.DIAG
     def invert(self) -> DiagInvGauge: return DiagInvGauge(self.scale_id, self.positive, self.alpha)
     def pretty(self) -> str: return f"Diag({self.scale_id},{'+' if self.positive else '±'})"
 
 @dataclass(frozen=True)
 class DiagInvGauge:
-    scale_id: str = "default"; positive: bool = True; alpha: float | None = None; kind: Literal["diag_inv"] = "diag_inv"
+    scale_id: str = "default"; positive: bool = True; alpha: float | None = None; kind: FrameKind = FrameKind.DIAG_INV
     def invert(self) -> DiagGauge: return DiagGauge(self.scale_id, self.positive, self.alpha)
     def pretty(self) -> str: return f"DiagInv({self.scale_id},{'+' if self.positive else '±'})"
 
@@ -394,7 +371,11 @@ def check_linear(w: TypedLinearWeight, x: AlgebraicFrame) -> AlgebraicFrame:
 def check_monoid_fold(
     x: AlgebraicFrame, monoid: MonoidAlgebraClass, *, gain_mode: ScanGainMode = ScanGainMode.SCALAR
 ) -> AlgebraicFrame:
-    if monoid is MonoidAlgebraClass.OVERWRITE: return x
+    if monoid in (MonoidKind.OVERWRITE, MonoidKind.NONE): return x
+    if monoid in (MonoidKind.PROD, MonoidKind.CUSTOM, MonoidKind.RMS_SQ_SUM):
+        if not x.is_identity_basis or not x.is_unit_gauge:
+            raise _fail(f"{monoid} requires a canonical frame", monoid.value, "(Identity, Unit)", x.pretty())
+        return x
     if monoid is MonoidAlgebraClass.C0_ADD: return check_add(x, x, op_name=monoid.value)
     if monoid is MonoidAlgebraClass.C0_MAX or monoid is MonoidAlgebraClass.C0_MIN: return check_c0_order_monoid(x, monoid)
     if (
@@ -465,21 +446,21 @@ def _raw_payload_to_dict(raw: Any) -> dict[str, Any]:
 def parse_enode_payload(op: str, raw: Any) -> ENodePayload:
     if isinstance(raw, (FoldMonoidPayload, OrthoBasisPayload, DiagonalGaugePayload, CollectiveAxisPayload, GenericENodePayload)):
         return raw
-    d, op_l = _raw_payload_to_dict(raw), str(op).strip().lower()
-    if op_l in ("fold_monoid", "tile_fold", "monoid_fold"):
+    d, op_l = _raw_payload_to_dict(raw), RewriteOp(op) if op in RewriteOp else RewriteOp.OPAQUE
+    if op_l in (RewriteOp.FOLD_MONOID, RewriteOp.TILE_FOLD, RewriteOp.MONOID_FOLD):
         mk = _MONOID_ALIASES.get(str(d.get("monoid_kind", d.get("monoid", d.get("kind", "c0_add")))).strip().lower(), MonoidAlgebraClass.C0_ADD)
         gm = _GAIN_MODE_ALIASES.get(str(d.get("gain_kind", d.get("scan_gain_mode", ""))).strip().lower(), ScanGainMode.SCALAR)
         bsg = bool(d["block_scalar_gain"]) if "block_scalar_gain" in d else (bool(d["scalar_gain"]) if "scalar_gain" in d else gm == ScanGainMode.SCALAR)
         if not bsg and gm == ScanGainMode.SCALAR and mk == MonoidAlgebraClass.C2_AFFINE_SCAN: gm = ScanGainMode.DIAG
         return FoldMonoidPayload(mk, gm, bsg, d.get("codec_expr"), bool(d.get("positive", True)))
-    if op_l in ("diag_gauge", "diag_gauge_inv", "diagonal_gauge"):
+    if op_l in (RewriteOp.DIAG_GAUGE, RewriteOp.DIAG_GAUGE_INV, RewriteOp.DIAGONAL_GAUGE):
         return DiagonalGaugePayload(str(d.get("scale_id", d.get("gauge_id", "default"))), bool(d.get("positive", True)), bool(d.get("folded_into_norm", False)))
-    if op_l in ("fwht64", "ortho_fwht64", "rope", "rope_inv"):
-        if op_l.startswith("rope"):
-            sgn: Literal[1, -1] = -1 if op_l.endswith("_inv") else 1
+    if op_l in (RewriteOp.FWHT64, RewriteOp.ORTHO_FWHT64, RewriteOp.ROPE, RewriteOp.ROPE_INV):
+        if op_l in (RewriteOp.ROPE, RewriteOp.ROPE_INV):
+            sgn: Literal[1, -1] = -1 if op_l is RewriteOp.ROPE_INV else 1
             return OrthoBasisPayload(RopeBasis(str(d.get("theta_id", "default")), sgn), int(d.get("group_size", 2)))
         return OrthoBasisPayload(Fwht64Basis(int(d.get("walsh_row", 0))), int(d.get("group_size", 64)))
-    if op_l in ("allreduce", "reduce_scatter", "allgather", "alltoall", "p2p_send", "p2p_recv"):
+    if op_l in (RewriteOp.ALLREDUCE, RewriteOp.REDUCE_SCATTER, RewriteOp.ALLGATHER, RewriteOp.ALLTOALL, RewriteOp.P2P_SEND, RewriteOp.P2P_RECV):
         return CollectiveAxisPayload(str(d.get("axis", "")), str(d.get("group", d.get("group_name", ""))), d.get("wire_codec_expr") or d.get("wire_codec"))
     return GenericENodePayload(tuple((str(k), v) for k, v in d.items()))
 
@@ -489,13 +470,13 @@ class BasisGaugeCheckReport:
     checked_frame: AlgebraicFrame; checked_edges: int = 0; checked_contracts: int = 0
 
 def check_tile_transfer_edge(edge: Any, *, gauge_positive: bool = True) -> AlgebraicFrame:
-    raw_mk = str(getattr(edge, "monoid_kind", "overwrite")).strip().lower()
+    raw_mk = getattr(edge, "monoid_kind", MonoidKind.OVERWRITE)
     if raw_mk not in _MONOID_ALIASES:
         dst_b = str(getattr(edge, "dst_basis", "identity")).strip().lower()
         if bool(getattr(edge, "skip_decode_fwht", False)) or dst_b not in ("", "identity"):
             raise _fail(f"Unknown monoid {raw_mk!r} with non-identity frame", "check_tile_transfer_edge", "identity", dst_b)
         return IDENTITY_FRAME
-    monoid, gm = parse_monoid_kind(raw_mk), parse_scan_gain_mode(str(getattr(edge, "scan_gain_mode", "scalar")))
+    monoid, gm = parse_monoid_kind(raw_mk), parse_scan_gain_mode(getattr(edge, "scan_gain_mode", ScanGainMode.SCALAR))
     if monoid == MonoidAlgebraClass.C2_AFFINE_SCAN and gm == ScanGainMode.SCALAR and not bool(getattr(edge, "is_block_scalar_gain", True)):
         gm = ScanGainMode.DIAG
     frame = parse_frame(str(getattr(edge, "dst_basis", "identity")), positive=gauge_positive)
@@ -508,7 +489,7 @@ def type_check_program(
 ) -> BasisGaugeCheckReport:
     meta, fold = parse_tile_monoid_metadata(getattr(prog, "metadata", ())), getattr(prog, "fold", None)
     fold_mon = getattr(fold, "monoid", None)
-    raw_mk = str(getattr(fold_mon, "combine_kind", "c0_add"))
+    raw_mk = getattr(fold_mon, "combine_kind", MonoidKind.SUM)
     is_custom_prod = False
     cir = getattr(fold_mon, "combine_ir", None)
     if cir is not None:

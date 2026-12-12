@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from .operation_types import COLLECTIVE_SHORTHANDS, CollectiveAlgebra, MonoidKind, StageRole
+
 from .codec_types import ExecCodomain
 
 from collections.abc import Iterator, Mapping, Sequence
@@ -47,17 +49,10 @@ CODOMAIN_TO_TORCH = {
 }
 _SUB_BYTE_PACKED_CODOMAINS = frozenset({ExecCodomain.I4, ExecCodomain.FP4, ExecCodomain.I6})
 TORCH_DTYPE_BYTES: dict[torch.dtype, int] = {torch.float32: 4, torch.float16: 2, torch.bfloat16: 2, torch.int64: 8, torch.int32: 4, torch.int16: 2, torch.int8: 1, torch.uint8: 1, torch.bool: 1}
-COLLECTIVE_ALIASES: dict[str, str] = {
+COLLECTIVE_ALIASES: dict[str, CollectiveAlgebra] = {
     **{k: v[1] for k, v in _IR_COLLECTIVE_ALIASES.items()},
-    "ar": "allreduce", "ag": "allgather", "rs": "reducescatter", "a2a": "all_to_all",
-    "ring_fetch": "p2p", "weight_ring_fetch": "p2p",
+    **COLLECTIVE_SHORTHANDS,
 }
-MONOID_TO_SPEC: dict[str, tuple[str, int]] = {
-    **dict.fromkeys(("c0_sum", "c0_add", "sum", "add"), ("c0_sum", ALG_C0_COMM)), **dict.fromkeys(("c0_max", "max"), ("c0_max", ALG_C0_COMM)),
-    **dict.fromkeys(("c0_min", "min"), ("c0_min", ALG_C0_COMM)), **dict.fromkeys(("c1_online_softmax", "online_softmax", "lse"), ("c1_online_softmax", ALG_C1_LIFTED)),
-    **dict.fromkeys(("c2_affine_scan", "affine_scan"), ("c2_affine_scan", ALG_C2_INTERVAL)), **dict.fromkeys(("overwrite", "none"), ("overwrite", ALG_C0_COMM)),
-}
-
 @contextmanager
 def allow_frontend(reason: str) -> Iterator[None]:
     from .eager_guard import allow_compiler_frontend
@@ -336,7 +331,7 @@ def apply_discharged_transfer_plans(
                 stages[-1],
                 stage_idx=max(1, len(stages)),
                 src_stage_idx=(len(remapped_sg) - 1) if remapped_sg else -1,
-                role="stratum_leader_merge",
+                role=StageRole.STRATUM_LEADER_MERGE,
                 peer_mask=lead_mask,
                 flow_slices=lead_flows,
                 dst_is_final=True,
@@ -354,9 +349,9 @@ def apply_discharged_transfer_plans(
             existing_sb = tuple(int(b) for b in (getattr(st, "rank_shard_bytes", None) or ()))
             if not existing_sb or (len(set(existing_sb)) <= 1 and len(set(sp_shard_bytes)) > 1):
                 upd["rank_shard_bytes"] = sp_shard_bytes
-        if subgroup_wire_codec and getattr(st, "role", "") != "stratum_leader_merge" and getattr(st, "wire_codec", "") != subgroup_wire_codec:
+        if subgroup_wire_codec and getattr(st, "role", StageRole.NONE) != StageRole.STRATUM_LEADER_MERGE and getattr(st, "wire_codec", "") != subgroup_wire_codec:
             upd["wire_codec"] = subgroup_wire_codec
-        filter_ranks = active_ranks if getattr(st, "role", "") == "stratum_leader_merge" else eff_stage_ranks
+        filter_ranks = active_ranks if getattr(st, "role", StageRole.NONE) == StageRole.STRATUM_LEADER_MERGE else eff_stage_ranks
         if filter_ranks is not None:
             raw_flows = tuple(getattr(st, "flow_slices", ()) or ())
             if raw_flows:
@@ -599,7 +594,7 @@ def extract_transfer_edge(op: Any) -> Any:
     attrs, orig_attrs, tp = dict(getattr(op, "attrs", ()) or ()), getattr(getattr(op, "orig_ir_node", None), "attrs", None), getattr(op, "tile_program", None)
     oa, tp_meta = (orig_attrs if isinstance(orig_attrs, Mapping) else {}), (dict(getattr(tp, "metadata", ()) or ()) if tp is not None else {})
     if (te := attrs.get("transfer_edge") or oa.get("transfer_edge") or tp_meta.get("transfer_edge")) is not None: return te
-    if tp is None or str(getattr(op, "op_kind", "")).strip().lower() != "transfer": return None
+    if tp is None or not isinstance(tp.op, TransferOp): return None
     fs = getattr(tp, "fabric_schedule", None)
     return (fs.edges[0] if (fs is not None and getattr(fs, "edges", None)) else None) or getattr(tp, "collective_spec", None) or attrs.get("collective_kind") or oa.get("collective_kind") or tp_meta.get("collective_kind")
 
@@ -615,33 +610,23 @@ def resolve_transfer_rows_cols(op: Any, solved: Any, tx: Any = None) -> tuple[in
     tp = getattr(op, "tile_program", None)
     return rows or max(1, int(getattr(tp, "m", 1))), cols or max(1, int(getattr(tp, "n", 1)))
 
-def extract_transfer_spec(op: SolvedTileOp, solved: SolvedTileGraph, *, rank: int = 0, world_size: int = 1) -> tuple[str, str, CodecExpr, TileTransferEdge]:
+def extract_transfer_spec(op: SolvedTileOp, solved: SolvedTileGraph, *, rank: int = 0, world_size: int = 1) -> tuple[CollectiveAlgebra, MonoidKind, CodecExpr, TileTransferEdge]:
     orig = op.orig_ir_node
     merged = {**(dict(op.tile_program.metadata) if op.tile_program else {}), **(dict(orig.attrs) if (orig is not None and isinstance(getattr(orig, "attrs", None), Mapping)) else {}), **dict(op.attrs)}
     raw_te = merged.get("transfer_edge")
-    raw_ck = merged.get("collective_kind") or (merged.get("collective") if isinstance(merged.get("collective"), str) else None) or (raw_te if isinstance(raw_te, str) else None)
-    if raw_ck and str(raw_ck).strip():
-        if (ckind := COLLECTIVE_ALIASES.get(str(raw_ck).strip().lower())) is None:
-            raise ValueError(f"Unknown collective kind {raw_ck!r} for {op.op_id!r}")
-    else:
-        ckind = "allreduce"
-    raw_m = merged.get("monoid_kind", merged.get("monoid")) or (getattr(op.tile_program.fold.monoid, "combine_kind", None) if op.tile_program else None)
-    raw_m = getattr(raw_m, "value", raw_m) if raw_m is not None else None
-    if raw_m and str(raw_m).strip():
-        if (mspec := MONOID_TO_SPEC.get(str(raw_m).strip().lower())) is None:
-            raise ValueError(f"Unknown transfer monoid {raw_m!r} for {op.op_id!r}")
-        mkind, alg_cls = mspec
-    else:
-        mkind, alg_cls = ("c0_sum", ALG_C0_COMM) if ckind in ("allreduce", "reducescatter") else ("overwrite", ALG_C0_COMM)
-    if isinstance(merged.get("alg_class"), int) and not isinstance(merged.get("alg_class"), bool):
-        alg_cls = int(merged["alg_class"])
+    from .algebra import builtin_combine_ir
+    transfer = op.tile_program.op
+    ckind = transfer.collective_kind.canonical
+    mkind = transfer.reduction(merged.get("monoid_kind", merged.get("monoid")))
+    combine = transfer.combine or builtin_combine_ir(mkind)
+    alg_cls = combine.alg_class
     solved_wc = solved.solver_ledger.get("wire_codec", op.op_id) if getattr(solved, "solver_ledger", None) is not None else None
     wc_expr, raw_wc = merged.get("wire_codec_expr", merged.get("codec_expr")), (solved_wc if solved_wc is not None else merged.get("wire_codec"))
     cexpr = solved_wc or wc_expr or raw_wc or (raw_te.codec if isinstance(raw_te, TileTransferEdge) else DEFAULT_TRANSFER_CODEC)
     src_fw, dst_fw = bool(op.in_state.is_fwht64 or merged.get("src_fwht64", False)), bool(op.out_state.is_fwht64 or merged.get("dst_fwht64", False))
     is_ortho = any(b.is_hadamard for b in unwrap_codec_transforms(cexpr).ortho_bases)
-    hom, (n_rows, row_e) = (is_ortho and mkind in ("overwrite", "c0_sum", "c1_online_softmax", "c2_affine_scan")), resolve_transfer_rows_cols(op, solved)
-    edge = replace(raw_te, codec=cexpr) if isinstance(raw_te, TileTransferEdge) else TileTransferEdge(edge_id=f"{op.op_id}_{ckind}_r{rank}_w{world_size}", src=Placement(node_id=rank, device_id=0, space=MemorySpace.UNIFIED), dst=Placement(node_id=(rank + 1) % world_size if world_size > 1 else rank, device_id=0, space=MemorySpace.UNIFIED), num_rows=n_rows, row_elems=row_e, codec=cexpr, monoid_kind=mkind, alg_class=alg_cls, src_basis="had64" if src_fw else "identity", dst_basis="had64" if dst_fw else "identity", skip_encode_fwht=src_fw and hom, skip_decode_fwht=dst_fw and hom)
+    hom, (n_rows, row_e) = (is_ortho and mkind in (MonoidKind.OVERWRITE, MonoidKind.SUM, MonoidKind.ONLINE_SOFTMAX, MonoidKind.AFFINE_SCAN)), resolve_transfer_rows_cols(op, solved)
+    edge = replace(raw_te, codec=cexpr, monoid_kind=mkind, alg_class=alg_cls) if isinstance(raw_te, TileTransferEdge) else TileTransferEdge(edge_id=f"{op.op_id}_{ckind}_r{rank}_w{world_size}", src=Placement(node_id=rank, device_id=0, space=MemorySpace.UNIFIED), dst=Placement(node_id=(rank + 1) % world_size if world_size > 1 else rank, device_id=0, space=MemorySpace.UNIFIED), num_rows=n_rows, row_elems=row_e, codec=cexpr, monoid_kind=mkind, alg_class=alg_cls, src_basis="had64" if src_fw else "identity", dst_basis="had64" if dst_fw else "identity", skip_encode_fwht=src_fw and hom, skip_decode_fwht=dst_fw and hom)
     check_tile_transfer_edge(edge)
     return ckind, mkind, cexpr, edge
 
@@ -831,7 +816,7 @@ class BaseSolvedGraphExecutor:
     def from_whole_model_bundle(cls: type[_ExecT], bundle: Any, **kwargs: Any) -> _ExecT: return cls(bundle.solved_graph, **resolve_bundle_kwargs(bundle, kwargs, node_kw=cls._bundle_node_kw))  # type: ignore[call-arg]
 
 __all__ = [
-    "ARENA_ALIGN_BYTES", "BaseSolvedGraphExecutor", "CODOMAIN_TO_TORCH", "COLLECTIVE_ALIASES", "GraphMemoryLayout", "MONOID_TO_SPEC",
+    "ARENA_ALIGN_BYTES", "BaseSolvedGraphExecutor", "CODOMAIN_TO_TORCH", "COLLECTIVE_ALIASES", "GraphMemoryLayout",
     "OutputEdgeLayout", "SCOPE_EXECUTION_BACKEND", "TORCH_DTYPE_BYTES", "TransferPlanLookup",
     "align_up", "allow_frontend", "auto_pack_weights", "bind_cdll_symbols", "build_transfer_plan_lookup", "ceil_div", "check_tile_transfer_edge", "codomain_to_torch_dtype",
     "discharge_transfer_receipt", "edge_torch_dtype", "extract_transfer_edge", "extract_transfer_spec", "is_transfer_solved_op", "merge_param_tensors",

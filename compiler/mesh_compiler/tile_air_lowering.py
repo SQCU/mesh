@@ -11,6 +11,12 @@ Recursively lowers the 4 orthogonal TileMonoidIR primitives:
 
 from __future__ import annotations
 
+from .operation_types import IndirectDirection
+
+from .operation_types import MonoidKind, PointwiseKind
+
+from .operation_types import GuardKind, IndexMapKind, ScanDirection
+
 from .codec_types import ScaleGranularity, Direction, StreamRole
 
 from collections.abc import Callable, Mapping, Sequence
@@ -40,7 +46,7 @@ from .algebra import (
     classify_monoid_algebra,
 )
 from .codec_algebra import OzakiLayout
-from .basis_gauge_types import type_check_program
+from .basis_gauge_types import IndirectMode, type_check_program
 from .codec_algebra import CodecExpr
 from .codec_micro_ir import BufferSpec, CodecMicroProgram, emit_codec_air_ssa, lower_codec_expr
 from .contract_ir import EpilogueSpec, TensorAtom
@@ -103,7 +109,7 @@ class TileAirLoweringReport:
     """Structured lowering & compilation report for one lowered ``TileMonoidProgram``."""
 
     kernel_name: str
-    monoid_kind: str
+    monoid_kind: MonoidKind
     alg_class: int
     has_contract: bool
     has_fwht64: bool
@@ -554,22 +560,22 @@ def _emit_affine_guard_i1(
     em: _AirFuncEmitter, guard: AffineGuard, q_var: str, k_var: str, pfx: str = "grd",
     *, interior_unmasked: bool = False, k_bound_known: int | None = None,
 ) -> str:
-    if guard.kind == "always_true":
+    if guard.kind == GuardKind.ALWAYS_TRUE:
         return "true"
-    if guard.kind == "bounds":
+    if guard.kind == GuardKind.BOUNDS:
         if k_bound_known is not None and int(k_bound_known) <= int(guard.k_limit):
             return "true"
         return em.i32_cmp("slt", k_var, int(guard.k_limit), f"{pfx}_bnd")
-    if guard.kind == "causal":
+    if guard.kind == GuardKind.CAUSAL:
         return em.i32_cmp("slt", k_var, em.i32_add(q_var, int(guard.diag), f"{pfx}_clim", flags="nsw "), f"{pfx}_csl")
-    if guard.kind == "window":
+    if guard.kind == GuardKind.WINDOW:
         w = int(guard.window_size)
         return em.i1_and(
             em.i32_cmp("sge", k_var, em.i32_sub(q_var, w, f"{pfx}_wlo", flags="nsw "), f"{pfx}_oklo"),
             em.i32_cmp("sle", k_var, em.i32_add(q_var, w, f"{pfx}_whi", flags="nsw "), f"{pfx}_okhi"),
             f"{pfx}_win",
         )
-    if guard.kind == "and":
+    if guard.kind == GuardKind.AND:
         cur = "true"
         for idx, ch in enumerate(guard.children):
             cur = em.i1_and(cur, _emit_affine_guard_i1(em, ch, q_var, k_var, f"{pfx}_a{idx}", interior_unmasked=interior_unmasked, k_bound_known=k_bound_known), f"{pfx}_and{idx}")
@@ -1171,11 +1177,9 @@ def _lower_c1_online_softmax_kernel(
 
 def _parse_affine_scan_spec(prog: TileMonoidProgram) -> tuple[int, int, int, bool, bool, bool, TensorAtom, TensorAtom, TensorAtom]:
     meta, ep_params = dict(prog.metadata), dict(prog.epilogue.params)
-    _, maps = _find_nodes(prog.fold)
-    map_params = dict(maps[0].params) if maps else {}
     B, L, D = int(prog.batch), int(prog.fold.domain_extent), int(prog.n)
     is_scalar = bool(prog.monoid.is_block_scalar_gain)
-    is_rev = str(meta.get("scan_direction", ep_params.get("direction", map_params.get("direction", "forward")))) != "forward"
+    is_rev = prog.op.direction is ScanDirection.REVERSE
     inclusive = bool(meta.get("inclusive", ep_params.get("inclusive", True)))
     a_atom = prog.inputs[0].primary_atom if len(prog.inputs) >= 1 else TensorAtom.FP32
     b_atom = prog.inputs[1].primary_atom if len(prog.inputs) >= 2 else TensorAtom.BF16
@@ -1255,7 +1259,7 @@ def _lower_c2_affine_scan_kernel(prog: TileMonoidProgram, kernel_name: str, plan
 def _lower_c2_matrix_scan_kernel(prog: TileMonoidProgram, kernel_name: str, plan: CanonicalEpiloguePlan) -> tuple[AirKernelSpec, str]:
     meta = dict(prog.metadata)
     B, L, Dk, Dv = int(prog.batch), int(meta.get("seq_len", prog.fold.domain_extent)), int(meta.get("D_k", prog.m)), int(meta.get("D_v", prog.n))
-    wy_rank, is_rev = int(meta.get("wy_rank", 0)), str(meta.get("scan_direction", "forward")) == "reverse"
+    wy_rank, is_rev = int(meta.get("wy_rank", 0)), prog.op.direction is ScanDirection.REVERSE
     in_atom = prog.inputs[0].primary_atom if prog.inputs else TensorAtom.BF16
     o_atom = _out_atom(prog, in_atom)
     in_dty, o_dty = _atom_llvm_ty(in_atom)[1], _atom_llvm_ty(o_atom)[1]
@@ -1320,7 +1324,7 @@ def _lower_indirect_paged_kv_kernel(
     prog: TileMonoidProgram, kernel_name: str, plan: CanonicalEpiloguePlan, *, kv_micro: CodecMicroProgram | None = None, tile_plan: ParetoTilePlan | None = None,
 ) -> tuple[AirKernelSpec, str]:
     ind = prog.indirect_domain
-    if ind is None or ind.mode != "paged_kv":
+    if ind is None or ind.mode != IndirectMode.PAGED_KV:
         raise ValueError(f"Expected IndirectTileDomain(mode='paged_kv'), got {ind!r}")
     qk_node, pv_node, score_map = _extract_attn_contracts(prog, "paged_kv")
     meta = dict(prog.metadata)
@@ -1397,7 +1401,7 @@ def _lower_indirect_paged_kv_kernel(
 
 def _lower_indirect_ragged_ep_kernel(prog: TileMonoidProgram, kernel_name: str, plan: CanonicalEpiloguePlan) -> tuple[AirKernelSpec, str]:
     ind = prog.indirect_domain
-    if ind is None or ind.mode != "ragged_ep":
+    if ind is None or ind.mode != IndirectMode.RAGGED_EP:
         raise ValueError(f"Expected IndirectTileDomain(mode='ragged_ep'), got {ind!r}")
     meta = dict(prog.metadata)
     T, H = int(meta.get("max_tokens", prog.m)), int(meta.get("hidden_dim", prog.n))
@@ -1406,7 +1410,7 @@ def _lower_indirect_ragged_ep_kernel(prog: TileMonoidProgram, kernel_name: str, 
     x_atom = prog.inputs[0].primary_atom if prog.inputs else TensorAtom.BF16
     o_atom = _out_atom(prog, x_atom)
     x_dty, o_dty = _atom_llvm_ty(x_atom)[1], _atom_llvm_ty(o_atom)[1]
-    is_disp = ind.direction == "dispatch"
+    is_disp = ind.direction is IndirectDirection.DISPATCH
 
     em = _AirFuncEmitter(kernel_name)
     dyn_args = ((("buf_r", x_dty, "X"), ("buf_r", "i32", "RANK_OFFSETS"), ("buf_r", "i32", "DISPATCH_IDX")) if is_disp
@@ -2240,7 +2244,7 @@ def _lower_pointwise_kernel(prog: TileMonoidProgram, kernel_name: str, plan: Can
         scale_mode = meta.get("scale_mode", ScaleGranularity.PER_ROW if do_qi8 else ScaleGranularity.BLOCK64)
         args_rw = tuple(in_args + [("buf_w", _atom_llvm_ty(o_atom)[1], "Z")] + ([("buf_w", "float", "SX")] if do_qi8 else []) + ([("buf_w", "bfloat", "O_hi")] if outlier_split_k > 0 else []) + ([("buf_rw", "i32", "K_MASK")] if smb > 0 else []) + ([("tid", "", "tid"), ("group_u2", "", "group")] if pw_nsg > 1 else [("lane", "", "lane"), ("group_u2", "", "group")]))
         rad_m = int(plan.rad_sign_mask) & ((1 << 64) - 1)
-        is_inv_fwht_pw = any(str(op).lower() == "ifwht64" for op in (meta.get("epilogue_op_kinds") or ())) or any(
+        is_inv_fwht_pw = any(op == PointwiseKind.IFWHT64 for op in (meta.get("epilogue_op_kinds") or ())) or any(
             getattr(ep, "expr_kind", "") == "ifwht64" for ep in (meta.get("epilogue_ops") or ())
         )
         vec_in = all_bf16 and ((C_pw % 64) == 0) and ((outlier_split_k % 2) == 0)
@@ -2275,7 +2279,7 @@ def _lower_shift_prev_kernel(prog: TileMonoidProgram, kernel_name: str, plan: Ca
     l_dim = max(1, int(meta.get("seq_len", prog.m)))
     d_dim = max(1, int(meta.get("d_state", prog.n)))
     numel = max(1, int(meta.get("numel", b_dim * l_dim * d_dim)))
-    is_next = isinstance(prog.op, IndexMapOp) and prog.op.kind == "shift_next"
+    is_next = isinstance(prog.op, IndexMapOp) and prog.op.kind == IndexMapKind.SHIFT_NEXT
     x_atom = prog.inputs[0].primary_atom if prog.inputs else TensorAtom.BF16
     o_atom = _out_atom(prog, x_atom)
     args = (("buf_r", _atom_llvm_ty(x_atom)[1], "X"), ("buf_w", _atom_llvm_ty(o_atom)[1], "Z"), ("gid_u1", "", "gid"))
@@ -2350,7 +2354,7 @@ def _lower_repr_convert_kernel(prog: TileMonoidProgram, kernel_name: str, plan: 
     q_atoms = (TensorAtom.INT8_SYM, TensorAtom.INT4_SYM, TensorAtom.FP8_E4M3)
     src_b_rc = str(meta.get("src_basis", "identity")).strip().lower()
     dst_b_rc = str(meta.get("dst_basis", "identity")).strip().lower()
-    is_inv_fwht = ("fwht" in src_b_rc and "fwht" not in dst_b_rc) or any(str(op).lower() == "ifwht64" for op in (meta.get("epilogue_op_kinds") or ()))
+    is_inv_fwht = ("fwht" in src_b_rc and "fwht" not in dst_b_rc) or any(op == PointwiseKind.IFWHT64 for op in (meta.get("epilogue_op_kinds") or ()))
     src_q, dst_q = src_a in q_atoms, dst_a in q_atoms
     rad_m = int(meta.get("rad_sign_mask", plan.rad_sign_mask)) & ((1 << 64) - 1)
     dz_thr, smb, sm_bm = _parse_skip_deadzone_meta(meta, C)
@@ -2664,9 +2668,9 @@ def _compute_tile_air_launch_contract(
         else:
             scratch_ov = [("PARTIAL_LSE", "splitkv_lse", b * splits * m * 4)]
         grid = (m, b, 1)
-    elif prog.indirect_domain is not None and prog.indirect_domain.mode == "ragged_ep":
-        grid = (cdiv(n, 32), max(1, int(p_meta.get("num_ranks", prog.indirect_domain.group_count)) if prog.indirect_domain.direction == "dispatch" else m), 1)
-    elif isinstance(prog.op, IndexMapOp) and prog.op.kind in ("shift_prev", "shift_next"):
+    elif prog.indirect_domain is not None and prog.indirect_domain.mode == IndirectMode.RAGGED_EP:
+        grid = (cdiv(n, 32), max(1, int(p_meta.get("num_ranks", prog.indirect_domain.group_count)) if prog.indirect_domain.direction is IndirectDirection.DISPATCH else m), 1)
+    elif isinstance(prog.op, IndexMapOp) and prog.op.kind in (IndexMapKind.SHIFT_PREV, IndexMapKind.SHIFT_NEXT):
         sp_nel = max(1, int(p_meta.get("numel", b * m * n)))
         grid = (cdiv(sp_nel, wg), 1, 1)
     elif isinstance(prog.op, RowFoldOp) and prog.op.is_euclidean_norm:
@@ -2700,7 +2704,7 @@ def _compute_tile_air_launch_contract(
 
 
 def _make_report(
-    spec: AirKernelSpec, fn_ir: str, mk: str, alg_cls: int, *, has_contract: bool = False,
+    spec: AirKernelSpec, fn_ir: str, mk: MonoidKind, alg_cls: int, *, has_contract: bool = False,
     has_fwht64: bool = False, skip_fwht: bool = False, metallib_bytes: int = 0,
     weight_bpe: float | None = None, kv_bpe: float | None = None,
     tile_m: int = 0, tile_n: int = 0, indirect_mode: str = "", is_dual_view_kv: bool = False,
@@ -2766,9 +2770,9 @@ def _lower_program_into_builder(
             else:
                 raise ValueError(f"Unsupported SplitReduction Stage 2 monoid: alg_class={alg_cls}, combine_ir={cir!r}")
         elif ind is not None:
-            if ind.mode == "paged_kv":
+            if ind.mode == IndirectMode.PAGED_KV:
                 spec, fn_ir = _lower_indirect_paged_kv_kernel(prog, kname, ep_plan, kv_micro=kv_micro, tile_plan=eff_plan)
-            elif ind.mode == "ragged_ep":
+            elif ind.mode == IndirectMode.RAGGED_EP:
                 spec, fn_ir = _lower_indirect_ragged_ep_kernel(prog, kname, ep_plan)
             else:
                 raise ValueError(f"Unsupported SIMT IndirectTileDomain mode {ind.mode!r}; grouped_moe lowers exclusively via APPLE_NAX")
@@ -2781,7 +2785,7 @@ def _lower_program_into_builder(
             spec, fn_ir = _lower_rope_kernel(prog, kname, ep_plan, tile_plan=eff_plan)
         elif not contracts and isinstance(op, FrameCastOp) and not op.is_rope:
             spec, fn_ir = _lower_repr_convert_kernel(prog, kname, ep_plan, tile_plan=eff_plan)
-        elif not contracts and isinstance(op, IndexMapOp) and op.kind in ("shift_prev", "shift_next"):
+        elif not contracts and isinstance(op, IndexMapOp) and op.kind in (IndexMapKind.SHIFT_PREV, IndexMapKind.SHIFT_NEXT):
             spec, fn_ir = _lower_shift_prev_kernel(prog, kname, ep_plan, tile_plan=eff_plan)
         elif not contracts and prog.is_elementwise_map:
             spec, fn_ir = _lower_pointwise_kernel(prog, kname, ep_plan, tile_plan=eff_plan)

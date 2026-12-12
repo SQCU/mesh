@@ -26,22 +26,24 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass
+from enum import StrEnum
 from types import MappingProxyType
 from typing import Any, Iterator, Mapping, Sequence
 
 PropertyKey = tuple[str, str]
 
-SCOPE_LOWERING = "lowering"
-SCOPE_EXECUTION_BACKEND = "execution_backend"
-SCOPE_VERIFICATION = "verification"
-SCOPE_ADVISORY = "advisory"
+class LedgerScope(StrEnum):
+    LOWERING = "lowering"
+    EXECUTION_BACKEND = "execution_backend"
+    VERIFICATION = "verification"
+    ADVISORY = "advisory"
 
-VALID_CONSUMER_SCOPES: frozenset[str] = frozenset({
-    SCOPE_LOWERING,
-    SCOPE_EXECUTION_BACKEND,
-    SCOPE_VERIFICATION,
-    SCOPE_ADVISORY,
-})
+
+SCOPE_LOWERING = LedgerScope.LOWERING
+SCOPE_EXECUTION_BACKEND = LedgerScope.EXECUTION_BACKEND
+SCOPE_VERIFICATION = LedgerScope.VERIFICATION
+SCOPE_ADVISORY = LedgerScope.ADVISORY
+VALID_CONSUMER_SCOPES = frozenset(LedgerScope)
 
 _LEDGER_SEAL = object()
 
@@ -68,7 +70,7 @@ class SolverProperty:
     target_id: str
     value: Any
     producer: str
-    consumer_scope: str = SCOPE_EXECUTION_BACKEND
+    consumer_scope: LedgerScope = SCOPE_EXECUTION_BACKEND
     derived_from: tuple[PropertyKey, ...] = ()
     supersedes: tuple[PropertyKey, ...] = ()
 
@@ -79,10 +81,7 @@ class SolverProperty:
             raise ValueError(f"SolverProperty.target_id must be a non-empty str, got {self.target_id!r}")
         if not self.producer or not isinstance(self.producer, str):
             raise ValueError(f"SolverProperty.producer must be a non-empty str, got {self.producer!r}")
-        if self.consumer_scope not in VALID_CONSUMER_SCOPES:
-            raise ValueError(
-                f"Invalid consumer_scope={self.consumer_scope!r}; expected one of {sorted(VALID_CONSUMER_SCOPES)}"
-            )
+        object.__setattr__(self, "consumer_scope", LedgerScope(self.consumer_scope))
 
     @property
     def key(self) -> PropertyKey:
@@ -98,14 +97,14 @@ class LedgerReceipt:
         self,
         ledger: SolverLedger,
         *,
-        scope: str,
+        scope: LedgerScope,
         consumer_name: str,
         domains: frozenset[str] | None = None,
     ) -> None:
         if scope not in VALID_CONSUMER_SCOPES:
             raise ValueError(f"Invalid consumer scope {scope!r}")
         self._ledger = ledger
-        self._scope = scope
+        self._scope = LedgerScope(scope)
         self._consumer_name = str(consumer_name)
         self._obligations: frozenset[PropertyKey] = frozenset(
             k for k, prop in ledger._entries.items()
@@ -115,7 +114,7 @@ class LedgerReceipt:
         self._closed = False
 
     @property
-    def scope(self) -> str:
+    def scope(self) -> LedgerScope:
         return self._scope
 
     @property
@@ -262,7 +261,7 @@ class SolverLedger:
         value: Any,
         *,
         producer: str,
-        consumer_scope: str = SCOPE_EXECUTION_BACKEND,
+        consumer_scope: LedgerScope = SCOPE_EXECUTION_BACKEND,
         derived_from: Sequence[PropertyKey] = (),
         supersedes: Sequence[PropertyKey] = (),
         allow_refine: bool = False,
@@ -445,7 +444,7 @@ class SolverLedger:
     def open_receipt(
         self,
         *,
-        scope: str = SCOPE_EXECUTION_BACKEND,
+        scope: LedgerScope = SCOPE_EXECUTION_BACKEND,
         consumer_name: str = "backend",
         domains: frozenset[str] | None = None,
     ) -> LedgerReceipt:
@@ -455,7 +454,7 @@ class SolverLedger:
     def discharge_scope(
         self,
         *,
-        scope: str = SCOPE_EXECUTION_BACKEND,
+        scope: LedgerScope = SCOPE_EXECUTION_BACKEND,
         consumer_name: str = "backend",
         domains: frozenset[str] | None = None,
     ) -> Iterator[LedgerReceipt]:
@@ -484,6 +483,7 @@ def require_solver_ledger(obj: Any, *, context: str = "") -> SolverLedger:
 
 
 __all__ = [
+    "LedgerScope",
     "EMPTY_SOLVER_LEDGER",
     "LedgerReceipt",
     "MissingSolverPropertyError",

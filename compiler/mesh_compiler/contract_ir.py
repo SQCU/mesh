@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from .operation_types import ActivationKind, DebiasScheme
+
 from .codec_types import ExecCodomain
 
 from dataclasses import dataclass, field, replace as _dc_replace
@@ -196,24 +198,28 @@ class MixedTensorDomain:
 @dataclass(frozen=True)
 class EpilogueSpec:
     """Composable elementwise epilogue fused directly into cooperative-tensor store."""
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "act", ActivationKind(self.act))
+        object.__setattr__(self, "debias_scheme", DebiasScheme(self.debias_scheme))
+
 
     scale: float = 1.0
     accum_out: bool = False
     softcap: float = 0.0
-    act: str = ""  # "", "silu", "gelu", "relu", "tanh"
+    act: ActivationKind = ActivationKind.NONE  # "", "silu", "gelu", "relu", "tanh"
     sym_upper_mirror: bool = False
     accum_src: Optional[str] = None
     scale_a: float = 1.0
     scale_b: float = 0.0
-    debias_scheme: str = "none"
+    debias_scheme: DebiasScheme = DebiasScheme.NONE
     expr: Any = None
 
     @property
     def is_identity(self) -> bool:
         return (
-            self.scale == 1.0 and not self.accum_out and self.softcap == 0.0 and self.act == ""
+            self.scale == 1.0 and not self.accum_out and self.softcap == 0.0 and self.act == ActivationKind.NONE
             and not self.sym_upper_mirror and self.accum_src is None
-            and self.scale_a == 1.0 and self.scale_b == 0.0 and self.debias_scheme == "none"
+            and self.scale_a == 1.0 and self.scale_b == 0.0 and self.debias_scheme == DebiasScheme.NONE
             and self.expr is None
         )
 
@@ -226,7 +232,7 @@ class EpilogueSpec:
             (self.softcap != 0.0, f"cap{abs(hash(round(self.softcap, 6))) % 100000}"),
             (bool(self.act), self.act),
             (self.expr is not None, f"se{abs(hash(repr(self.expr))) % 100000}"),
-            (self.debias_scheme != "none", self.debias_scheme),
+            (self.debias_scheme != DebiasScheme.NONE, self.debias_scheme),
         ) if cond]
         return "_".join(parts) if parts else "id"
 

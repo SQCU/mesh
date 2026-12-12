@@ -25,7 +25,9 @@ from .abi_schema import (
     AtomId, BasisKind, CodecDescriptor, LutKind, ScaleFmt, SparseDtype,
     recover_walsh_row64, walsh_row_mask64,
 )
+from .operation_types import CollectiveAlgebra, MonoidKind, PureMonoid
 from .algebra import (
+    MonoidCombineIR,
     ALG_C0_COMM, ContractOp, PointwiseOp, RowFoldOp, Stream2COp, TileOp, TransferOp,
     classify_monoid_algebra,
 )
@@ -86,7 +88,10 @@ class WorkloadContract:
 
 @dataclass(frozen=True)
 class CollectiveEffect:
-    kind: str; alg_class: int = ALG_C0_COMM; red_op: int | str = 0; group_ranks: tuple[int, ...] = ()
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "kind", CollectiveAlgebra(self.kind).canonical)
+
+    kind: CollectiveAlgebra; alg_class: int = ALG_C0_COMM; red_op: int | str = 0; group_ranks: tuple[int, ...] = ()
     group_name: str = ""; payload_count: int = 1; sync_mode: str = "event"
 
 @dataclass(frozen=True)
@@ -2056,7 +2061,7 @@ def to_bilinear_terms(expr: CodecExpr, *, total_width: int | None = None, channe
     return BilinearTermExpr(expr, tuple(out), tw, tuple(first_order_residuals))
 
 
-def term_homomorphic_classes(expr: CodecExpr, monoid_kind: str, *, block_scalar_gain: bool = True, total_width: int = 4096) -> tuple[tuple[BilinearTerm, HomomorphismClass], ...]:
+def term_homomorphic_classes(expr: CodecExpr, monoid_kind: MonoidKind | MonoidCombineIR | PureMonoid, *, block_scalar_gain: bool = True, total_width: int = 4096) -> tuple[tuple[BilinearTerm, HomomorphismClass], ...]:
     mp = classify_monoid_algebra(monoid_kind)
     res: list[tuple[BilinearTerm, HomomorphismClass]] = []
     for t in to_bilinear_terms(expr, total_width=total_width).terms:
@@ -3360,7 +3365,7 @@ def adjoint_codec_expr(expr: CodecExpr) -> CodecExpr:
     if isinstance(expr, KVCacheCodec): return replace(expr, hot=adjoint_codec_expr(expr.hot), cold=adjoint_codec_expr(expr.cold), is_adjoint=not expr.is_adjoint)
     raise TypeError(f"Unsupported CodecExpr: {type(expr)}")
 
-def is_homomorphic_for_monoid(expr: CodecExpr, monoid_kind: str | Any, *, block_scalar_gain: bool = True) -> bool:
+def is_homomorphic_for_monoid(expr: CodecExpr, monoid_kind: MonoidKind | MonoidCombineIR | PureMonoid, *, block_scalar_gain: bool = True) -> bool:
     mp = classify_monoid_algebra(monoid_kind)
     if not mp.is_known or mp.is_matrix_scan: return False
     rec = lambda sub: is_homomorphic_for_monoid(sub, monoid_kind, block_scalar_gain=block_scalar_gain)

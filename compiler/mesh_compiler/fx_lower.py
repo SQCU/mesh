@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from .operation_types import CollectiveAlgebra, TransportKind, MonoidKind, PureMonoid
+
 from .codec_types import ScaleGranularity, ExecCodomain
 
 import math
@@ -23,7 +25,7 @@ from .abi_schema import (
     MG_OP_LM_HEAD_TOPK_CE_BWD, MG_OP_OPT_ADAMW, MG_OP_OPT_MUON_NS, ScaleFmt,
 )
 from .algebra import (
-    MAX_COMBINE_IR, MIN_COMBINE_IR, ONLINE_LSE_COMBINE_IR, RED_SUM_F32, REGISTRY as ALGEBRA_REGISTRY,
+    MAX_COMBINE_IR, MIN_COMBINE_IR, ONLINE_LSE_COMBINE_IR, builtin_combine_ir,
     SUM_COMBINE_IR, ContractOp, FrameCastOp, IndexMapOp, MonoidCombineIR, PointwiseOp, RowFoldOp,
     ScalarBinary, ScalarConst, ScalarVar, ScanOp, Stream2COp, TileOp, TransferOp, tile_op_label,
 )
@@ -1099,28 +1101,29 @@ def _ingest_wire_codec(attrs: Mapping[str, Any]) -> CodecExpr | None:
 
 
 def _lift_transfer_tile(node: Any, attrs: Mapping[str, Any], vals: Mapping[str, Any], op: TransferOp, dt: int, in0: str | None, out0: str | None) -> TileMonoidProgram:
-    ck = _TRANSFER_ALIASES.get(str(op.collective_kind or "").strip().lower(), "p2p")
+    ck = _TRANSFER_ALIASES.get(op.collective_kind, op.collective_kind)
     explicit = attrs.get("wire_codec_expr")
     wce = explicit or ATOM_WIRE_BF16
     _, bt, _, _ = project_codec_expr(wce)
-    ws = max(1, int(attrs.get("world_size", attrs.get("tp_size", 2 if ck in ("all_reduce", "all_to_all", "reduce_scatter") else 1)) or 1))
-    is_red, sh = ck in ("all_reduce", "reduce_scatter"), _vsh(in0, vals) or _vsh(out0, vals)
+    ws = max(1, int(attrs.get("world_size", attrs.get("tp_size", 2 if ck in (CollectiveAlgebra.ALL_REDUCE, CollectiveAlgebra.ALL_TO_ALL, CollectiveAlgebra.REDUCE_SCATTER) else 1)) or 1))
+    is_red, sh = ck in (CollectiveAlgebra.ALL_REDUCE, CollectiveAlgebra.REDUCE_SCATTER), _vsh(in0, vals) or _vsh(out0, vals)
     R, C = max(1, (math.prod(sh[:-1]) if len(sh) >= 2 else (_nu(node, 1) or _nu(node, 0) or 1))), max(1, (sh[-1] if sh else (_nu(node, 2) or _nu(node, 1) or 1)))
     ia, oa = _vatom(in0, vals, dt), (TensorAtom.FP32 if int(dt) == _a.MG_DTYPE_F32 else TensorAtom.BF16)
     eff_coll, cspec_node = getattr(getattr(node, "effects", None), "collective", None), getattr(node, "crossing_spec", None)
     extra_meta = (*((("crossing_spec", cspec_node),) if cspec_node is not None else ()), *((("collective_effect", eff_coll),) if eff_coll is not None else ()))
-    is_lin = (str(attrs.get("monoid_kind", attrs.get("monoid", "c0_add"))).strip().lower() in ("c0_add", "sum", "add", "c0_sum")) if is_red else True
+    mk = op.reduction(attrs.get("monoid_kind", attrs.get("monoid")))
+    combine = op.combine or attrs.get("combine_ir") or builtin_combine_ir(mk)
+    is_lin = not is_red or mk is MonoidKind.SUM
     if isinstance(raw_cs := attrs.get("collective_spec"), ClusterCollectiveSpec): coll_spec = raw_cs
     else:
-        raw_red = getattr(eff_coll, "red_op", RED_SUM_F32) if eff_coll is not None else RED_SUM_F32
-        red_id = int(raw_red) if (isinstance(raw_red, int) and not isinstance(raw_red, bool) and int(raw_red) in ALGEBRA_REGISTRY) else RED_SUM_F32
-        coll_spec = ClusterCollectiveSpec(ws, int(attrs.get("rank", attrs.get("tp_rank", 0)) or 0), str(attrs.get("group_name") or (getattr(eff_coll, "group_name", "") if eff_coll is not None else "") or ck), str(attrs.get("transport", "tb5_rdma") or "tb5_rdma"), ALGEBRA_REGISTRY[red_id], wce)
+        monoid = PureMonoid(mk, combine.alg_class, combine.identities)
+        coll_spec = ClusterCollectiveSpec(ws, int(attrs.get("rank", attrs.get("tp_rank", 0)) or 0), str(attrs.get("group_name") or (getattr(eff_coll, "group_name", "") if eff_coll is not None else "") or ck), TransportKind(attrs.get("transport") or TransportKind.TB5_RDMA), monoid, wce)
     prog = lift_transfer_to_tile_ir(
         ck, R, C, ws,
         in_atom=ia, out_atom=oa, in_basis=bt, out_basis=bt,
         wire_codec=explicit,
         wire_codec_expr=explicit,
-        is_linear_homomorphic=is_lin,
+        is_linear_homomorphic=is_lin, monoid_kind=mk, combine_ir=combine,
         collective_spec=coll_spec,
         extra_meta=extra_meta,
     )

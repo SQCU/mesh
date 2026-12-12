@@ -3,6 +3,10 @@
 
 from __future__ import annotations
 
+from .operation_types import IndirectDirection
+
+from .operation_types import ActivationKind, BindingRole, IndexMapKind, PointwiseKind, ScalarBinaryOp, ScalarCmpOp, ScalarUnaryOp, StageRole
+
 from .codec_types import ScaleGranularity, Direction, ExecCodomain
 
 import hashlib
@@ -64,8 +68,11 @@ _NOOP_KINDS = ("", "none", "id", "identity")
 @dataclass(frozen=True)
 class EpilogueOp:
     """Composable post-fold epilogue operation compiled structurally via ``ScalarExpr`` or block transform."""
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "kind", PointwiseKind(self.kind))
 
-    kind: str
+
+    kind: PointwiseKind
     params: tuple[tuple[str, Any], ...] = ()
 
     def param_dict(self) -> dict[str, Any]:
@@ -73,11 +80,11 @@ class EpilogueOp:
 
     @property
     def is_block_transform(self) -> bool:
-        return self.kind in ("fwht64", "ifwht64")
+        return self.kind in (PointwiseKind.FWHT64, PointwiseKind.IFWHT64)
 
     @property
     def is_quantize(self) -> bool:
-        return self.kind.startswith("quant_")
+        return self.kind in (PointwiseKind.QUANT_FP4, PointwiseKind.QUANT_FP8, PointwiseKind.QUANT_I8)
 
     @property
     def is_scalar_register_op(self) -> bool:
@@ -89,20 +96,20 @@ class EpilogueOp:
         pd = self.param_dict()
         if isinstance(pd.get("expr"), ScalarExpr):
             return pd["expr"]
-        if self.kind == "bias":
-            return ScalarBinary("add", ScalarVar("x"), ScalarVar("bias"))
-        if self.kind == "residual_add":
+        if self.kind == PointwiseKind.BIAS:
+            return ScalarBinary(ScalarBinaryOp.ADD, ScalarVar("x"), ScalarVar("bias"))
+        if self.kind == PointwiseKind.RESIDUAL_ADD:
             beta = float(pd.get("beta", pd.get("value", 1.0)))
-            rhs: ScalarExpr = ScalarVar("residual") if beta == 1.0 else ScalarBinary("mul", ScalarConst(beta), ScalarVar("residual"))
-            return ScalarBinary("add", ScalarVar("x"), rhs)
-        if self.kind == "scale":
+            rhs: ScalarExpr = ScalarVar("residual") if beta == 1.0 else ScalarBinary(ScalarBinaryOp.MUL, ScalarConst(beta), ScalarVar("residual"))
+            return ScalarBinary(ScalarBinaryOp.ADD, ScalarVar("x"), rhs)
+        if self.kind == PointwiseKind.SCALE:
             alpha = float(pd.get("alpha", pd.get("value", 1.0)))
-            return ScalarVar("x") if alpha == 1.0 else ScalarBinary("mul", ScalarConst(alpha), ScalarVar("x"))
-        if self.kind == "softcap":
+            return ScalarVar("x") if alpha == 1.0 else ScalarBinary(ScalarBinaryOp.MUL, ScalarConst(alpha), ScalarVar("x"))
+        if self.kind == PointwiseKind.SOFTCAP:
             cap = float(pd.get("cap", pd.get("softcap", pd.get("value", 0.0))))
-            return ScalarVar("x") if cap <= 0.0 else scalar_expr_from_op("softcap", alpha=cap)
+            return ScalarVar("x") if cap <= 0.0 else scalar_expr_from_op(PointwiseKind.SOFTCAP, alpha=cap)
         ex = scalar_expr_from_op(self.kind, alpha=float(pd.get("alpha", pd.get("value", 1.0))), beta=float(pd.get("beta", 0.0)))
-        if ex == ScalarVar("x") and self.kind not in ("copy", "cast", "elementwise", "pointwise", "bias_bwd"):
+        if ex == ScalarVar("x") and self.kind not in (PointwiseKind.COPY, PointwiseKind.CAST, PointwiseKind.ELEMENTWISE, PointwiseKind.POINTWISE, PointwiseKind.BIAS_BWD):
             raise ValueError(f"EpilogueOp kind={self.kind!r} does not lower to a ScalarExpr, block transform, or quantizer")
         return ex
 
@@ -147,7 +154,7 @@ class Sm120JitKernelSource:
     cuda_source: str
     source_sha256: str
     program_kind: str
-    monoid_kind: str
+    monoid_kind: MonoidKind
     epilogue_ops: tuple[EpilogueOp, ...]
     param_names: tuple[str, ...]
     param_ctypes: tuple[str, ...]
@@ -157,17 +164,20 @@ class Sm120JitKernelSource:
     transfer_emit_mode: str = "none"
     launch_contract: KernelLaunchContract | None = None
     tile_config: tuple[tuple[str, Any], ...] = ()
-    stage_role: str = ""
+    stage_role: StageRole = StageRole.NONE
     output_param_names: tuple[str, ...] = ()
     weight_param_names: tuple[str, ...] = ()
     launch_grid: tuple[int, int, int] | None = None
-    ptr_bindings: tuple[tuple[str, str, str], ...] = ()
+    ptr_bindings: tuple[tuple[str, BindingRole, str], ...] = ()
 
     @property
     def kernel_kind(self) -> str:
         return self.program_kind
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, "monoid_kind", MonoidKind(self.monoid_kind))
+        object.__setattr__(self, "stage_role", StageRole(self.stage_role))
+        object.__setattr__(self, "ptr_bindings", tuple((name, BindingRole(role), key) for name, role, key in self.ptr_bindings))
         if self.launch_contract is None:
             object.__setattr__(
                 self, "launch_contract",
@@ -216,7 +226,7 @@ def _collect_effective_epilogues(
     seen = {op.kind for op in explicit}
     if prog is not None:
         cep = resolve_canonical_epilogue(prog)
-        is_moe = prog.indirect_domain is not None and prog.indirect_domain.mode == "grouped_moe"
+        is_moe = prog.indirect_domain is not None and prog.indirect_domain.mode == IndirectMode.GROUPED_MOE
 
         def _add(op: EpilogueOp) -> None:
             if op.kind not in seen:
@@ -224,7 +234,7 @@ def _collect_effective_epilogues(
                 seen.add(op.kind)
 
         def _add_act(act: str | None) -> None:
-            if not act or act in _NOOP_KINDS or (is_moe and (scalar_expr_unary_activation(scalar_expr_from_op(act)) is not None or act in ("swiglu", "geglu"))):
+            if not act or act in _NOOP_KINDS or (is_moe and (scalar_expr_unary_activation(scalar_expr_from_op(act)) is not None or act in (ActivationKind.SWIGLU, ActivationKind.GEGLU))):
                 return
             _add(EpilogueOp(act))
 
@@ -232,14 +242,14 @@ def _collect_effective_epilogues(
             _add(EpilogueOp("scalar_expr", (("expr", cep.scalar_expr),)))
         else:
             if cep.alpha != 1.0:
-                _add(EpilogueOp("scale", (("alpha", float(cep.alpha)),)))
+                _add(EpilogueOp(PointwiseKind.SCALE, (("alpha", float(cep.alpha)),)))
             if cep.has_bias:
-                _add(EpilogueOp("bias"))
+                _add(EpilogueOp(PointwiseKind.BIAS))
             if cep.softcap > 0.0:
-                _add(EpilogueOp("softcap", (("cap", float(cep.softcap)),)))
+                _add(EpilogueOp(PointwiseKind.SOFTCAP, (("cap", float(cep.softcap)),)))
             _add_act(cep.act)
         if cep.has_residual:
-            _add(EpilogueOp("residual_add", (("beta", float(cep.beta) if float(cep.beta) != 0.0 else 1.0),)))
+            _add(EpilogueOp(PointwiseKind.RESIDUAL_ADD, (("beta", float(cep.beta) if float(cep.beta) != 0.0 else 1.0),)))
 
         raw_decl = dict(prog.epilogue.params).get("epilogue_ops") or dict(prog.metadata).get("epilogue_ops") or ()
         out_atom = prog.epilogue.out_type.primary_atom if prog.epilogue.out_type is not None else (prog.outputs[0].primary_atom if prog.outputs else None)
@@ -247,11 +257,11 @@ def _collect_effective_epilogues(
             for dop in normalize_epilogue_ops(raw_decl) if raw_decl else ():
                 _add(dop)
             if cep.emit_fwht64:
-                _add(EpilogueOp("fwht64"))
+                _add(EpilogueOp(PointwiseKind.FWHT64))
             if cep.quantizes_i8:
-                _add(EpilogueOp("quant_i8"))
+                _add(EpilogueOp(PointwiseKind.QUANT_I8))
             if cep.quantizes_fp8:
-                _add(EpilogueOp("quant_fp8"))
+                _add(EpilogueOp(PointwiseKind.QUANT_FP8))
 
     merged.extend(explicit)
     res = tuple(op for op in merged if op.is_scalar_register_op) if scalar_only else tuple(merged)
@@ -285,10 +295,10 @@ def _transfer_tail_params_and_stmt(transfer_mode: str) -> tuple[list[tuple[str, 
 
 
 def _build_jit_source(
-    *, kernel_name: str, helpers: list[str], body_lines: list[str], program_kind: str, monoid_kind: str,
+    *, kernel_name: str, helpers: list[str], body_lines: list[str], program_kind: str, monoid_kind: MonoidKind,
     epilogue_ops: tuple[EpilogueOp, ...], params: Sequence[tuple[str, str, str]], default_block: tuple[int, int, int],
     smem_bytes: int, features: Sequence[str], transfer_mode: str = "none", tile_config: tuple[tuple[str, Any], ...] = (),
-    stage_role: str = "", output_param_names: tuple[str, ...] = (), weight_param_names: tuple[str, ...] = (),
+    stage_role: StageRole = "", output_param_names: tuple[str, ...] = (), weight_param_names: tuple[str, ...] = (),
     launch_grid: tuple[int, int, int] | None = None, ptr_bindings: tuple[tuple[str, str, str], ...] = (),
 ) -> Sm120JitKernelSource:
     cuda_source = _dedup_cuda_includes("\n".join(helpers + body_lines) + "\n")
@@ -303,9 +313,9 @@ def _build_jit_source(
 
 
 def _emit_kernel(
-    *, kernel_name: str, params: Sequence[tuple[str, str, str]], body_stmts: Sequence[str], program_kind: str, monoid_kind: str,
+    *, kernel_name: str, params: Sequence[tuple[str, str, str]], body_stmts: Sequence[str], program_kind: str, monoid_kind: MonoidKind,
     epilogue_ops: tuple[EpilogueOp, ...], default_block: tuple[int, int, int], smem_bytes: int, features: Sequence[str],
-    stage_role: str, output_param_names: tuple[str, ...], weight_param_names: tuple[str, ...] = (),
+    stage_role: StageRole, output_param_names: tuple[str, ...], weight_param_names: tuple[str, ...] = (),
     extra_helpers: Sequence[str] = (), bf16: bool = False, atomic_bf16: bool = False, transfer_mode: str = "none",
     tile_config: tuple[tuple[str, Any], ...] = (), launch_bounds: int | None = None,
     launch_grid: tuple[int, int, int] | None = None, ptr_bindings: tuple[tuple[str, str, str], ...] = (),
@@ -390,7 +400,7 @@ def _emit_c0_row_reduce_kernel(
         kernel_name=kernel_name, params=[(f"const {_c_elem_type(in_bf16)}* __restrict__ X", "X", "ptr"), (f"{_c_elem_type(o_bf16)}* __restrict__ O", "O", "ptr"), ("int32_t batch", "batch", "i32"), ("int32_t M", "M", "i32"), ("int32_t K", "K", "i32"), *ep_params],
         body_stmts=body, program_kind=prog.kind, monoid_kind=combine_kind, epilogue_ops=ep_ops,
         default_block=(n_warps * _SM120_WARP_SIZE, 1, 1), smem_bytes=n_warps * 4, features=[f"c0_reduce:{combine_kind}", *ep_feats],
-        stage_role="row_reduce", output_param_names=("O",), bf16=(in_bf16 or o_bf16),
+        stage_role=StageRole.ROW_REDUCE, output_param_names=("O",), bf16=(in_bf16 or o_bf16),
         transfer_mode=transfer_mode, tile_config=(("num_warps", n_warps),),
     )
 
@@ -438,9 +448,9 @@ def _emit_c1_welford_kernel(
         ("int32_t batch", "batch", "i32"), ("int32_t M", "M", "i32"), ("int32_t K", "K", "i32"), *ep_params,
     ]
     return _emit_kernel(
-        kernel_name=kernel_name, params=params, body_stmts=body, program_kind=prog.kind, monoid_kind="welford", epilogue_ops=ep_ops,
+        kernel_name=kernel_name, params=params, body_stmts=body, program_kind=prog.kind, monoid_kind=MonoidKind.WELFORD, epilogue_ops=ep_ops,
         default_block=(n_warps * _SM120_WARP_SIZE, 1, 1), smem_bytes=n_warps * 12,
-        features=["c1_welford_chan", *(["welford_norm"] if emit_norm else []), *ep_feats], stage_role="welford",
+        features=["c1_welford_chan", *(["welford_norm"] if emit_norm else []), *ep_feats], stage_role=StageRole.WELFORD,
         output_param_names=("out_mean", "out_var", *(["out_norm"] if emit_norm else [])),
         bf16=(in_bf16 or o_bf16), transfer_mode=transfer_mode, tile_config=(("num_warps", n_warps),),
     )
@@ -497,9 +507,9 @@ def _emit_c1_online_lse_kernel(
         "    }",
     ]
     return _emit_kernel(
-        kernel_name=kernel_name, params=params, body_stmts=body, program_kind=prog.kind, monoid_kind="online_lse", epilogue_ops=ep_ops,
+        kernel_name=kernel_name, params=params, body_stmts=body, program_kind=prog.kind, monoid_kind=MonoidKind.ONLINE_LSE, epilogue_ops=ep_ops,
         default_block=(n_warps * _SM120_WARP_SIZE, 1, 1), smem_bytes=n_warps * 8,
-        features=["c1_online_lse", *mod_feats, *c_feats, *ep_feats], stage_role="online_lse",
+        features=["c1_online_lse", *mod_feats, *c_feats, *ep_feats], stage_role=StageRole.ONLINE_LSE,
         output_param_names=("out_lse",), weight_param_names=("W",) if c_node is not None else (),
         bf16=need_bf16, transfer_mode=transfer_mode, tile_config=(("num_warps", n_warps),),
     )
@@ -549,10 +559,10 @@ def _emit_recurrent_carry(
         "    }",
     ]
     return _emit_kernel(
-        kernel_name=kname, params=params, body_stmts=body, program_kind="recurrent_carry", monoid_kind="recurrent_carry",
+        kernel_name=kname, params=params, body_stmts=body, program_kind="recurrent_carry", monoid_kind=MonoidKind.AFFINE_SCAN,
         epilogue_ops=ep_ops, default_block=(32, 1, 1), smem_bytes=0,
         features=["recurrent_carry:blk64_bf16_i8", f"decay_aware={int(decay_aware)}", f"one_minus_decay={int(one_minus_decay)}", *ep_feats],
-        stage_role="recurrent_carry", output_param_names=("out_base", "out_carry_q", "out_carry_sc"),
+        stage_role=StageRole.RECURRENT_CARRY, output_param_names=("out_base", "out_carry_q", "out_carry_sc"),
         bf16=True, transfer_mode=tx_mode,
         tile_config=(("block_size", block_size), ("decay_aware", decay_aware), ("one_minus_decay", one_minus_decay)),
     )
@@ -565,18 +575,15 @@ def _emit_c2_affine_scan_family(
     """Unified C2 affine scan emitter covering single-stage and zero-scratch 2-stage chunked."""
     n_warps = _plan_num_warps(plan)
     threads = n_warps * _SM120_WARP_SIZE
-    meta, ep_pd = dict(prog.metadata), dict(prog.epilogue.params)
     step_node, st_pd = _step_params(prog)
-    direction = str(st_pd.get("direction", ep_pd.get("direction", meta.get("scan_direction", "forward")))).lower()
-    if direction not in ("forward", "reverse"):
-        raise ValueError(f"Unsupported affine scan direction: {direction!r}")
+    direction = prog.op.direction
     is_scalar_gain = bool(prog.fold.monoid.is_block_scalar_gain)
     fp_contract = step_node.fp_contract if step_node is not None else FpContract.FMA_FUSED
     b_atom = prog.inputs[1].primary_atom if len(prog.inputs) > 1 else TensorAtom.FP32
     b_bf16, o_bf16 = _atom_is_bf16(b_atom), _atom_is_bf16(prog.epilogue.out_type.primary_atom if prog.epilogue.out_type else b_atom)
     ep_stmts, ep_params, ep_feats = _emit_scalar_epilogue_stmts("out_val", ep_ops, col_expr="d", out_idx_expr="idx", res_is_bf16=o_bf16, indent="        ")
     b_ty, o_ty = _c_elem_type(b_bf16), _c_elem_type(o_bf16)
-    is_fwd = direction == "forward"
+    is_fwd = direction == ScanDirection.FORWARD
     t_expr = "t" if is_fwd else "(t + 1)"
     a_expr = f"A_decay[static_cast<int64_t>(b) * L + {t_expr}]" if is_scalar_gain else f"A_decay[(static_cast<int64_t>(b) * L + {t_expr}) * D + d]"
     first_cond, gain_tag = ("(t == 0)" if is_fwd else "(t == L - 1)"), ("scalar" if is_scalar_gain else "diag")
@@ -604,9 +611,9 @@ def _emit_c2_affine_scan_family(
         ]
         return (_emit_kernel(
             kernel_name=base_kname, params=[("const float* __restrict__ A_decay", "A_decay", "ptr"), (f"const {b_ty}* __restrict__ B_input", "B_input", "ptr"), (f"{o_ty}* __restrict__ Y_out", "Y_out", "ptr"), *dim_p, *ep_params],
-            body_stmts=body, program_kind=prog.kind, monoid_kind="affine_scan", epilogue_ops=ep_ops,
+            body_stmts=body, program_kind=prog.kind, monoid_kind=MonoidKind.AFFINE_SCAN, epilogue_ops=ep_ops,
             default_block=(threads, 1, 1), smem_bytes=0, features=[f"c2_affine_scan:{direction}:{gain_tag}", *ep_feats],
-            stage_role="c2_affine_scan", output_param_names=("Y_out",), bf16=(b_bf16 or o_bf16),
+            stage_role=StageRole.C2_AFFINE_SCAN, output_param_names=("Y_out",), bf16=(b_bf16 or o_bf16),
             transfer_mode=transfer_mode, tile_config=(("num_warps", n_warps),),
         ),)
 
@@ -643,8 +650,8 @@ def _emit_c2_affine_scan_family(
     tcfg = (("splits", splits), ("num_warps", n_warps))
     ep_pbinds_c2 = tuple((pn, "ep_in", str(i)) for i, (_, pn, ct) in enumerate(ep_params) if ct == "ptr")
     return (
-        _emit_kernel(kernel_name=_sanitize_ident(f"{base_kname}_z1_summary"), params=z_params, body_stmts=s1_body, program_kind=f"{prog.kind}_chunked_s1", monoid_kind="affine_scan", epilogue_ops=ep_ops, default_block=(threads, 1, 1), smem_bytes=0, features=[*base_f, "stage1:zero_scratch_summary", *ep_feats], stage_role="c2_chunked_s1", output_param_names=("chunk_a", "chunk_b", "Y_out"), bf16=(b_bf16 or o_bf16), tile_config=tcfg, ptr_bindings=(("A_decay", "in_edge", "0"), ("B_input", "in_edge", "1"), ("chunk_a", "scratch_out", "c2_chunk_a"), ("chunk_b", "scratch_out", "c2_chunk_b"), ("Y_out", "out_edge", "0"), *ep_pbinds_c2)),
-        _emit_kernel(kernel_name=_sanitize_ident(f"{base_kname}_z2_apply"), params=z_params, body_stmts=s2_body, program_kind=f"{prog.kind}_chunked_s2", monoid_kind="affine_scan", epilogue_ops=ep_ops, default_block=(threads, 1, 1), smem_bytes=0, features=[*base_f, "stage2:zero_scratch_prefix_apply", *ep_feats], stage_role="c2_chunked_s2", output_param_names=("Y_out",), bf16=(b_bf16 or o_bf16), tile_config=tcfg, ptr_bindings=(("A_decay", "in_edge", "0"), ("B_input", "in_edge", "1"), ("chunk_a", "scratch_in", "c2_chunk_a"), ("chunk_b", "scratch_in", "c2_chunk_b"), ("Y_out", "out_edge", "0"), *ep_pbinds_c2)),
+        _emit_kernel(kernel_name=_sanitize_ident(f"{base_kname}_z1_summary"), params=z_params, body_stmts=s1_body, program_kind=f"{prog.kind}_chunked_s1", monoid_kind=MonoidKind.AFFINE_SCAN, epilogue_ops=ep_ops, default_block=(threads, 1, 1), smem_bytes=0, features=[*base_f, "stage1:zero_scratch_summary", *ep_feats], stage_role=StageRole.C2_CHUNKED_S1, output_param_names=("chunk_a", "chunk_b", "Y_out"), bf16=(b_bf16 or o_bf16), tile_config=tcfg, ptr_bindings=(("A_decay", "in_edge", "0"), ("B_input", "in_edge", "1"), ("chunk_a", "scratch_out", "c2_chunk_a"), ("chunk_b", "scratch_out", "c2_chunk_b"), ("Y_out", "out_edge", "0"), *ep_pbinds_c2)),
+        _emit_kernel(kernel_name=_sanitize_ident(f"{base_kname}_z2_apply"), params=z_params, body_stmts=s2_body, program_kind=f"{prog.kind}_chunked_s2", monoid_kind=MonoidKind.AFFINE_SCAN, epilogue_ops=ep_ops, default_block=(threads, 1, 1), smem_bytes=0, features=[*base_f, "stage2:zero_scratch_prefix_apply", *ep_feats], stage_role=StageRole.C2_CHUNKED_S2, output_param_names=("Y_out",), bf16=(b_bf16 or o_bf16), tile_config=tcfg, ptr_bindings=(("A_decay", "in_edge", "0"), ("B_input", "in_edge", "1"), ("chunk_a", "scratch_in", "c2_chunk_a"), ("chunk_b", "scratch_in", "c2_chunk_b"), ("Y_out", "out_edge", "0"), *ep_pbinds_c2)),
     )
 
 
@@ -655,7 +662,7 @@ def _emit_c2_matrix_scan_kernel(
     meta: dict[str, Any] = dict(prog.metadata)
     ep_pd: dict[str, Any] = dict(prog.epilogue.params)
     dk, dv, wy_rank = int(meta.get("D_k", prog.m)), int(meta.get("D_v", prog.n)), int(meta.get("wy_rank", ep_pd.get("wy_rank", 0)))
-    is_rev = str(meta.get("scan_direction", ep_pd.get("direction", "forward"))).lower() == "reverse" or bool(meta.get("transition_transpose", False))
+    is_rev = prog.op.direction is ScanDirection.REVERSE or bool(meta.get("transition_transpose", False))
     in_bf16 = _atom_is_bf16(prog.inputs[0].primary_atom if prog.inputs else TensorAtom.FP32)
     o_bf16 = _atom_is_bf16(prog.epilogue.out_type.primary_atom if prog.epilogue.out_type else TensorAtom.FP32)
     in_ty, o_ty = _c_elem_type(in_bf16), _c_elem_type(o_bf16)
@@ -711,9 +718,9 @@ def _emit_c2_matrix_scan_kernel(
         smem_bytes, mode_tag = 2 * dk * dv * 4, "full"
 
     return _emit_kernel(
-        kernel_name=kernel_name, params=params, body_stmts=body, program_kind=prog.kind, monoid_kind="matrix_scan", epilogue_ops=ep_ops,
+        kernel_name=kernel_name, params=params, body_stmts=body, program_kind=prog.kind, monoid_kind=MonoidKind.MATRIX_SCAN, epilogue_ops=ep_ops,
         default_block=(n_warps * _SM120_WARP_SIZE, 1, 1), smem_bytes=smem_bytes,
-        features=[f"c2_matrix_scan:{'reverse' if is_rev else 'forward'}:{mode_tag}", *ep_feats], stage_role="c2_matrix_scan",
+        features=[f"c2_matrix_scan:{'reverse' if is_rev else 'forward'}:{mode_tag}", *ep_feats], stage_role=StageRole.C2_MATRIX_SCAN,
         output_param_names=("S_out",), bf16=(in_bf16 or o_bf16), transfer_mode=transfer_mode, tile_config=(("num_warps", n_warps),),
     )
 
@@ -725,13 +732,13 @@ def _emit_indirect_grouped_moe_kernel(
     """Lower ``IndirectTileDomain(mode='grouped_moe')`` into ragged grouped MoE GEMM/GEMV."""
     n_warps = _plan_num_warps(plan, max_warps=8)
     ind = prog.indirect_domain
-    assert ind is not None and ind.mode == "grouped_moe"
-    is_bwd = str(ind.direction).lower() == "backward"
+    assert ind is not None and ind.mode == IndirectMode.GROUPED_MOE
+    is_bwd = ind.direction is IndirectDirection.BACKWARD
     c_node = next((n for n in prog.fold.body if isinstance(n, ContractNode)), None)
     _, act_pd = _step_params(prog)
     meta, ep_pd = dict(prog.metadata), dict(prog.epilogue.params)
     activation = "none" if is_bwd else str(ep_pd.get("activation", act_pd.get("activation", meta.get("activation", "none")))).strip().lower()
-    is_gated = (not is_bwd) and (activation in ("swiglu", "geglu"))
+    is_gated = (not is_bwd) and (activation in (ActivationKind.SWIGLU, ActivationKind.GEGLU))
 
     x_bf16 = _atom_is_bf16(c_node.lhs.primary_atom if c_node is not None else (prog.inputs[0].primary_atom if prog.inputs else TensorAtom.BF16))
     w_bf16 = _atom_is_bf16(c_node.rhs.primary_atom if c_node is not None else (prog.inputs[1].primary_atom if len(prog.inputs) > 1 else TensorAtom.BF16))
@@ -818,7 +825,7 @@ def _emit_indirect_grouped_moe_kernel(
     w_pnames = tuple(p[1] for p in params if p[2] == "ptr" and (p[1].startswith("w_") or p[1] in ("W", "W_gate", "W_up")))
     return _emit_kernel(
         kernel_name=kernel_name, params=params, body_stmts=body, program_kind=prog.kind, monoid_kind=prog.monoid.combine_kind,
-        epilogue_ops=ep_ops, default_block=(32, n_warps, 1), smem_bytes=0, features=[*feats, *ep_feats], stage_role="grouped_moe",
+        epilogue_ops=ep_ops, default_block=(32, n_warps, 1), smem_bytes=0, features=[*feats, *ep_feats], stage_role=StageRole.GROUPED_MOE,
         output_param_names=("O",), weight_param_names=w_pnames, extra_helpers=extra_h,
         bf16=(x_bf16 or o_bf16 or (w_bf16 and weight_micro is None)), atomic_bf16=(is_bwd and o_bf16),
         transfer_mode=transfer_mode, tile_config=(("num_warps", n_warps),),
@@ -831,11 +838,11 @@ def _emit_indirect_ragged_ep_kernel(
     """Lower ``IndirectTileDomain(mode='ragged_ep')`` into dispatch (gather) or combine (weighted scatter-add)."""
     n_warps = _plan_num_warps(plan)
     ind = prog.indirect_domain
-    assert ind is not None and ind.mode == "ragged_ep"
-    direction = str(ind.direction).strip().lower()
-    if direction not in ("dispatch", "combine"):
+    assert ind is not None and ind.mode == IndirectMode.RAGGED_EP
+    direction = ind.direction
+    if direction not in (IndirectDirection.DISPATCH, IndirectDirection.COMBINE):
         raise ValueError(f"Unsupported ragged_ep direction: {direction!r}")
-    is_dispatch = direction == "dispatch"
+    is_dispatch = direction is IndirectDirection.DISPATCH
     in_atom = prog.inputs[0].primary_atom if prog.inputs else TensorAtom.BF16
     in_bf16, o_bf16 = _atom_is_bf16(in_atom), _atom_is_bf16(prog.epilogue.out_type.primary_atom if prog.epilogue.out_type is not None else in_atom)
     ep_stmts, ep_params, ep_feats = _emit_scalar_epilogue_stmts("val", ep_ops, col_expr="h", out_idx_expr="out_idx", res_is_bf16=o_bf16, indent="    ")
@@ -867,7 +874,7 @@ def _emit_indirect_ragged_ep_kernel(
         kernel_name=kernel_name, params=params, body_stmts=body, program_kind=prog.kind, monoid_kind=prog.monoid.combine_kind,
         epilogue_ops=ep_ops, default_block=(n_warps * _SM120_WARP_SIZE, 1, 1), smem_bytes=0,
         features=["indirect:ragged_ep", "ep:dispatch_gather" if is_dispatch else "ep:combine_weighted_scatter_add", *ep_feats],
-        stage_role="ragged_ep", output_param_names=("X_out",), bf16=(in_bf16 or o_bf16), atomic_bf16=((not is_dispatch) and o_bf16),
+        stage_role=StageRole.RAGGED_EP, output_param_names=("X_out",), bf16=(in_bf16 or o_bf16), atomic_bf16=((not is_dispatch) and o_bf16),
         transfer_mode=transfer_mode, tile_config=(("num_warps", n_warps),),
     )
 
@@ -883,11 +890,11 @@ def _resolve_row_output_repr(
     ra, ba = (int(raw_rp[0]), int(raw_rp[1])) if (isinstance(raw_rp, (tuple, list)) and len(raw_rp) == 2) else (1, 1)
     qa = max(1, min(127, int(meta.get("q_a_max", 127) or 127)))
     k_hi = max(0, int(meta.get("outlier_split_k", 0) or 0))
-    has_fwht = any(op.kind in ("fwht64", "ifwht64") for op in ep_ops)
+    has_fwht = any(op.kind in (PointwiseKind.FWHT64, PointwiseKind.IFWHT64) for op in ep_ops)
     quant_mode = (
-        ExecCodomain.I8 if (any(op.kind == "quant_i8" for op in ep_ops) or out_atom is TensorAtom.INT8_SYM or ra > 1 or qa < 127 or k_hi > 0 or scale_mode == ScaleGranularity.PER_ROW)
-        else (ExecCodomain.FP8 if (any(op.kind == "quant_fp8" for op in ep_ops) or out_atom is TensorAtom.FP8_E4M3)
-        else (ExecCodomain.FP4 if (any(op.kind == "quant_fp4" for op in ep_ops) or out_atom is TensorAtom.NVFP4_E2M1) else None))
+        ExecCodomain.I8 if (any(op.kind == PointwiseKind.QUANT_I8 for op in ep_ops) or out_atom is TensorAtom.INT8_SYM or ra > 1 or qa < 127 or k_hi > 0 or scale_mode == ScaleGranularity.PER_ROW)
+        else (ExecCodomain.FP8 if (any(op.kind == PointwiseKind.QUANT_FP8 for op in ep_ops) or out_atom is TensorAtom.FP8_E4M3)
+        else (ExecCodomain.FP4 if (any(op.kind == PointwiseKind.QUANT_FP4 for op in ep_ops) or out_atom is TensorAtom.NVFP4_E2M1) else None))
     )
     if (ra > 1 or k_hi > 0) and scale_mode != ScaleGranularity.PER_ROW:
         scale_mode = ScaleGranularity.PER_ROW
@@ -901,7 +908,7 @@ def _emit_row_transform_kernel(
     transfer_mode: str,
     *,
     plan: ParetoTilePlan | None = None,
-    stage_role: str = "repr_convert",
+    stage_role: StageRole = "repr_convert",
     features: Sequence[str] = (),
     in_params: Sequence[tuple[str, str, str]] | None = None,
     in_ptr_bindings: Sequence[tuple[str, str, str]] | None = None,
@@ -938,7 +945,7 @@ def _emit_row_transform_kernel(
     if not is_rc and quant_mode is not None:
         eff_dst_cod = quant_mode
     has_fwht = bool(ep_fwht or (is_rc and (bool(meta.get("emit_fwht64", False)) or ((src_basis != dst_basis) and ("fwht" in src_basis or "fwht" in dst_basis)))))
-    scalar_eps = tuple(op for op in ep_ops if op.kind not in ("fwht64", "ifwht64", "quant_i8", "quant_fp8", "quant_fp4"))
+    scalar_eps = tuple(op for op in ep_ops if op.kind not in (PointwiseKind.FWHT64, PointwiseKind.IFWHT64, PointwiseKind.QUANT_I8, PointwiseKind.QUANT_FP8, PointwiseKind.QUANT_FP4))
     rad_mask = int(meta.get("rad_sign_mask", st_pd.get("rad_sign_mask", resolve_canonical_epilogue(prog).rad_sign_mask)) or resolve_canonical_epilogue(prog).rad_sign_mask) & ((1 << 64) - 1)
     src_scale_mode = meta.get("src_scale_mode", st_pd.get("src_scale_mode", ScaleGranularity.NONE)) if is_rc else ScaleGranularity.NONE
     src_pr_i8 = is_rc and eff_src_cod == ExecCodomain.I8 and src_scale_mode == ScaleGranularity.PER_ROW
@@ -985,7 +992,7 @@ def _emit_row_transform_kernel(
         return f"([&](){{ float _ev = ({raw}); const int32_t _c = ({c}); const int64_t _oidx = ({ro}) + _c; (void)_c; (void)_oidx; {ep_body_ev} return _ev; }}())"
 
     is_inv_fwht = bool(
-        any(op.kind == "ifwht64" for op in ep_ops)
+        any(op.kind == PointwiseKind.IFWHT64 for op in ep_ops)
         or ("fwht" in src_basis and "fwht" not in dst_basis)
     )
     rad_flip = (
@@ -1357,8 +1364,8 @@ def _emit_row_transform_kernel(
 
     ep_ptr_b = tuple((p[1], "ep_in", str(i)) for i, p in enumerate(ep_params) if p[2] == "ptr")
     params_out = [*eff_in_params, (f"{ty_map[eff_dst_cod]}* __restrict__ O", "O", "ptr"), ("int32_t rows", "rows", "i32"), (f"int32_t {dim_param}", dim_param, "i32"), *ep_params]
-    pbinds_out = (*eff_in_pbinds, ("O", "out_edge", "0"), *ep_ptr_b) if (src_pr_i8 or stage_role == "pointwise") else ()
-    lg = (rows_total, 1, 1) if stage_role == "pointwise" else None
+    pbinds_out = (*eff_in_pbinds, ("O", "out_edge", "0"), *ep_ptr_b) if (src_pr_i8 or stage_role == StageRole.POINTWISE) else ()
+    lg = (rows_total, 1, 1) if stage_role == StageRole.POINTWISE else None
     extra_feats = [f"quant={quant_mode}"] if not is_rc else []
     fwht_feat = ["ep:fwht64" if not is_rc else "fwht64"] if has_fwht else []
     return _emit_kernel(
@@ -1416,14 +1423,14 @@ def _emit_rms_norm_kernel(
             kernel_name=kernel_name, params=[(f"const {in_ty}* __restrict__ dY", "dY", "ptr"), (f"const {in_ty}* __restrict__ X", "X", "ptr"), (f"const {w_ty}* __restrict__ W", "W", "ptr"), (f"{o_ty}* __restrict__ dX", "dX", "ptr"), (f"{o_ty}* __restrict__ dW", "dW", "ptr"), ("int32_t rows", "rows", "i32"), ("int32_t dim", "dim", "i32"), *ep_params],
             body_stmts=body, program_kind=prog.kind, monoid_kind=prog.monoid.combine_kind, epilogue_ops=ep_ops,
             default_block=(n_warps * _SM120_WARP_SIZE, 1, 1), smem_bytes=0, features=["rms_norm_bwd", f"gemma_offset={int(gemma_offset)}", *ep_feats],
-            stage_role="rms_norm", output_param_names=("dX", "dW"), weight_param_names=("W",),
+            stage_role=StageRole.RMS_NORM, output_param_names=("dX", "dW"), weight_param_names=("W",),
             bf16=(in_bf16 or w_bf16 or o_bf16), atomic_bf16=o_bf16,
             transfer_mode=transfer_mode, tile_config=(("num_warps", n_warps),),
         )
 
     return _emit_row_transform_kernel(
         prog, ep_ops, kernel_name, transfer_mode, plan=plan,
-        stage_role="rms_norm", features=["rms_norm", f"gemma_offset={int(gemma_offset)}"],
+        stage_role=StageRole.RMS_NORM, features=["rms_norm", f"gemma_offset={int(gemma_offset)}"],
         in_params=[(f"const {_c_elem_type(in_bf16)}* __restrict__ X", "X", "ptr"), (f"const {_c_elem_type(w_bf16)}* __restrict__ W", "W", "ptr")],
         in_ptr_bindings=(("X", "in_edge", "0"), ("W", "in_edge", "1")), dim_param="dim",
         is_rms=True, rms_x_expr=lambda ro, c: _load_expr(f"X[{ro} + {c}]", in_bf16), rms_w_expr=_w_expr, rms_eps=eps,
@@ -1446,7 +1453,7 @@ def _emit_pointwise_kernel(
     in_atom = prog.inputs[0].primary_atom if prog.inputs else TensorAtom.BF16
     out_atom = prog.epilogue.out_type.primary_atom if prog.epilogue.out_type else in_atom
     scale_mode, _, _, _, has_fwht64, quant_mode = _resolve_row_output_repr(prog, ep_ops, out_atom=out_atom, emitter="_emit_pointwise_kernel")
-    scalar_eps = tuple(op for op in ep_ops if op.kind not in ("fwht64", "ifwht64", "quant_i8", "quant_fp8", "quant_fp4"))
+    scalar_eps = tuple(op for op in ep_ops if op.kind not in (PointwiseKind.FWHT64, PointwiseKind.IFWHT64, PointwiseKind.QUANT_I8, PointwiseKind.QUANT_FP8, PointwiseKind.QUANT_FP4))
     in_bf16, o_bf16 = _atom_is_bf16(in_atom), (quant_mode is None) and _atom_is_bf16(out_atom)
     in_ty, o_ty = _c_elem_type(in_bf16), _c_elem_type(o_bf16)
     y_mod = max(0, int(pw_op.broadcast_mod or meta.get("y_mod", 0)))
@@ -1465,7 +1472,7 @@ def _emit_pointwise_kernel(
     if has_fwht64 or quant_mode is not None or (scale_mode == ScaleGranularity.PER_ROW) or "ozaki_layout" in meta:
         return _emit_row_transform_kernel(
             prog, ep_ops, kernel_name, transfer_mode, plan=plan,
-            stage_role="pointwise", features=[f"pointwise:{pw_lbl}"],
+            stage_role=StageRole.POINTWISE, features=[f"pointwise:{pw_lbl}"],
             in_params=in_params, in_ptr_bindings=in_ptr_bindings, dim_param="cols",
             eval_val_expr=_pw_eval, emit_o_hi_if_k_hi=True, in_bf16_flag=in_bf16, use_grid_y_blk_stride=False,
         )
@@ -1487,7 +1494,7 @@ def _emit_pointwise_kernel(
         kernel_name=kernel_name, params=[*in_params, (f"{o_ty}* __restrict__ O", "O", "ptr"), ("int32_t numel", "numel", "i32"), *ep_params],
         body_stmts=body, program_kind=prog.kind, monoid_kind=prog.monoid.combine_kind, epilogue_ops=ep_ops,
         default_block=(n_warps * _SM120_WARP_SIZE, 1, 1), smem_bytes=0, features=[f"pointwise:{pw_lbl}", *ep_feats],
-        stage_role="pointwise", output_param_names=("O",), bf16=(in_bf16 or o_bf16),
+        stage_role=StageRole.POINTWISE, output_param_names=("O",), bf16=(in_bf16 or o_bf16),
         transfer_mode=transfer_mode, tile_config=(("num_warps", n_warps),),
         ptr_bindings=(*in_ptr_bindings, ("O", "out_edge", "0")),
     )
@@ -1535,7 +1542,7 @@ def _emit_rope_kernel(
         kernel_name=kernel_name, params=params,
         body_stmts=body, program_kind=prog.kind, monoid_kind=prog.monoid.combine_kind, epilogue_ops=ep_ops,
         default_block=(n_warps * _SM120_WARP_SIZE, 1, 1), smem_bytes=0,
-        features=[f"rope:sign={rope_sign:g}", f"num_heads={num_heads}", *ep_feats], stage_role="rope",
+        features=[f"rope:sign={rope_sign:g}", f"num_heads={num_heads}", *ep_feats], stage_role=StageRole.ROPE,
         output_param_names=("O",), bf16=(in_bf16 or o_bf16), transfer_mode=transfer_mode, tile_config=(("num_warps", n_warps),),
     )
 
@@ -1549,7 +1556,7 @@ def _emit_shift_prev_kernel(
     meta = dict(prog.metadata)
     l_dim = max(1, int(meta.get("seq_len", prog.m)))
     d_dim = max(1, int(meta.get("d_state", prog.n)))
-    is_next = isinstance(prog.op, IndexMapOp) and prog.op.kind == "shift_next"
+    is_next = isinstance(prog.op, IndexMapOp) and prog.op.kind == IndexMapKind.SHIFT_NEXT
     in_atom = prog.inputs[0].primary_atom if prog.inputs else TensorAtom.BF16
     out_atom = prog.epilogue.out_type.primary_atom if prog.epilogue.out_type else in_atom
     in_bf16, o_bf16 = _atom_is_bf16(in_atom), _atom_is_bf16(out_atom)
@@ -1576,7 +1583,7 @@ def _emit_shift_prev_kernel(
         kernel_name=kernel_name, params=params, body_stmts=body, program_kind="index_map",
         monoid_kind=prog.monoid.combine_kind, epilogue_ops=ep_ops,
         default_block=(n_warps * _SM120_WARP_SIZE, 1, 1), smem_bytes=0,
-        features=[f"{tag}:L={l_dim},D={d_dim}"], stage_role="pointwise",
+        features=[f"{tag}:L={l_dim},D={d_dim}"], stage_role=StageRole.POINTWISE,
         output_param_names=("O",), bf16=(in_bf16 or o_bf16), transfer_mode=transfer_mode,
         tile_config=(("num_warps", n_warps),),
     )
@@ -1590,36 +1597,36 @@ def _emit_scalar_expr_cuda(expr: ScalarExpr, env: Mapping[str, str]) -> str:
     if isinstance(expr, ScalarUnary):
         v = _emit_scalar_expr_cuda(expr.x, env)
         op = expr.op
-        if op == "exp": return f"__expf(fminf(fmaxf(({v}), -88.0f), 88.0f))"
-        if op == "exp2": return f"exp2f(fminf(fmaxf(({v}), -126.0f), 126.0f))"
-        if op == "log": return f"__logf(fmaxf({v}, 1e-30f))"
-        if op == "log2": return f"log2f(fmaxf({v}, 1e-30f))"
-        if op == "sqrt": return f"sqrtf(fmaxf({v}, 0.0f))"
-        if op == "rsqrt": return f"rsqrtf(fmaxf({v}, 1e-30f))"
-        if op == "abs": return f"fabsf({v})"
-        if op == "neg": return f"(-({v}))"
-        if op == "tanh": return f"tanhf({v})"
-        if op == "relu": return f"fmaxf({v}, 0.0f)"
-        if op == "sigmoid": return f"(1.0f / (1.0f + __expf(-fminf(fmaxf(({v}), -88.0f), 88.0f))))"
-        if op == "silu": return f"(([&](float _x){{ return _x / (1.0f + __expf(-fminf(fmaxf(_x, -88.0f), 88.0f))); }})({v}))"
-        if op == "gelu": return f"(([&](float _x){{ return 0.5f * _x * (1.0f + tanhf(0.7978845608f * (_x + 0.044715f * _x * _x * _x))); }})({v}))"
-        if op == "recip": return f"(([&](float _x){{ return fabsf(_x) >= 1e-30f ? (1.0f / _x) : 0.0f; }})({v}))"
+        if op == ScalarUnaryOp.EXP: return f"__expf(fminf(fmaxf(({v}), -88.0f), 88.0f))"
+        if op == ScalarUnaryOp.EXP2: return f"exp2f(fminf(fmaxf(({v}), -126.0f), 126.0f))"
+        if op == ScalarUnaryOp.LOG: return f"__logf(fmaxf({v}, 1e-30f))"
+        if op == ScalarUnaryOp.LOG2: return f"log2f(fmaxf({v}, 1e-30f))"
+        if op == ScalarUnaryOp.SQRT: return f"sqrtf(fmaxf({v}, 0.0f))"
+        if op == ScalarUnaryOp.RSQRT: return f"rsqrtf(fmaxf({v}, 1e-30f))"
+        if op == ScalarUnaryOp.ABS: return f"fabsf({v})"
+        if op == ScalarUnaryOp.NEG: return f"(-({v}))"
+        if op == ScalarUnaryOp.TANH: return f"tanhf({v})"
+        if op == ScalarUnaryOp.RELU: return f"fmaxf({v}, 0.0f)"
+        if op == ScalarUnaryOp.SIGMOID: return f"(1.0f / (1.0f + __expf(-fminf(fmaxf(({v}), -88.0f), 88.0f))))"
+        if op == ScalarUnaryOp.SILU: return f"(([&](float _x){{ return _x / (1.0f + __expf(-fminf(fmaxf(_x, -88.0f), 88.0f))); }})({v}))"
+        if op == ScalarUnaryOp.GELU: return f"(([&](float _x){{ return 0.5f * _x * (1.0f + tanhf(0.7978845608f * (_x + 0.044715f * _x * _x * _x))); }})({v}))"
+        if op == ScalarUnaryOp.RECIP: return f"(([&](float _x){{ return fabsf(_x) >= 1e-30f ? (1.0f / _x) : 0.0f; }})({v}))"
         raise ValueError(f"Unsupported CUDA ScalarUnary op={op!r}")
     if isinstance(expr, ScalarBinary):
         a, b = _emit_scalar_expr_cuda(expr.a, env), _emit_scalar_expr_cuda(expr.b, env)
         bop = expr.op
-        if bop == "add": return f"(({a}) + ({b}))"
-        if bop == "sub": return f"(({a}) - ({b}))"
-        if bop == "mul": return f"(({a}) * ({b}))"
-        if bop == "div": return f"(([&](float _a, float _b){{ return fabsf(_b) >= 1e-30f ? (_a / _b) : 0.0f; }})({a}, {b}))"
-        if bop == "max": return f"fmaxf({a}, {b})"
-        if bop == "min": return f"fminf({a}, {b})"
-        if bop == "pow": return f"(([&](float _a, float _b){{ if (_b == 0.0f) return 1.0f; if (_a <= 1e-30f) return 0.0f; return __expf(fminf(fmaxf(_b * __logf(_a), -88.0f), 88.0f)); }})({a}, {b}))"
+        if bop == ScalarBinaryOp.ADD: return f"(({a}) + ({b}))"
+        if bop == ScalarBinaryOp.SUB: return f"(({a}) - ({b}))"
+        if bop == ScalarBinaryOp.MUL: return f"(({a}) * ({b}))"
+        if bop == ScalarBinaryOp.DIV: return f"(([&](float _a, float _b){{ return fabsf(_b) >= 1e-30f ? (_a / _b) : 0.0f; }})({a}, {b}))"
+        if bop == ScalarBinaryOp.MAX: return f"fmaxf({a}, {b})"
+        if bop == ScalarBinaryOp.MIN: return f"fminf({a}, {b})"
+        if bop == ScalarBinaryOp.POW: return f"(([&](float _a, float _b){{ if (_b == 0.0f) return 1.0f; if (_a <= 1e-30f) return 0.0f; return __expf(fminf(fmaxf(_b * __logf(_a), -88.0f), 88.0f)); }})({a}, {b}))"
         raise ValueError(f"Unsupported CUDA ScalarBinary op={bop!r}")
     if isinstance(expr, ScalarSelect):
         l, r = _emit_scalar_expr_cuda(expr.lhs, env), _emit_scalar_expr_cuda(expr.rhs, env)
         tv, fv = _emit_scalar_expr_cuda(expr.t_val, env), _emit_scalar_expr_cuda(expr.f_val, env)
-        cmp_s = {"gt": ">", "ge": ">=", "lt": "<", "le": "<=", "eq": "==", "ne": "!="}[expr.cmp_op]
+        cmp_s = {ScalarCmpOp.GT: ">", ScalarCmpOp.GE: ">=", ScalarCmpOp.LT: "<", ScalarCmpOp.LE: "<=", ScalarCmpOp.EQ: "==", ScalarCmpOp.NE: "!="}[expr.cmp_op]
         return f"((({l}) {cmp_s} ({r})) ? ({tv}) : ({fv}))"
     raise TypeError(f"Unsupported CUDA ScalarExpr: {type(expr)!r}")
 
@@ -1686,7 +1693,7 @@ def _emit_generic_row_fold_cuda(
     return _emit_kernel(
         kernel_name=kernel_name, params=params, body_stmts=body, program_kind="streaming_row_fold", monoid_kind=prog.monoid.combine_kind,
         epilogue_ops=ep_ops, default_block=(32, 1, 1), smem_bytes=0, features=("generic_monoid_combine_ir",),
-        stage_role="row_reduce", output_param_names=("O",), bf16=(x_bf or o_bf), transfer_mode=transfer_mode,
+        stage_role=StageRole.ROW_REDUCE, output_param_names=("O",), bf16=(x_bf or o_bf), transfer_mode=transfer_mode,
         launch_grid=(M, B, 1),
     )
 
@@ -1759,7 +1766,7 @@ def _emit_generic_streaming_2c_cuda(
     return _emit_kernel(
         kernel_name=kernel_name, params=params, body_stmts=body, program_kind="streaming_fold", monoid_kind=prog.monoid.combine_kind,
         epilogue_ops=ep_ops, default_block=(32, 1, 1), smem_bytes=0, features=("generic_monoid_combine_ir", "streaming_2c"),
-        stage_role="simt_softmax", output_param_names=("O",), bf16=(q_bf or k_bf or v_bf or o_bf), transfer_mode=transfer_mode,
+        stage_role=StageRole.SIMT_SOFTMAX, output_param_names=("O",), bf16=(q_bf or k_bf or v_bf or o_bf), transfer_mode=transfer_mode,
         launch_grid=(Q_len, B, 1),
     )
 
@@ -1770,25 +1777,25 @@ def _with_explicit_sm120_grid(src: Sm120JitKernelSource, prog: TileMonoidProgram
     b, m, n = max(1, int(prog.batch)), max(1, int(prog.m)), max(1, int(prog.n))
     bx, by, _ = src.default_block
     tcfg = dict(src.tile_config)
-    role = str(src.stage_role or "").strip().lower()
+    role = src.stage_role
     sf = max(1, int(tcfg.get("splits", tcfg.get("split_k", plan.split_factor if plan is not None else 1))))
-    if role == "pointwise":
+    if role == StageRole.POINTWISE:
         grid = ((b * m * n + bx - 1) // bx, 1, 1)
-    elif role == "repr_convert":
+    elif role == StageRole.REPR_CONVERT:
         nw = max(1, int(tcfg.get("num_warps", max(1, bx // 32))))
         grid = (b * m, max(1, ((n + 63) // 64 + nw - 1) // nw), 1)
-    elif role == "recurrent_carry":
+    elif role == StageRole.RECURRENT_CARRY:
         grid = ((n + 63) // 64, b * m, 1)
-    elif role in ("c2_chunked_s1", "c2_chunked_s2", "c2_affine_scan_split_s1", "c2_affine_scan_split_s2"):
+    elif role in (StageRole.C2_CHUNKED_S1, StageRole.C2_CHUNKED_S2, StageRole.C2_AFFINE_SCAN_SPLIT_S1, StageRole.C2_AFFINE_SCAN_SPLIT_S2):
         grid = ((n + bx - 1) // bx, max(2, sf), b)
-    elif role == "c2_affine_scan":
+    elif role == StageRole.C2_AFFINE_SCAN:
         grid = ((n + bx - 1) // bx, b, 1)
-    elif role == "c2_matrix_scan":
+    elif role == StageRole.C2_MATRIX_SCAN:
         grid = (b, 1, 1)
-    elif role == "grouped_moe":
+    elif role == StageRole.GROUPED_MOE:
         from .tile_monoid_ir import sparse_tile_max_tasks
         grid = (max(1, sparse_tile_max_tasks(prog, 4, max(1, by))), 1, 1)
-    elif role == "ragged_ep":
+    elif role == StageRole.RAGGED_EP:
         grid = ((n + bx - 1) // bx, m, 1)
     else:
         grid = (m, b, 1)
@@ -1811,12 +1818,8 @@ def lower_tile_monoid_to_sm120_cuda(
     eff_skip_fwht = bool(skip_fwht or bool(dict(prog.metadata).get("skip_fwht", False)) or resolve_canonical_epilogue(prog).skip_fwht)
     type_check_program(prog, skip_fwht=eff_skip_fwht, weight_codec=weight_codec, kv_codec=kv_codec)
     eff_eps = _collect_effective_epilogues(prog, epilogue_ops)
-    mon_kind = str(prog.fold.monoid.combine_kind).lower()
+    mon_kind = mon_enum = prog.fold.monoid.combine_kind
     tx_mode = _resolve_transfer_mode(prog, transfer_node)
-    try:
-        mon_enum = parse_monoid_kind(mon_kind)
-    except Exception:
-        mon_enum = MonoidKind.C1_ONLINE_LSE if prog.monoid.alg_class == ALG_C1_LIFTED else (MonoidKind.C2_AFFINE_SCAN if prog.monoid.alg_class == ALG_C2_INTERVAL else MonoidKind.C0_ADD)
     weight_micro = lower_codec_expr(weight_codec, direction=Direction.DECODE, skip_fwht=eff_skip_fwht) if weight_codec is not None else None
     kv_micro = lower_codec_expr(kv_codec, direction=Direction.DECODE, skip_fwht=eff_skip_fwht) if kv_codec is not None else None
 
@@ -1856,7 +1859,7 @@ def lower_tile_monoid_to_sm120_cuda(
         return _with_explicit_sm120_grid(_emit_rope_kernel(prog, eff_eps, kname, tx_mode, plan=eff_plan), prog, eff_plan)
     if not c_nodes and isinstance(op, FrameCastOp) and not op.is_rope:
         return _with_explicit_sm120_grid(_emit_row_transform_kernel(prog, eff_eps, kname, tx_mode, plan=eff_plan), prog, eff_plan)
-    if not c_nodes and isinstance(op, IndexMapOp) and op.kind in ("shift_prev", "shift_next"):
+    if not c_nodes and isinstance(op, IndexMapOp) and op.kind in (IndexMapKind.SHIFT_PREV, IndexMapKind.SHIFT_NEXT):
         return _with_explicit_sm120_grid(_emit_shift_prev_kernel(prog, eff_eps, kname, tx_mode, plan=eff_plan), prog, eff_plan)
     if not c_nodes and prog.is_elementwise_map:
         return _with_explicit_sm120_grid(_emit_pointwise_kernel(prog, eff_eps, kname, tx_mode, plan=eff_plan), prog, eff_plan)
@@ -1972,13 +1975,13 @@ def emit_sm120_wire_codec_kernels(wire_codec: CodecExpr, *, page_bytes: int = 40
         body = [
             f"    constexpr int BPP = {bpp}, PAGE_B = {int(page_bytes)};",
             "    const int32_t pg = static_cast<int32_t>(blockIdx.x), warp = static_cast<int32_t>(threadIdx.x) >> 5, lane = static_cast<int32_t>(threadIdx.x) & 31;",
-            f"    {'const ' if role == 'wire_unpack' else ''}uint8_t* pg_ptr = PAGES + static_cast<int64_t>(pg) * PAGE_B;",
+            f"    {'const ' if role == StageRole.WIRE_UNPACK else ''}uint8_t* pg_ptr = PAGES + static_cast<int64_t>(pg) * PAGE_B;",
             "    for (int32_t b = warp; b < BPP; b += 4) {",
             "        const int64_t eb = (static_cast<int64_t>(pg) * BPP + b) * 64, i0 = eb + lane * 2, i1 = i0 + 1;",
             *blk_lines, "    }",
         ]
         return _emit_kernel(
-            kernel_name=fn, params=params, body_stmts=body, program_kind=role, monoid_kind="overwrite", epilogue_ops=(),
+            kernel_name=fn, params=params, body_stmts=body, program_kind=role, monoid_kind=MonoidKind.OVERWRITE, epilogue_ops=(),
             default_block=(128, 1, 1), smem_bytes=0, features=(f"wire_codec:{wname}", "codec_micro_ir"),
             stage_role=role, output_param_names=(out_n,), extra_helpers=(dev_fn,), bf16=True,
             tile_config=(("wire_codec", wname), ("blocks_per_page", bpp), ("page_bytes", int(page_bytes))), launch_bounds=128,
@@ -2055,9 +2058,9 @@ def emit_sm120_monoid_fold_cuda(
             ]
             return _emit_kernel(
                 kernel_name=kname, params=params_m2, body_stmts=body_m2, program_kind="monoid_combine_pair_fold",
-                monoid_kind="matrix_scan", epilogue_ops=(), default_block=(32, 1, 1), smem_bytes=0,
+                monoid_kind=MonoidKind.MATRIX_SCAN, epilogue_ops=(), default_block=(32, 1, 1), smem_bytes=0,
                 features=("generic_monoid_combine_ir", "two_input_pair_fold", f"mat_k:{K}", f"mat_v:{V}", f"row_f32:{row_f32}"),
-                stage_role="monoid_fold", output_param_names=("OUT",), bf16=False,
+                stage_role=StageRole.MONOID_FOLD, output_param_names=("OUT",), bf16=False,
                 ptr_bindings=(("LOCAL", "in_edge", "0"), ("PEER", "in_edge", "1"), ("OUT", "out_edge", "0")),
             )
         kname = _sanitize_ident(kernel_name or f"sm120_monoid_fold_matscan_{sig}_k{K}_v{V}")
@@ -2101,9 +2104,9 @@ def emit_sm120_monoid_fold_cuda(
         ]
         return _emit_kernel(
             kernel_name=kname, params=params_m, body_stmts=body_m, program_kind="monoid_combine_fold",
-            monoid_kind="matrix_scan", epilogue_ops=(), default_block=(32, 1, 1), smem_bytes=0,
+            monoid_kind=MonoidKind.MATRIX_SCAN, epilogue_ops=(), default_block=(32, 1, 1), smem_bytes=0,
             features=("generic_monoid_combine_ir", f"mat_k:{K}", f"mat_v:{V}", f"row_f32:{row_f32}"),
-            stage_role="monoid_fold", output_param_names=("OUT",), bf16=False,
+            stage_role=StageRole.MONOID_FOLD, output_param_names=("OUT",), bf16=False,
             ptr_bindings=(("PARTIALS", "in_edge", "0"), ("OUT", "out_edge", "0")),
         )
 
@@ -2164,8 +2167,8 @@ def emit_sm120_monoid_fold_cuda(
         ]
         return _emit_kernel(
             kernel_name=kname, params=params2, body_stmts=body2, program_kind="monoid_combine_pair_fold",
-            monoid_kind="_".join(sc_names), epilogue_ops=(), default_block=(32, 1, 1), smem_bytes=0,
-            features=("generic_monoid_combine_ir", "two_input_pair_fold", f"row_f32:{row_f32}"), stage_role="monoid_fold",
+            monoid_kind=MonoidKind.CUSTOM, epilogue_ops=(), default_block=(32, 1, 1), smem_bytes=0,
+            features=("generic_monoid_combine_ir", "two_input_pair_fold", f"row_f32:{row_f32}"), stage_role=StageRole.MONOID_FOLD,
             output_param_names=("OUT",), bf16=False,
             ptr_bindings=(("LOCAL", "in_edge", "0"), ("PEER", "in_edge", "1"), ("OUT", "out_edge", "0")),
         )
@@ -2248,8 +2251,8 @@ def emit_sm120_monoid_fold_cuda(
     ]
     return _emit_kernel(
         kernel_name=kname, params=params, body_stmts=body, program_kind="monoid_combine_fold",
-        monoid_kind="_".join(sc_names), epilogue_ops=(), default_block=(32, 1, 1), smem_bytes=0,
-        features=("generic_monoid_combine_ir", f"row_f32:{row_f32}"), stage_role="monoid_fold",
+        monoid_kind=MonoidKind.CUSTOM, epilogue_ops=(), default_block=(32, 1, 1), smem_bytes=0,
+        features=("generic_monoid_combine_ir", f"row_f32:{row_f32}"), stage_role=StageRole.MONOID_FOLD,
         output_param_names=("OUT",), bf16=False,
     )
 
