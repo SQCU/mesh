@@ -2170,14 +2170,22 @@ def measure_nax_contraction_moments(
             append(b"".join(x.to_bytes(cell_bytes, "little", signed=True) for x in prev))
         return pos
 
+    from functools import lru_cache
+    @lru_cache(maxsize=32)
+    def prefix_page(pos):
+        import mmap
+        base = pos - pos % mmap.ALLOCATIONGRANULARITY
+        mapped = mmap.mmap(backing.fileno(), pos - base + nb*nb*cell_bytes,
+                           access=mmap.ACCESS_READ, offset=base)
+        return memoryview(mapped)[pos-base:]
+
     def rectangle(pos, i, j, r, s):
+        page = prefix_page(pos)
         def corner(row, col):
             if row == 0 or col == 0:
                 return 0
-            offset = pos + ((row-1)*nb + col-1)*cell_bytes
-            cell = os.pread(backing.fileno(), cell_bytes, offset)
-            if len(cell) != cell_bytes:
-                raise EOFError("Incomplete covariance prefix")
+            offset = ((row-1)*nb + col-1)*cell_bytes
+            cell = page[offset:offset+cell_bytes]
             return int.from_bytes(cell, "little", signed=True)
         return math.ldexp(corner(j,s) - corner(j,r) - corner(i,s) + corner(i,r), -149)
 
@@ -2292,8 +2300,13 @@ def measure_nax_contraction_moments(
             return None
         start_time = time.perf_counter()
         split = isinstance(codec, ca.BlockSplitSum)
+        if not split:
+            self_gram(codec, False)
         intervals = ca.resolve_k_axis_block_split_strata(codec, k) if split else [(0, k, codec)]
         ordered = split and not identity
+        if split:
+            for _, _, part in intervals:
+                self_gram(part, ordered)
         rows = max(1, math.isqrt(workspace // (4*nb)))
         error = []
         for r in range(0, len(a), rows):
@@ -2332,7 +2345,8 @@ def measure_nax_contraction_moments(
         is_measured=True, block_size=block, channel_product_energy=tuple(energy.tolist()),
         contraction_permutation=tuple(perm.tolist()), signal_energy=signal_energy,
         contraction_source_bytes=activation.element_size(),
-        rounded_contraction_mse=measurement_snapshot(rounded_mse),
+        rounded_contraction_mse=(measurement_snapshot(rounded_mse)
+                                 if ("sum", (None, False, 0, 0)) in offsets else None),
         contraction_norm_interval=measurement_snapshot(norm_interval),
         contraction_strata=strata, contraction_blocks=measurement_snapshot(block_mse),
         measure_contraction_split=measurement_snapshot(measure_split),

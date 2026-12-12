@@ -2310,6 +2310,7 @@ def _weight_codec_candidates_for_node(
     error_budget: ErrorBudget | None,
     edge_codec_constraints: Mapping[str, Sequence[CodecExpr]] | None,
     n_contracts: int,
+    hessian_trace: float = 1.0,
     net_seed_codec: CodecExpr | None = None,
     output_codec: CodecExpr | None = None,
 ) -> tuple[tuple[CodecExpr | None, ...], tuple[CodecExpr, ...]]:
@@ -2330,7 +2331,7 @@ def _weight_codec_candidates_for_node(
     if (moments := _nax_contraction_moments(sp, ir_graph, node)) is not None:
         pts = solve_compositional_codec_dp(
             node, tensor_moments=moments, m=sp.m, n=sp.n, k=sp.k,
-            max_rel_rmse=max_rmse_op, max_kl=max_kl_op, output_codec=output_codec or (ATOM_FP32 if sp.out_is_f32 else None),
+            max_rel_rmse=max_rmse_op, max_kl=max_kl_op / hessian_trace, output_codec=output_codec or (ATOM_FP32 if sp.out_is_f32 else None),
             temperature=error_budget.temperature,
         )
         # The GPU frontier cannot dominate a different engine's schedule.
@@ -2419,6 +2420,13 @@ def solve_graph_lowering_plan(
     sensitivity, net_seeds = _compute_jacobian_contract_allocations(
         specs, ir_graph, node, error_budget=error_budget, edge_codec_constraints=edge_codec_constraints,
     )
+    traces = ir_graph.metadata.get("hessian_traces") or {}
+    curvature = {}
+    for sp in specs:
+        nd = ir_graph.nodes[sp.idx]
+        names = (sp.node_id, *nd.outputs, *nd.inputs[1:])
+        trace = next((traces[name] for name in names if name in traces), sensitivity.get(sp.idx, 1.0)**2)
+        curvature[sp.idx] = max(1e-6, float(trace))
     w_cands_by_node: dict[int, tuple[CodecExpr | None, ...]] = {}
     paired_acts_by_node: dict[int, tuple[CodecExpr, ...]] = {}
     for sp in specs:
@@ -2430,7 +2438,7 @@ def solve_graph_lowering_plan(
         wc_t, act_t = _weight_codec_candidates_for_node(
             sp, ir_graph, node, error_budget=error_budget, edge_codec_constraints=edge_codec_constraints,
             n_contracts=n_contracts,
-            net_seed_codec=net_seeds.get(sp.idx), output_codec=output_codec,
+            hessian_trace=curvature[sp.idx], net_seed_codec=net_seeds.get(sp.idx), output_codec=output_codec,
         )
         w_cands_by_node[sp.idx] = wc_t
         paired_acts_by_node[sp.idx] = act_t
@@ -2608,11 +2616,8 @@ def solve_graph_lowering_plan(
                         mm = evaluate_operator_moments(wc_cand, tensor_moments=joint_moments,
                                                        k_dim=sp.k, output_codec=s_out.codec)
                         mse = mm.rel_mse()
-                        if joint_moments.rounded_contraction_mse is not None:
-                            rounded = joint_moments.rounded_contraction_mse(wc_cand, s_out.codec)
-                            if rounded is not None:
-                                mse = rounded
-                        kl = calibrate_kl_from_mse(mse, temperature=error_budget.temperature)
+                        kl = calibrate_kl_from_mse(mse, temperature=error_budget.temperature,
+                                                   hessian_trace=curvature[sp.idx])
                         if mse > max_rmse_u ** 2 or kl > error_budget.max_total_kl:
                             continue
                         choices = _evaluate_node_choices(
@@ -2623,7 +2628,7 @@ def solve_graph_lowering_plan(
                             pair = choice.bilinear_pair or evaluate_bilinear_pair(
                                 s_in.codec, wc_cand, node_arch=node, m=sp.m, n=sp.n, k=sp.k)
                             bpair = dc_replace(pair, coupled_mse=mse, coupled_snr_db=-10*math.log10(max(mse, 1e-30)),
-                                               coupled_kl=kl, measured_contraction=True)
+                                               coupled_kl=kl, measured_contraction=True, hessian_trace=curvature[sp.idx])
                             opts_u.append((dc_replace(choice, bilinear_pair=bpair), ep))
                 continue
             w_rmse = 0.0
@@ -5142,9 +5147,8 @@ def _aggregate_error_certificate(
     h_map = hessian_traces or {}
     def _add_codec(name: str, expr: CodecExpr) -> None:
         nonlocal cert
-        lbl = expr.label()
-        if name in excl or (name, lbl) in seen or _is_zero_codec_expr(expr): return
-        seen.add((name, lbl))
+        if name in excl or (name, expr) in seen or _is_zero_codec_expr(expr): return
+        seen.add((name, expr))
         cert = cert.compose(_codec_error(name, expr, temperature, reps.get(name), h_map.get(name)))
     activation_images = {
         edge
@@ -5176,6 +5180,8 @@ def _aggregate_error_certificate(
         pair = op.bilinear_pair
         cert = cert.compose(_pair_error(dict(op.attrs).get("split_parent_op_id", op.op_id), pair))
     measured_outputs = {e for op in calibrated_ops for e in op.out_edges}
+    for op in calibrated_ops:
+        measured_outputs.update(dict(op.attrs).get("split_final_out_edges", ()))
     for ename, edge in final_edges.items():
         if edge.is_input or edge.is_weight or ename in measured_outputs:
             continue

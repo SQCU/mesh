@@ -1345,7 +1345,12 @@ def evaluate_operator_moments(expr: CodecExpr, *, channel_energies: Sequence[flo
     if tm is not None and (tm.measured_contraction_mse or tm.deferred_contraction_mse):
         if not tm.covers_contraction(expr):
             raise ValueError(f"Missing compatible contraction calibration for {expr.label()}")
-        if isinstance(core, BlockSplitSum):
+        rounded = None
+        if output_codec is not None and tm.signal_energy > 0 and tm.rounded_contraction_mse:
+            rounded = tm.rounded_contraction_mse(expr, output_codec)
+        if rounded is not None:
+            mse = rounded
+        elif isinstance(core, BlockSplitSum):
             width = len(tm.channel_product_energy)
             intervals = resolve_k_axis_block_split_strata(expr, width)
             if tm.measure_contraction_split is not None:
@@ -1360,7 +1365,7 @@ def evaluate_operator_moments(expr: CodecExpr, *, channel_energies: Sequence[flo
         else:
             measured = dict(tm.measured_contraction_mse)
             mse = measured[expr] if expr in measured else dict(tm.deferred_contraction_mse)[expr]()
-        if output_codec is not None and tm.signal_energy > 0:
+        if rounded is None and output_codec is not None and tm.signal_energy > 0:
             mse += tm.output_codec_mse(output_codec) * (1 + math.sqrt(mse)) ** 2
         return OperatorMoments(effective_bpe(expr, k_dim=k_dim), 0.0, mse, 0.0, 0.0,
                                -10.0 * math.log10(max(mse, 1e-30)))
@@ -1932,6 +1937,7 @@ class BilinearPairSpec:
     coupled_mse: float; coupled_snr_db: float; coupled_kl: float; total_us: float
     total_bpe: float; mma_operand: HwOperand; basis_cancelled: bool
     measured_contraction: bool = False
+    hessian_trace: float = 1.0
 
 @dataclass(frozen=True)
 class ChainHomomorphicCost:
@@ -3038,7 +3044,7 @@ def _nax_prices(node, m, n, k, output_bytes, source_bytes):
     from .tile_monoid_ir import nax_codec_roofline_us
 
     prices = ((nax_codec_roofline_us(c, node=node, m=m, n=n, k=k, source_bytes_per_elem=source_bytes, output_bytes_per_elem=output_bytes),
-               effective_bpe(c, k_dim=k), c) for c in native_nax_codec_pool(node, k))
+               effective_bpe(c, k_dim=k, rows=n), c) for c in native_nax_codec_pool(node, k))
     return tuple(sorted(prices, key=lambda item: item[:2]))
 
 
@@ -3061,8 +3067,9 @@ def _solve_nax_contraction_frontier(
         moments = evaluate_operator_moments(codec, tensor_moments=tm, k_dim=k, output_codec=output_codec)
         mse = moments.rel_mse()
         kl = calibrate_kl_from_mse(mse, temperature=temperature)
-        if mse <= max_rel_rmse ** 2 and kl <= max_kl and not dominated(time_floor, moments.bpe, kl):
-            points.append(CodecFrontierPoint(codec, moments.bpe, moments.snr_db, kl,
+        rate = effective_bpe(codec, k_dim=k, rows=n)
+        if mse <= max_rel_rmse ** 2 and kl <= max_kl and not dominated(time_floor, rate, kl):
+            points.append(CodecFrontierPoint(codec, rate, moments.snr_db, kl,
                                              cost(codec) if time_us is None else time_us, 0.0, bulk_bpe_of(codec)))
             return True
         return False
@@ -3070,6 +3077,11 @@ def _solve_nax_contraction_frontier(
     from .codec_optimizer import ScaleRepresentabilityError
 
     rounding_mse = tm.output_codec_mse(output_codec) if output_codec is not None and tm.signal_energy > 0 else 0.0
+    # Rounding can cancel part of a contraction error. The additive model
+    # is not a lower bound when the actual rounded sum is available.
+    replay_rounding = tm.rounded_contraction_mse is not None and output_codec in (ATOM_WIRE_BF16, ATOM_FP16)
+    if replay_rounding:
+        rounding_mse = 0.0
     floor_kl = calibrate_kl_from_mse(rounding_mse, temperature=temperature)
     if rounding_mse > max_rel_rmse**2 or floor_kl > max_kl:
         return ()
@@ -3106,9 +3118,16 @@ def _solve_nax_contraction_frontier(
         except ScaleRepresentabilityError:
             continue
     distortion = tuple(zip(*(blk_mse[strata[i]] for i in active), strict=True))
+    from .tile_monoid_ir import nax_mac_counts
+    axes = (
+        [resources[i] for i in active],
+        [effective_bpe(strata[i], k_dim=k, rows=n) for i in active],
+        [sum(count for _, count in nax_mac_counts(strata[i], node=node, m=m, n=n, k=k))
+         / (m*n*k) for i in active],
+    )
     runs_set = {
         tuple((active[c], sum(1 for _ in run)) for c, run in groupby(assignment))
-        for assignment in _waterfilling_assignments([resources[i] for i in active], distortion)
+        for axis in axes for assignment in _waterfilling_assignments(axis, distortion)
     } if active else set()
 
     @cache
@@ -3195,7 +3214,7 @@ def _solve_nax_contraction_frontier(
             continue
         lower_norm = max(0.0, max(lo - math.fsum(hi for j, (_, hi) in enumerate(bounds) if j != i)
                                   for i, (lo, _) in enumerate(bounds)))
-        lower_mse = lower_norm**2 + rounding_mse * (1 + lower_norm)**2
+        lower_mse = 0.0 if replay_rounding else lower_norm**2 + rounding_mse * (1 + lower_norm)**2
         lower_kl = calibrate_kl_from_mse(lower_mse, temperature=temperature)
         if lower_mse > max_rel_rmse**2 or lower_kl > max_kl:
             continue

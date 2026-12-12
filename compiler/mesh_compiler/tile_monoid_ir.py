@@ -1905,6 +1905,20 @@ def _nax_matrix_geometry(
     return bms, bns, groups
 
 
+def _nax_mac_counts(ts, node, m, n, products):
+    bms, bns, _ = _nax_matrix_geometry(ts, node)
+    physical_cells = min(math.ceil(m / bm) * bm for bm in bms) * min(math.ceil(n / bn) * bn for bn in bns)
+    return tuple((w.operand, (physical_cells // (w.row_pack*w.col_pack)) * w.physical_k * w.passes)
+                 for w in products)
+
+
+@air_cache(4096, 1)
+def nax_mac_counts(codec: CodecExpr, *, node: NodeArch, m: int, n: int, k: int):
+    """Roofline matrix work by product including padding, packing and correction passes."""
+    ts = lower_codec_to_transducer(codec, k, node)
+    return _nax_mac_counts(ts, node, m, n, _nax_products_work(ts, node, m, n))
+
+
 @air_cache(4096, 1)
 def nax_codec_roofline_us(
     codec: CodecExpr, *, node: NodeArch, m: int, n: int, k: int,
@@ -1934,12 +1948,8 @@ def nax_codec_roofline_us(
 
     products = _nax_products_work(ts, node, m, n)
     aw, ww = _nax_storage(ts, products)
-    bms, bns, _ = _nax_matrix_geometry(ts, node)
-    physical_cells = min(math.ceil(m / bm) * bm for bm in bms) * min(math.ceil(n / bn) * bn for bn in bns)
-    mma_us = 0.0
-    for work in products:
-        packed_cells = physical_cells // (work.row_pack * work.col_pack)
-        mma_us += 2 * packed_cells * work.physical_k * work.passes / (node.mma_tflops(work.operand) * 1e6)
+    mma_us = sum(2 * macs / (node.mma_tflops(operand) * 1e6)
+                 for operand, macs in _nax_mac_counts(ts, node, m, n, products))
     alu_us = sum(w.int_ops for w in products) / (node.alu_int_tops * 1e6)
     alu_us += sum(w.float_ops for w in products) / (node.alu_f32_tflops * 1e6)
     compute = max(mma_us, alu_us) if all(cu.mma_for(w.operand).concurrent_with_alu for w in products) else mma_us + alu_us
