@@ -666,8 +666,9 @@ class OzakiCrtCode(_MicroIRMixin):
     def crt_product_bits(self) -> float: return sum(math.log2(float(m)) for m in self.moduli)
     @property
     def effective_mantissa_bits(self) -> float:
-        bk_log2 = math.log2(float(max(32, int(self.block_size)))) if int(self.block_size) > 0 else 12.0
-        return min(float(self.mantissa_bits), max(1.0, 0.5 * (self.crt_product_bits - 0.5 * bk_log2 - 1.5)))
+        q = ozaki_safe_mantissa_qmax(math.prod(self.moduli), self.block_size or 4096,
+                                     self.mantissa_bits, self.active_phase_channels)
+        return math.log2(q + 1)
     @property
     def effective_rate_bpe(self) -> float:
         meta_bits = (96.0 if self.unsigned_intra_block else 32.0) / float(max(32, int(self.block_size))) if int(self.block_size) > 0 else 0.0
@@ -1100,7 +1101,7 @@ def _leaf_moments(expr: CodecExpr, *, tensor_moments: TensorMoments | None = Non
             q_lvl = ozaki_safe_mantissa_qmax(math.prod(expr.moduli), block, expr.mantissa_bits, cp)
         else:
             q_lvl = max(1.0, (2.0 ** float(expr.effective_mantissa_bits)) - 1.0)
-        eps = min(1.0, _tm(inside_basis, inside_sparse_k) / (4.0 * q_lvl * q_lvl))
+        eps = min(1.0, _tm(inside_basis, inside_sparse_k) / (4.0 * q_lvl * q_lvl)) if q_lvl else 1.0
         return (0.0, eps, 0.0, 0.0)
     if isinstance(expr, MixedRadixPack):
         if tensor_moments is not None and tensor_moments.is_measured:
@@ -1745,10 +1746,6 @@ def parse_codec_expr(name: str, bits_per_elem: float = -1.0, basis: str = "") ->
         if m_cnt <= 0 and b_man <= 14:
             m_cnt = 4
         mods = select_ozaki_moduli(mantissa_bits=b_man, k_dim=max(64, bk_sz) if bk_sz > 0 else 4096, phase_bits=p_bits, hw_max_mod=255, num_moduli=m_cnt)
-        if m_cnt > 0:
-            m_prod_log2 = sum(math.log2(float(mj)) for mj in mods)
-            eff_bk_ref = float(max(64, bk_sz) if bk_sz > 0 else 4096)
-            b_man = min(b_man, max(2, int(math.floor(0.5 * (m_prod_log2 - 0.5 * math.log2(eff_bk_ref) - 1.2)))))
         core = OzakiCrtCode(moduli=mods, phase_bits=p_bits, mantissa_bits=b_man, unsigned_intra_block=("sp" not in key), block_size=bk_sz, is_complex=("complex" in key))
         use_had = False
     elif (
@@ -2524,7 +2521,7 @@ def _enumerate_single_stratum_polycodecs(
     if not is_link and arch.supports_mma(HwOperand.I8):
         for n_mod in (2, 3, 4):
             oz_m = select_ozaki_moduli(mantissa_bits=11, k_dim=max(64, kt), phase_bits=1, hw_max_mod=255, num_moduli=n_mod)
-            oz_b = max(2, int(math.floor(0.5 * (sum(math.log2(float(mj)) for mj in oz_m) - math.log2(8.0 * math.sqrt(float(max(64, kt))))))))
+            oz_b = ozaki_safe_mantissa_qmax(math.prod(oz_m), ozaki_effective_block_size(kt, 256)).bit_length()
             l0_atoms.append(OzakiCrtCode(moduli=oz_m, phase_bits=1, mantissa_bits=oz_b, unsigned_intra_block=True))
     if not is_link and (nt == 1 or kt == 1) and tensor_moments is not None and tensor_moments.is_measured and (tensor_moments.norm_log2_span_global > 0.0 or tensor_moments.norm_log2_span_blk64 > 0.0):
         l0_atoms.extend(log_cands)
@@ -2885,7 +2882,7 @@ def native_nax_codec_pool(node: NodeArch, k: int) -> tuple[CodecExpr, ...]:
                                     hw_max_mod=(1 << i8.bitwidth) - 1, num_moduli=count)
         # Every integer dot fits in the centered CRT interval, including
         # products of the same sign at the maximum digit magnitude.
-        safe_q = math.isqrt((math.prod(moduli) - 1) // (2 * crt_block))
+        safe_q = ozaki_safe_mantissa_qmax(math.prod(moduli), crt_block)
         mantissa_bits = (safe_q + 1).bit_length() - 1
         ozaki.append(OzakiCrtCode(moduli=moduli, mantissa_bits=mantissa_bits, block_size=crt_block))
     pool: list[CodecExpr] = [ATOM_WIRE_BF16, base, wide, base_f32, wide_f32,

@@ -15,11 +15,9 @@ Single source of truth for:
          ``C_{t,r} = (c_p^{-1} * zeta_j^{-t(2r+1)} * M_j^{-1}) mod m_j``
      enabling 2x-faster exact complex matmul (2 scalar INT8 GEMMs per modulus
      instead of 4) and 2^{p-1}x-faster supercomplex contractions.
-  4. Bilateral midpoint-centered sign-stripping (``unsigned_intra_block=True``):
-     centers BOTH ``A`` and ``W`` around ``mid = 0.5 * (amin + amax)`` so
-     sign-sparse / skewed operands (ReLU, SiLU, GELU, asymmetric weights) gain
-     up to +6.02 dB free SNR per operand while preserving O(sqrt(K)) zero-mean
-     CRT headroom, reconstructed exactly via a 2-FMA epilogue:
+  4. Bilateral mean-centered sign-stripping (``unsigned_intra_block=True``):
+     centers BOTH ``A`` and ``W`` around ``mid = sum(x) / K``. Only centered
+     digits enter the CRT dot. Recover offsets outside the ring via two FMAs:
          ``A @ W^T = (A^c @ W^c^T) + mu_W * sum(A) + mu_A * sum(W^c)``.
 """
 
@@ -72,15 +70,16 @@ def select_ozaki_moduli(
             v *= q
         pp_cands.append(v)
     pp_cands.sort(reverse=True)
-    req_bits = 2.0 * float(max(1, int(mantissa_bits))) + math.log2(float(max(1, int(k_dim)))) + 1.0
+    channels = 1 << (p - 1)
     chosen: list[int] = []
-    acc_bits = 0.0
+    product = 1
     for m in pp_cands:
         chosen.append(m)
-        acc_bits += math.log2(float(m))
-        if num_moduli > 0 and len(chosen) >= int(num_moduli):
-            break
-        if num_moduli <= 0 and acc_bits >= req_bits:
+        product *= m
+        if num_moduli > 0:
+            if len(chosen) >= num_moduli:
+                break
+        elif ozaki_safe_mantissa_qmax(product, k_dim, active_channels=channels) >= (1 << mantissa_bits) - 1:
             break
     if not chosen:
         raise ValueError(f"No legal CRT moduli <= {hi} for phase_bits={p}")
@@ -152,23 +151,15 @@ def ozaki_scale_elements(rows: int, k_dim: int, block_size: int, unsigned_intra_
 def ozaki_safe_mantissa_qmax(
     m_prod: int,
     eff_block_size: int,
-    requested_bits: int = 14,
+    requested_bits: int | None = None,
     active_channels: int = 1,
 ) -> int:
-    """Compute wrap-free integer quantization range ``q_max`` for a K-block of length ``eff_block_size``.
-
-    Per-block scaling shrinks the CRT dot-product RMS by ``sqrt(K / B_k)``, unlocking
-    significantly larger ``q_max`` (and +10..34 dB higher SNR on Gaussian & mixed-dynamic-range
-    tensors) for small modulus counts (``m=2, 3``), while maintaining ``>= 6.5 sigma``
-    headroom even on worst-case Uniform ``[-1, 1]`` and ``c_p > 1`` supercomplex channels.
-    """
-    bk = max(1, int(eff_block_size))
-    cp = max(1, int(active_channels))
-    safety = 0.22 if bk <= 256 else 0.30
-    q_crt = max(3, int(math.sqrt(safety * float(m_prod) / math.sqrt(float(bk * cp)))))
-    b_cap = max(2, min(int(requested_bits), 23))
-    q_req = (1 << b_cap) - 1
-    return max(3, min(q_crt, q_req))
+    """Each negacyclic coefficient sums K * cp signed products, even after centering."""
+    terms = max(1, int(eff_block_size)) * max(1, int(active_channels))
+    limit = math.isqrt((int(m_prod) - 1) // (2 * terms))
+    if requested_bits is None or requested_bits >= limit.bit_length():
+        return limit
+    return (1 << max(0, int(requested_bits))) - 1
 
 
 def ozaki_unsigned_acc_bias(modulus: int, k_dim: int) -> int | None:
@@ -281,84 +272,128 @@ def cyclotomic_inv_ntt_garner_py(
     return tuple(out)
 
 
-def pack_supercomplex_ozaki_iiic_torch(
-    coords: Sequence[Any],
-    moduli: Sequence[int],
-    *,
-    phase_bits: int,
-    mantissa_bits: int,
-) -> tuple[Any, Any]:
-    """Pack a ``c_p = 2^{p-1}``-coordinate supercomplex tensor ``coords[t]`` [R, K] into Ozaki-IIIC residues.
-
-    Returns ``(slices_i8[len(moduli) * c_p, R, K], rscale_eff_f32[R])`` using exact
-    forward cyclotomic NTT evaluation at odd powers ``zeta_j^{t(2r+1)} mod m_j``.
-    """
+def pack_ozaki_blocks(
+    coords: Sequence[Any], moduli: Sequence[int], phase_bits: int, mantissa_bits: int,
+    block: int, affine: bool,
+) -> tuple[Any, Any, Any]:
+    """Quantize dyadic inputs on a common integer lattice per row and block."""
     import torch
 
-    c_p = 1 << max(0, int(phase_bits) - 1)
-    if len(coords) != c_p:
-        raise ValueError(f"Expected {c_p} supercomplex coordinates for phase_bits={phase_bits}, got {len(coords)}")
-    b_man = max(2, min(int(mantissa_bits), 52))
-    q_max = float((1 << b_man) - 1)
-    k_dim = int(coords[0].shape[-1])
-    m_prod, plans = build_ozaki_modulus_plans(moduli, phase_bits=phase_bits, active_channels=c_p, k_dim=k_dim)
-    c64 = [c.detach().to(torch.float64).contiguous() for c in coords]
-    amax = c64[0].abs().amax(dim=-1)
-    for t in range(1, c_p):
-        amax = torch.maximum(amax, c64[t].abs().amax(dim=-1))
-    rscale = amax.clamp_min(1e-12) / q_max
-    q_ints = [torch.round(c / rscale.unsqueeze(-1)).to(torch.int64) for c in c64]
-    slices: list[Any] = []
-    for pl in plans:
-        mi, half = pl.modulus, pl.half
-        for r_idx in range(c_p):
-            val = q_ints[0] * pl.fwd_ntt_roots[r_idx][0]
-            for t in range(1, c_p):
-                val = val + q_ints[t] * pl.fwd_ntt_roots[r_idx][t]
-            slices.append((torch.remainder(val + half, mi) - half).to(torch.int8))
-    rscale_eff = (rscale * math.sqrt(float(m_prod))).to(torch.float32).contiguous()
-    return torch.stack(slices, dim=0).contiguous(), rscale_eff
+    cp = len(coords)
+    rows, k = coords[0].shape
+    device = coords[0].device
+    product, plans = build_ozaki_modulus_plans(moduli, phase_bits=phase_bits, active_channels=cp, k_dim=block)
+    limit = ozaki_safe_mantissa_qmax(product, block, mantissa_bits, cp)
+    if not limit:
+        raise ValueError("CRT range cannot hold a nonzero digit for this block and channel count")
+    blocks = torch.stack([c.detach().cpu().reshape(rows, -1, block) for c in coords], dim=2)
+    data = blocks.reshape(-1, cp * block)
+    narrow = torch.empty(data.shape, dtype=torch.int64) if limit.bit_length() <= 63 else None
+    wide: list[list[int]] = []
+    # Match the folded FP32 scale constants in the single-word Metal epilogue.
+    # For wide products form the ratio before conversion to avoid overflowing sqrt(P).
+    if product < 1 << 32:
+        scale_factor = torch.tensor(1 / limit, dtype=torch.float32) * math.sqrt(product)
+    else:
+        scale_factor = torch.tensor(math.isqrt(product << 64) / (limit << 32), dtype=torch.float32)
+    restored = torch.empty(data.shape, dtype=torch.float32)
+    metadata = []
+    for i, row in enumerate(data):
+        pairs = [x.as_integer_ratio() for x in row.tolist()]
+        denom = max(d for _, d in pairs)
+        values = [n * (denom // d) for n, d in pairs]
+        offset = sum(values) if affine else 0
+        if affine:
+            values = [x * block - offset for x in values]
+            denom *= block
+        peak = max(map(abs, values))
+        divisor = peak or 1
+
+        def quantize(x: int) -> int:
+            q, rem = divmod(x * limit, divisor)
+            return q + (2 * rem > divisor or (2 * rem == divisor and q % 2))
+
+        q = [quantize(x) for x in values]
+        if narrow is None:
+            wide.append(q)
+        else:
+            narrow[i] = torch.tensor(q, dtype=torch.int64)
+        scale_den = denom * limit
+        restored[i] = torch.tensor([(v * peak + offset * limit) / scale_den for v in q], dtype=torch.float32)
+        metadata.append((peak / denom, offset / denom, (sum(q) * peak) / scale_den))
+    planes = torch.tensor(metadata, dtype=torch.float32).reshape(rows, -1, 3).permute(2, 1, 0)
+    planes[0] *= scale_factor
+    slices = []
+    for plan in plans:
+        mi, half = plan.modulus, plan.half
+        reduced = narrow % mi if narrow is not None else torch.tensor(
+            [[x % mi for x in row] for row in wide], dtype=torch.int64,
+        )
+        channels = reduced.reshape(-1, cp, block).unbind(1)
+        val = torch.stack([sum(x * root for x, root in zip(channels, roots, strict=True))
+                           for roots in plan.fwd_ntt_roots], dim=1)
+        slices.append(((val + half) % mi - half).to(torch.int8).transpose(0, 1).reshape(cp, rows, k))
+    packed = torch.cat(slices).to(device)
+    hat = restored.reshape(blocks.shape).transpose(1, 2).reshape(rows, cp, k)
+    return hat.to(device), packed, planes[:3 if affine else 1].reshape(-1).contiguous().to(device)
+
+
+def pack_supercomplex_ozaki_iiic_torch(
+    coords: Sequence[Any], moduli: Sequence[int], *, phase_bits: int, mantissa_bits: int,
+) -> tuple[Any, Any]:
+    """Return modulus-major NTT slices and effective row scales."""
+    cp = 1 << (phase_bits - 1)
+    if len(coords) != cp:
+        raise ValueError(f"Expected {cp} coordinates, got {len(coords)}")
+    _, packed, scales = pack_ozaki_blocks(coords, moduli, phase_bits, mantissa_bits, coords[0].shape[-1], False)
+    return packed, scales
+
+
+def ozaki_integer_contraction(
+    a_slices_i8: Any, w_slices_i8: Any, moduli: Sequence[int], *, phase_bits: int,
+) -> tuple[list[list[int]], ...]:
+    """Centered integer coefficients [cp, M, N], with unbounded mixed-radix Garner digits."""
+    import torch
+
+    from .eager_guard import allow_compiler_frontend
+
+    cp = 1 << (phase_bits - 1)
+    a = a_slices_i8.to(device="cpu", dtype=torch.int64)
+    w = w_slices_i8.to(device="cpu", dtype=torch.int64)
+    product, plans = build_ozaki_modulus_plans(moduli, phase_bits=phase_bits, active_channels=cp, k_dim=a.shape[-1])
+    c_int = [0] * (cp * a.shape[1] * w.shape[1])
+    prefix = 1
+    for j, plan in enumerate(plans):
+        mi = plan.modulus
+        sl = slice(j * cp, (j + 1) * cp)
+        with allow_compiler_frontend("ozaki_integer_contraction"):
+            dots = (a[sl] @ w[sl].transpose(1, 2)) % mi
+            # The fused inverse includes (P / mi)^-1. Cancel it before the prefix update.
+            inv = torch.tensor(plan.fused_inv_ntt_garner, dtype=torch.int64) * ((product // mi) % mi) % mi
+            residues = (inv @ dots.flatten(1) % mi).flatten().tolist()
+        inverse = pow(prefix, -1, mi)
+        c_int = [x + prefix * (((r - x) * inverse) % mi) for x, r in zip(c_int, residues, strict=True)]
+        prefix *= mi
+    centered = [x - product if x > product // 2 else x for x in c_int]
+    n = w.shape[1]
+    rows = [centered[i:i+n] for i in range(0, len(centered), n)]
+    return tuple(rows[i:i+a.shape[1]] for i in range(0, len(rows), a.shape[1]))
 
 
 def reconstruct_supercomplex_ozaki_iiic_torch(
-    a_slices_i8: Any,
-    w_slices_i8: Any,
-    sa_eff: Any,
-    sw_eff: Any,
-    moduli: Sequence[int],
-    *,
-    phase_bits: int,
+    a_slices_i8: Any, w_slices_i8: Any, sa_eff: Any, sw_eff: Any, moduli: Sequence[int], *, phase_bits: int,
 ) -> tuple[Any, ...]:
-    """Exact fused Barrett inverse-NTT + Garner CRT contraction in ``R_p = Z[X]/(X^{c_p} + 1)``.
-
-    Returns tuple of ``c_p`` real FP32 output matrices ``(Y^{(0)}, ..., Y^{(c_p-1)})``.
-    For ``phase_bits=2``, ``(Y^{(0)}, Y^{(1)}) = (Re(A @ W^T), Im(A @ W^T))``.
-    """
+    """Scale the exact centered integer coefficients at the FP32 output boundary."""
     import torch
 
-    c_p = 1 << max(0, int(phase_bits) - 1)
-    k_dim = int(a_slices_i8.shape[-1])
-    _, plans = build_ozaki_modulus_plans(moduli, phase_bits=phase_bits, active_channels=c_p, k_dim=k_dim)
-    m_rows, n_cols = int(a_slices_i8.shape[1]), int(w_slices_i8.shape[1])
-    dev = a_slices_i8.device
-    acc_f = [torch.zeros((m_rows, n_cols), dtype=torch.float64, device=dev) for _ in range(c_p)]
-    s_idx = 0
-    for pl in plans:
-        mi = pl.modulus
-        y_ch: list[Any] = []
-        for _r in range(c_p):
-            a_f = a_slices_i8[s_idx].to(torch.float64)
-            w_f = w_slices_i8[s_idx].to(torch.float64)
-            y_ch.append(torch.remainder((a_f @ w_f.T).round().to(torch.int64), mi))
-            s_idx += 1
-        for t in range(c_p):
-            lin = y_ch[0] * pl.fused_inv_ntt_garner[t][0]
-            for r_idx in range(1, c_p):
-                lin = lin + y_ch[r_idx] * pl.fused_inv_ntt_garner[t][r_idx]
-            u_t = torch.remainder(lin, mi)
-            acc_f[t] = acc_f[t] + u_t.to(torch.float64) / float(mi)
-    scale_mn = sa_eff.to(torch.float64).unsqueeze(1) * sw_eff.to(torch.float64).unsqueeze(0)
-    return tuple(((acc_f[t] - torch.round(acc_f[t])) * scale_mn).to(torch.float32) for t in range(c_p))
+    c_int = ozaki_integer_contraction(a_slices_i8, w_slices_i8, moduli, phase_bits=phase_bits)
+    product = math.prod(moduli)
+    a_scales = [x.as_integer_ratio() for x in sa_eff.tolist()]
+    w_scales = [x.as_integer_ratio() for x in sw_eff.tolist()]
+    return tuple(torch.tensor([
+        [(x * an * wn) / (product * ad * wd) for x, (wn, wd) in zip(row, w_scales, strict=True)]
+        for row, (an, ad) in zip(c, a_scales, strict=True)
+    ], dtype=torch.float32, device=sa_eff.device) for c in c_int)
 
 
 __all__ = [
@@ -367,6 +402,8 @@ __all__ = [
     "build_ozaki_modulus_plans",
     "crt_garner_constants",
     "cyclotomic_inv_ntt_garner_py",
+    "ozaki_integer_contraction",
+    "pack_ozaki_blocks",
     "ozaki_effective_block_size",
     "ozaki_safe_mantissa_qmax",
     "ozaki_scale_elements",
