@@ -1632,7 +1632,8 @@ def _certify_single_program(
                     and previous.scalar_specialization is compute_solved.scalar_specialization is None
                     and previous.weight_edges == compute_solved.weight_edges
                     and previous.edges == compute_solved.edges and previous.ops == compute_solved.ops
-                    and previous.solver_ledger == compute_solved.solver_ledger
+                    and all(previous.solver_ledger.get(key, "graph") == compute_solved.solver_ledger.get(key, "graph")
+                            for key in ("factored_low_rank_weights", "shared_weight_frame_variants"))
                 )
                 exe = build_metal_graph(sample_icb_counters=True, packed_weights=exe.packed_weights if reuse else None)
                 packed_reuse_trials.append(reuse)
