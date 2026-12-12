@@ -1822,7 +1822,7 @@ def _nax_products_work(ts: CodecTransducerSpec, node: NodeArch, m: int, n: int,
     elif results and not results[-1].exchange:
         last = ts.products[-1]
         a, w = ts.strata[last.a_stratum], ts.strata[last.w_stratum]
-        if _nax_scale_planes(a) and min(a.residual_bits, w.residual_bits) >= 8:
+        if results[-1].barriers and _nax_scale_planes(a) and min(a.residual_bits, w.residual_bits) >= 8:
             results = (*results[:-1], replace(results[-1], barriers=results[-1].barriers - 1))
     return results
 
@@ -1832,6 +1832,7 @@ def _nax_product_work(
     ts: CodecTransducerSpec, product: TransducerProduct, node: NodeArch, m: int, n: int, exchange: bool,
     m_tiles: int, n_tiles: int, batch: int, length: int | None = None,
 ) -> _NaxProductWork:
+    from .air_stratum_gemm import residual_product_basis
     a, w = ts.strata[product.a_stratum], ts.strata[product.w_stratum]
     operand = {StratumKind.BF16: HwOperand.BF16, StratumKind.FP16: HwOperand.F16}.get(a.stratum_kind, HwOperand.I8)
     k = a.k_len if length is None else length
@@ -1840,12 +1841,14 @@ def _nax_product_work(
                          a.ozaki_spec.moduli if a.ozaki_spec else (), bool(a.ozaki_spec),
                          bool(w.gain_stream), 1 if product.a_stratum != product.w_stratum else _nax_scale_planes(a),
                          _nax_scale_bytes(w, product.w_coarse), m, n, exchange, m_tiles, n_tiles, batch,
-                         a.residual_bits, w.residual_bits, 2 if a.activation_scale_type(ts) is ExecCodomain.F16 else 4)
+                         a.residual_bits, w.residual_bits,
+                         a.single_scale(k) and w.single_scale(k) and not residual_product_basis(ts),
+                         2 if a.activation_scale_type(ts) is ExecCodomain.F16 else 4)
 
 
 @lru_cache(maxsize=8192)
 def _product_cost(operand, tile_k, k, block_k, radix, moduli, ozaki, gain, planes, scale_bytes,
-                  m, n, exchange, m_tiles, n_tiles, batch, a_bits, w_bits, a_scale_bytes) -> _NaxProductWork:
+                  m, n, exchange, m_tiles, n_tiles, batch, a_bits, w_bits, direct, a_scale_bytes) -> _NaxProductWork:
     from .air_stratum_gemm import reconstruction_op_counts, stratum_radix_window
 
     rp, cp = (radix.row_pack, radix.col_pack) if radix else (1, 1)
@@ -1880,6 +1883,9 @@ def _product_cost(operand, tile_k, k, block_k, radix, moduli, ozaki, gain, plane
     groups = math.ceil((full_blocks + bool(tail_block)) / batch)
     barriers = groups + (2 * windows if exchange else groups)
     scratch_bytes = 4 * (scale_values * (m * n_tiles + n * m_tiles) + (2 * planes + 2 * exchange) * cells)
+    if direct:
+        barriers = 2 * int(exchange)
+        scratch_bytes = 8 * cells * exchange
     unpack_ops = 0
     for bits, rows in ((a_bits, m*n_tiles), (w_bits, n*m_tiles)):
         if bits < 8:

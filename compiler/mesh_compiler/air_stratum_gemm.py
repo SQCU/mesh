@@ -181,7 +181,7 @@ def stratum_scale_workspace(ts, exchanges, bm, bn, sram_bytes):
                   and product.a_stratum == product.w_stratum else 1)
         block = a.scale_block_k or w.scale_block_k or a.k_len
         blocks = (a.k_len + block - 1) // block
-        scale_words = planes * (bm + bn) * (2 if fused else 1)
+        scale_words = 0 if not fused and a.single_scale(a.k_len) and w.single_scale(w.k_len) else planes * (bm + bn) * (2 if fused else 1)
         unpack_words = sum((tile * block + 3) // 4 for st, tile in ((a, bm), (w, bn))
                            if st.residual_bits < 8) if not fused else (
             (bm+bn)*block//4 if any(st.residual_bits < 8 for st in ts.strata) else 0)
@@ -305,16 +305,24 @@ def emit_stratum_gemm(
     b.emit(_ct_setup(acc_ct, "%acc_raw", "%acc_desc", acc_desc, "%nt", "%acc_base", "%acc_ne", "acc"))
     acc_count = b.value("zext i16 %acc_ne to i32")
 
-    if owner == ExecCodomain.I8:
+    first = ts.products[0]
+    uniform = (len(ts.products) == 1 and not exchanges[0]
+               and not ts.strata[first.w_stratum].gain_stream
+               and all(ts.strata[i].single_scale(ts.strata[i].k_len)
+                       for i in (first.a_stratum, first.w_stratum)))
+    native_int = uniform and owner == ExecCodomain.I8
+    publish_scale = None
+    if owner == ExecCodomain.I8 and not native_int:
         b.emit(f"  %acc_values = alloca float, i32 {acc_count}, align 4")
 
     def acc_ptr(tag, i16):
-        if owner == ExecCodomain.I8:
+        if owner == ExecCodomain.I8 and not native_int:
             idx = b.value(f"zext i16 {i16} to i32")
             return b.value(f"getelementptr inbounds float, float* %acc_values, i32 {idx}")
         ptr = f"%{tag}_acc_el"
         b.emit(acc_ct.ptr(ptr, "%acc_raw", i16))
-        return b.value(f"bitcast i8* {ptr} to float*")
+        dtype = "i32" if native_int else "float"
+        return b.value(f"bitcast i8* {ptr} to {dtype}*")
 
     def init_acc(i):
         ptr = acc_ptr("zero", b.value(f"trunc i32 {i} to i16"))
@@ -341,9 +349,11 @@ def emit_stratum_gemm(
 
         b.loop(tag + "_el", 0, acc_count, 1, element)
 
-    b.loop("init", 0, acc_count, 1, init_acc)
+    if not native_int:
+        b.loop("init", 0, acc_count, 1, init_acc)
 
     def emit_product(pi, product, group):
+        nonlocal publish_scale
         ast, wst = ts.strata[product.a_stratum], ts.strata[product.w_stratum]
         rad = product.radix_spec
         oz = ast.ozaki_spec
@@ -363,7 +373,9 @@ def emit_stratum_gemm(
         global_desc, szfn = f"@{name}_{tag}_desc", f"@{name}_{tag}_size"
         same_owner = not exchanges[pi]
         has_scales = atom == ExecCodomain.I8 or ast.scale_fmt is not None
-        native_accumulate = not has_scales and same_owner and not wst.gain_stream
+        direct = len(group) == 1 and ast.single_scale(k) and wst.single_scale(k)
+        first_half = direct and atom == ExecCodomain.F16 and pi == 0
+        native_accumulate = uniform or (same_owner and not wst.gain_stream and (not has_scales or first_half))
         if native_accumulate:
             desc, raw, base = "%acc_desc", "%acc_raw", "%acc_base"
         else:
@@ -422,10 +434,16 @@ def emit_stratum_gemm(
                 rounded = b.value(f"add nuw i32 {ext}, {pack - 1}")
                 physical_ext = b.value(f"udiv i32 {rounded}, {pack}")
                 operands[key] = (data, scale, scale_ty, physical_origin, physical_ext)
-                if has_scales:
+                if has_scales and not direct:
                     scale_buffers[key] = b.ptr("float", 3, workspace, scale_base)
                     scale_base += planes * axes[side][2] * batch
         term_keys = [(("a", term.a_stratum, term.a_coarse), ("w", term.w_stratum, term.w_coarse)) for term in group]
+
+        def direct_scale(key, coord):
+            _, scale, sty, _, _ = operands[key]
+            row = b.value(f"add nuw i32 {axes[key[0]][0]}, {coord}")
+            value = b.load(sty, 1, b.ptr(sty, 1, scale, row))
+            return b.value(f"fpext half {value} to float") if sty == "half" else value
 
         moduli = oz.moduli if oz else (None,)
         tiles = [(raw, base)]
@@ -485,7 +503,7 @@ def emit_stratum_gemm(
                 count = b.value(f"mul nuw i32 {ext}, {preload_count}")
                 b.loop(f"{tag}_{side}{key[1]}_sc", "%tid", count, wg, preload)
 
-            if has_scales:
+            if has_scales and not direct:
                 group_span = batch * block
                 grouped = step < group_span
                 if grouped:
@@ -596,6 +614,8 @@ def emit_stratum_gemm(
                 digits = _radix_digits(b, dot, rad) if rad else {}
 
                 def sc(key, coord, tile, plane):
+                    if direct:
+                        return direct_scale(key, coord)
                     plane_block = b.value(f"add nuw i32 {slab}, {plane * batch}")
                     base = b.value(f"mul nuw i32 {plane_block}, {tile}")
                     idx = b.value(f"add nuw i32 {coord}, {base}")
@@ -677,7 +697,7 @@ def emit_stratum_gemm(
                 b.barrier()
             elif unpacked:
                 b.barrier()
-            elif has_scales:
+            elif has_scales and not direct:
                 final_product = pi + len(group) == len(ts.products)
                 if final_product and group_span >= k:
                     return width
@@ -701,7 +721,23 @@ def emit_stratum_gemm(
 
         if not native_accumulate:
             b.emit(f"  %{tag}_nel32 = zext i16 %{tag}_nel to i32")
-        b.loop(tag + "_k", 0, k, None, window)
+        if direct:
+            window("0")
+            def scaled(lr, lc, dot):
+                sa = direct_scale(term_keys[0][0], lr)
+                sw = direct_scale(term_keys[0][1], lc)
+                factor = b.value(f"fmul float {sa}, {sw}")
+                return b.value(f"fmul float {dot}, {factor}")
+            if uniform:
+                publish_scale = scaled
+            elif native_accumulate:
+                def rescale(lr, lc, el):
+                    dot = b.value(f"load float, float* {el}, align 4")
+                    value = scaled(lr, lc, dot)
+                    b.emit(f"  store float {value}, float* {el}, align 4")
+                visit_acc(tag + "_scale", rescale)
+        else:
+            b.loop(tag + "_k", 0, k, None, window)
 
     if residual_product_basis(ts):
         emit_product(0, ts.products[0], ts.products)
@@ -714,7 +750,13 @@ def emit_stratum_gemm(
     def publish(lr, lc, acc_el):
         r = b.value(f"add nuw i32 {lr}, {axes['a'][0]}")
         c = b.value(f"add nuw i32 {lc}, {axes['w'][0]}")
-        val = b.value(f"load float, float* {acc_el}, align 4")
+        if native_int:
+            dot = b.value(f"load i32, i32* {acc_el}, align 4")
+            val = b.value(f"sitofp i32 {dot} to float")
+        else:
+            val = b.value(f"load float, float* {acc_el}, align 4")
+        if publish_scale is not None:
+            val = publish_scale(lr, lc, val)
         sr, sc, offset = _extract_air_layout_2d(layout_o, def_sr=n)
         r64 = b.value(f"zext i32 {r} to i64")
         c64 = b.value(f"zext i32 {c} to i64")

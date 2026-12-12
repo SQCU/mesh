@@ -190,6 +190,8 @@ INT8_SCALE_LAYOUTS = {
     ScaleFmt.BLK128_FP16: (128, ExecCodomain.F16, 2),
     ScaleFmt.BLK64_FP32: (64, ExecCodomain.F32, 4),
     ScaleFmt.BLK128_FP32: (128, ExecCodomain.F32, 4),
+    ScaleFmt.BLK512_FP16: (512, ExecCodomain.F16, 2),
+    ScaleFmt.BLK512_FP32: (512, ExecCodomain.F32, 4),
 }
 
 
@@ -911,6 +913,7 @@ class TensorMoments:
     coprocessor_mse: Callable | None = field(default=None, repr=False, compare=False)
     contraction_uniform_interval: Callable | None = field(default=None, repr=False, compare=False)
     contraction_norm_interval: Callable | None = field(default=None, repr=False, compare=False)
+    contraction_diagonal: Callable[[CodecExpr], tuple[float, ...]] | None = field(default=None, repr=False, compare=False)
     contraction_blocks: Callable[[CodecExpr], tuple[float, ...]] | None = field(default=None, repr=False, compare=False)
 
     @staticmethod
@@ -1730,6 +1733,8 @@ def project_codec_expr(expr: CodecExpr) -> tuple[str, str, float, int]:
 _DIRECT_I8_NAMES = {
     "i8_row": ScaleFmt.PER_ROW_FP32,
     "i8_bk64": ScaleFmt.BLK64_FP16,
+    "i8_bk512": ScaleFmt.BLK512_FP16,
+    "i8_bk512_f32": ScaleFmt.BLK512_FP32,
     "i8_bk128": ScaleFmt.BLK128_FP16,
     "i8_bk64_f32": ScaleFmt.BLK64_FP32,
     "i8_bk128_f32": ScaleFmt.BLK128_FP32,
@@ -1783,7 +1788,7 @@ def parse_codec_expr(name: str, bits_per_elem: float = -1.0, basis: str = "") ->
     use_rot = bkey in ("rht64", "rot", "rotation")
     if key in _DIRECT_I8_NAMES: core: CodecExpr = replace(ATOM_INT8, scale_fmt=_DIRECT_I8_NAMES[key])
     elif key == "fp16": core = ATOM_FP16
-    elif key.startswith(("fp16_bk", "i4_bk", "i2_bk", "int4_bk", "int2_bk")):
+    elif key.startswith(("fp16_row", "fp16_bk", "i4_bk", "i2_bk", "int4_bk", "int2_bk")):
         atom, suffix = key.split("_", 1)
         core = replace({"fp16": ATOM_FP16, "i4": ATOM_INT4, "i2": ATOM_INT2,
                         "int4": ATOM_INT4, "int2": ATOM_INT2}[atom], scale_fmt=_DIRECT_I8_NAMES["i8_"+suffix])
@@ -2822,31 +2827,32 @@ def solve_compositional_codec_dp(
     node: str | NodeArch | None = None,
     cost_fn: Callable[[CodecFrontierPoint], Sequence[float]] | None = None,
     fastest_split: bool = False,
+    pareto_axes: tuple[str, ...] = ("time", "bpe", "error"),
     candidate_filter: Callable[[CodecExpr], bool] | None = None,
     max_rel_rmse: float | None = None, max_kl: float = math.inf, output_codec: CodecExpr | None = None,
 ) -> tuple[CodecFrontierPoint, ...]:
     if tensor_moments is not None and (tensor_moments.measured_contraction_mse or tensor_moments.deferred_contraction_mse):
         max_rel_rmse = math.inf if max_rel_rmse is None else max_rel_rmse
         arch = resolve_target_node(node if node is not None else node_or_link)
+        constrained = pareto_axes == ("time", "bpe") and math.isfinite(max_rel_rmse) and cost_fn is None
         def solve():
             return _solve_nax_contraction_frontier(
                 arch, tensor_moments, m=m, n=n, k=k, max_rel_rmse=max_rel_rmse,
                 max_kl=max_kl, temperature=temperature, output_codec=output_codec,
-                fastest_split=fastest_split, cost_fn=cost_fn, candidate_filter=candidate_filter,
+                constrained=constrained, fastest_split=fastest_split, cost_fn=cost_fn, candidate_filter=candidate_filter,
                 op_chain=op_chain, channel_energies=channel_energies,
             )
         # Arbitrary callbacks can capture mutable budgets. Do not reuse a
         # frontier across different objectives or continuation programs.
         if cost_fn is not None or candidate_filter is not None or op_chain:
             return solve()
-        key = (air_capability_fingerprint(arch), arch, m, n, k, temperature, output_codec)
+        key = (air_capability_fingerprint(arch), arch, m, n, k, temperature, output_codec, constrained)
         budgets = tensor_moments._contraction_frontiers.setdefault(key, {})
         limits = (max_rel_rmse, max_kl, fastest_split)
         if limits not in budgets:
-            # Both constraints are monotone in the same measured MSE.
-            # Tightening them cannot resurrect a dominated allocation.
+            # Only a frontier retaining error can answer a tighter budget.
             for (rmse, kl, single), points in budgets.items():
-                if not single and rmse >= max_rel_rmse and kl >= max_kl:
+                if not constrained and not single and rmse >= max_rel_rmse and kl >= max_kl:
                     feasible = tuple(p for p in points if p.kl <= max_kl and
                                      p.relative_mse <= max_rel_rmse**2)
                     budgets[limits] = feasible[:1] if fastest_split else feasible
@@ -3073,7 +3079,9 @@ def native_nax_codec_pool(node: NodeArch, k: int) -> tuple[CodecExpr, ...]:
     )]
     pool: list[CodecExpr] = [ATOM_WIRE_BF16, replace(ATOM_INT8, scale_fmt=ScaleFmt.PER_ROW_FP32), base, wide, base_f32, wide_f32,
                             ResidualCode(base, base, mmse_gauge=False), *_integer_crt_candidates(node, k)]
+    pool.append(replace(ATOM_INT8, scale_fmt=ScaleFmt.BLK512_FP16))
     if node.supports_mma(HwOperand.F16):
+        pool.append(replace(ATOM_FP16, scale_fmt=ScaleFmt.PER_ROW_FP32))
         pool.extend(replace(ATOM_FP16, scale_fmt=c.scale_fmt) for c in (base, wide, base_f32, wide_f32))
     pool.extend(ResidualCode(base, replace(c, scale_fmt=base.scale_fmt), mmse_gauge=False)
                 for c in (ATOM_INT4, ATOM_INT2))
@@ -3097,7 +3105,7 @@ def _nax_prices(node, m, n, k, output_bytes, source_bytes):
 def _solve_nax_contraction_frontier(
     node: NodeArch, tm: TensorMoments, *, m: int, n: int, k: int,
     max_rel_rmse: float, max_kl: float, temperature: float, output_codec: CodecExpr | None,
-    fastest_split: bool = False,
+    constrained: bool = False, fastest_split: bool = False,
     cost_fn: Callable[[CodecFrontierPoint], Sequence[float]] | None = None,
     candidate_filter: Callable[[CodecExpr], bool] | None = None,
     op_chain: Sequence[tuple[TileOp, str]] | None = None,
@@ -3114,8 +3122,10 @@ def _solve_nax_contraction_frontier(
     points: list[CodecFrontierPoint] = []
 
     def finish():
-        objective = cost_fn or _default_codec_cost_vector
+        objective = (lambda p: (p.time_us, p.bpe)) if constrained else cost_fn or _default_codec_cost_vector
         frontier = pareto_nondominated(points, objective, eps=0.0)
+        if constrained:
+            frontier = pareto_nondominated(frontier, _default_codec_cost_vector, eps=0.0)
         if fastest_split and frontier:
             return (min(frontier, key=_default_codec_cost_vector),)
         return tuple(sorted(frontier, key=objective))
@@ -3158,6 +3168,8 @@ def _solve_nax_contraction_frontier(
     witnesses = []
 
     def dominates(p, t, b, kl):
+        if constrained:
+            return p[0] <= t and p[1] <= b and (p[0] < t or p[1] < b)
         return (p[0] <= t and p[1] <= b and p[2] <= kl
                 and (p[0] < t or p[1] < b or p[2] < kl))
 
@@ -3172,20 +3184,24 @@ def _solve_nax_contraction_frontier(
 
     available = {c for c, _ in tm.measured_contraction_mse} | {c for c, _ in tm.deferred_contraction_mse}
     prices = [item for item in _nax_prices(node, m, n, k, output_bytes, tm.contraction_source_bytes) if item[2] in available]
+    deferred_strata = set()
     for t, b, c in prices:
-        if not dominated(t, b, floor_kl):
-            try:
-                if score(c, time_us=t) and cost_fn is None:
-                    point = points[-1]
-                    upper = point.kl
-                    if tm.contraction_uniform_interval:
-                        _, hi = tm.contraction_uniform_interval(c)
-                        high_mse, upper = envelope(hi, math.inf)
-                        if high_mse > max_rel_rmse**2 or upper > max_kl:
-                            continue
-                    certify(point.time_us, point.bpe, upper)
-            except ScaleRepresentabilityError:
-                continue
+        if dominated(t, b, floor_kl):
+            if constrained:
+                deferred_strata.add(c)
+            continue
+        try:
+            if score(c, time_us=t) and cost_fn is None:
+                point = points[-1]
+                upper = point.kl
+                if tm.contraction_uniform_interval:
+                    _, hi = tm.contraction_uniform_interval(c)
+                    high_mse, upper = envelope(hi, math.inf)
+                    if high_mse > max_rel_rmse**2 or upper > max_kl:
+                        continue
+                certify(point.time_us, point.bpe, upper)
+        except ScaleRepresentabilityError:
+            continue
 
     block = tm.block_size
     blk_mse = dict(tm.measured_contraction_block_mse)
@@ -3200,7 +3216,10 @@ def _solve_nax_contraction_frontier(
     active = []
     for i, c in enumerate(strata):
         try:
-            if tm.contraction_blocks:
+            if tm.contraction_diagonal and (c in deferred_strata or
+                    (isinstance(c, CodecAtom) and c.scale_fmt == ScaleFmt.PER_ROW_FP32)):
+                blk_mse[c] = tm.contraction_diagonal(c)
+            elif tm.contraction_blocks:
                 blk_mse[c] = tm.contraction_blocks(c)
             active.append(i)
         except ScaleRepresentabilityError:
@@ -3309,6 +3328,13 @@ def _solve_nax_contraction_frontier(
             start = end
         if start != k:
             continue
+        work, bits = zip(*(minimum_work(ci, st.width) for (ci, _), st in zip(runs, split)))
+        lower_time = node.launch_alpha_us + sum(work)
+        if len(runs) == 2:
+            lower_time = pair_bound(runs[0][0], runs[1][0], split[0].width, sum(work))
+        rate = sum(bits) / k + (32.0 / n if permuted else 0.0)
+        if dominated(lower_time, rate, floor_kl):
+            continue
         bounds = [norm(ci, start, length) for (ci, _), (start, length, _) in zip(runs, intervals)]
         if None in bounds:
             continue
@@ -3320,11 +3346,6 @@ def _solve_nax_contraction_frontier(
         lower_mse, lower_kl = envelope(lower_norm, -math.inf)
         if lower_mse > max_rel_rmse**2 or lower_kl > max_kl:
             continue
-        work, bits = zip(*(minimum_work(ci, st.width) for (ci, _), st in zip(runs, split)))
-        lower_time = node.launch_alpha_us + sum(work)
-        if len(runs) == 2:
-            lower_time = pair_bound(runs[0][0], runs[1][0], split[0].width, sum(work))
-        rate = sum(bits) / k + (32.0 / n if permuted else 0.0)
         if dominated(lower_time, rate, lower_kl):
             continue
         codec = BlockSplitSum(tuple(split), tm.contraction_permutation, k)
@@ -3332,13 +3353,16 @@ def _solve_nax_contraction_frontier(
             continue
         upper_norm = math.nextafter(math.fsum(hi for _, hi in bounds), math.inf)
         upper_mse, upper_kl = envelope(upper_norm, math.inf)
-        elapsed = None
+        elapsed = cost(codec) if constrained else None
+        if constrained and dominated(elapsed, rate, lower_kl):
+            continue
         if (cost_fn is None and not op_chain and math.isfinite(upper_mse)
                 and upper_mse <= max_rel_rmse**2 and upper_kl <= max_kl
                 and not dominated(lower_time, rate, upper_kl)):
-            elapsed = cost(codec)
+            if elapsed is None:
+                elapsed = cost(codec)
             certify(elapsed, rate, upper_kl)
-        splits.append((lower_time, rate, lower_kl, codec, elapsed))
+        splits.append((elapsed if constrained else lower_time, rate, lower_kl, codec, elapsed))
 
     survivors = [s for s in splits if not dominated(s[4] if s[4] is not None else s[0], s[1], s[2])]
     if tm.plan_contraction_splits is not None:

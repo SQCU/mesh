@@ -702,6 +702,7 @@ def _quantize_atom_2d(
             data = wf.half()
             return data.float(), {"data": data} if emit_streams else {}
         width, dtype, _ = ca.INT8_SCALE_LAYOUTS[scale_fmt]
+        width = width or k
         blocks = torch.nn.functional.pad(wf, (0, -k % width)).reshape(n, -1, width)
         peak = blocks.abs().amax(-1)
         scale = peak.half() if dtype is ExecCodomain.F16 else peak
@@ -710,7 +711,11 @@ def _quantize_atom_2d(
         step = scale.float().unsqueeze(-1)
         data = (blocks / torch.where(step == 0, 1, step)).half()
         if emit_streams:
-            streams.update(data=data.reshape(n, -1)[:, :k].contiguous(), scale=scale)
+            streams["data"] = data.reshape(n, -1)[:, :k].contiguous()
+            if scale_fmt == ScaleFmt.PER_ROW_FP32:
+                streams["rscale"] = scale[:, 0]
+            else:
+                streams["scale"] = scale
         return (data.float()*step).reshape(n, -1)[:, :k], streams
     if atom_id == AtomId.INT8_SYM and scale_fmt is not None:
         block_k, dtype, _ = ca.INT8_SCALE_LAYOUTS[scale_fmt]
@@ -902,6 +907,8 @@ def _pack_mr_digits(q: torch.Tensor, col_pack: int, base_w: int) -> torch.Tensor
 
 
 def _activation_scale_format(fmt):
+    if fmt == ScaleFmt.BLK512_FP16:
+        return ScaleFmt.BLK512_FP32
     if fmt in (ScaleFmt.BLK64_FP16, ScaleFmt.BLK128_FP16):
         return ScaleFmt.BLK64_FP32 if fmt == ScaleFmt.BLK64_FP16 else ScaleFmt.BLK128_FP32
     return fmt
@@ -2052,6 +2059,9 @@ def measure_nax_contraction_moments(
     rows = 512
     edge = math.isqrt(workspace // 5)
     device = "mps" if torch.backends.mps.is_available() else "cpu"
+    def row_scaled(codec):
+        return isinstance(codec, ca.CodecAtom) and codec.scale_fmt == ScaleFmt.PER_ROW_FP32
+
     def covariance(left, right, sorted_k, region=None, requests=None):
         start = time.perf_counter()
         try:
@@ -2059,6 +2069,8 @@ def measure_nax_contraction_moments(
         finally:
             if left is not None and record_deferred_ms is not None:
                 record_deferred_ms((time.perf_counter() - start) * 1e3)
+
+    row_slots = {}
 
     def gram_table(left, right, sorted_k, region, requests):
         bounds = region or ((0, k), (0, k))
@@ -2086,7 +2098,7 @@ def measure_nax_contraction_moments(
         ni, nj = widths
         si, sj = max(1, edge // di), max(1, edge // dj)
         resident = max(sizes) <= rows and sum(sizes)*(ni*di + (0 if same else nj*dj)) <= workspace
-        full = same and bounds[0] == (0, k)
+        full = same and (bounds[0] == (0, k) or row_scaled(left))
 
         def panels(side, codec, span, count, width, step):
             size = sizes[side]
@@ -2104,14 +2116,22 @@ def measure_nax_contraction_moments(
                 return (slab[:, :head].flatten(1), *slab[:, head:].flatten(1).split(step*width, dim=1))
             key = side, codec, span, sorted_k
             full_key = side, codec, (0, k), sorted_k
-            if full_key in offsets and span != (0, k):
+            if not row_scaled(codec) and full_key in offsets and span != (0, k):
                 first = span[0] // block
                 last = first + count
                 return tuple(fetch(full_key, (size, min(step, nb-col)*width), size*col*width)
                              [:, max(0, first-col)*width:(last-col)*width]
                              for col in range(first//step*step, last, step))
-            if key not in offsets:
-                base = reserve(size * count * width * 4)
+            transient = row_scaled(codec) and span != (0, k)
+            if transient or key not in offsets:
+                if transient:
+                    slot = side, codec, span == bounds[0]
+                    if slot not in row_slots:
+                        row_slots[slot] = reserve(size * nb * width * 4)
+                    key = slot
+                    base = row_slots[slot]
+                else:
+                    base = reserve(size * count * width * 4)
                 for row in range(0, size, batch):
                     slab = factors(side == 0, codec, span, row, batch).cpu()
                     for col in range(0, count, step):
@@ -2189,7 +2209,8 @@ def measure_nax_contraction_moments(
             mass = [0]
             for value, _, _ in stats:
                 mass.append(mass[-1] + int(math.ldexp(value, 149)))
-            envelopes[left, sorted_k] = di, mass, max(v[1] for v in stats), max(v[2] for v in stats)
+            key = (left, sorted_k, bounds[0]) if row_scaled(left) else (left, sorted_k)
+            envelopes[key] = di, mass, max(v[1] for v in stats), max(v[2] for v in stats)
         host = result[:, :nb]
         if not bool(host.isfinite().all()):
             raise ScaleRepresentabilityError("Nonfinite contraction Gram on calibration operands")
@@ -2266,7 +2287,11 @@ def measure_nax_contraction_moments(
 
     def norm_interval(codec, start, length, mse, *, ordered=True):
         ds = radius((None, False), 0, nb)
-        de = radius((codec, ordered and not identity), start//block, math.ceil((start+length)/block))
+        key = codec, ordered and not identity
+        if row_scaled(codec):
+            de = radius((*key, (start, start+length)), 0, math.ceil(length/block))
+        else:
+            de = radius(key, start//block, math.ceil((start+length)/block))
         low_signal = down(signal_energy - ds)
         if not math.isfinite(de) or low_signal <= 0 or not math.isfinite(mse):
             return 0.0, math.inf
@@ -2303,13 +2328,19 @@ def measure_nax_contraction_moments(
         mse += rounding * (1 + math.sqrt(mse))**2
         return mse + TensorMoments.output_codec_mse(output) * (1 + math.sqrt(mse))**2
 
+    @cache
+    @allow_compiler_frontend("codec_optimizer.measure_nax_contraction_moments")
+    def diagonal(codec):
+        spans = tuple(((i, i+block), (i, i+block)) for i in range(0, k, block))
+        table = covariance(codec, codec, not identity, requests=spans)
+        return tuple(map(rel_mse, table.diag().tolist()))
+
     def block_mse(codec):
         return self_gram(codec, not identity)[1]
 
     from .plan_residency import measurement_snapshot
     deferred = tuple((codec, measurement_snapshot(lambda c=codec: self_gram(c, False)[0])) for codec in pool)
     strata = tuple(c for c in pool if not isinstance(c, ca.OrthoWrap)
-                   and getattr(c, "scale_fmt", None) != ScaleFmt.PER_ROW_FP32
                    and (not isinstance(c, ca.MixedRadixPack) or c.scale_fmt == ScaleFmt.BLK64_FP32))
 
     planned, partial, coverage = {}, {}, {}
@@ -2322,7 +2353,7 @@ def measure_nax_contraction_moments(
             for st in split:
                 end = start + st.width
                 for other, interval in previous:
-                    if other == st.codec:
+                    if other == st.codec or row_scaled(other) or row_scaled(st.codec):
                         continue
                     key = other, st.codec
                     region = interval, (start, end)
@@ -2332,10 +2363,19 @@ def measure_nax_contraction_moments(
                 previous.append((st.codec, (start, end)))
                 start = end
 
+    @lru_cache(maxsize=nb*len(pool))
+    def local_covariance(left, right, spans):
+        cells = covariance(left, right, not identity, spans)
+        return math.fsum(cells.flatten().tolist())
+
     def interval_covariance(left, right, i, j, r, s):
         if order[left] > order[right]:
             left, right, i, j, r, s = right, left, r, s, i, j
         key = left, right
+        if row_scaled(left) or row_scaled(right):
+            return local_covariance(left, right, ((i*block, min(k, j*block)), (r*block, min(k, s*block))))
+        if left == right and key not in tables and left in strata:
+            self_gram(left, not identity)
         if left == right and key in tables:
             prefix = tables[key]
             return math.ldexp(prefix[j][s] - prefix[i][s] - prefix[j][r] + prefix[i][r], -149)
@@ -2385,6 +2425,7 @@ def measure_nax_contraction_moments(
         coprocessor_mse=measurement_snapshot(coprocessor_mse),
         contraction_norm_interval=measurement_snapshot(norm_interval),
         contraction_uniform_interval=measurement_snapshot(lambda c: norm_interval(c, 0, k, self_gram(c, False)[0], ordered=False)),
+        contraction_diagonal=measurement_snapshot(diagonal),
         contraction_strata=strata, contraction_blocks=measurement_snapshot(block_mse),
         measure_contraction_split=measurement_snapshot(measure_split),
         plan_contraction_splits=measurement_snapshot(plan_splits), deferred_contraction_mse=deferred,

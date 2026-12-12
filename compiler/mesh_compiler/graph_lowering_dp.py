@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from .node_annotations import ADPhase, NodeAnnotations, SplitStage
 
-from .physical_types import DomainSplitMode, MappingKind, MemoryModel
+from .physical_types import BufferRef, DomainSplitMode, MappingKind, MemoryModel
 
 from .operation_types import ActivationKind, IndexMapKind, PointwiseKind, ScalarBinaryOp
 
@@ -2319,7 +2319,7 @@ def _weight_codec_candidates_for_node(
     if (moments := _nax_contraction_moments(sp, ir_graph, node)) is not None:
         pts = solve_compositional_codec_dp(
             node, tensor_moments=moments, m=sp.m, n=sp.n, k=sp.k,
-            max_rel_rmse=max_rmse_op, max_kl=max_kl_op / hessian_trace, output_codec=output_codec or (ATOM_FP32 if sp.out_is_f32 else None),
+            pareto_axes=("time", "bpe"), max_rel_rmse=max_rmse_op, max_kl=max_kl_op / hessian_trace, output_codec=output_codec or (ATOM_FP32 if sp.out_is_f32 else None),
             temperature=error_budget.temperature,
         )
         # The GPU frontier cannot dominate a different engine's schedule.
@@ -3933,20 +3933,20 @@ def solve_dag_execution_schedule(
         if sy.dst_op_id:
             sync_before.setdefault(sy.dst_op_id, []).append(sy)
     op_plans: dict[str, OpConcurrencyPlan] = {}
-    edge_prod_stream: dict[str, int] = {}
+    edge_prod_stream: dict[str | BufferRef, int] = {}
     op_stream: dict[str, int] = {}
-    active_r: dict[int, set[str]] = {}
-    active_w: dict[int, set[str]] = {}
+    active_r: dict[int, set[str | BufferRef]] = {}
+    active_w: dict[int, set[str | BufferRef]] = {}
     stream_has_prev: set[int] = set()
     prev_live_op: dict[int, str] = {}
     overlaps = 0
     tx_lane_rr = 0
     # Map every edge/scratch/slab/persistent buffer to its exact physical page-table byte interval [lo, hi) so
     # aliased transient/slab/scratch reuse enforces WAR/WAW/RAW memory barriers on concurrent encoders!
-    edge_phys_range: dict[str, tuple[int, int]] = {}
-    op_slabs: dict[str, list[str]] = {}
+    edge_phys_range: dict[str | BufferRef, tuple[int, int]] = {}
+    op_slabs: dict[str, list[BufferRef]] = {}
     if page_table_plan is not None:
-        aux_bytes: dict[str, int] = {}
+        aux_bytes: dict[str | BufferRef, int] = {}
         for _sp in scratch_specs:
             aux_bytes[str(_sp.scratch_id)] = max(1, int(getattr(_sp, "size_bytes", 0) or 0))
         for _pp in persistent_ports:
@@ -3954,18 +3954,17 @@ def solve_dag_execution_schedule(
             aux_bytes[str(_pp.port_id)] = _psz
             aux_bytes.setdefault(str(_pp.in_edge), _psz)
             aux_bytes.setdefault(str(_pp.out_edge), _psz)
-        prog_ids_pt = tuple(getattr(page_table_plan, "program_ids", ()) or ()) or tuple((page_table_plan.program_buffer_offsets or {}).keys()) or ("main",)
-        slab_names: dict[str, str] = {}
+        slab_refs: dict[str, list[BufferRef]] = {}
+        for ref in page_table_plan.slab_offsets:
+            slab_refs.setdefault(ref.symbol, []).append(ref)
         for slab in slabs:
-            aux_bytes[slab.slab_id] = slab.size_bytes
-            for pid in prog_ids_pt:
-                key = slab.qualified_id(pid)
-                slab_names[key] = slab.slab_id
-                aux_bytes[key] = slab.size_bytes
+            refs = slab_refs.get(slab.slab_id, ())
+            for ref in refs:
+                aux_bytes[ref] = slab.size_bytes
             for oi, op_s in enumerate(final_ops):
                 if slab.publish_wave <= oi <= slab.max_peer_retire_wave:
-                    op_slabs.setdefault(op_s.op_id, []).append(slab.slab_id)
-        pt_offs: dict[str, int] = {}
+                    op_slabs.setdefault(op_s.op_id, []).extend(refs)
+        pt_offs: dict[str | BufferRef, int] = {}
         for _pid, pmap in (page_table_plan.program_buffer_offsets or {}).items():
             for _nm, _off in pmap.items():
                 pt_offs[str(_nm)] = int(_off)
@@ -3977,11 +3976,7 @@ def solve_dag_execution_schedule(
             if (p_off := pers_offs.get(str(_pp.port_id))) is not None:
                 pt_offs.setdefault(str(_pp.in_edge), int(p_off))
                 pt_offs.setdefault(str(_pp.out_edge), int(p_off))
-        for _nm, _off in (page_table_plan.slab_offsets or {}).items():
-            _k_s = str(_nm)
-            pt_offs.setdefault(_k_s, int(_off))
-            if _k_s in slab_names:
-                pt_offs.setdefault(slab_names[_k_s], int(_off))
+        pt_offs.update(page_table_plan.slab_offsets)
         total_pt = max(1, int(getattr(page_table_plan, "total_page_table_bytes", 0) or 0))
         for _nm, _off in pt_offs.items():
             _se = final_edges.get(_nm)
@@ -3994,7 +3989,7 @@ def solve_dag_execution_schedule(
                 _nb = max(256, total_pt - _off)
             edge_phys_range[_nm] = (_off, _off + _nb)
 
-    def _ranges_for(names: Sequence[str]) -> list[tuple[int, int]]:
+    def _ranges_for(names: Sequence[str | BufferRef]) -> list[tuple[int, int]]:
         return [edge_phys_range[nm] for nm in names if nm in edge_phys_range]
 
     def _ranges_overlap(a: Sequence[tuple[int, int]], b: Sequence[tuple[int, int]]) -> bool:

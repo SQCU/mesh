@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from .physical_types import DomainBindingRecipe, DomainSplitMode, MemorySpace
+from .physical_types import BufferRef, DomainBindingRecipe, DomainSplitMode, MemorySpace
 
 from .operation_types import PointwiseKind, TokenOp
 
@@ -618,7 +618,7 @@ class CrossingEpilogueFusion:
 @dataclass(frozen=True)
 class OpConcurrencyPlan:
     op_id: str; stream_id: int = 0; barrier_before: bool = False; self_sync_prev: bool = False
-    wait_streams: tuple[int, ...] = (); edge_reads: tuple[str, ...] = (); edge_writes: tuple[str, ...] = ()
+    wait_streams: tuple[int, ...] = (); edge_reads: tuple[str | BufferRef, ...] = (); edge_writes: tuple[str | BufferRef, ...] = ()
     absorbed_into: str | None = None
 
 @dataclass(frozen=True)

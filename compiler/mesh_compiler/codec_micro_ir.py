@@ -3771,6 +3771,11 @@ class TransducerStratum:
             return ATOM_SPEC_BY_NAME[self.codec.kind.value].bitwidth
         return 8
 
+    def single_scale(self, width: int) -> bool:
+        return (self.stratum_kind in (StratumKind.FP16, StratumKind.DIRECT_I8)
+                and self.scale_fmt is not None and self.residual_of is None
+                and (not self.scale_block_k or self.scale_block_k >= width))
+
     def activation_scale_type(self, spec: CodecTransducerSpec) -> ExecCodomain:
         compact = self.stratum_kind == StratumKind.FP16 or self.residual_bits < 8 or any(
             s.residual_bits < 8 and spec.strata[s.residual_of] is self for s in spec.strata)

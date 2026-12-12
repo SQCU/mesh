@@ -8,6 +8,7 @@ Lowers all compiled collectives (`allreduce`, `reducescatter`, `allgather`, `all
 
 from __future__ import annotations
 
+from .physical_types import BufferRef
 from .operation_types import ScalarBinaryOp, ScalarCmpOp, ScalarUnaryOp, TransportKind
 
 from .operation_types import AwaitMode, BarrierOrder, StageRole, CollectiveAlgebra, MonoidKind
@@ -324,8 +325,8 @@ class Mesh0AotSession:
         self.gen_slots, self.total_crossings, self.timeout_ms = max(2, int(gen_slots)), max(1, int(total_crossings)), int(timeout_ms)
         self.op_slabs = dict(op_slabs or {})
         self.page_table_buf: Any | None = page_table_buf
-        self._bound_slab_keys: set[str] = set()
-        self._slab_cursors: dict[str, int] = {}
+        self._bound_slab_keys: set[str | BufferRef] = set()
+        self._slab_cursors: dict[str | BufferRef, int] = {}
         self._closed = self._aot_acquired = self._aot_armed = False
         self._coord, self.aot_nhi = 0, True
         self._port_prod = (_u64 * _MESH_PORTS)()

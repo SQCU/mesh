@@ -64,6 +64,8 @@ def _streams(st: TransducerStratum, rows: int, spec: CodecTransducerSpec) -> Str
     k = st.k_len
     if st.stratum_kind == StratumKind.BF16:
         return ((prefix + "data", ExecCodomain.BF16, (rows, k)),)
+    if st.stratum_kind == StratumKind.FP16 and st.scale_fmt and not st.scale_block_k:
+        return ((prefix + "data", ExecCodomain.F16, (rows, k)), (prefix + "rscale", ExecCodomain.F32, (rows,)))
     if st.stratum_kind == StratumKind.FP16 and not st.scale_block_k:
         return ((prefix + "data", ExecCodomain.F16, (rows, k)),)
     if st.stratum_kind == StratumKind.FP16:
@@ -143,7 +145,7 @@ def _encoding_stages(spec: CodecTransducerSpec):
 def _stage_groups(st: TransducerStratum, simd_width: int) -> int:
     if st.ozaki_spec:
         return 1
-    width = simd_width if st.stratum_kind in (StratumKind.BF16, StratumKind.FP16) and not st.scale_block_k else (st.scale_block_k or st.k_len)
+    width = simd_width if st.stratum_kind in (StratumKind.BF16, StratumKind.FP16) and not st.scale_fmt else (st.scale_block_k or st.k_len)
     return (st.k_len + width - 1) // width
 
 
@@ -152,7 +154,7 @@ def activation_grid_columns(spec: CodecTransducerSpec, simd_width: int) -> int:
 
 
 def _lane_block_values(st: TransducerStratum, simd_width: int) -> int:
-    block = st.scale_block_k
+    block = st.scale_block_k or (st.k_len if st.scale_fmt else 0)
     if st.residual_bits < 8 or st.activation_radix_spec or not block or st.k_len % block or block % simd_width:
         return 0
     return block // simd_width

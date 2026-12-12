@@ -9,7 +9,7 @@ Executes pre-solved graphs through ONE ``MTLCommandBuffer`` per step with
 from __future__ import annotations
 
 from .node_annotations import SplitStage
-from .physical_types import MegaBindingRole, KernelEffects, DispatchKind, DomainBindingRecipe, OperandSide, StreamBinding
+from .physical_types import BufferRef, MegaBindingRole, KernelEffects, DispatchKind, DomainBindingRecipe, OperandSide, StreamBinding
 from .codec_types import StreamRole
 
 from .algebra import FrameCastOp
@@ -1211,7 +1211,7 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
         self._active_transport: ExecutionTransport = ExecutionTransport.HOST_SEGMENTED
         self._mega_artifact: Any = None
         self._edge_bindings: dict[str, _BufBinding] = {}
-        self._layout_slab_offsets: dict[str, int] = {}
+        self._layout_slab_offsets: dict[str | BufferRef, int] = {}
         self._layout_writeback_pairs: tuple[tuple[str, str, int], ...] = ()
         self._submit_impl: Callable[[tuple[torch.Tensor, ...]], MetalPendingStep] = self._submit_host_segmented
         self._run_impl: Callable[[tuple[torch.Tensor, ...]], Any] = self._run_via_submit

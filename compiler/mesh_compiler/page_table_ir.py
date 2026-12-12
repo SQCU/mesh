@@ -122,7 +122,7 @@ class OpScratchSpec:
 
 @dataclass(frozen=True)
 class WaveSlabLifetime:
-    slab_id: str
+    slab_id: str | BufferRef
     size_bytes: int
     publish_wave: int
     max_peer_retire_wave: int
@@ -130,8 +130,9 @@ class WaveSlabLifetime:
     peer_mask: int = 0
     owner_op_id: str | None = None
 
-    def qualified_id(self, program_id: str) -> str:
-        return f"{program_id}::{self.slab_id}"
+    def qualified_id(self, program_id: str) -> BufferRef:
+        symbol = self.slab_id.symbol if isinstance(self.slab_id, BufferRef) else self.slab_id
+        return BufferRef(BufferOwnership.WAVE, program_id, symbol, BufferRole.SLAB)
 
     def __post_init__(self) -> None:
         if not self.slab_id or int(self.max_peer_retire_wave) < int(self.publish_wave):
@@ -141,13 +142,13 @@ class WaveSlabLifetime:
 
 @dataclass(frozen=True)
 class SlabOwnership:
-    slab_id: str
+    slab_id: str | BufferRef
     offset: int
     size_bytes: int
 
 
 def bind_op_slabs(slabs: Sequence[WaveSlabLifetime], program_id: str | None,
-                  offsets: Mapping[str, int]) -> dict[str, SlabOwnership]:
+                  offsets: Mapping[str | BufferRef, int]) -> dict[str, SlabOwnership]:
     bound: dict[str, SlabOwnership] = {}
     for slab in slabs:
         key = slab.qualified_id(program_id) if program_id is not None else slab.slab_id
@@ -213,7 +214,7 @@ class CooperativePageTablePlan:
     compression_ratio: float
     persistent_offsets: dict[str, int]
     program_buffer_offsets: dict[str, dict[str, int]]
-    slab_offsets: dict[str, int]
+    slab_offsets: dict[BufferRef, int]
     remat_checkpoints: tuple[str, ...]
     num_physical_slabs: int = 0
     slab_horizon_waves: int = 0
@@ -259,7 +260,7 @@ class NodePageTablePlan:
         return int(self.page_table.total_page_table_bytes)
 
     @property
-    def slab_offsets(self) -> dict[str, int]:
+    def slab_offsets(self) -> dict[BufferRef, int]:
         return dict(self.page_table.slab_offsets)
 
     def to_summary_dict(self) -> dict[str, Any]:
@@ -269,7 +270,7 @@ class NodePageTablePlan:
             "total_vram_bytes": int(self.total_vram_bytes),
             "memory_budget_bytes": self.memory_budget_bytes,
             "fits_memory_budget": bool(self.fits_memory_budget),
-            "slab_offsets": self.slab_offsets,
+            "slab_offsets": [(ref.program, ref.symbol, offset) for ref, offset in self.slab_offsets.items()],
             "align_bytes": int(self.align_bytes),
         }
 
@@ -279,9 +280,9 @@ def _pack_order(
     *,
     best_fit: bool,
     happens_before: Mapping[int, frozenset[int]] | None = None,
-) -> tuple[dict[str, tuple[int, int]], int]:
+) -> tuple[dict[str | BufferRef, tuple[int, int]], int]:
     placed: list[tuple[BufferLifetime, int, int]] = []
-    assigns: dict[str, tuple[int, int]] = {}
+    assigns: dict[str | BufferRef, tuple[int, int]] = {}
     peak = 0
     for buf in ordered:
         sz, align = buf.aligned_size_bytes, max(1, int(buf.align_bytes))
@@ -316,7 +317,7 @@ def _allocate_compute_buffers(
     buffers: Sequence[BufferLifetime],
     *,
     happens_before: Mapping[int, frozenset[int]] | None = None,
-) -> tuple[dict[str, tuple[int, int]], int]:
+) -> tuple[dict[str | BufferRef, tuple[int, int]], int]:
     if not buffers:
         return {}, 0
     keys = (
@@ -328,7 +329,7 @@ def _allocate_compute_buffers(
     return min((_pack_order(sorted(buffers, key=k), best_fit=bf, happens_before=happens_before) for k, bf in keys), key=lambda x: x[1])
 
 
-def _select_remat_victim(active: Sequence[BufferLifetime], assigns: dict[str, tuple[int, int]], peak: int) -> BufferLifetime | None:
+def _select_remat_victim(active: Sequence[BufferLifetime], assigns: dict[str | BufferRef, tuple[int, int]], peak: int) -> BufferLifetime | None:
     elig = [b for b in active if not b.pinned and not b.is_checkpoint]
     if not elig:
         return None
@@ -342,13 +343,13 @@ def _select_remat_victim(active: Sequence[BufferLifetime], assigns: dict[str, tu
     return min(contrib, key=lambda b: (float(b.remat_cost_us), -(b.aligned_size_bytes * max(1, b.step_span)), -b.aligned_size_bytes))
 
 
-def _allocate_wave_slabs(slabs: Sequence[WaveSlabLifetime], *, retire_guard_waves: int, slab_align_bytes: int = 256) -> tuple[dict[str, tuple[int, int, int]], int, int]:
+def _allocate_wave_slabs(slabs: Sequence[WaveSlabLifetime], *, retire_guard_waves: int, slab_align_bytes: int = 256) -> tuple[dict[str | BufferRef, tuple[int, int, int]], int, int]:
     if not slabs:
         return {}, 0, 0
     guard = max(0, int(retire_guard_waves))
     free_at: list[int] = []
     max_sz: list[int] = []
-    phys_of: dict[str, tuple[int, int]] = {}
+    phys_of: dict[str | BufferRef, tuple[int, int]] = {}
     for s in sorted(slabs, key=lambda x: (int(x.publish_wave), int(x.max_peer_retire_wave), -int(x.size_bytes))):
         pub, hor, sz = int(s.publish_wave), int(s.max_peer_retire_wave) + guard, _align_up(s.size_bytes, slab_align_bytes)
         nxt = max(hor, pub + 1)
@@ -369,11 +370,11 @@ def _allocate_wave_slabs(slabs: Sequence[WaveSlabLifetime], *, retire_guard_wave
 
 
 def _verify_page_table_packing(
-    buf_assigns: dict[str, tuple[int, int]],
+    buf_assigns: dict[str | BufferRef, tuple[int, int]],
     peak: int,
     buffers: Sequence[BufferLifetime],
-    ckpts: set[str],
-    slab_assigns: dict[str, tuple[int, int, int]],
+    ckpts: set[str | BufferRef],
+    slab_assigns: dict[str | BufferRef, tuple[int, int, int]],
     n_phys: int,
     slabs: Sequence[WaveSlabLifetime],
     *,
@@ -450,7 +451,7 @@ def pack_cooperative_page_table(
     g_bufs: list[BufferLifetime] = []
     b_orig: dict[BufferRef, tuple[str, str]] = {}
     g_slabs: list[WaveSlabLifetime] = []
-    s_by_id: dict[str, WaveSlabLifetime] = {}
+    s_by_id: dict[BufferRef, WaveSlabLifetime] = {}
     for prog in programs:
         ps = int(prog.phase_start)
         for b in prog.buffer_lifetimes:
@@ -470,14 +471,13 @@ def pack_cooperative_page_table(
     guard = max(0, int(retire_guard_waves))
     # Joint spacetime arena: lower wave slabs as pinned BufferLifetimes so non-overlapping
     # compute buffers and transport slabs share arena offsets inside max_total_bytes.
-    slab_refs = {s.slab_id: BufferRef(BufferOwnership.WAVE, "", s.slab_id, BufferRole.SLAB) for s in g_slabs}
     slab_lts: list[BufferLifetime] = []
     for s in g_slabs:
         pub = int(s.publish_wave)
         ret = int(s.max_peer_retire_wave)
         end_w = max(pub, ret + guard - 1) if guard > 0 else max(pub, ret)
         slab_al = max(256, page_sz)
-        slab_lts.append(BufferLifetime(slab_refs[s.slab_id], max(slab_al, _align_up(s.size_bytes, slab_al)), pub, end_w, slab_al, pinned=True))
+        slab_lts.append(BufferLifetime(s.slab_id, max(slab_al, _align_up(s.size_bytes, slab_al)), pub, end_w, slab_al, pinned=True))
     all_joint = list(g_bufs) + slab_lts
     active, remat = list(all_joint), list[BufferRef]()
     joint_assigns, peak = _allocate_compute_buffers(active, happens_before=happens_before)
@@ -489,9 +489,9 @@ def pack_cooperative_page_table(
             joint_assigns, peak = _allocate_compute_buffers(active, happens_before=happens_before)
     buf_assigns = {bid: v for bid, v in joint_assigns.items() if bid.owner == BufferOwnership.PROGRAM}
     slab_off_to_idx: dict[int, int] = {}
-    slab_assigns: dict[str, tuple[int, int, int]] = {}
+    slab_assigns: dict[str | BufferRef, tuple[int, int, int]] = {}
     for s in g_slabs:
-        soff, _ssz = joint_assigns[slab_refs[s.slab_id]]
+        soff, _ssz = joint_assigns[s.slab_id]
         pidx = slab_off_to_idx.setdefault(int(soff), len(slab_off_to_idx))
         slab_assigns[s.slab_id] = (pidx, int(soff), int(s.max_peer_retire_wave) + guard)
     n_phys = len(slab_off_to_idx)

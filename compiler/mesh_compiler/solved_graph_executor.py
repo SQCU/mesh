@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from .physical_types import BufferPurpose
+from .physical_types import BufferRef, BufferPurpose
 from .operation_types import COLLECTIVE_SHORTHANDS, CollectiveAlgebra, MonoidKind, StageRole
 
 from .codec_types import ExecCodomain
@@ -696,7 +696,7 @@ class GraphMemoryLayout:
     program_id: str | None
     prog_offsets: dict[str, int]
     persistent_offsets: dict[str, int]
-    slab_offsets: dict[str, int]
+    slab_offsets: dict[str | BufferRef, int]
     total_bytes: int
     ports: tuple[Any, ...]
     port_sizes: dict[str, int]
@@ -730,7 +730,7 @@ def prepare_graph_memory_layout(solved: Any, *, param_tensors: Mapping[str, torc
     if eff_pt is None:
         raise ValueError("SolvedTileGraph missing global page_table_plan (private arenas are prohibited)")
     coop_pt = getattr(eff_pt, "page_table", eff_pt)
-    prog_off, pers_off, slab_off = dict[str, int](), dict[str, int](), dict[str, int]()
+    prog_off, pers_off, slab_off = dict[str, int](), dict[str, int](), dict[str | BufferRef, int]()
     if isinstance(raw_pbo := getattr(coop_pt, "program_buffer_offsets", None), Mapping) and raw_pbo:
         pids = tuple(getattr(coop_pt, "program_ids", None) or tuple(raw_pbo.keys()))
         if eff_pid is None:
@@ -740,8 +740,7 @@ def prepare_graph_memory_layout(solved: Any, *, param_tensors: Mapping[str, torc
         prog_off.update({str(k): int(v) for k, v in raw_pbo[eff_pid].items()})
     if isinstance(raw_pers := getattr(coop_pt, "persistent_offsets", None), Mapping): pers_off.update({str(k): int(v) for k, v in raw_pers.items()})
     if isinstance(raw_slabs := (getattr(eff_pt, "slab_offsets", None) or getattr(coop_pt, "slab_offsets", None)), Mapping):
-        slab_off.update({str(k): int(v) for k, v in raw_slabs.items()})
-        for k, v in slab_off.items(): prog_off.setdefault(k, v)
+        slab_off.update(raw_slabs)
     total_bytes = int(getattr(eff_pt, "total_page_table_bytes", 0) or getattr(coop_pt, "total_page_table_bytes", 0))
     eb = lambda nm: resolve_edge_bytes(nm, edges, param_tensors, packed_weights=packed_weights, min_bytes=min_edge_bytes, prefer_param_bytes=prefer_param_bytes)  # noqa: E731
     port_sizes, wb_pairs = dict[str, int](), list[tuple[str, str, int]]()

@@ -13,7 +13,7 @@ from __future__ import annotations
 from .node_annotations import SplitStage
 from .codec_types import StreamRole
 
-from .physical_types import BufferPurpose
+from .physical_types import BufferRef, BufferPurpose
 from .operation_types import BindingRole, CollectiveAlgebra, TransportKind
 
 from .operation_types import MonoidKind, StageRole, ScanDirection
@@ -438,7 +438,7 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
         self._lib: ctypes.CDLL | None = None; self._device: torch.device | None = None; self._io_ptrs_buf: Any = None; self._cu_memcpy_dtod_async: Any = None
         self._device_params: list[tuple[int, torch.Tensor, int]] = []; self._out_bufs: list[torch.Tensor] = []; self._out_views: list[torch.Tensor | None] = []; self._step_stage_bufs: list[torch.Tensor] = []
         self._persistent_dev_bufs: dict[str, torch.Tensor] = {}; self._persistent_port_slots: dict[str, tuple[int, int, int]] = {}; self._persistent_own_bufs: list[tuple[int, str, int]] = []
-        self.page_table_slab_offsets: dict[str, int] = {}; self._cu_func_entries: list[_Sm120CuFuncEntry] = []; self._sync_events: list[SM120SyncEventBinding] = []
+        self.page_table_slab_offsets: dict[str | BufferRef, int] = {}; self._cu_func_entries: list[_Sm120CuFuncEntry] = []; self._sync_events: list[SM120SyncEventBinding] = []
         self._opened_ipc_ptrs: list[int] = []; self._peer_dev_ptrs: list[int] = []; self._peer_access_enabled: set[tuple[int, int]] = set()
         self.solved_tile_graph: Any = None; self.lowered_graph: LoweredSolvedGraph | None = None
         self.collective_bindings: tuple[SM120CollectiveBinding, ...] = (); self.indirect_bindings: dict[str, IndirectGridSpec] = {}
@@ -1352,7 +1352,7 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                     _ensure_slot(str(port.in_edge), alias_base=self._shared_pt_slot, alias_off=int(self._persistent_port_slots[str(port.port_id)][1]))
 
         self._bound_ipc_slab_offsets: dict[str, int] = {}
-        self._op_slab_cursors: dict[str, int] = {}
+        self._op_slab_cursors: dict[str | BufferRef, int] = {}
         from .page_table_ir import bind_op_slabs
         op_slabs = bind_op_slabs(solved.slab_lifetimes, self.program_id, self.page_table_slab_offsets)
 
