@@ -355,7 +355,7 @@ ScalarExpr = ScalarConst | ScalarVar | ScalarUnary | ScalarBinary | ScalarSelect
 
 import struct as _struct
 
-# Exact IEEE-754 float32 value of 1e-30f (1.0000000031710769e-30) so Python float64 eval/AD,
+# Exact IEEE-754 float32 value of 1e-30f (1.0000000031710769e-30) so Python scalar eval/AD,
 # Apple AIR float32, and SM120 CUDA float32 share the bit-identical clamping boundary.
 SCALAR_POS_EPS: float = float(_struct.unpack("<f", _struct.pack("<f", 1.0e-30))[0])
 SCALAR_EXP_CLAMP: float = 88.0

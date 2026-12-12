@@ -272,9 +272,49 @@ def cyclotomic_inv_ntt_garner_py(
     return tuple(out)
 
 
+def _round_integer_ratio(numerator, divisor):
+    quotient = numerator // divisor
+    twice = 2 * (numerator - quotient * divisor)
+    return quotient + ((twice > divisor) | ((twice == divisor) & (quotient % 2 != 0)))
+
+
+def _ozaki_lattice_reconstruction(data, block, limit, affine):
+    import torch
+
+    if data.dtype != torch.float32 or limit.bit_length() > 23 or not bool(data.isfinite().all()):
+        return None
+    significand, exponent = torch.frexp(data)
+    bf16_digits = significand * 256
+    precision = 8 if bool((bf16_digits == bf16_digits.trunc()).all()) else 24
+    nonzero = data != 0
+    smallest = torch.where(nonzero, exponent, 128).amin(dim=-1, keepdim=True)
+    largest = torch.where(nonzero, exponent, -149).amax(dim=-1, keepdim=True)
+    growth = block.bit_length() + 1 if affine else 0
+    if bool((largest - smallest + precision + growth + limit.bit_length() > 61).any()):
+        return None
+    unit = torch.minimum(smallest, largest) - precision
+    lattice = torch.ldexp(significand, torch.where(nonzero, exponent - unit, 0)).to(torch.int64)
+    offset = lattice.sum(dim=-1, keepdim=True) if affine else 0
+    centered = lattice * block - offset if affine else lattice
+    peak = centered.abs().amax(dim=-1, keepdim=True)
+    digits = _round_integer_ratio(centered * limit, peak.clamp_min(1))
+    numerator = digits * peak + offset * limit
+    divisor = limit * (block if affine else 1)
+    mag = numerator.abs()
+    # 2^e <= |n|/d < 2^(e+1); then round to the FP32 normal or subnormal lattice.
+    _, e = torch.frexp(mag.float() / divisor)
+    e = e.to(torch.int64) - 1
+    e -= ((mag << (-e).clamp_min(0)) < (divisor << e.clamp_min(0))).to(e.dtype)
+    upper = e + 1
+    e += ((mag << (-upper).clamp_min(0)) >= (divisor << upper.clamp_min(0))).to(e.dtype)
+    shift = torch.minimum(23 - e, 149 + unit)
+    rounded = _round_integer_ratio(mag << shift.clamp_min(0), divisor << (-shift).clamp_min(0))
+    return torch.ldexp(torch.copysign(rounded.float(), numerator.float()), unit - shift)
+
+
 def pack_ozaki_blocks(
     coords: Sequence[Any], moduli: Sequence[int], phase_bits: int, mantissa_bits: int,
-    block: int, affine: bool,
+    block: int, affine: bool, *, emit_streams: bool = True,
 ) -> tuple[Any, Any, Any]:
     """Quantize dyadic inputs on a common integer lattice per row and block."""
     import torch
@@ -288,7 +328,12 @@ def pack_ozaki_blocks(
         raise ValueError("CRT range cannot hold a nonzero digit for this block and channel count")
     blocks = torch.stack([c.detach().cpu().reshape(rows, -1, block) for c in coords], dim=2)
     data = blocks.reshape(-1, cp * block)
-    narrow = torch.empty(data.shape, dtype=torch.int64) if limit.bit_length() <= 63 else None
+    if not emit_streams:
+        reconstructed = _ozaki_lattice_reconstruction(data, block, limit, affine)
+        if reconstructed is not None:
+            hat = reconstructed.reshape(blocks.shape).transpose(1, 2).reshape(rows, cp, k)
+            return hat.to(device), None, None
+    narrow = torch.empty(data.shape, dtype=torch.int64) if emit_streams and limit.bit_length() <= 63 else None
     wide: list[list[int]] = []
     # Match the folded FP32 scale constants in the single-word Metal epilogue.
     # For wide products form the ratio before conversion to avoid overflowing sqrt(P).
@@ -309,18 +354,18 @@ def pack_ozaki_blocks(
         peak = max(map(abs, values))
         divisor = peak or 1
 
-        def quantize(x: int) -> int:
-            q, rem = divmod(x * limit, divisor)
-            return q + (2 * rem > divisor or (2 * rem == divisor and q % 2))
-
-        q = [quantize(x) for x in values]
-        if narrow is None:
+        q = [_round_integer_ratio(x * limit, divisor) for x in values]
+        if emit_streams and narrow is None:
             wide.append(q)
-        else:
+        elif emit_streams:
             narrow[i] = torch.tensor(q, dtype=torch.int64)
         scale_den = denom * limit
         restored[i] = torch.tensor([(v * peak + offset * limit) / scale_den for v in q], dtype=torch.float32)
-        metadata.append((peak / denom, offset / denom, (sum(q) * peak) / scale_den))
+        if emit_streams:
+            metadata.append((peak / denom, offset / denom, (sum(q) * peak) / scale_den))
+    hat = restored.reshape(blocks.shape).transpose(1, 2).reshape(rows, cp, k)
+    if not emit_streams:
+        return hat.to(device), None, None
     planes = torch.tensor(metadata, dtype=torch.float32).reshape(rows, -1, 3).permute(2, 1, 0)
     planes[0] *= scale_factor
     slices = []
@@ -334,7 +379,6 @@ def pack_ozaki_blocks(
                            for roots in plan.fwd_ntt_roots], dim=1)
         slices.append(((val + half) % mi - half).to(torch.int8).transpose(0, 1).reshape(cp, rows, k))
     packed = torch.cat(slices).to(device)
-    hat = restored.reshape(blocks.shape).transpose(1, 2).reshape(rows, cp, k)
     return hat.to(device), packed, planes[:3 if affine else 1].reshape(-1).contiguous().to(device)
 
 

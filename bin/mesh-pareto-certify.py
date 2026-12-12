@@ -1578,7 +1578,7 @@ def _certify_single_program(
                     if y is None:
                         y = a.float() @ w.float().T
                     operands[out_edge] = y.bfloat16() if ir_graph.values[out_edge].mg_dtype == MG_DTYPE_BF16 else y
-                    moments_by_node[contraction.attrs["node_id"]] = measure_nax_contraction_moments(a, w, node, reference=y)
+                    moments_by_node[contraction.attrs["node_id"]] = measure_nax_contraction_moments(a, w, node)
             ir_graph = ir_graph.derive(metadata={**ir_graph.metadata, "contraction_moments": moments_by_node})
 
         calibration_ms = (time.perf_counter() - t_compile_0) * 1e3

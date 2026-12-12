@@ -275,7 +275,7 @@ def emit_scalar_expr_air_ssa(
                 o = _tmp("neg"); lines.append(f"  {o} = fneg {fmf}float {v}"); return o
             if op == "tanh":
                 # Apple Silicon @air.fast_tanh.f32 overflows to NaN for |v| >= ~44;
-                # tanh(±20) == ±1.0 to full IEEE-754 float64 precision.
+                # tanh(±20) == ±1.0 to full host scalar precision.
                 tl, th, o = _tmp("thl"), _tmp("thh"), _tmp("th")
                 lines.extend([
                     f"  {tl} = call {fmf}float @air.fast_fmax.f32(float {v}, float {_f32_llvm_hex(-20.0)}) #11",

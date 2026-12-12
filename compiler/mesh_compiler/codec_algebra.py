@@ -778,6 +778,14 @@ class OperatorMoments:
         return float(max(0.0, self.bias_rms * self.bias_rms * max(1.0, self.cross_layer_rho * float(max(1, int(depth_L)))) + self.variance_eps))
     def lyapunov_stable(self, max_shift: float = 0.015) -> bool: return self.lyapunov_shift <= float(max_shift)
 
+@cache
+def _contraction_block_alignment(codec: CodecExpr, k: int, block: int) -> int:
+    from .codec_micro_ir import lower_codec_to_transducer
+
+    return math.lcm(block, *(s.scale_block_k for s in lower_codec_to_transducer(codec, k).strata
+                             if s.scale_block_k))
+
+
 @dataclass(frozen=True)
 class TensorMoments:
     raw_bulk_peak_to_rms2: tuple[float, float, float, float] = (1.0, 1.0, 1.0, 1.0)
@@ -802,16 +810,20 @@ class TensorMoments:
     measured_block_codec_mse: tuple[tuple[str, tuple[float, ...]], ...] = ()
     channel_product_energy: tuple[float, ...] = ()
     contraction_permutation: tuple[int, ...] = ()
-    measured_contraction_mse: tuple[tuple[str, float], ...] = ()
-    measured_contraction_block_mse: tuple[tuple[str, tuple[float, ...]], ...] = ()
-    bf16_output_mse: float | None = None
-    measured_bf16_contraction_mse: tuple[tuple[str, float], ...] = ()
-    measured_fp32_output_mse: float = 0.0
-    measured_reference_mse: float = 0.0
+    signal_energy: float = 0.0
+    measured_contraction_mse: tuple[tuple[CodecExpr, float], ...] = ()
+    measured_contraction_block_mse: tuple[tuple[CodecExpr, tuple[float, ...]], ...] = ()
     unrepresentable_scale_codecs: tuple[str, ...] = ()
-    measure_contraction_split: Callable[[tuple[tuple[int, int, CodecExpr], ...], bool], float] | None = field(
+    measure_contraction_split: Callable[[tuple[tuple[int, int, CodecExpr], ...]], float] | None = field(
         default=None, repr=False, compare=False,
     )
+
+    def output_codec_mse(self, codec: CodecExpr) -> float:
+        atom = unwrap_codec_transforms(codec).core
+        if not isinstance(atom, CodecAtom) or not (bits := ATOM_SPEC_BY_NAME[atom.kind.value].mantissa_bits):
+            raise ValueError(f"No floating-point rounding law for {codec.label()}")
+        # (2^(-2m) / 12) * integral(1/x^3, 1, 2) / log(2).
+        return math.ldexp(1 / (32 * math.log(2)), -2 * bits)
 
     @cached_property
     def _contraction_frontiers(self) -> dict:
@@ -823,11 +835,12 @@ class TensorMoments:
             width = len(self.channel_product_energy)
             measured = dict(self.measured_contraction_block_mse)
             intervals = resolve_k_axis_block_split_strata(codec, width)
-            return core.k_permutation(width) == self.contraction_permutation and bool(intervals) and all(
-                start % self.block_size == 0 and (length % self.block_size == 0 or start + length == width)
-                and sub.label() in measured for start, length, sub in intervals
+            return codec == core and core.k_permutation(width) == self.contraction_permutation and bool(intervals) and all(
+                sub in measured and start % (alignment := _contraction_block_alignment(sub, width, self.block_size)) == 0
+                and (length % alignment == 0 or start + length == width)
+                for start, length, sub in intervals
             )
-        return codec.label() in dict(self.measured_contraction_mse)
+        return codec in dict(self.measured_contraction_mse)
 
     @property
     def has_block_mse(self) -> bool:
@@ -1263,7 +1276,7 @@ def _leaf_moments(expr: CodecExpr, *, tensor_moments: TensorMoments | None = Non
         return (hf * bh + (1.0 - hf) * bc * sc, hf * eh + (1.0 - hf) * ec, min(0.05, hf * rh + (1.0 - hf) * rc * 0.5), hf * lh + (1.0 - hf) * lc * sc)
     raise TypeError(f"Unsupported CodecExpr: {type(expr)}")
 
-def evaluate_operator_moments(expr: CodecExpr, *, channel_energies: Sequence[float] | None = None, tensor_moments: TensorMoments | None = None, partner_bases: Sequence[OrthoBasis] | None = None, k_dim: int | None = None, bf16_output: bool = False, measure_split: bool = True) -> OperatorMoments:
+def evaluate_operator_moments(expr: CodecExpr, *, channel_energies: Sequence[float] | None = None, tensor_moments: TensorMoments | None = None, partner_bases: Sequence[OrthoBasis] | None = None, k_dim: int | None = None, output_codec: CodecExpr | None = None) -> OperatorMoments:
     core = unwrap_codec_transforms(expr).core
     tm = tensor_moments
     if tm is not None and tm.measured_contraction_mse:
@@ -1272,33 +1285,19 @@ def evaluate_operator_moments(expr: CodecExpr, *, channel_energies: Sequence[flo
         if isinstance(core, BlockSplitSum):
             width = len(tm.channel_product_energy)
             intervals = resolve_k_axis_block_split_strata(expr, width)
-            if measure_split and tm.measure_contraction_split is not None:
-                mse = tm.measure_contraction_split(tuple(intervals), bf16_output)
+            if tm.measure_contraction_split is not None:
+                mse = tm.measure_contraction_split(tuple(intervals))
             else:
                 measured = dict(tm.measured_contraction_block_mse)
-                # Unknown cross-block covariance can align every block error.
-                norm = math.fsum(
+                mse = math.fsum(
                     math.sqrt(err)
                     for start, length, codec in intervals
-                    for err in measured[codec.label()][start // tm.block_size : math.ceil((start + length) / tm.block_size)]
-                )
-                # Compare round-to-nearest at each stage to the rounded reference.
-                norm = 2 * (norm + math.sqrt(tm.measured_reference_mse)) + math.sqrt(tm.measured_fp32_output_mse)
-                if bf16_output:
-                    if tm.bf16_output_mse is None:
-                        raise ValueError("BF16 output requires measured rounding moments")
-                    norm = 2 * norm + math.sqrt(tm.bf16_output_mse)
-                mse = norm**2
+                    for err in measured[codec][start // tm.block_size : math.ceil((start + length) / tm.block_size)]
+                ) ** 2
         else:
-            bf16 = dict(tm.measured_bf16_contraction_mse)
-            mse = dict(tm.measured_contraction_mse)[expr.label()]
-            if bf16_output:
-                if expr.label() in bf16:
-                    mse = bf16[expr.label()]
-                elif tm.bf16_output_mse is not None:
-                    mse = (math.sqrt(tm.bf16_output_mse) + 2 * math.sqrt(mse)) ** 2
-                else:
-                    raise ValueError("BF16 output requires measured rounding moments")
+            mse = dict(tm.measured_contraction_mse)[expr]
+        if output_codec is not None and tm.signal_energy > 0:
+            mse += tm.output_codec_mse(output_codec) * (1 + math.sqrt(mse)) ** 2
         return OperatorMoments(effective_bpe(expr, k_dim=k_dim), 0.0, mse, 0.0, 0.0,
                                -10.0 * math.log10(max(mse, 1e-30)))
 
@@ -2642,16 +2641,18 @@ def solve_compositional_codec_dp(
     node: str | NodeArch | None = None,
     cost_fn: Callable[[CodecFrontierPoint], Sequence[float]] | None = None,
     candidate_filter: Callable[[CodecExpr], bool] | None = None,
-    max_rel_rmse: float | None = None, max_kl: float = math.inf, bf16_output: bool = False,
+    max_rel_rmse: float | None = None, max_kl: float = math.inf, output_codec: CodecExpr | None = None,
 ) -> tuple[CodecFrontierPoint, ...]:
     if max_rel_rmse is not None and tensor_moments is not None and tensor_moments.measured_contraction_mse:
         arch = resolve_target_node(node if node is not None else node_or_link)
-        key = (arch, m, n, k, max_rel_rmse, max_kl, temperature, bf16_output)
+        key = (arch, m, n, k, max_rel_rmse, max_kl, temperature, output_codec,
+               tensor_moments.measure_contraction_split, tensor_moments.unrepresentable_scale_codecs,
+               tensor_moments.output_codec_mse(output_codec) if output_codec is not None else 0.0)
         frontiers = tensor_moments._contraction_frontiers
         if key not in frontiers:
             frontiers[key] = _solve_nax_contraction_frontier(
                 arch, tensor_moments, m=m, n=n, k=k, max_rel_rmse=max_rel_rmse,
-                max_kl=max_kl, temperature=temperature, bf16_output=bf16_output,
+                max_kl=max_kl, temperature=temperature, output_codec=output_codec,
             )
         return frontiers[key]
     if require_measured and (tensor_moments is None or not tensor_moments.is_measured):
@@ -2897,21 +2898,19 @@ def native_nax_codec_pool(node: NodeArch, k: int) -> tuple[CodecExpr, ...]:
 
 def _solve_nax_contraction_frontier(
     node: NodeArch, tm: TensorMoments, *, m: int, n: int, k: int,
-    max_rel_rmse: float, max_kl: float, temperature: float, bf16_output: bool,
+    max_rel_rmse: float, max_kl: float, temperature: float, output_codec: CodecExpr | None,
 ) -> tuple[CodecFrontierPoint, ...]:
-    from .codec_micro_ir import lower_codec_to_transducer
     from .tile_monoid_ir import nax_codec_roofline_us
 
     pool = native_nax_codec_pool(node, k)
-    output_bytes = ATOM_SPEC_BY_NAME["bf16" if bf16_output else "fp32"].bitwidth / 8
+    output_bytes = effective_bpe(output_codec or ATOM_FP32) / 8
     def cost(codec: CodecExpr) -> float:
         return nax_codec_roofline_us(codec, node=node, m=m, n=n, k=k, output_bytes_per_elem=output_bytes)
 
     points: list[CodecFrontierPoint] = []
 
-    def score(codec: CodecExpr, *, measure_split: bool = True, time_us: float | None = None) -> bool:
-        moments = evaluate_operator_moments(codec, tensor_moments=tm, k_dim=k, bf16_output=bf16_output,
-                                            measure_split=measure_split)
+    def score(codec: CodecExpr, *, time_us: float | None = None) -> bool:
+        moments = evaluate_operator_moments(codec, tensor_moments=tm, k_dim=k, output_codec=output_codec)
         mse = moments.rel_mse()
         kl = calibrate_kl_from_mse(mse, temperature=temperature)
         if mse <= max_rel_rmse ** 2 and kl <= max_kl:
@@ -2926,14 +2925,13 @@ def _solve_nax_contraction_frontier(
 
     block = tm.block_size
     blk_mse = dict(tm.measured_contraction_block_mse)
-    strata = tuple(codec for codec in pool if codec.label() in blk_mse)
+    strata = tuple(codec for codec in pool if codec in blk_mse)
     if len(strata) < 2:
         return tuple(points)
     resources = tuple(nax_codec_roofline_us(codec, node=node, m=m, n=n, k=k,
                                           include_launch=False, include_output=False) / k for codec in strata)
-    alignments = tuple(math.lcm(block, *(s.scale_block_k for s in lower_codec_to_transducer(codec, k, node).strata
-                                         if s.scale_block_k)) for codec in strata)
-    distortion = tuple(zip(*(blk_mse[codec.label()] for codec in strata), strict=True))
+    alignments = tuple(_contraction_block_alignment(codec, k, block) for codec in strata)
+    distortion = tuple(zip(*(blk_mse[codec] for codec in strata), strict=True))
     critical = sorted({
         slope for row in distortion
         for slope in _hull_critical_slopes(_lower_envelope_hull_indexed(
@@ -2951,37 +2949,45 @@ def _solve_nax_contraction_frontier(
                        for row in distortion))
         for lam in probes
     }
+    rates = tuple(effective_bpe(codec, k_dim=k) for codec in strata)
     for hi in range(len(strata)):
         for lo in range(len(strata)):
-            if resources[lo] < resources[hi]:
+            if resources[lo] < resources[hi] or rates[lo] < rates[hi]:
                 runs_set.update(((hi, cut), (lo, len(distortion) - cut)) for cut in range(1, len(distortion)))
-    unresolved = []
+    rounding_mse = tm.output_codec_mse(output_codec) if output_codec is not None and tm.signal_energy > 0 else 0.0
+    splits = []
     for runs in sorted(runs_set):
         if len(runs) < 2:
             continue
         start = 0
         split = []
+        intervals = []
         for (ci, count), name in zip(runs, _stratum_names(len(runs)), strict=True):
             end = min(k, start + count * block)
             alignment = alignments[ci]
             if start % alignment or (end != k and end % alignment):
                 break
             split.append(BlockStratum(name, end - start, strata[ci]))
+            intervals.append((start, end - start, strata[ci]))
             start = end
-        if start == k:
-            codec = BlockSplitSum(tuple(split), tm.contraction_permutation, k)
-            time_us = cost(codec)
-            if not score(codec, measure_split=False, time_us=time_us):
-                unresolved.append((time_us, codec))
-    if tm.measure_contraction_split is not None:
-        # Resolve the fastest feasible split even when the norm bound is loose.
-        # Keep the other certified points for the storage/latency trade-off.
-        fastest = min((point.time_us for point in points), default=math.inf)
-        for time_us, codec in sorted(unresolved, key=lambda candidate: candidate[0]):
-            if time_us > fastest:
-                break
-            if score(codec, time_us=time_us):
-                fastest = time_us
+        if start != k:
+            continue
+        lower_kl = 0.0
+        if tm.measure_contraction_split is not None:
+            norms = [math.sqrt(tm.measure_contraction_split((interval,))) for interval in intervals]
+            largest = max(norms)
+            if math.isfinite(largest):
+                lower_norm = max(0.0, 2 * largest - math.fsum(norms))
+                lower_mse = lower_norm**2 + rounding_mse * (1 + lower_norm)**2
+                lower_kl = calibrate_kl_from_mse(lower_mse, temperature=temperature)
+                if lower_mse > max_rel_rmse**2 or lower_kl > max_kl:
+                    continue
+        codec = BlockSplitSum(tuple(split), tm.contraction_permutation, k)
+        splits.append((cost(codec), effective_bpe(codec, k_dim=k), lower_kl, codec))
+    for time_us, bpe, lower_kl, codec in sorted(splits, key=lambda split: split[:2]):
+        if any(pt.time_us <= time_us and pt.bpe <= bpe and pt.kl < lower_kl for pt in points):
+            continue
+        score(codec, time_us=time_us)
     return tuple(pareto_nondominated(points, _default_codec_cost_vector, eps=0.0))
 
 
@@ -2989,12 +2995,12 @@ def synthesize_codec_frontier(
     node_or_link: str | NodeArch | DirectedLink, *, tensor_moments: TensorMoments | None = None,
     depth_L: int = 3, temperature: float = 0.7, m: int = 8, n: int = 4096, k: int = 4096,
     max_lyapunov_shift: float = 0.015, node: str | NodeArch | None = None,
-    max_rel_rmse: float | None = None, max_kl: float = math.inf, bf16_output: bool = False,
+    max_rel_rmse: float | None = None, max_kl: float = math.inf, output_codec: CodecExpr | None = None,
 ) -> tuple[CodecFrontierPoint, ...]:
     return solve_compositional_codec_dp(
         node_or_link, tensor_moments=tensor_moments, depth_L=depth_L, temperature=temperature,
         m=m, n=n, k=k, max_lyapunov_shift=max_lyapunov_shift, node=node,
-        max_rel_rmse=max_rel_rmse, max_kl=max_kl, bf16_output=bf16_output,
+        max_rel_rmse=max_rel_rmse, max_kl=max_kl, output_codec=output_codec,
     )
 
 

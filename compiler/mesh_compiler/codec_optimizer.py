@@ -924,7 +924,9 @@ def bilinear_i8_operand_components(
     return base, coarse, residual
 
 
-def pack_ozaki_iii_2d(wf: torch.Tensor, expr: ca.OzakiCrtCode) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+def pack_ozaki_iii_2d(
+    wf: torch.Tensor, expr: ca.OzakiCrtCode, *, emit_streams: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     """Exact phase-absorbing block-scaled & cyclotomic supercomplex Ozaki-III / Ozaki-IIIC CRT packer.
 
     Returns ``(w_hat_f32, slices_i8[P*active_C_p, N, K_eff], rscale_eff_f32[planes * n_blocks * N])`` where:
@@ -950,6 +952,7 @@ def pack_ozaki_iii_2d(wf: torch.Tensor, expr: ca.OzakiCrtCode) -> tuple[torch.Te
     block = ozaki_effective_block_size(coords[0].shape[-1], expr.block_size)
     hat, packed, scales = pack_ozaki_blocks(
         coords, expr.moduli, expr.phase_bits, expr.mantissa_bits, block, cp == 1 and expr.unsigned_intra_block,
+        emit_streams=emit_streams,
     )
     w_hat = hat[:, 0] if wf.is_complex() else hat.transpose(1, 2).reshape(rows, -1)[:, :k]
     return w_hat.contiguous(), packed, scales
@@ -1825,60 +1828,78 @@ def measure_2d_operand_moments(
     return tm, ch_norms
 
 
+def _gram_covariance(
+    lhs: tuple[torch.Tensor, torch.Tensor], rhs: tuple[torch.Tensor, torch.Tensor],
+    lhs_block: int, rhs_block: int, *, diagonal_only: bool = False,
+) -> torch.Tensor:
+    # docs/checklists/09-purge-fp64-reference-dtype-and-autobisect.md#r2-gram-measurement
+    la, lw = lhs
+    ra, rw = rhs
+    na, nb = la.shape[1] // lhs_block, ra.shape[1] // rhs_block
+    stripe = max(1, (1 << 22) // (lhs_block * rhs_block * (1 if diagonal_only else nb)))
+    parts = []
+    for start in range(0, na, stripe):
+        end = min(start + stripe, na)
+        a = la[:, start * lhs_block:end * lhs_block]
+        w = lw[:, start * lhs_block:end * lhs_block]
+        if diagonal_only:
+            a = a.reshape(a.shape[0], -1, lhs_block).transpose(0, 1).contiguous()
+            w = w.reshape(w.shape[0], -1, lhs_block).transpose(0, 1).contiguous()
+            parts.append(((a.mT @ a) * (w.mT @ w)).sum(dim=(-1, -2)))
+        else:
+            ag = a.T @ ra
+            wg = w.T @ rw
+            parts.append((ag * wg).reshape(end - start, lhs_block, nb, rhs_block).sum(dim=(1, 3)))
+    return torch.cat(parts)
+
+
 @allow_compiler_frontend("codec_optimizer.measure_nax_contraction_moments")
 def measure_nax_contraction_moments(
-    activation: torch.Tensor, weight: torch.Tensor, node: Any, *, reference: torch.Tensor | None = None,
+    activation: torch.Tensor, weight: torch.Tensor, node: NodeArch,
 ) -> TensorMoments:
-    """Measure reconstructed products, retaining norms for arbitrary K-block assignments."""
-
     a, w = activation.detach().float(), weight.detach().float()
     k = w.shape[-1]
     a = a.reshape(-1, k)
-    large = a.numel() * w.shape[0] >= 1_000_000
-    device = torch.device("mps" if large and torch.backends.mps.is_available() else "cpu")
-    dtype = torch.float32 if large else torch.float64
-    # Preserve the channel ordering even when close energies tie in FP32.
-    energy = a.cpu().double().square().mean(dim=0) * w.cpu().double().square().mean(dim=0)
-    baseline = a.cpu().double() @ w.cpu().double().T
-    a, w = a.cpu(), w.cpu()
-    y = baseline if reference is None else reference.detach().cpu().double().reshape(a.shape[0], w.shape[0])
-    y_energy = float(y.square().sum())
-
-    def rel_mse(error):
-        energy = float(error.square().sum())
-        return energy / y_energy if y_energy else (math.inf if energy else 0.0)
-
-    output_mse = rel_mse(y - y.float().bfloat16().double())
+    device = torch.device("mps" if k * k >= 1 << 20 and torch.backends.mps.is_available() else "cpu")
+    energy = (a.cpu().square().mean(dim=0) * w.cpu().square().mean(dim=0))
     pool = ca.native_nax_codec_pool(node, k)
-    i8 = node.primary_cu.mma_for(ca.HwOperand.I8)
+    i8 = node.primary_cu.mma_for(HwOperand.I8)
     blocks = [layout[0] for layout in ca.INT8_SCALE_LAYOUTS.values() if layout[0]]
-    block = math.lcm(i8.tile_k, math.gcd(*blocks)) if i8 else node.primary_cu.mma_for(ca.HwOperand.BF16).tile_k
+    block = math.lcm(i8.tile_k, math.gcd(*blocks)) if i8 else node.primary_cu.mma_for(HwOperand.BF16).tile_k
+    nb = math.ceil(k / block)
     perm = energy.argsort(descending=True, stable=True)
     identity = torch.equal(perm, torch.arange(k))
-    if identity:
-        a_perm, w_perm = a, w
-    else:
-        a_perm, w_perm = a.index_select(-1, perm), w.index_select(-1, perm)
+    a, w = a.to(device), w.to(device)
+    a_perm, w_perm = (a, w) if identity else (a.index_select(-1, perm.to(device)), w.index_select(-1, perm.to(device)))
+    bf16_operands = activation.dtype == weight.dtype == torch.bfloat16
+    signal = tuple(torch.nn.functional.pad(x, (0, nb * block - k)) for x in (a, w))
+    signal_energy = max(0.0, math.fsum(_gram_covariance(signal, signal, block, block).flatten().tolist()))
+
+    def rel_mse(error_energy):
+        error_energy = max(0.0, error_energy)
+        return error_energy / signal_energy if signal_energy else (math.inf if error_energy else 0.0)
 
     def operand_factors(raw, codec, activation):
-        x = raw.to(device)
+        x = raw
         if isinstance(codec, ca.ResidualCode):
-            base, coarse, residual = (v.to(dtype) for v in
-                                      bilinear_i8_operand_components(x, codec, activation=activation))
-            delta = x.to(dtype) - base
+            base, coarse, residual = bilinear_i8_operand_components(x, codec, activation=activation)
+            delta = x - base
+            remainder = delta - residual
+            if not codec.is_bilinear_i8_mr:
+                return (base, remainder, residual) if activation else (remainder, x, delta)
             if activation:
-                return base, delta - residual, delta, base - coarse, residual
-            return delta - residual, base, delta, residual, base - coarse
+                return x, remainder, x - coarse, residual
+            return remainder, base, residual, base - coarse
         centered = x
         if isinstance(codec, ca.OzakiCrtCode):
-            reconstructed = pack_ozaki_iii_2d(raw, codec)[0].to(device)
+            reconstructed = pack_ozaki_iii_2d(raw, codec, emit_streams=False)[0]
         elif isinstance(codec, ca.MixedRadixPack):
             width = ca.INT8_SCALE_LAYOUTS[codec.scale_fmt][0] or k
             affine = codec.unsigned_intra_block and not activation
             limit = codec.q_a_max if activation else codec.q_w_max
             _, scales, reconstructed = _quantize_block_mr(x, limit, width, affine=affine)
             if affine:
-                centered = x.to(dtype) - scales[1].repeat_interleave(width, -1)[:, :k].to(dtype)
+                centered = x - scales[1].repeat_interleave(width, -1)[:, :k]
         elif isinstance(codec, ca.OrthoWrap):
             centered = x = fwht64_antithetic_torch(x, depth_idx=0, inverse=False)
             reconstructed = (x.bfloat16().float() if activation else
@@ -1886,8 +1907,8 @@ def measure_nax_contraction_moments(
         else:
             fmt = _activation_scale_format(codec.scale_fmt) if activation else codec.scale_fmt
             reconstructed = _quantize_atom_2d(x, ca._ATOM_KIND_TO_ID[codec.kind], scale_fmt=fmt, emit_streams=False)[0]
-        delta = x.to(dtype) - reconstructed.to(dtype)
-        return (delta, reconstructed.to(dtype)) if activation else (centered.to(dtype), delta)
+        delta = x - reconstructed
+        return (delta, reconstructed) if activation else (centered, delta)
 
     def factor_rows(x, codec, activation):
         # Quantization acts independently on each row. Keep the LUT and CRT
@@ -1895,105 +1916,91 @@ def measure_nax_contraction_moments(
         tile_rows = max(1, (1 << 20) // k)
         parts = []
         for tile in x.split(tile_rows):
-            parts.append(tuple(t.cpu() for t in operand_factors(tile, codec, activation)))
+            parts.append(operand_factors(tile, codec, activation))
         return tuple(torch.cat(tiles) if len(tiles) > 1 else tiles[0] for tiles in zip(*parts))
 
     def error_factors(a_in, w_in, codec):
-        return tuple(zip(factor_rows(a_in, codec, True), factor_rows(w_in, codec, False)))
+        if codec == ca.ATOM_WIRE_BF16 and bf16_operands:
+            return ()
+        return tuple(zip(factor_rows(a_in, codec, True), factor_rows(w_in, codec, False), strict=True))
 
-    def contract_error(terms, start=0, end=k):
-        return sum(left[:, start:end].to(device) @ right[:, start:end].to(device).T for left, right in terms)
+    def pack_factors(terms):
+        if not terms:
+            return None
+        return tuple(torch.cat([
+            torch.nn.functional.pad(x, (0, nb * block - k)).reshape(x.shape[0], nb, block)
+            for x in side
+        ], dim=-1).flatten(1) for side in zip(*terms, strict=True))
 
-    def rounded_product(error, intervals):
-        reconstruction = (baseline - error.cpu()).float()
-        if large and intervals:
-            # Re-evaluate dots adjacent to a BF16 rounding midpoint before the
-            # FP32 -> BF16 cast. One flipped output can dominate a small MSE.
-            bits = reconstruction.view(torch.int32)
-            distance = ((bits & 0xffff) - 0x8000).abs()
-            rows, cols = torch.where(distance <= 64)
-            for rr, cc in zip(rows.split(256), cols.split(256)):
-                if rr.numel():
-                    exact = torch.zeros_like(baseline[rr, cc])
-                    for start, end, terms in intervals:
-                        for left, right in terms:
-                            l = left[:, start:end].index_select(0, rr).double()
-                            v = right[:, start:end].index_select(0, cc).double()
-                            exact += (l * v).sum(-1)
-                    reconstruction[rr, cc] = (baseline[rr, cc] - exact).float()
-        return reconstruction
-
-    def block_mse(terms):
-        def gram(factors, start, end):
-            rows = factors[0].shape[0]
-            width = end - start
-            columns = [torch.nn.functional.pad(x[:, start:end], (0, -width % block)).reshape(rows, -1, block)
-                       for x in factors]
-            matrix = torch.cat(columns, dim=-1).transpose(0, 1).contiguous().to(device)
-            return matrix.transpose(1, 2).bmm(matrix)
-
-        left, right = zip(*terms)
-        stripe = block * max(1, (1 << 23) // (max(a.shape[0], w.shape[0]) * len(terms) * block))
-        energies = []
-        for start in range(0, k, stripe):
-            end = min(start + stripe, k)
-            product = gram(left, start, end) * gram(right, start, end)
-            energies.extend(product.sum(dim=(1, 2)).clamp_min(0).tolist())
-        return tuple(e / y_energy if y_energy else (math.inf if e else 0.0) for e in energies)
-
-    measured, measured_bf16, measured_blocks, unrepresentable = [], [], [], []
+    measured, measured_blocks, unrepresentable = [], [], []
     for codec in pool:
         try:
-            terms = error_factors(a, w, codec)
+            factors = pack_factors(error_factors(a, w, codec))
         except ScaleRepresentabilityError:
             unrepresentable.append(codec.label())
             continue
-        reconstruction = rounded_product(contract_error(terms), ((0, k, terms),))
-        measured.append((codec.label(), rel_mse(y - reconstruction.double())))
-        measured_bf16.append((codec.label(), rel_mse(y - reconstruction.bfloat16().double())))
+        if factors is None:
+            covariance = torch.zeros((nb, nb))
+        else:
+            width = factors[0].shape[1] // nb
+            covariance = _gram_covariance(factors, factors, width, width).cpu()
+        measured.append((codec, rel_mse(math.fsum(covariance.flatten().tolist()))))
         if isinstance(codec, ca.OrthoWrap) or (
             isinstance(codec, ca.MixedRadixPack) and codec.scale_fmt != ScaleFmt.BLK64_FP32
         ):
             continue
         try:
-            if not identity:
-                del terms
-                terms = error_factors(a_perm, w_perm, codec)
+            if identity or factors is None:
+                diagonal = covariance.diag().tolist()
+            else:
+                del factors
+                factors = pack_factors(error_factors(a_perm, w_perm, codec))
+                width = factors[0].shape[1] // nb
+                diagonal = _gram_covariance(factors, factors, width, width, diagonal_only=True).tolist()
         except ScaleRepresentabilityError:
             continue
-        measured_blocks.append((codec.label(), block_mse(terms)))
-        del terms
-    block_errors = dict(measured_blocks)
+        measured_blocks.append((codec, tuple(map(rel_mse, diagonal))))
+        del factors
 
-    @lru_cache(maxsize=2)
+    factor_cache_size = max(2, min(len(pool), (1 << 27) // ((a.numel() + w.numel()) * 16)))
+
+    @lru_cache(maxsize=factor_cache_size)
     def split_factors(codec):
-        return error_factors(a_perm, w_perm, codec)
+        return pack_factors(error_factors(a_perm, w_perm, codec))
 
     @cache
-    def measure_split(intervals, bf16_output):
+    def covariance_table(left_codec, right_codec):
+        if bf16_operands and ca.ATOM_WIRE_BF16 in (left_codec, right_codec):
+            return None
+        left, right = split_factors(left_codec), split_factors(right_codec)
+        lw, rw = left[0].shape[1] // nb, right[0].shape[1] // nb
+        return _gram_covariance(left, right, lw, rw).cpu()
+
+    def interval_covariance(left_codec, right_codec, start, end, other_start, other_end):
+        if codec_order[left_codec] > codec_order[right_codec]:
+            return interval_covariance(right_codec, left_codec, other_start, other_end, start, end)
+        covariance = covariance_table(left_codec, right_codec)
+        return (0.0 if covariance is None else
+                math.fsum(covariance[start:end, other_start:other_end].flatten().tolist()))
+
+    codec_order = {codec: i for i, codec in enumerate(pool)}
+
+    @cache
+    def measure_split(intervals):
         with allow_compiler_frontend("codec_optimizer.measure_nax_contraction_split"):
-            error = torch.zeros_like(y, device=device, dtype=dtype)
-            factors = []
-            for start, length, codec in intervals:
-                label = codec.label()
-                blocks = block_errors[label][start // block:(start + length + block - 1) // block]
-                if not any(blocks):
-                    continue
-                terms = split_factors(codec)
-                factors.append((start, start + length, terms))
-                error += contract_error(terms, start, start + length)
-            reconstruction = rounded_product(error, factors) if bf16_output else (baseline - error.cpu()).float()
-            if bf16_output:
-                reconstruction = reconstruction.bfloat16()
-            return rel_mse(y - reconstruction.double())
+            blocks = tuple((codec, start // block, math.ceil((start + length) / block))
+                           for start, length, codec in intervals)
+            return rel_mse(math.fsum(
+                (1 if i == j else 2) * interval_covariance(c, d, start, end, ds, de)
+                for i, (c, start, end) in enumerate(blocks)
+                for j, (d, ds, de) in enumerate(blocks[:i + 1])
+            ))
 
     return TensorMoments(
         is_measured=True, block_size=block, channel_product_energy=tuple(energy.tolist()),
-        contraction_permutation=tuple(perm.tolist()), measured_contraction_mse=tuple(measured),
-        measured_contraction_block_mse=tuple(measured_blocks), bf16_output_mse=output_mse,
-        measured_bf16_contraction_mse=tuple(measured_bf16), measured_fp32_output_mse=rel_mse(y - y.float()),
-        measured_reference_mse=rel_mse(y - baseline), unrepresentable_scale_codecs=tuple(unrepresentable),
-        measure_contraction_split=measure_split,
+        contraction_permutation=tuple(perm.tolist()), signal_energy=signal_energy,
+        measured_contraction_mse=tuple(measured), measured_contraction_block_mse=tuple(measured_blocks),
+        unrepresentable_scale_codecs=tuple(unrepresentable), measure_contraction_split=measure_split,
     )
 
 

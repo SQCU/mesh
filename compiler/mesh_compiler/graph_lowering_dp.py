@@ -2180,6 +2180,7 @@ def _weight_codec_candidates_for_node(
     op_rmse_cap: float | None = None,
     op_kl_cap: float | None = None,
     net_seed_codec: CodecExpr | None = None,
+    output_codec: CodecExpr | None = None,
 ) -> tuple[tuple[CodecExpr | None, ...], tuple[CodecExpr, ...]]:
     if not isinstance(sp.op, ContractOp) or sp.w_is_zero:
         return (sp.eff_weight_codec,), ()
@@ -2199,7 +2200,7 @@ def _weight_codec_candidates_for_node(
     if (moments := _nax_contraction_moments(sp, ir_graph, node)) is not None:
         pts = solve_compositional_codec_dp(
             node, tensor_moments=moments, m=sp.m, n=sp.n, k=sp.k,
-            max_rel_rmse=max_rmse_op, max_kl=max_kl_op, bf16_output=not sp.out_is_f32,
+            max_rel_rmse=max_rmse_op, max_kl=max_kl_op, output_codec=output_codec or (ATOM_FP32 if sp.out_is_f32 else ATOM_WIRE_BF16),
             temperature=error_budget.temperature,
         )
         return tuple(pt.expr for pt in pts), ()
@@ -2270,10 +2271,15 @@ def solve_graph_lowering_plan(
     w_cands_by_node: dict[int, tuple[CodecExpr | None, ...]] = {}
     paired_acts_by_node: dict[int, tuple[CodecExpr, ...]] = {}
     for sp in specs:
+        output_codec = next((
+            st.codec for out in ir_graph.nodes[sp.idx].outputs
+            if (st := (pinned_edge_states or {}).get(out)) is not None
+            and st.is_identity_basis and (st.is_f32 or st.is_bf16)
+        ), None)
         wc_t, act_t = _weight_codec_candidates_for_node(
             sp, ir_graph, node, error_budget=error_budget, edge_codec_constraints=edge_codec_constraints,
             n_contracts=n_contracts, op_rmse_cap=rmse_caps.get(sp.idx), op_kl_cap=kl_caps.get(sp.idx),
-            net_seed_codec=net_seeds.get(sp.idx),
+            net_seed_codec=net_seeds.get(sp.idx), output_codec=output_codec,
         )
         w_cands_by_node[sp.idx] = wc_t
         paired_acts_by_node[sp.idx] = act_t
@@ -2416,7 +2422,7 @@ def solve_graph_lowering_plan(
                         if not s_out.is_identity_basis or not (s_out.is_bf16 or s_out.is_f32):
                             continue
                         mm = evaluate_operator_moments(wc_cand, tensor_moments=joint_moments,
-                                                       k_dim=sp.k, bf16_output=s_out.is_bf16)
+                                                       k_dim=sp.k, output_codec=s_out.codec)
                         mse = mm.rel_mse()
                         kl = calibrate_kl_from_mse(mse, temperature=error_budget.temperature)
                         if mse > max_rmse_u ** 2 or kl > kl_caps.get(u, error_budget.max_total_kl):

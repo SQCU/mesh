@@ -22,3 +22,20 @@
 - [ ] **R3 (Replace Parallel Eager Reference Certifiers with Autobisection & Honest Unclipped Accounting — `gpt-6.3-astra`):** Delete the parallel eager FP32 reference graphs in `bin/mesh-pareto-certify.py` (`518–1018,1392–1404,1551–1916`) and `bin/mesh_pareto_dist.py` (`38–1660`), replacing them with autobisection / same-representation precision-ladder refinement (same compiled graph evaluated at refined integer/CRT/stratum precision with proven bound $B_{m+k}$) and algebraic collective verification (exact gather identity, refined reduction algebra). Remove `60 dB` / `80 dB` artificial distortion clipping floors, separate execution success from numerical error-budget satisfaction, and report cold end-to-end synthesis, calibration, and warm compile separately (no timer reset hiding calibration!).
 - [ ] **R4 (Purge `rdma/nccl-mesh.c` Narrow-Dtype Double Intermediates & Certify Clean Live TB5 Silicon — `gpt-6.2-sol`):** Replace host `double` intermediates in `rdma/nccl-mesh.c:86–235` for narrower dtypes (preserving `rdma/nccl.h` public C ABI compatibility without unsanctioned `double` arithmetic), verify **0 surviving `.double(` / `torch.float64` / `np.float64`** across `compiler/` and `bin/`, sync all 5 TB5 hosts via git fast-forward, rebuild native dylibs, and run live 5-node TB5 certification (`--pools tb5 --git-rev HEAD`) verifying zero-reference-dtype autobisection, live M5 Ultra `>104.86 TF/s` `>= 54 dB` throughput, and single-digit `PERSISTENT_ICB` collective host overhead.
 - [ ] **R5 (Independent Cross-Model Sign-Off — `gpt-6.2-sol` reviews `R1+R3`; `gpt-6.3-astra` reviews `R2+R4`):** Independent opposite-model diff + live silicon verification audit covering Checklist 09 (`R1`–`R4`) and closing Checklist 08 (`P1`–`P5`) on the uncontaminated tree; fix any catches, re-verify on hardware, and sign `[X]`.
+
+## R2 Gram measurement
+
+Each candidate supplies operand-side factors of the bilinear residual. For an ordinary reconstructed pair the factors come from
+$AW^T - \hat A\hat W^T = (A-\hat A)W^T + \hat A(W-\hat W)^T$.
+Residual codecs use the terms of their emitted bilinear expansion, including the coarse-factor corrections in the mixed-radix path.
+For a block pair $(b,c)$ the contraction of the matching activation and weight Gram tiles gives $\langle E_b,E_c\rangle_F$.
+The full score sums the complete table. Waterfilling uses its diagonal, and a heterogeneous split sums the rectangles selected by the split's calibrated permutation and aligned scale blocks.
+The largest interval norm and the sum of the other norms give a reverse-triangle lower bound for pruning before evaluating a split's cross-interval covariance.
+Grams use FP32 arithmetic and scalar summation across tile energies. The measurement is algebraically complete and subject to FP32 roundoff.
+
+The output law uses the target atom's mantissa width $m$. With uncorrelated round-to-nearest error uniform within each rounding cell and an energy-weighted binade location log-uniform on $[1,2)$, the relative variance is $2^{-2m}/(32\log 2)$.
+The triangle inequality bounds the reconstructed signal norm by $(1+\sqrt{\mathrm{MSE}_{\mathrm{contract}}})$ times the original signal norm before applying that law.
+The variance is a model for frontier scoring. Certifying individual output rounding would require a pointwise enclosure or same-representation refinement.
+Pareto filtering is exact over the generated native codecs and split assignments for the modeled objective. Split generation uses per-block waterfilling and aligned two-stratum boundaries.
+
+Calibration can skip Ozaki residue emission. When the block significands share an integer lattice small enough for the proven signed range, the quantizer uses batched integer round-to-nearest-even for the digits and reconstructed significands. The arbitrary-width integer packer handles other lattices and continues to supply the operational residue and scale streams.
