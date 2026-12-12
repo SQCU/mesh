@@ -1601,6 +1601,8 @@ def _certify_single_program(
 
         trial_gpu_us: list[float | None] = []
         trial_wall_us: list[float] = []
+        ordinary_wall_us: list[float] = []
+        ordinary_snr_db: float | None = None
         timing_sources: list[str] = []
         active_transport: str | None = None
         dispatch_count = 0
@@ -1611,24 +1613,46 @@ def _certify_single_program(
         compile_ms = 0.0
 
         if not is_sm120:
+            from mesh_compiler.fabric_flow_ir import ExecutionTransport
             from mesh_compiler.metal_solved_exec import CompiledMetalSolvedGraph
 
-            counter_env = "MESH_METAL_ICB_GPU_COUNTERS"
-            prior_counter_env = os.environ.get(counter_env)
-            os.environ[counter_env] = "1"
-            try:
-                exe = CompiledMetalSolvedGraph(
-                    compute_solved,
-                    node_arch=node,
-                    param_tensors=compute_params,
-                    input_names=["x"],
-                    output_names=compute_output_names,
-                )
-            finally:
-                if prior_counter_env is None:
-                    del os.environ[counter_env]
-                else:
-                    os.environ[counter_env] = prior_counter_env
+            def build_metal_graph(*, sample_icb_counters: bool, packed_weights: Any = None) -> Any:
+                counter_env = "MESH_METAL_ICB_GPU_COUNTERS"
+                prior_counter_env = os.environ.get(counter_env)
+                os.environ[counter_env] = "1" if sample_icb_counters else "0"
+                try:
+                    return CompiledMetalSolvedGraph(
+                        compute_solved,
+                        node_arch=node,
+                        param_tensors=compute_params,
+                        packed_weights=packed_weights,
+                        input_names=["x"],
+                        output_names=compute_output_names,
+                    )
+                finally:
+                    if prior_counter_env is None:
+                        del os.environ[counter_env]
+                    else:
+                        os.environ[counter_env] = prior_counter_env
+
+            def warm_metal_graph(graph: Any) -> Any:
+                out = None
+                t_warm0 = time.perf_counter()
+                w_iters = 0
+                while w_iters < 2 or ((time.perf_counter() - t_warm0) < 0.70 and w_iters < 32768):
+                    out = graph.run(compute_x)
+                    w_iters += 1
+                return out
+
+            def sample_ordinary_metal_wall(graph: Any) -> float:
+                ordinary_snr, _ = _eval_outputs_snr(warm_metal_graph(graph))
+                for _ in range(n_trials):
+                    t0 = time.perf_counter()
+                    graph.run(compute_x)
+                    ordinary_wall_us.append((time.perf_counter() - t0) * 1e6)
+                return ordinary_snr
+
+            exe = build_metal_graph(sample_icb_counters=True)
             active_transport = exe.active_transport.value
             compile_ms = (time.perf_counter() - t_compile_0) * 1e3
             try:
@@ -1639,20 +1663,30 @@ def _certify_single_program(
                 dispatch_count = int(exe.dispatch_count)
                 transient_bytes = int(getattr(exe, "arena_bytes", getattr(exe, "_arena_bytes", 0)) or 0)
                 kernel_names = [str(k) for k in getattr(exe, "kernel_names", ())]
-                y_out = None
-                t_warm0 = time.perf_counter()
-                w_iters = 0
-                while w_iters < 2 or ((time.perf_counter() - t_warm0) < 0.70 and w_iters < 32768):
-                    y_out = exe.run(compute_x)
-                    w_iters += 1
-                snr_db, per_out_snr_db = _eval_outputs_snr(y_out)
+                snr_db, per_out_snr_db = _eval_outputs_snr(warm_metal_graph(exe))
+                sampled_icb = (
+                    exe.active_transport is ExecutionTransport.PERSISTENT_ICB
+                    and exe._native_lib.mesh_metal_graph_uses_gpu_counters(exe._native_graph)
+                )
                 for _ in range(n_trials):
                     _, g_us, w_us, source = _metal_run_timed_gpu_and_wall(exe, compute_x)
                     trial_gpu_us.append(g_us)
                     trial_wall_us.append(w_us)
                     timing_sources.append(source)
+                if exe.active_transport is ExecutionTransport.DIRECT_CB or "command_buffer" in timing_sources:
+                    ordinary_snr_db = sample_ordinary_metal_wall(exe)
             finally:
                 exe.close()
+            if sampled_icb:
+                ordinary = build_metal_graph(sample_icb_counters=False, packed_weights=exe.packed_weights)
+                try:
+                    if (ordinary.active_transport.value != active_transport
+                            or ordinary.dispatch_count != dispatch_count
+                            or list(ordinary.kernel_names) != kernel_names):
+                        raise RuntimeError("Ordinary Metal run changed the sampled graph execution plan")
+                    ordinary_snr_db = sample_ordinary_metal_wall(ordinary)
+                finally:
+                    ordinary.close()
         else:
             from mesh_compiler.sm120_backend import CompiledSM120MeshGraph
 
@@ -1703,6 +1737,16 @@ def _certify_single_program(
                     trial_wall_us.append((time.perf_counter() - t0) * 1e6 / n_rep)
                     trial_gpu_us.append(ev_start.elapsed_time(ev_end) * 1e3 / n_rep)
                     timing_sources.append("cuda_event")
+
+                for _ in range(10):
+                    output = run(1)
+                torch.cuda.synchronize(dev)
+                ordinary_snr_db, _ = _eval_outputs_snr(output)
+                for _ in range(n_trials):
+                    t0 = time.perf_counter()
+                    run(n_rep)
+                    torch.cuda.synchronize(dev)
+                    ordinary_wall_us.append((time.perf_counter() - t0) * 1e6 / n_rep)
             finally:
                 exe_sm.close()
 
@@ -1763,6 +1807,11 @@ def _certify_single_program(
         moments = KVectorMoments.from_samples(samples, DEFAULT_AXES)
         sorted_score = sorted(score_us)
         sorted_wall = sorted(trial_wall_us)
+        if not ordinary_wall_us:
+            ordinary_wall_us = trial_wall_us
+            ordinary_snr_db = snr_db
+        sorted_ordinary_wall = sorted(ordinary_wall_us)
+        med_ordinary_wall_us = sorted_ordinary_wall[len(sorted_ordinary_wall) // 2]
         med_score_us = sorted_score[len(sorted_score) // 2]
         med_gpu_us = med_score_us if have_complete_gpu_timing else None
         med_wall_us = sorted_wall[len(sorted_wall) // 2]
@@ -1780,6 +1829,11 @@ def _certify_single_program(
             "median_wall_us": round(med_wall_us, 3),
             "median_gpu_tflops": round(eff_flops / (med_gpu_us * 1e6), 3) if med_gpu_us is not None else None,
             "median_wall_tflops": round(eff_flops / (med_wall_us * 1e6), 3),
+            "sampled_wall_us": [round(us, 3) for us in trial_wall_us],
+            "uninstrumented_wall_us": [round(us, 3) for us in ordinary_wall_us],
+            "median_uninstrumented_wall_us": round(med_ordinary_wall_us, 3),
+            "median_uninstrumented_wall_tflops": round(eff_flops / (med_ordinary_wall_us * 1e6), 3),
+            "uninstrumented_snr_db": ordinary_snr_db,
             "median_us": round(med_score_us, 3),
             "timing_source": timing_sources,
             "pareto_timing_source": "gpu" if have_complete_gpu_timing else "wall_clock",
