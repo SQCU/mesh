@@ -4,6 +4,7 @@
 #include <cstring>
 #ifdef __APPLE__
 #include <dispatch/dispatch.h>
+#include <sys/sysctl.h>
 #import <Metal/Metal.h>
 #endif
 
@@ -29,10 +30,12 @@ struct Frontier {
     double eps;
     Index *order;
     double *lower;
+    double *hot;
+    Index slots;
 
     const double *row(Index i) const { return costs + dims * order[i]; }
 
-    void build(Index begin, Index end, Index axis) const {
+    void build(Index begin, Index end, Index axis, Index slot = 1) const {
         const Index mid = begin + (end - begin) / 2;
         std::nth_element(order + begin, order + mid, order + end, [&](Index a, Index b) {
             return costs[a * dims + axis] < costs[b * dims + axis];
@@ -41,7 +44,7 @@ struct Frontier {
         std::copy_n(row(mid), dims, bound);
         auto child = [&](Index side) {
             const Index lo = side ? mid + 1 : begin, hi = side ? end : mid;
-            if (lo != hi) build(lo, hi, (axis + 1) % dims);
+            if (lo != hi) build(lo, hi, (axis + 1) % dims, slot * 2 + side);
         };
         if (end - begin > 4096) parallel(2, child);
         else { child(0); child(1); }
@@ -52,6 +55,11 @@ struct Frontier {
         };
         merge(begin, mid);
         merge(mid + 1, end);
+        if (slot <= slots) {
+            double *dst = hot + (slot - 1) * 2 * dims;
+            std::copy_n(bound, dims, dst);
+            std::copy_n(row(mid), dims, dst + dims);
+        }
     }
 
     bool dominates(const double *a, const double *b) const {
@@ -63,19 +71,33 @@ struct Frontier {
         return strict;
     }
 
-    bool dominated(Index begin, Index end, const double *point) const {
+    bool dominated(Index begin, Index end, const double *point, Index slot = 1) const {
         if (begin == end) return false;
         const Index mid = begin + (end - begin) / 2;
-        if (!dominates(lower + mid * dims, point)) return false;
-        return dominates(row(mid), point) || dominated(begin, mid, point)
-            || dominated(mid + 1, end, point);
+        const double *bounds = slot <= slots ? hot + (slot - 1) * 2 * dims : lower + mid * dims;
+        if (!dominates(bounds, point)) return false;
+        if (dominates(slot <= slots ? bounds + dims : row(mid), point)) return true;
+        return dominated(begin, mid, point, 2 * slot)
+            || dominated(mid + 1, end, point, 2 * slot + 1);
     }
 };
 }
 
+extern "C" Index mesh_l1() {
+    Index smallest = 0;
+#ifdef __APPLE__
+    for (const char *key : {"hw.l1dcachesize", "hw.perflevel0.l1dcachesize", "hw.perflevel1.l1dcachesize"}) {
+        Index size = 0, len = sizeof(size);
+        if (sysctlbyname(key, &size, &len, nullptr, 0) == 0 && size)
+            smallest = smallest ? std::min(size, smallest) : size;
+    }
+#endif
+    return smallest;
+}
+
 extern "C" Index mesh_index(const double *costs, Index n, Index dims,
-                            Index *order, double *lower) {
-    Frontier tree{costs, dims, 0, order, lower};
+                            Index *order, double *lower, double *hot, Index slots) {
+    Frontier tree{costs, dims, 0, order, lower, hot, slots};
     Index count = 0;
     for (Index i = 0; i < n; ++i) {
         const double *p = costs + i * dims;
@@ -87,10 +109,10 @@ extern "C" Index mesh_index(const double *costs, Index n, Index dims,
 }
 
 extern "C" void mesh_query(const double *costs, Index count, Index dims, double eps,
-                           Index *order, double *lower, Index first, Index end,
+                           Index *order, double *lower, double *hot, Index slots, Index first, Index end,
                            unsigned char *keep, Index bytes) {
-    Frontier tree{costs, dims, eps, order, lower};
-    constexpr Index chunk = 64;
+    Frontier tree{costs, dims, eps, order, lower, hot, slots};
+    const Index chunk = std::clamp<Index>(slots / 32, 16, 32);
     parallel((bytes + chunk - 1) / chunk, [&](Index block) {
         const Index start = block * chunk, stop = std::min(start + chunk, bytes);
         std::memset(keep + start, 0, stop - start);

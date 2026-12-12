@@ -33,9 +33,11 @@ def _kernel():
             out.replace(lib)
     lib = ct.CDLL(str(lib))
     ptr, size = ct.c_void_p, ct.c_size_t
-    lib.mesh_index.argtypes = [ptr, size, size, ptr, ptr]
+    lib.mesh_l1.argtypes = []
+    lib.mesh_l1.restype = size
+    lib.mesh_index.argtypes = [ptr, size, size, ptr, ptr, ptr, size]
     lib.mesh_index.restype = size
-    lib.mesh_query.argtypes = [ptr, size, size, ct.c_double, ptr, ptr, size, size, ptr, size]
+    lib.mesh_query.argtypes = [ptr, size, size, ct.c_double, ptr, ptr, ptr, size, size, size, ptr, size]
     lib.mesh_query.restype = None
     lib.mesh_select.argtypes = [ptr, size, ptr]
     lib.mesh_select.restype = size
@@ -48,7 +50,7 @@ def _kernel():
 
 
 @lru_cache(maxsize=128)
-def _layout(capacity, dims, ranks, gpu):
+def _layout(capacity, dims, ranks, gpu, slots):
     cost_bytes = capacity * dims * ct.sizeof(ct.c_double)
     indices = capacity * ct.sizeof(ct.c_size_t)
     span = (capacity + 8 * ranks - 1) // (8 * ranks)
@@ -57,6 +59,7 @@ def _layout(capacity, dims, ranks, gpu):
     entry = ProgramPageTableEntry("pareto", 0, (
         BufferLifetime("cost", cost_bytes, 0, 4),
         BufferLifetime("order", indices, 1, 4),
+        BufferLifetime("hot", max(1, slots * 2 * dims * ct.sizeof(ct.c_double)), 1, 4),
         BufferLifetime("lower", cost_bytes, 1, 4),
         BufferLifetime("part", span, 2, 3),
         BufferLifetime("mask", span * ranks, 3, 4),
@@ -83,8 +86,11 @@ class FrontierProgram:
         if min(capacity, dims, ranks) < 1:
             raise ValueError("Expected positive capacity, dimension and rank count")
         self.capacity, self.dims, self.ranks = capacity, dims, ranks
-        self.plan = _layout(capacity, dims, ranks, device is not None)
         self.lib = _kernel()
+        budget = self.lib.mesh_l1() // 2
+        limit = min(capacity, budget // (2 * dims * ct.sizeof(ct.c_double)))
+        self.slots = (1 << ((limit + 1).bit_length() - 1)) - 1
+        self.plan = _layout(capacity, dims, ranks, device is not None, self.slots)
         size = self.plan.total_page_table_bytes
         self.storage = device.alloc_buffer(size) if device else ct.create_string_buffer(size)
         base = self.storage.ptr if device else ct.addressof(self.storage)
@@ -104,7 +110,7 @@ class FrontierProgram:
         self.span = (n + 8 * self.ranks - 1) // (8 * self.ranks)
         p = self.ptr
         ct.memmove(p["cost"], values.buffer_info()[0], len(values) * values.itemsize)
-        self.count = self.lib.mesh_index(p["cost"], n, self.dims, p["order"], p["lower"])
+        self.count = self.lib.mesh_index(p["cost"], n, self.dims, p["order"], p["lower"], p["hot"], self.slots)
 
     def prepare_metal(self, eps):
         self.pipeline = _pipeline(self.device, self.device.device_handle)
@@ -168,7 +174,7 @@ class FrontierProgram:
         if self.accelerated and eps == self.metal_eps:
             self._dispatch(first)
         else:
-            self.lib.mesh_query(p["cost"], self.count, self.dims, eps, p["order"], p["lower"],
+            self.lib.mesh_query(p["cost"], self.count, self.dims, eps, p["order"], p["lower"], p["hot"], self.slots,
                                 first, min(first + self.span * 8, self.n), p["part"], self.span)
         if self.ranks == 1:
             return ct.string_at(p["part"], self.span)
