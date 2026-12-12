@@ -9,7 +9,7 @@ Executes pre-solved graphs through ONE ``MTLCommandBuffer`` per step with
 from __future__ import annotations
 
 from .node_annotations import SplitStage
-from .physical_types import BufferRef, MegaBindingRole, KernelEffects, DispatchKind, DomainBindingRecipe, OperandSide, StreamBinding
+from .physical_types import BufferRef, BufferRole, MegaBindingRole, KernelEffects, DispatchKind, DomainBindingRecipe, OperandSide, StreamBinding
 from .codec_types import StreamRole
 
 from .algebra import FrameCastOp
@@ -1396,9 +1396,9 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
                 else:
                     raise KeyError(f"Transient edge {nm!r} missing from global page table (private arena fallback forbidden)")
         for sid, sp in layout.scratch_spec_by_id.items():
-            if backing is None or sid not in layout.scratch_offsets:
+            if backing is None or (BufferRole.SCRATCH, sid) not in layout.role_offsets:
                 raise KeyError(f"Workspace demand {sid!r} missing from global page table")
-            scratch_b[sid] = _BufBinding(backing, layout.scratch_offsets[sid], int(sp.size_bytes))
+            scratch_b[sid] = _BufBinding(backing, layout.role_offsets[BufferRole.SCRATCH, sid], int(sp.size_bytes))
 
         self.output_names = tuple(o.name for o in layout.output_layouts)
         self._output_specs = [_OutputSpec(o.name, edge_b[o.name], o.shape, o.dtype) for o in layout.output_layouts]

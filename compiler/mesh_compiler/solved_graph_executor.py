@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from .physical_types import BufferRef, BufferPurpose
+from .physical_types import BufferRef, BufferPurpose, BufferRole
 from .operation_types import COLLECTIVE_SHORTHANDS, CollectiveAlgebra, MonoidKind, StageRole
 
 from .codec_types import ExecCodomain
@@ -695,6 +695,7 @@ class OutputEdgeLayout:
 class GraphMemoryLayout:
     program_id: str | None
     prog_offsets: dict[str, int]
+    role_offsets: dict[tuple[BufferRole, str], int]
     persistent_offsets: dict[str, int]
     slab_offsets: dict[str | BufferRef, int]
     total_bytes: int
@@ -732,13 +733,23 @@ def prepare_graph_memory_layout(solved: Any, *, param_tensors: Mapping[str, torc
         raise ValueError("SolvedTileGraph missing global page_table_plan (private arenas are prohibited)")
     coop_pt = getattr(eff_pt, "page_table", eff_pt)
     prog_off, pers_off, slab_off = dict[str, int](), dict[str, int](), dict[str | BufferRef, int]()
-    if isinstance(raw_pbo := getattr(coop_pt, "program_buffer_offsets", None), Mapping) and raw_pbo:
+    role_offsets: dict[tuple[BufferRole, str], int] = {}
+    raw_pbo = getattr(coop_pt, "program_role_buffer_offsets", None)
+    legacy = raw_pbo is None
+    if legacy:
+        raw_pbo = getattr(coop_pt, "program_buffer_offsets", None)
+    if isinstance(raw_pbo, Mapping) and raw_pbo:
         pids = tuple(getattr(coop_pt, "program_ids", None) or tuple(raw_pbo.keys()))
         if eff_pid is None:
             if len(pids) != 1: raise ValueError(f"program_id required for multi-program page_table_plan (program_ids={pids!r})")
             eff_pid = str(pids[0])
         if eff_pid not in raw_pbo: raise KeyError(f"program_id {eff_pid!r} not found in page_table_plan.program_buffer_offsets (available: {sorted(raw_pbo.keys())!r})")
-        prog_off.update({str(k): int(v) for k, v in raw_pbo[eff_pid].items()})
+        if legacy:
+            prog_off.update(raw_pbo[eff_pid])
+        else:
+            role_offsets.update(raw_pbo[eff_pid])
+            user_edges = set(getattr(solved, "input_edges", ()) or ()) | set(getattr(solved, "output_edges", ()) or ())
+            prog_off.update(coop_pt.edge_offsets_for(eff_pid, user_edges))
     if isinstance(raw_pers := getattr(coop_pt, "persistent_offsets", None), Mapping): pers_off.update({str(k): int(v) for k, v in raw_pers.items()})
     if isinstance(raw_slabs := (getattr(eff_pt, "slab_offsets", None) or getattr(coop_pt, "slab_offsets", None)), Mapping):
         slab_off.update(raw_slabs)
@@ -777,12 +788,17 @@ def prepare_graph_memory_layout(solved: Any, *, param_tensors: Mapping[str, torc
     for sp in getattr(solved, "scratch_specs", ()) or ():
         sc_by_id[str(sp.scratch_id)] = sp
         sc_by_step.setdefault(int(sp.op_step), {})[sp.purpose] = str(sp.scratch_id)
-    scratch_offsets = {ref.symbol: int(off) for ref, off in getattr(coop_pt, "scratch_offsets", {}).items() if ref.program == eff_pid}
-    if not scratch_offsets:
-        for sid in sc_by_id:
-            if sid in prog_off and (sid not in edges or sid in user_inputs or sid in param_tensors):
-                scratch_offsets[sid] = prog_off.pop(sid)
-    return GraphMemoryLayout(eff_pid, prog_off, pers_off, slab_off, total_bytes, ports, port_sizes, tuple(wb_pairs), user_inputs, tuple(out_layouts), scratch_offsets, sc_by_id, sc_by_step)
+    if legacy:
+        scratch_offsets = {ref.symbol: int(off) for ref, off in getattr(coop_pt, "scratch_offsets", {}).items() if ref.program == eff_pid}
+        if not scratch_offsets:
+            for sid in sc_by_id:
+                if sid in prog_off and (sid not in edges or sid in user_inputs or sid in param_tensors):
+                    scratch_offsets[sid] = prog_off.pop(sid)
+        role_offsets.update({(BufferRole.TEMPORARY, sym): off for sym, off in prog_off.items()})
+        role_offsets.update({(BufferRole.SCRATCH, sym): off for sym, off in scratch_offsets.items()})
+    else:
+        scratch_offsets = {sym: off for (role, sym), off in role_offsets.items() if role == BufferRole.SCRATCH}
+    return GraphMemoryLayout(eff_pid, prog_off, role_offsets, pers_off, slab_off, total_bytes, ports, port_sizes, tuple(wb_pairs), user_inputs, tuple(out_layouts), scratch_offsets, sc_by_id, sc_by_step)
 
 class BaseSolvedGraphExecutor:
     """Shared validation and factory helpers for flat ``SolvedTileGraph`` executors."""

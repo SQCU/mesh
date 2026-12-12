@@ -6,7 +6,7 @@ from __future__ import annotations
 from .physical_types import BufferPurpose, BufferOwnership, BufferRef, BufferRole
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from typing import Any
 
 
@@ -214,15 +214,37 @@ class CooperativePageTablePlan:
     unaliased_transient_bytes: int
     compression_ratio: float
     persistent_offsets: dict[str, int]
-    program_buffer_offsets: dict[str, dict[str, int]]
+    program_role_buffer_offsets: dict[str, dict[tuple[BufferRole, str], int]]
     slab_offsets: dict[BufferRef, int]
     remat_checkpoints: tuple[BufferRef, ...]
     num_physical_slabs: int = 0
     slab_horizon_waves: int = 0
-    scratch_offsets: dict[BufferRef, int] = field(default_factory=dict)
+
+    def offsets_for_role(self, program_id: str, role: BufferRole) -> dict[str, int]:
+        return {sym: off for (r, sym), off in self.program_role_buffer_offsets.get(program_id, {}).items() if r == role}
+
+    def edge_offsets_for(self, program_id: str, user_edges: set[str] | None = None) -> dict[str, int]:
+        temporary = self.offsets_for_role(program_id, BufferRole.TEMPORARY)
+        user = self.offsets_for_role(program_id, BufferRole.USER_EDGE)
+        for sym in temporary.keys() & user.keys():
+            if user_edges is None or sym in user_edges:
+                del temporary[sym]
+            if user_edges is None or sym not in user_edges:
+                del user[sym]
+        return temporary | user
+
+    @property
+    def program_buffer_offsets(self) -> dict[str, dict[str, int]]:
+        """Compatibility view for graph edges with unambiguous symbols."""
+        return {pid: self.edge_offsets_for(pid) for pid in self.program_ids}
+
+    @property
+    def scratch_offsets(self) -> dict[BufferRef, int]:
+        return {BufferRef(BufferOwnership.PROGRAM, pid, sym, BufferRole.SCRATCH): off
+                for pid in self.program_ids for sym, off in self.scratch_for(pid).items()}
 
     def scratch_for(self, program_id: str) -> dict[str, int]:
-        return {ref.symbol: off for ref, off in self.scratch_offsets.items() if ref.program == program_id}
+        return self.offsets_for_role(program_id, BufferRole.SCRATCH)
 
     @property
     def peak_activation_bytes(self) -> int:
@@ -236,7 +258,9 @@ class CooperativePageTablePlan:
     def checkpoint_ids(self) -> tuple[BufferRef, ...]:
         return self.remat_checkpoints
 
-    def offset_for(self, program_id: str, buf_id: str) -> int | None:
+    def offset_for(self, program_id: str, buf_id: str, role: BufferRole | None = None) -> int | None:
+        if role is not None:
+            return self.program_role_buffer_offsets.get(program_id, {}).get((role, buf_id))
         return self.program_buffer_offsets.get(program_id, {}).get(buf_id)
 
     def to_summary_dict(self) -> dict[str, Any]:
@@ -246,7 +270,7 @@ class CooperativePageTablePlan:
             "compression_ratio": round(float(self.compression_ratio), 4),
             "persistent_port_count": len(self.persistent_offsets),
             "persistent_offsets": dict(self.persistent_offsets),
-            "program_buffer_counts": {k: len(v) for k, v in self.program_buffer_offsets.items()},
+            "program_buffer_counts": {k: len(v) for k, v in self.program_role_buffer_offsets.items()},
             "slab_count": len(self.slab_offsets),
             "remat_checkpoints": [(ref.program, ref.symbol) for ref in self.remat_checkpoints],
         }
@@ -508,20 +532,16 @@ def pack_cooperative_page_table(
     )
     if not ok:
         raise RuntimeError("CooperativePageTablePlan verification failed: " + "; ".join(viols))
-    pb_offs: dict[str, dict[str, int]] = {p.program_id: {} for p in programs}
-    scratch_offsets: dict[BufferRef, int] = {}
+    pb_offs: dict[str, dict[tuple[BufferRole, str], int]] = {p.program_id: {} for p in programs}
     for gid, (off, _sz) in buf_assigns.items():
-        if gid.role == BufferRole.SCRATCH:
-            scratch_offsets[gid] = p_bytes + int(off)
-        else:
-            pb_offs[gid.program][gid.symbol] = p_bytes + int(off)
+        pb_offs[gid.program][gid.role, gid.symbol] = p_bytes + int(off)
     t_peak = _align_up(peak, page_sz) if peak > 0 else 0
     total_pt = p_bytes + t_peak
     if strict_budget and max_total_bytes is not None and total_pt > int(max_total_bytes):
         raise ValueError(f"CooperativePageTablePlan exceeded max_total_bytes ({total_pt} > {int(max_total_bytes)})")
     s_offs = {sid: p_bytes + int(off) for sid, (_pidx, off, _hor) in slab_assigns.items()}
     ratio = 1.0 if (unaliased == 0 and t_peak == 0) else float(unaliased) / float(max(1, t_peak))
-    return CooperativePageTablePlan(tuple(p.program_id for p in programs), page_sz, p_bytes, t_peak, total_pt, unaliased, ratio, p_offs, pb_offs, s_offs, tuple(remat), n_phys, hor, scratch_offsets)
+    return CooperativePageTablePlan(tuple(p.program_id for p in programs), page_sz, p_bytes, t_peak, total_pt, unaliased, ratio, p_offs, pb_offs, s_offs, tuple(remat), n_phys, hor)
 
 
 def pack_node_page_table(

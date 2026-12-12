@@ -1390,7 +1390,9 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
             if ref in slots_by_ref:
                 return slots_by_ref[ref]
             sz = max(64, align_up(int(nbytes)))
-            carved = _carve_from_op_slab(slab_op_id, sz)
+            carved = layout.role_offsets.get((role, name))
+            if carved is None:
+                carved = _carve_from_op_slab(slab_op_id, sz)
             if carved is not None:
                 off = carved
             else:
@@ -1442,7 +1444,7 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                 _ensure_slot(ename, alias_base=ab, alias_off=ao)
         sc_slots: dict[str, int] = {}
         for sc_id, sp in layout.scratch_spec_by_id.items():
-            ab, ao = self._shared_pt_slot, layout.scratch_offsets.get(sc_id)
+            ab, ao = self._shared_pt_slot, layout.role_offsets.get((BufferRole.SCRATCH, sc_id))
             if ab < 0 or ao is None:
                 raise KeyError(f"Workspace demand {sc_id!r} missing from global page table")
             sc_slots[sc_id] = _ensure_slot(sc_id, role=BufferRole.SCRATCH, alias_base=ab, alias_off=ao, nbytes=max(16, int(getattr(sp, "aligned_size_bytes", getattr(sp, "size_bytes", 16)))))

@@ -13,6 +13,7 @@ import subprocess
 import tempfile
 from threading import local
 
+from .physical_types import BufferRole
 from .page_table_ir import BufferLifetime, ProgramPageTableEntry, pack_cooperative_page_table
 
 
@@ -99,7 +100,7 @@ class FrontierProgram:
         size = self.plan.total_page_table_bytes
         self.storage = device.alloc_buffer(size) if device else ct.create_string_buffer(size)
         base = self.storage.ptr if device else ct.addressof(self.storage)
-        self.ptr = {k: base + v for k, v in self.plan.program_buffer_offsets["pareto"].items()}
+        self.ptr = {k: base + v for k, v in self.plan.offsets_for_role("pareto", BufferRole.TEMPORARY).items()}
         self.n = 0
         self.device = device
         self.generation = 0
@@ -128,7 +129,7 @@ class FrontierProgram:
     def _dispatch(self, rank):
         enc = self.device.new_command_encoder()
         enc.set_pipeline(self.pipeline)
-        offsets = self.plan.program_buffer_offsets["pareto"]
+        offsets = self.plan.offsets_for_role("pareto", BufferRole.TEMPORARY)
         for slot, name in enumerate(("cost", "order", "lower", "edges", "limits", "part")):
             enc.set_buffer(self.storage, offsets[name], slot)
         enc.set_bytes(struct.pack("<7Q", self.count, self.dims, rank, self.n, self.span, self.ranks, self.tile * 8), 6)

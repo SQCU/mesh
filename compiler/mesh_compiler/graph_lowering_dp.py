@@ -3386,7 +3386,7 @@ def expand_split_reductions_in_solved_graph(solved: SolvedTileGraph) -> SolvedTi
         happens_before=dag_hb,
         strict_budget=False,
     )
-    main_offs = pt_plan.program_buffer_offsets.get("main", {})
+    main_offs = pt_plan.offsets_for_role("main", BufferRole.TEMPORARY)
     for nm, ed in list(new_edges.items()):
         if nm not in in_set and nm not in out_set and nm not in w_set and nm not in pers_set and nm in main_offs:
             new_edges[nm] = dc_replace(ed, arena_offset_bytes=int(main_offs[nm]))
@@ -3969,8 +3969,10 @@ def solve_dag_execution_schedule(
                 if slab.publish_wave <= oi <= slab.max_peer_retire_wave:
                     op_slabs.setdefault(op_s.op_id, []).extend(refs)
         pt_offs: dict[str | BufferRef, int] = {}
-        pt_offs.update(page_table_plan.program_buffer_offsets.get(program_id, {}))
-        pt_offs.update(page_table_plan.scratch_offsets)
+        user_edges = {nm for nm, edge in final_edges.items() if edge.is_input or edge.is_output}
+        pt_offs.update(page_table_plan.edge_offsets_for(program_id, user_edges))
+        for (role, sym), off in page_table_plan.program_role_buffer_offsets.get(program_id, {}).items():
+            pt_offs[BufferRef(BufferOwnership.PROGRAM, program_id, sym, role)] = off
         pers_offs = page_table_plan.persistent_offsets or {}
         # Also bind each persistent port's physical offset to its in_edge and out_edge names!
         for _pp in persistent_ports:
@@ -6095,7 +6097,7 @@ def _compile_physical_graph(
                     hb_exp.append((p_step, si))
         dag_hb = build_happens_before_closure(len(final_ops), hb_exp) if len(lbs_exp) > 1 else None
         all_sc, all_lt, all_slabs, pt_plan = _pack_page_table_with_workspaces(strict_budget=False)
-    main_offs, ckpt_set, final_edges = pt_plan.program_buffer_offsets.get("main", {}), {ref.symbol for ref in pt_plan.remat_checkpoints if ref.program == "main"}, {}
+    main_offs, ckpt_set, final_edges = pt_plan.offsets_for_role("main", BufferRole.TEMPORARY), {ref.symbol for ref in pt_plan.remat_checkpoints if ref.program == "main" and ref.role == BufferRole.TEMPORARY}, {}
     sc_off = pt_plan.scratch_for("main")
     for nm in ref_order:
         ii, io, iw = nm in in_set, nm in out_set, nm in w_set
@@ -6193,7 +6195,7 @@ def _compile_physical_graph(
     # every simultaneously live stage/peer/generation/flag/relay span is colored within budget.
     if world_size > 1 and any(isinstance(_solved_op_tile_op(sop), TransferOp) for sop in final_ops):
         all_sc, all_lt, all_slabs, pt_plan = _pack_page_table_with_workspaces(strict_budget=(memory_budget_bytes is not None), cex_ledger=ledger)
-        main_offs = pt_plan.program_buffer_offsets.get("main", {})
+        main_offs = pt_plan.offsets_for_role("main", BufferRole.TEMPORARY)
         sc_off = pt_plan.scratch_for("main")
         for nm, ed in list(final_edges.items()):
             if nm in main_offs and ed.arena_offset_bytes >= 0:
