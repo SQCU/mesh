@@ -68,3 +68,41 @@ Used inline `_certify_single_program` as in Checklist 11. The total includes def
 - F2 used an external temporary capability DB and a real `MetalDevice` with disk caching disabled. Repeated calls returned the same control pipeline set. Changing an ABI feature under the same key produced a second set. Mutating the resolved feature dictionary in place also invalidated the cache.
 
 Inline seed-9 CPU and MPS comparisons on 19 × 21 × 2048 for FP16/INT8 block-64 cuts at 64, 512, 960 and 1984 gave a maximum relative difference of 8.683e-8 in the split MSE. These exercised cropped panels across multiple tile boundaries.
+
+## F1-FAST · 2026-12-12
+
+- [\] F1 implementation and local measurements at `cb085bd441e45270188a90541761b31ce4662ced` on main, based on `2217db894`. Independent review pending.
+- [ ] Meet the latency targets. The 4096-wide flat solve still requested 558 cross tables after pruning. This ticket did not close F1 performance.
+
+For each ordered interval the host sums the FP32 self-Gram cells exactly with an integer prefix in units of 2⁻¹⁴⁹. A mass prefix and whole-panel diagonal maxima bound the reduction error with the existing 2⁻¹²⁶ allowance. Each 512-row partial dot is reduced separately before addition. For stratum norms in [lᵢ,hᵢ], the split interval is [max(0, maxᵢ(lᵢ − Σⱼ≠ᵢ hⱼ)), Σᵢ hᵢ]. This lower bound is at least 2 maxᵢ lᵢ − Σᵢ hᵢ. Endpoints round outward through the output rounding model. A witness requires feasible upper error and actual cost. Strict improvement on at least one axis preserves ties. The dominance shortcut is disabled for arbitrary cost callbacks.
+
+The planner retains the union of requested rectangles for each pair, skips disjoint tiles and preserves the reduction shape in scratch space at cropped boundaries. The Grams contract rows within each operand. Only their entrywise product is reduced across K. Resident panels share one host readback for the table and diagonal statistics. Scale checks may still synchronize. Large panels use positional writes and mapped reads. No output-space product or baseline tile is used.
+
+Local M5 Max, fresh processes, `PYTHONPATH=compiler:bin:/tmp ~/vllm/.venv/bin/python -Bu -` inline using `runpy.run_path('bin/mesh-pareto-certify.py')`, `_build_ir`, `measure_nax_contraction_moments` and `compile_to_solved_tile_graph`. FP32 operands, BF16 output, relative RMSE cap 0.001995, seed offset 0 for b2. Heavy uses 256 channels with 95% of the energy. The large run used `ref_ridge_auto54_ht_m2048_4096` with offset 1662 and stopped at solve. Total calibration includes setup and the deferred covariance callbacks. Solve includes those callbacks too, so the columns overlap. Live MPS is sampled every 1 ms from a zero baseline. Samples do not prove a hard allocator or wired-memory limit.
+
+| M × N × K | Input | Prior calibration ms | Total calibration ms | Solve ms | Live MPS MiB | Cross calls | Speedup |
+|---|---|---:|---:|---:|---:|---:|---:|
+| 64 × 128 × 4096 | Flat | 35437.656446 | 24820.093543 | 54927.245500 | 20.891846 | 558 | 1.43× |
+| 64 × 128 × 4096 | Heavy | 28609.022802 | 9464.001950 | 47616.810834 | 22.329102 | 377 | 3.02× |
+| 256³ | Flat | — | 914.880703 | 1554.208833 | 8.500488 | 99 | — |
+| 512³ | Flat | 3909.458003 | 3781.806877 | 5600.463584 | 22.256836 | 238 | 1.03× |
+| 2048 × 4096 × 4096 | Heavy | >900000 | 80846.272750 | 130052.982834 | 17.532227 | 408 | >11.13× |
+
+Prior rows use P-CLOSE timings and the ticket's lower bound on the large case. A separate run of the original checkout made 582, 599 and 114 cross calls for flat, heavy and 256³. All four smaller shapes opened zero temporary files. The first 512³ and 256³ measurements overlapped the alpha-renaming run and took 4604.265164 and 1037.830576 ms. The table uses their repeats. These are individual measurements with shared machine activity.
+
+The large calibration opened one temporary file and chose a 256-wide INT8 + INT8 residual followed by 3840-wide INT8 block-128 with FP32 scales (8.7890625 bpe, 55.59336667094651 predicted dB). The other runs chose the plans below. SNR here is the compiler prediction, not an output-space measurement.
+
+| Input | Selected split | bpe | Predicted dB |
+|---|---|---:|---:|
+| Flat | 3200 FP16 block-128 + 896 INT8/I2 residual | 15.14453125 | 54.9670175224485 |
+| Heavy | 256 INT8/I4 residual + 3840 INT8 block-128 | 8.6484375 | 55.38119623146703 |
+| 256³ | 64 INT8/I4 residual + 192 FP16 block-64 | 15.4375 | 55.46894726450331 |
+| 512³ | FP16 block-128 | 16.125 | 55.49533454438675 |
+
+Inline exhaustive comparison used [0, ∞] for every stratum and passed the default three-axis objective explicitly to suppress dominance shortcuts. Compared the sorted frontier by candidate, time, bpe, KL and SNR. The flat and heavy cases each evaluated 1081 cross pairs and the cube evaluated 820. All 285, 324 and 34 points respectively matched exactly. The three exhaustive graph solves chose the same plans as the pruned solves, with identical bpe and predicted SNR. The original checkout also returned the same candidate sets and selected plans. Two nonselected heavy three-way splits differed from the original cropped computation by at most 2.4 × 10⁻¹¹ dB. The fixed reduction shape matches exhaustive evaluation.
+
+The two exhaustive 4096-wide solves each opened one temporary file for cross-table overflow at the measured revision. Follow-up `a32bb5af955edac3f919ddf099f676485298e0c3` budgets the host cross-table cache and snapshots together at 24 MiB. Inline capacity measurement using the flat calibration's actual store function and a measured 64 × 64 table stored 1081 full-sized entries, leaving 1163264 bytes and opening zero temporary files. The final rectangle sum matched the original. This check covered cache capacity only. The timing and full graph comparisons above precede this cache-only change.
+
+With both INT8 scales explicitly set to FP16 inline, the correlated pair repeated 32 times measured 9.476608377580582e−9 against scalar rational 9.476607666510943e−9. The norm interval [9.734668923675469e−5, 9.734905676816023e−5] contained the rational norm. For BF16 on pairs of 1 and 2⁻¹⁴⁰ the interval was [0, 2.45950347634948e−17]. Uniform 2⁻¹⁴⁰ and 2⁻⁴⁰ returned [0, ∞]. This evidence does not establish a universal device arithmetic proof.
+
+Used the existing external drivers with the same Python invocation as above, `/tmp/s1ref.py` for 58/58 FP32 reference builds, `/tmp/s3proof.py` with F H C D E A separately and `/tmp/s3dx.py L` for 7/7 adversarial renamings including output bytes. Ran `/tmp/s3auditdone.py`, `ruff check --no-cache --select F821,F811` on both edited modules, source scans for forbidden precision, Gaussian inputs, attribute lookups and input casts, and `git diff --cached --check`. No interior codec parser calls were added. No fleet run or ledger changes.
