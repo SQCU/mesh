@@ -1916,34 +1916,47 @@ def measure_nax_contraction_moments(
     workspace = (16 << 20) // 4
     # Deferred measurements can outlive the caller's tensors. Spill snapshots
     # and reusable panels without keeping the entire codec pool resident.
+    import mmap
+    from functools import lru_cache
+
     backing = tempfile.TemporaryFile(buffering=0)
     offsets = {}
+    cursor = 0
+    window = 4 * workspace * 4
+    capacity = 0
 
-    def append(data):
-        pos = backing.seek(0, os.SEEK_END)
-        while data:
-            written = backing.write(data)
-            if not written:
-                raise OSError("Incomplete calibration write")
-            data = data[written:]
+    @lru_cache(maxsize=32)
+    def pages(base, length):
+        return mmap.mmap(backing.fileno(), length, access=mmap.ACCESS_WRITE, offset=base)
+
+    def region(pos, size):
+        nonlocal capacity
+        base = pos // window * window
+        end = (pos + size + window - 1) // window * window
+        if end > capacity:
+            backing.truncate(end)
+            capacity = end
+        return memoryview(pages(base, end-base))[pos-base:pos-base+size]
+
+    def reserve(size):
+        nonlocal cursor
+        pos = (cursor + 63) & -64
+        cursor = pos + size
         return pos
 
     def save(key, tensor):
         host = tensor.contiguous().cpu()
-        offsets[key] = append(memoryview(host.numpy()).cast("B"))
+        data = memoryview(host.numpy()).cast("B")
+        pos = reserve(len(data))
+        region(pos, len(data))[:] = data
+        offsets[key] = pos
 
     def fetch(key, shape, offset=0):
-        out = torch.empty(shape, dtype=torch.float32, device="cpu")
-        view = memoryview(out.numpy()).cast("B")
+        # All consumers treat the panel as immutable. Tensor storage owns
+        # the view through eviction, including asynchronous device copies.
         pos = offsets[key] + offset*4
-        while view:
-            backing.seek(pos)
-            size = backing.readinto(view)
-            if not size:
-                raise EOFError("Incomplete calibration panel")
-            pos += size
-            view = view[size:]
-        return out.to(a.device)
+        panel = region(pos, math.prod(shape)*4)
+        return torch.frombuffer(panel, dtype=torch.float32).view(shape).to(a.device)
 
     def channel_energy(x):
         cols = max(1, workspace // (4*len(x)))
@@ -2002,10 +2015,13 @@ def measure_nax_contraction_moments(
     for side, x in enumerate(inputs):
         rows = max(1, workspace // (4*k))
         for layout in ("source",) if identity else ("source", "ordered"):
+            base = reserve(len(x)*k*4)
+            offsets[layout, side, 0] = base
             for start in range(0, len(x), rows):
                 raw = x[start:start+rows].float()
-                save((layout, side, start), raw if layout == "source" else raw.index_select(1, perm))
-                del raw
+                host = (raw if layout == "source" else raw.index_select(1, perm)).contiguous().cpu()
+                region(base + start*k*4, host.numel()*4)[:] = memoryview(host.numpy()).cast("B")
+                del raw, host
 
     def source(side, row, rows, sorted_k):
         end = min(len(inputs[side]), row+rows)
@@ -2160,27 +2176,20 @@ def measure_nax_contraction_moments(
     def prefix(table):
         from itertools import accumulate
         prev = [0] * nb
-        pos = backing.seek(0, os.SEEK_END)
-        for row in table.numpy():
+        pos = reserve(nb*nb*cell_bytes)
+        page = region(pos, nb*nb*cell_bytes)
+        for row_idx, row in enumerate(table.numpy()):
             row = row.tolist()
             if not all(map(math.isfinite, row)):
                 raise ScaleRepresentabilityError("Nonfinite contraction Gram on calibration operands")
             sums = accumulate(int(math.ldexp(v, 149)) for v in row)
             prev = [x + y for x, y in zip(prev, sums)]
-            append(b"".join(x.to_bytes(cell_bytes, "little", signed=True) for x in prev))
+            start = row_idx*nb*cell_bytes
+            page[start:start+nb*cell_bytes] = b"".join(x.to_bytes(cell_bytes, "little", signed=True) for x in prev)
         return pos
 
-    from functools import lru_cache
-    @lru_cache(maxsize=32)
-    def prefix_page(pos):
-        import mmap
-        base = pos - pos % mmap.ALLOCATIONGRANULARITY
-        mapped = mmap.mmap(backing.fileno(), pos - base + nb*nb*cell_bytes,
-                           access=mmap.ACCESS_READ, offset=base)
-        return memoryview(mapped)[pos-base:]
-
     def rectangle(pos, i, j, r, s):
-        page = prefix_page(pos)
+        page = region(pos, nb*nb*cell_bytes)
         def corner(row, col):
             if row == 0 or col == 0:
                 return 0
