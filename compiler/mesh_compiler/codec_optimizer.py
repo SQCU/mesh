@@ -2195,10 +2195,10 @@ def measure_nax_contraction_moments(
             raise ScaleRepresentabilityError("Nonfinite contraction Gram on calibration operands")
         return host
 
-    table_bytes = 0
+    table_budget = (24 << 20) - sum(t.nbytes for t in snapshots.values()) if snapshots else window
 
     def store_table(table, spans=None):
-        nonlocal table_bytes
+        nonlocal table_budget
         (a0, a1), (w0, w1) = spans or ((0, k), (0, k))
         i, r = a0//block, w0//block
         cells = table[i:math.ceil(a1/block), r:math.ceil(w1/block)].contiguous()
@@ -2213,8 +2213,8 @@ def measure_nax_contraction_moments(
                 prefix.append(line)
             return prefix
         data = memoryview(cells.numpy()).cast("B")
-        if len(data) <= window - table_bytes:
-            table_bytes += len(data)
+        if len(data) <= table_budget:
+            table_budget -= len(data)
             pos = bytes(data)
         else:
             pos = reserve(len(data))
