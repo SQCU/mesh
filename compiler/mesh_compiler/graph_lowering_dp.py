@@ -4871,6 +4871,23 @@ def _aggregate_error_certificate(
         for edge in op.out_edges
     }
     calibrated_ops = tuple(op for op in final_ops if op.bilinear_pair and op.bilinear_pair.measured_contraction)
+    # An inserted activation conversion is already in the joint residual
+    # only when every consumer uses that measured operand representation.
+    seam_images = {op.out_edges[0] for op in final_ops if op.is_inserted_seam and op.out_edges}
+    covered_images = set()
+    other_uses = set()
+    for op in final_ops:
+        pair = op.bilinear_pair
+        for index, name in enumerate(op.in_edges):
+            if name not in seam_images:
+                continue
+            edge = final_edges[name]
+            if (index == 0 and pair and pair.measured_contraction and not edge.is_output
+                    and edge.state.codec == pair.a_expr):
+                covered_images.add(name)
+            else:
+                other_uses.add(name)
+    activation_images.update(covered_images - other_uses)
     calibrated_weights = {
         edge for op in calibrated_ops for edge in op.in_edges if final_edges[edge].is_weight
     }
