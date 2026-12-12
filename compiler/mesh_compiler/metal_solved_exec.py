@@ -1222,14 +1222,25 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
                 self._persistent_port_bindings[p.port_id] = _BufBinding(backing, layout.resolve_persistent_port_offset(p), psz)
             if p.in_edge in edges or p.out_edge in edges:
                 edge_b[p.in_edge if p.in_edge in edges else p.out_edge] = self._persistent_port_bindings[p.port_id]
-        consumers = {}
+        layouts = {}
+        whole_weight_reads = set()
         for op, (_, artifact) in zip(solved.ops, self.solver_artifacts):
-            weight, _ = resolve_weight_stream_map(op, self.packed_weights)
-            args = {name for contract in artifact.launch_contracts
-                    for kind, _, name in contract.arg_schema if kind == "buf_r"}
-            for edge in set(op.in_edges) | ({weight} if weight else set()):
-                if edge in self.param_tensors:
-                    consumers.setdefault(edge, []).append(args if edge == weight else set())
+            weight, stream_map = resolve_weight_stream_map(op, self.packed_weights)
+            # A permutation seam reads indices from the packed edge. Only a
+            # reader of the same payload can require its canonical layout.
+            stream_contract = (dict(op.attrs).get("permutation_weight_edge") == weight
+                               or op.plan and op.plan.exec_mode == "per_stratum_nax")
+            whole_weight_reads.update(edge for edge in op.in_edges if edge != weight or not stream_contract)
+            if weight and stream_contract:
+                for contract in artifact.launch_contracts:
+                    for kind, _, arg in contract.arg_schema:
+                        if kind != "buf_r" or not arg.startswith("w_"):
+                            continue
+                        if arg.startswith("w_blockmajor_"):
+                            stream = arg.removeprefix("w_blockmajor_").split("_", 3)[3]
+                            layouts.setdefault((weight, stream), set()).add(arg)
+                        elif arg[2:] in stream_map:
+                            layouts.setdefault((weight, arg[2:]), set()).add("canonical")
         transformed = {}
         self.resident_weight_bytes = 0
         self.extra_weight_layout_bytes = 0
@@ -1240,25 +1251,26 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
                 wb.copy_from_tensor(self.param_tensors[nm])
                 edge_b[nm] = _BufBinding(wb, 0, sz)
                 self.resident_weight_bytes += wb.nbytes
-                users = consumers.get(nm, [])
-                names = sorted({arg for args in users for arg in args if arg.startswith("w_blockmajor_")})
-                for name in names:
-                    block, k, rows, stream = name.removeprefix("w_blockmajor_").split("_", 3)
-                    block, k, rows = int(block), int(k), int(rows)
-                    offsets = {key: (offset, size) for key, offset, size in self.packed_weights.entries[nm].stream_offsets}
-                    offset, size = offsets[stream]
-                    if size != rows * k:
-                        raise ValueError(f"Block-major layout {name} requires {rows*k} bytes, got {size}")
-                    shared = all(name in args and "w_" + stream not in args for args in users)
-                    dst = wb if shared else self._alloc_owned(max(16, size))
-                    dest_off = offset if shared else 0
-                    if not shared:
-                        self.extra_weight_layout_bytes += dst.nbytes
-                        self.resident_weight_bytes += dst.nbytes
-                    with allow_frontend("Metal immutable NAX operand layout"):
-                        src = self.param_tensors[nm].view(torch.uint8).reshape(-1)[offset:offset+size]
-                        _copy_block_major_bytes(src.view(rows, k), dst.as_tensor((size,), torch.uint8, dest_off), block)
-                    transformed[nm, name] = _BufBinding(dst, dest_off, size)
+                entry = getattr(self.packed_weights, "entries", {}).get(nm)
+                for stream, offset, size in getattr(entry, "stream_offsets", ()):
+                    requested = layouts.get((nm, stream), set())
+                    names = sorted(requested - {"canonical"})
+                    in_primary = nm not in whole_weight_reads and "canonical" not in requested and not edges[nm].is_output
+                    for index, name in enumerate(names):
+                        block, k, rows, _ = name.removeprefix("w_blockmajor_").split("_", 3)
+                        block, k, rows = int(block), int(k), int(rows)
+                        if size != rows * k:
+                            raise ValueError(f"Block-major layout {name} requires {rows*k} bytes, got {size}")
+                        shared = in_primary and index == 0
+                        dst = wb if shared else self._alloc_owned(max(16, size))
+                        dest_off = offset if shared else 0
+                        if not shared:
+                            self.extra_weight_layout_bytes += dst.nbytes
+                            self.resident_weight_bytes += dst.nbytes
+                        with allow_frontend("Metal immutable NAX operand layout"):
+                            src = self.param_tensors[nm].view(torch.uint8).reshape(-1)[offset:offset+size]
+                            _copy_block_major_bytes(src.view(rows, k), dst.as_tensor((size,), torch.uint8, dest_off), block)
+                        transformed[nm, name] = _BufBinding(dst, dest_off, size)
         self.user_input_names = layout.user_input_names
         for nm in self.user_input_names:
             if nm not in edge_b:
